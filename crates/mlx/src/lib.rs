@@ -47,6 +47,39 @@ impl From<chime_nn::NnError> for MlxError {
     }
 }
 
+/// Zero-sized marker selecting the MLX compute backend in backend-generic code.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MlxBackend;
+
+impl chime_nn::Backend for MlxBackend {
+    const KIND: chime_nn::BackendKind = chime_nn::BackendKind::Mlx;
+
+    fn configure(model_dir: &Path) {
+        configure_metallib(model_dir);
+    }
+
+    fn set_cache_limit(bytes: usize) {
+        let _ = mlx_rs::memory::set_cache_limit(bytes);
+    }
+
+    fn clear_cache() {
+        let _ = mlx_rs::memory::clear_cache();
+    }
+
+    fn set_compute_device(device: chime_nn::ComputeDevice) -> Result<(), chime_nn::NnError> {
+        let dev = match device {
+            chime_nn::ComputeDevice::Cpu => mlx_rs::Device::cpu(),
+            chime_nn::ComputeDevice::Gpu => mlx_rs::Device::gpu(),
+        };
+        // SAFETY: callers serialize device changes (the Swift actor), exactly as the previous
+        // `chime_voice_inprocess_set_cpu_mode` FFI wrapper required.
+        unsafe { mlx_rs::Device::set_default(&dev) }.map_err(|e| chime_nn::NnError::Backend {
+            backend: "mlx",
+            message: e.to_string(),
+        })
+    }
+}
+
 /// Converts a `usize` tensor dimension into MLX's `i32` shape type without lossy `as` casts.
 ///
 /// # Errors

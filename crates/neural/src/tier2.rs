@@ -16,8 +16,8 @@ use mlx_rs::{Array, Dtype as MlxDtype, nn::silu, ops::indexing::take_axis, trans
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CompactVocab, MlxPrefixCache, MlxTransformer, ModelConfig, NeuralBeamCandidate, NeuralError,
-    ScoringMode, mlx_backend::AttentionMask,
+    AttentionMask, CompactVocab, MlxPrefixCache, MlxTransformer, ModelConfig, NeuralBeamCandidate,
+    NeuralError, ScoringMode,
 };
 
 /// Configuration for confidence-gated Two-Tier local reranking.

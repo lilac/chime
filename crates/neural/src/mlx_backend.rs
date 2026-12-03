@@ -24,17 +24,9 @@ use mlx_rs::{
 };
 
 use crate::{
-    LoraAdapterInfo, LoraMountSpec, LoraRouting, ModelConfig, NeuralError, QuantizationConfig,
+    AttentionMask, LoraAdapterInfo, LoraMountSpec, LoraRouting, ModelConfig, NeuralError,
+    QuantizationConfig,
 };
-
-/// Self-attention masking mode for [`MlxTransformer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttentionMask {
-    /// Standard autoregressive causal mask (`step_len > 1`).
-    Causal,
-    /// Full bidirectional unmasked self-attention (used by `BidirListwiseJudge` cross-encoders).
-    Bidirectional,
-}
 
 #[derive(Debug, Clone)]
 struct MlxLoraPair {
@@ -531,27 +523,8 @@ impl MlxTransformer {
         self.loras.len()
     }
 
-    /// Computes Simplex-bounded (`sum_k gamma_k <= 0.90`) dynamic per-adapter effective scales for
-    /// `(app_bundle_id, left_context, cands)`, preventing multi-adapter register drift!
-    ///
-    /// The policy itself lives in [`crate::lora::compute_lora_scales`].
-    #[must_use]
-    pub fn compute_lora_scales(
-        &self,
-        app_bundle_id: &str,
-        left_context: &str,
-        candidate_texts: &[String],
-    ) -> Vec<f32> {
-        crate::lora::compute_lora_scales(
-            self.lora_infos(),
-            app_bundle_id,
-            left_context,
-            candidate_texts,
-        )
-    }
-
-    /// Routing metadata of the mounted adapters (the input of the backend-neutral
-    /// [`crate::lora::compute_lora_scales`]).
+    /// Routing metadata of the mounted adapters (consumed by the backend-neutral
+    /// `CausalLm::compute_lora_scales` default method).
     pub(crate) fn lora_infos(&self) -> impl ExactSizeIterator<Item = LoraAdapterInfo<'_>> {
         self.loras.iter().map(|a| LoraAdapterInfo {
             id: &a.id,
@@ -1793,9 +1766,6 @@ impl MlxTransformer {
         Ok((best_idx, if prob.is_finite() { prob } else { 0.0 }))
     }
 }
-
-/// Seven output classes predicted by [`SmartPunctHead`] matching `train_smart_punct_head.py`.
-pub const SMART_PUNCT_LABELS: [&str; 7] = ["", "，", "。", "？", "！", "、", "；"];
 
 /// Zero-latency (`~1.06 MB` FP16, `< 0.2 ms`) 2-layer MLP head on top of the Tier-1 backbone's
 /// final hidden state predicting post-commit punctuation (`，。？！、；` or `NONE`) and optional

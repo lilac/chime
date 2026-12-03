@@ -17,7 +17,7 @@ use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 
 use crate::{
     ScoringMode,
-    mlx_backend::{MlxBeamKv, MlxPrefixCache, MlxTransformer},
+    backend::{CausalLm, PrefixCache},
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
 };
 
@@ -159,11 +159,11 @@ struct SurprisalSpike {
 }
 
 #[derive(Debug, Clone)]
-struct BeamHyp {
+struct BeamHyp<K> {
     /// Decoded UTF-8 text accumulated so far (leading BPE whitespace normalized).
     text: String,
     /// Parent beam's evaluated KV-Cache (excluding `pending_token`). `None` means `root_kv`.
-    parent_kv: Option<MlxBeamKv>,
+    parent_kv: Option<K>,
     /// The token ID just emitted to reach this byte position, queued for lazy KV advancement.
     pending_token: u32,
     /// Exact marginalized `log P_LM(text | left_context)`.
@@ -185,7 +185,7 @@ struct BeamHyp {
     src_pos: usize,
 }
 
-impl BeamHyp {
+impl<K> BeamHyp<K> {
     #[inline]
     fn total_score(&self) -> f32 {
         self.lm_lp + self.channel_cost
@@ -205,37 +205,40 @@ impl BeamHyp {
     }
 }
 
-struct SingleDecodeOut {
+/// Per-source-byte outgoing beam transitions `(dst_byte, hypothesis)` saved for prefix replay.
+type Outgoing<K> = Vec<Vec<(usize, BeamHyp<K>)>>;
+
+struct SingleDecodeOut<K> {
     cands: Vec<NeuralBeamCandidate>,
     top_spike1: SurprisalSpike,
-    saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>>,
-    saved_root_kv: Option<MlxBeamKv>,
+    saved_outgoing: Option<Outgoing<K>>,
+    saved_root_kv: Option<K>,
 }
 
 /// Lossless prefix snapshot passed from the primary decode into localized rescue passes (`Step 1b`,
 /// `Step 2` neighbor/swap, `Step 3` cross-syllable swap) so clean prefixes `0..resume_pos` pay ZERO
 /// Metal GPU recomputation.
-struct PrefixResume<'a> {
+struct PrefixResume<'a, K> {
     resume_pos: usize,
     max_dst: usize,
-    saved_outgoing: &'a [Vec<(usize, BeamHyp)>],
-    root_kv: &'a MlxBeamKv,
+    saved_outgoing: &'a [Vec<(usize, BeamHyp<K>)>],
+    root_kv: &'a K,
 }
 
 /// Mutually exclusive prefix reuse strategy for a single Route A beam decode pass.
-enum PrefixReuse<'a> {
+enum PrefixReuse<'a, K> {
     /// Fresh decode from byte position `0`.
     Fresh,
     /// Reuse incremental keystroke KV states from persistent [`RouteABeamCache`].
-    IncrementalCache(&'a mut RouteABeamCache),
+    IncrementalCache(&'a mut RouteABeamCache<K>),
     /// Replay clean prefix transitions `0..resume_pos` from an in-flight primary decode snapshot.
-    SnapshotResume(PrefixResume<'a>),
+    SnapshotResume(PrefixResume<'a, K>),
 }
 
 /// Immutable per-request decode environment shared across primary and rescue Route A beam passes.
 #[allow(clippy::struct_excessive_bools)]
-struct BeamDecodeEnv<'a> {
-    mlx_model: &'a MlxTransformer,
+struct BeamDecodeEnv<'a, M: CausalLm> {
+    model: &'a M,
     pinyin_index: &'a TokenPinyinIndex,
     left_context: &'a str,
     app_bundle_id: &'a str,
@@ -254,7 +257,7 @@ struct BeamDecodeEnv<'a> {
     cancel: Option<BeamCancelToken<'a>>,
 }
 
-impl BeamDecodeEnv<'_> {
+impl<M: CausalLm> BeamDecodeEnv<'_, M> {
     #[inline]
     fn is_cancelled(&self) -> bool {
         self.cancel.is_some_and(BeamCancelToken::is_cancelled)
@@ -262,17 +265,17 @@ impl BeamDecodeEnv<'_> {
 }
 
 /// Per-pass options varying between primary decode and on-demand rescue passes.
-struct PassOptions<'a> {
+struct PassOptions<'a, K> {
     raw_input: &'a str,
     lower_input: &'a str,
     beam_width: usize,
     channel_cfg: ChannelConfig,
     wide_beam_window: Option<(usize, usize)>,
     capture_snapshot: bool,
-    reuse: PrefixReuse<'a>,
+    reuse: PrefixReuse<'a, K>,
 }
 
-impl<'a> PassOptions<'a> {
+impl<'a, K> PassOptions<'a, K> {
     fn rescue(raw_input: &'a str, lower_input: &'a str, beam_width: usize) -> Self {
         Self {
             raw_input,
@@ -618,18 +621,18 @@ pub(crate) fn apply_pronoun_symmetry(left_context: &str, cands: &mut [NeuralBeam
 /// Advances a beam's KV-Cache through every sub-token of a multi-token English word (`Obsidian`,
 /// `Kubernetes`, `TypeScript`, `VIP`, `hover`), accumulating the exact joint log-probability so
 /// Route A beam search and Stage-1 exact Bayesian scoring agree bit-for-bit.
-fn advance_en_multi(
-    mlx_model: &MlxTransformer,
-    base_kv: &MlxBeamKv,
+fn advance_en_multi<M: CausalLm>(
+    model: &M,
+    base_kv: &M::BeamKv,
     mtids: &[u32],
     first_lp: f32,
     lora_scales: &[f32],
-) -> Option<(MlxBeamKv, u32, f32)> {
+) -> Option<(M::BeamKv, u32, f32)> {
     debug_assert!(mtids.len() >= 2);
     let mut cur_kv = base_kv.clone();
     let mut acc_lp = first_lp;
     for pair in mtids.windows(2) {
-        let (lps, mut kvs) = mlx_model
+        let (lps, mut kvs) = model
             .step_beams_gather_lps(&[&cur_kv], &[pair[0]], &[pair[1]], lora_scales)
             .ok()?;
         acc_lp += *lps.first()?;
@@ -643,8 +646,8 @@ fn advance_en_multi(
 /// transitions emitted from the stable prefix `0..reuse_until` (including cross-boundary
 /// multi-character tokens landing at `dst >= reuse_until`) are replayed with ZERO Metal GPU
 /// recomputation and ZERO dropped tokens.
-#[derive(Debug, Default)]
-pub struct RouteABeamCache {
+#[derive(Debug)]
+pub struct RouteABeamCache<K> {
     left_context: String,
     app_bundle_id: String,
     scheme: ShuangpinScheme,
@@ -659,12 +662,30 @@ pub struct RouteABeamCache {
     /// Outgoing `(dst_byte, BeamHyp)` transitions emitted from each source byte `src in
     /// 0..raw_input.len()`. Replaying `src in 0..reuse_until` for `dst >= reuse_until` preserves
     /// every multi-character token spanning across `reuse_until`.
-    saved_outgoing: Vec<Vec<(usize, BeamHyp)>>,
+    saved_outgoing: Vec<Vec<(usize, BeamHyp<K>)>>,
     /// Saved `root_kv` used for `parent_kv = None` hypotheses.
-    saved_root_kv: Option<MlxBeamKv>,
+    saved_root_kv: Option<K>,
 }
 
-impl RouteABeamCache {
+impl<K> Default for RouteABeamCache<K> {
+    fn default() -> Self {
+        Self {
+            left_context: String::new(),
+            app_bundle_id: String::new(),
+            scheme: ShuangpinScheme::default(),
+            fuzzy: FuzzyConfig::default(),
+            pangu_spacing: false,
+            full_is_canonical: false,
+            beam_width: 0,
+            raw_input: String::new(),
+            dyn_keys: Vec::new(),
+            saved_outgoing: Vec::new(),
+            saved_root_kv: None,
+        }
+    }
+}
+
+impl<K> RouteABeamCache<K> {
     /// Clears all cached beam states and KV handles.
     pub fn clear(&mut self) {
         self.raw_input.clear();
@@ -674,7 +695,7 @@ impl RouteABeamCache {
     }
 }
 
-fn is_ppl_catastrophic(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn is_ppl_catastrophic<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     out.cands.first().is_none_or(|c| {
         #[allow(clippy::cast_precision_loss)]
         let extra_chars = c.text.chars().count().saturating_sub(1) as f32;
@@ -684,7 +705,7 @@ fn is_ppl_catastrophic(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
     })
 }
 
-fn is_distressed(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn is_distressed<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     is_ppl_catastrophic(out, bcfg) || out.top_spike1.surprisal >= bcfg.spike_rescue_threshold
 }
 
@@ -714,11 +735,11 @@ fn merge_into_primary(
     changed
 }
 
-fn merge_rescue_out(
-    env: &BeamDecodeEnv<'_>,
+fn merge_rescue_out<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
     beam_width: usize,
-    primary_out: &mut SingleDecodeOut,
-    rescue_out: SingleDecodeOut,
+    primary_out: &mut SingleDecodeOut<M::BeamKv>,
+    rescue_out: SingleDecodeOut<M::BeamKv>,
 ) {
     let prev_top_score = primary_out
         .cands
@@ -739,11 +760,11 @@ fn merge_rescue_out(
     );
 }
 
-fn make_resume_snapshot(
-    primary_out: &SingleDecodeOut,
+fn make_resume_snapshot<K>(
+    primary_out: &SingleDecodeOut<K>,
     resume_pos: usize,
     max_dst: usize,
-) -> PrefixReuse<'_> {
+) -> PrefixReuse<'_, K> {
     if resume_pos >= 2
         && let Some(ref snap) = primary_out.saved_outgoing
         && let Some(ref rkv) = primary_out.saved_root_kv
@@ -760,7 +781,7 @@ fn make_resume_snapshot(
     }
 }
 
-fn has_ascii_code_switch_cand(out: &SingleDecodeOut, bcfg: BeamSearchConfig) -> bool {
+fn has_ascii_code_switch_cand<K>(out: &SingleDecodeOut<K>, bcfg: BeamSearchConfig) -> bool {
     !is_ppl_catastrophic(out, bcfg)
         && out
             .cands
@@ -776,10 +797,10 @@ struct SwapRescueSpec {
     swap_cost: f32,
 }
 
-fn run_swap_repairs(
-    env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
-    primary_out: &mut SingleDecodeOut,
+fn run_swap_repairs<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
+    kv_cache: &mut M::PrefixCache,
+    primary_out: &mut SingleDecodeOut<M::BeamKv>,
     repairs: &[(usize, String)],
     spec: SwapRescueSpec,
 ) {
@@ -813,10 +834,10 @@ fn run_swap_repairs(
     }
 }
 
-fn run_escalation_and_garden_path(
-    env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
-    primary_out: &mut SingleDecodeOut,
+fn run_escalation_and_garden_path<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
+    kv_cache: &mut M::PrefixCache,
+    primary_out: &mut SingleDecodeOut<M::BeamKv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -880,9 +901,9 @@ fn run_escalation_and_garden_path(
 /// optional incremental keystroke KV-Cache reuse (`beam_cache`) and dynamically injected personal
 /// entities (`dynamic_entities`).
 #[allow(clippy::too_many_arguments)]
-pub fn decode_constrained_beam(
-    mlx_model: &MlxTransformer,
-    kv_cache: &mut MlxPrefixCache,
+pub fn decode_constrained_beam<M: CausalLm>(
+    model: &M,
+    kv_cache: &mut M::PrefixCache,
     pinyin_index: &TokenPinyinIndex,
     left_context: &str,
     app_bundle_id: &str,
@@ -897,11 +918,11 @@ pub fn decode_constrained_beam(
     mode: ScoringMode,
     beam_width: usize,
     is_pinyin_conditioned: bool,
-    beam_cache: Option<&mut RouteABeamCache>,
+    beam_cache: Option<&mut RouteABeamCache<M::BeamKv>>,
     dynamic_entities: &[DynamicEntity],
 ) -> Vec<NeuralBeamCandidate> {
     decode_constrained_beam_cancellable(
-        mlx_model,
+        model,
         kv_cache,
         pinyin_index,
         left_context,
@@ -926,9 +947,9 @@ pub fn decode_constrained_beam(
 /// Cancellable variant of [`decode_constrained_beam`] that checks `cancel` between every byte-step
 /// Metal GPU dispatch and rescue pass so superseded burst keystrokes abort immediately.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_constrained_beam_cancellable(
-    mlx_model: &MlxTransformer,
-    kv_cache: &mut MlxPrefixCache,
+pub fn decode_constrained_beam_cancellable<M: CausalLm>(
+    model: &M,
+    kv_cache: &mut M::PrefixCache,
     pinyin_index: &TokenPinyinIndex,
     left_context: &str,
     app_bundle_id: &str,
@@ -943,7 +964,7 @@ pub fn decode_constrained_beam_cancellable(
     mode: ScoringMode,
     beam_width: usize,
     is_pinyin_conditioned: bool,
-    beam_cache: Option<&mut RouteABeamCache>,
+    beam_cache: Option<&mut RouteABeamCache<M::BeamKv>>,
     dynamic_entities: &[DynamicEntity],
     cancel: Option<BeamCancelToken<'_>>,
 ) -> Vec<NeuralBeamCandidate> {
@@ -959,7 +980,7 @@ pub fn decode_constrained_beam_cancellable(
     let bcfg = BeamSearchConfig::default();
 
     let env = BeamDecodeEnv {
-        mlx_model,
+        model,
         pinyin_index,
         left_context,
         app_bundle_id,
@@ -1045,10 +1066,10 @@ pub fn decode_constrained_beam_cancellable(
     primary_out.cands
 }
 
-fn run_non_canonical_rescues(
-    env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
-    primary_out: &mut SingleDecodeOut,
+fn run_non_canonical_rescues<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
+    kv_cache: &mut M::PrefixCache,
+    primary_out: &mut SingleDecodeOut<M::BeamKv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -1143,10 +1164,10 @@ fn collect_valid_adjacent_swaps(
     repairs
 }
 
-fn run_canonical_typo_rescue(
-    env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
-    primary_out: &mut SingleDecodeOut,
+fn run_canonical_typo_rescue<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
+    kv_cache: &mut M::PrefixCache,
+    primary_out: &mut SingleDecodeOut<M::BeamKv>,
     raw_input: &str,
     lower_input: &str,
     beam_width: usize,
@@ -1214,13 +1235,13 @@ fn run_canonical_typo_rescue(
 }
 
 #[allow(clippy::too_many_lines)]
-fn decode_constrained_beam_single(
-    env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
-    pass: PassOptions<'_>,
-) -> SingleDecodeOut {
+fn decode_constrained_beam_single<M: CausalLm>(
+    env: &BeamDecodeEnv<'_, M>,
+    kv_cache: &mut M::PrefixCache,
+    pass: PassOptions<'_, M::BeamKv>,
+) -> SingleDecodeOut<M::BeamKv> {
     let &BeamDecodeEnv {
-        mlx_model,
+        model,
         pinyin_index,
         left_context,
         app_bundle_id,
@@ -1286,11 +1307,11 @@ fn decode_constrained_beam_single(
         Vec::new()
     };
 
-    let healed_root: Option<(MlxBeamKv, Vec<f32>, f32)> = if healed_matches.is_empty() {
+    let healed_root: Option<(M::BeamKv, Vec<f32>, f32)> = if healed_matches.is_empty() {
         None
     } else {
         let base_prefix = &prefix_ids[..prefix_ids.len() - 1];
-        if mlx_model
+        if model
             .ensure_prefix_cached_with_scales(base_prefix, lora_scales, kv_cache)
             .is_ok()
         {
@@ -1306,10 +1327,10 @@ fn decode_constrained_beam_single(
         }
     };
 
-    let (root_kv, root_lps_owned): (MlxBeamKv, Vec<f32>) = if let Some(ref pr) = prefix_resume {
+    let (root_kv, root_lps_owned): (M::BeamKv, Vec<f32>) = if let Some(ref pr) = prefix_resume {
         (pr.root_kv.clone(), Vec::new())
     } else {
-        if mlx_model
+        if model
             .ensure_prefix_cached_with_scales(prefix_ids, lora_scales, kv_cache)
             .is_err()
         {
@@ -1488,7 +1509,7 @@ fn decode_constrained_beam_single(
         }
     }
 
-    let mut buckets: Vec<Vec<BeamHyp>> = vec![Vec::new(); n + 1];
+    let mut buckets: Vec<Vec<BeamHyp<M::BeamKv>>> = vec![Vec::new(); n + 1];
     let full_is_canonical = scheme == ShuangpinScheme::Full
         && chime_phonetics::can_segment_strict_orthography(lower_input);
 
@@ -1497,7 +1518,7 @@ fn decode_constrained_beam_single(
     // on TRUE monotonic keystroke appends / Backspace shrinks!
     let mut start_pos = 1usize;
     let mut reused_prefix = false;
-    let mut next_saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>> =
+    let mut next_saved_outgoing: Option<Outgoing<M::BeamKv>> =
         if (beam_cache.is_some() || capture_snapshot) && n >= 8 {
             Some(vec![Vec::new(); n])
         } else {
@@ -1593,7 +1614,7 @@ fn decode_constrained_beam_single(
                 && let Some((_, mtids)) = pinyin_index.lookup_en_multi(span_lower)
                 && mtids.len() >= 2
                 && let Some((mkv, last_tid, full_lp)) =
-                    advance_en_multi(mlx_model, &root_kv, mtids, lp0, lora_scales)
+                    advance_en_multi(model, &root_kv, mtids, lp0, lora_scales)
             {
                 (Some(mkv), last_tid, full_lp)
             } else {
@@ -1637,7 +1658,7 @@ fn decode_constrained_beam_single(
             };
             let (parent_kv, pending_token, lp) = if ent.token_ids.len() >= 2
                 && let Some((mkv, last_tid, full_lp)) =
-                    advance_en_multi(mlx_model, &root_kv, &ent.token_ids, lp0, lora_scales)
+                    advance_en_multi(model, &root_kv, &ent.token_ids, lp0, lora_scales)
             {
                 (Some(mkv), last_tid, full_lp)
             } else {
@@ -1719,7 +1740,8 @@ fn decode_constrained_beam_single(
         }
 
         // Exact BPE Marginalization: merge distinct tokenizations spelling the exact same string!
-        let mut merged_map: HashMap<String, BeamHyp> = HashMap::with_capacity(buckets[pos].len());
+        let mut merged_map: HashMap<String, BeamHyp<M::BeamKv>> =
+            HashMap::with_capacity(buckets[pos].len());
         for hyp in std::mem::take(&mut buckets[pos]) {
             if let Some(existing) = merged_map.get_mut(&hyp.text) {
                 let new_total_prob = logaddexp(existing.total_score(), hyp.total_score());
@@ -1738,7 +1760,7 @@ fn decode_constrained_beam_single(
                 merged_map.insert(hyp.text.clone(), hyp);
             }
         }
-        let mut active: Vec<BeamHyp> = merged_map.into_values().collect();
+        let mut active: Vec<BeamHyp<M::BeamKv>> = merged_map.into_values().collect();
         active.sort_by(|a, b| {
             b.total_score()
                 .total_cmp(&a.total_score())
@@ -1789,7 +1811,7 @@ fn decode_constrained_beam_single(
                 eff_closure_weight > 0.0 && !closure_token_ids.is_empty() && !active.is_empty();
             if need_closure {
                 apply_closure_bonus(
-                    mlx_model,
+                    model,
                     &root_kv,
                     &mut active,
                     closure_token_ids,
@@ -1898,14 +1920,14 @@ fn decode_constrained_beam_single(
 
         // Advance ALL surviving beams at `pos` in ONE single `[B, 1]` Metal GPU forward pass
         // regardless of heterogeneous `parent_kv.seq_len`!
-        let parents: Vec<&MlxBeamKv> = active
+        let parents: Vec<&M::BeamKv> = active
             .iter()
             .map(|h| h.parent_kv.as_ref().unwrap_or(&root_kv))
             .collect();
         let step_toks: Vec<u32> = active.iter().map(|h| h.pending_token).collect();
 
         let Ok((lps_flat, child_kvs)) =
-            mlx_model.step_beams_gather_lps(&parents, &step_toks, &allowed_ids, lora_scales)
+            model.step_beams_gather_lps(&parents, &step_toks, &allowed_ids, lora_scales)
         else {
             continue;
         };
@@ -1941,7 +1963,7 @@ fn decode_constrained_beam_single(
                     && let Some((_, mtids)) = pinyin_index.lookup_en_multi(span_lower)
                     && mtids.len() >= 2
                     && let Some((mkv, last_tid, full_lp)) =
-                        advance_en_multi(mlx_model, &new_kv, mtids, step_lp0, lora_scales)
+                        advance_en_multi(model, &new_kv, mtids, step_lp0, lora_scales)
                 {
                     (mkv, last_tid, full_lp)
                 } else {
@@ -1999,7 +2021,7 @@ fn decode_constrained_beam_single(
                 let step_lp0 = row_slice[slot];
                 let (next_kv, pending_token, step_lp) = if ent.token_ids.len() >= 2
                     && let Some((mkv, last_tid, full_lp)) =
-                        advance_en_multi(mlx_model, &new_kv, &ent.token_ids, step_lp0, lora_scales)
+                        advance_en_multi(model, &new_kv, &ent.token_ids, step_lp0, lora_scales)
                 {
                     (mkv, last_tid, full_lp)
                 } else {
@@ -2079,22 +2101,22 @@ fn is_obvious_traditional_char(c: char) -> bool {
     )
 }
 
-fn apply_closure_bonus(
-    mlx_model: &MlxTransformer,
-    root_kv: &MlxBeamKv,
-    active: &mut [BeamHyp],
+fn apply_closure_bonus<M: CausalLm>(
+    model: &M,
+    root_kv: &M::BeamKv,
+    active: &mut [BeamHyp<M::BeamKv>],
     closure_token_ids: &[u32],
     closure_weight: f32,
     lora_scales: &[f32],
 ) {
     let m = closure_token_ids.len();
-    let parents: Vec<&MlxBeamKv> = active
+    let parents: Vec<&M::BeamKv> = active
         .iter()
         .map(|h| h.parent_kv.as_ref().unwrap_or(root_kv))
         .collect();
     let step_toks: Vec<u32> = active.iter().map(|h| h.pending_token).collect();
     let Ok(lps_flat) =
-        mlx_model.step_beams_gather_lps_no_kv(&parents, &step_toks, closure_token_ids, lora_scales)
+        model.step_beams_gather_lps_no_kv(&parents, &step_toks, closure_token_ids, lora_scales)
     else {
         return;
     };

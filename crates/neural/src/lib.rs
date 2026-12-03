@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod beam_decoder;
 pub mod lora;
 pub mod mlx_backend;
+mod mlx_impl;
 pub mod pinyin_trie;
 pub mod tier2;
 pub mod transformer;
@@ -13,19 +15,23 @@ pub mod worker;
 
 use std::{collections::HashMap, path::Path};
 
+pub use chime_mlx::MlxBackend;
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::{
+    backend::{
+        AttentionMask, BeamKvOf, CausalLm, GhostDrafter, ListwiseJudge, NeuralBackend, PrefixCache,
+        PrefixCacheOf, SMART_PUNCT_LABELS, SmartPunct,
+    },
     beam_decoder::{
         BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
     },
     lora::{LoraAdapterInfo, LoraMountSpec, LoraRouting},
     mlx_backend::{
-        AttentionMask, EagleGhostHead, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer,
-        SMART_PUNCT_LABELS, SmartPunctHead,
+        EagleGhostHead, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
@@ -158,7 +164,7 @@ pub struct SafetensorsReranker {
     vocab: CompactVocab,
     vocab_tokens: Vec<String>,
     kv_cache: MlxPrefixCache,
-    beam_cache: RouteABeamCache,
+    beam_cache: RouteABeamCache<MlxBeamKv>,
     pinyin_index: Option<TokenPinyinIndex>,
     tier2: Option<Tier2Reranker>,
     smart_punct: Option<SmartPunctHead>,
