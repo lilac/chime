@@ -3,21 +3,20 @@
 //!    cross-encoder): compares all top-$K$ candidates jointly in ONE unmasked Metal forward pass
 //!    and outputs zero-centered residual score deltas (`+1.12%` net Top-1 gain at `< 4 ms`), and
 //! 2. **Causal Qwen3-Base Tier-2** (`1.7B`/`4B` 4-bit MLX): scores top-$K$ candidates in a single
-//!    batched Metal forward pass over a shared left-context [`MlxPrefixCache`].
+//!    batched Metal forward pass over a shared left-context prefix cache.
 //!
 //! Both backends sit behind [`Tier2Engine`] inside [`Tier2Reranker`] and are auto-detected on
 //! [`Tier2Reranker::load_dir`] while preserving Tier-1's grammatical `{的, 地, 得}` calibration.
 
 use std::{collections::HashMap, fs, path::Path};
 
-use chime_mlx::{ByteLevelBpe, eval_batch, take_tensor, transpose_2d};
+use chime_nn::ByteLevelBpe;
 use chime_phonetics::ShuangpinScheme;
-use mlx_rs::{Array, Dtype as MlxDtype, nn::silu, ops::indexing::take_axis, transforms::eval};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttentionMask, CompactVocab, MlxPrefixCache, MlxTransformer, ModelConfig, NeuralBeamCandidate,
-    NeuralError, ScoringMode,
+    CausalLm, CompactVocab, ListwiseJudge, ModelConfig, NeuralBackend, NeuralBeamCandidate,
+    NeuralError, PrefixCacheOf, ScoringMode,
 };
 
 /// Configuration for confidence-gated Two-Tier local reranking.
@@ -115,10 +114,10 @@ pub fn is_pure_de_di_de_pair(a: &str, b: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct CausalTier2 {
-    mlx_model: MlxTransformer,
+struct CausalTier2<B: NeuralBackend> {
+    model: B::Lm,
     tokenizer: HfBpeTokenizer,
-    kv_cache: MlxPrefixCache,
+    kv_cache: PrefixCacheOf<B>,
     closure_token_ids: Vec<u32>,
 }
 
@@ -156,63 +155,28 @@ impl JudgeTokenizer {
 /// Bidirectional Cross-Encoder Listwise Judge (`v0.24` 8L / `v0.26` 4L Compact, or `v0.28` 6L
 /// Full-BPE) matching `tools/train_bidir_judge_v3.py` and
 /// `tools/train_v28_keyboard_snlm_bpe_ghost.py` bit-for-bit.
+///
+/// The tokenizer, marker encoding and delta centering are backend-neutral and live here; the
+/// bidirectional forward + score head run inside the backend's [`ListwiseJudge`].
 #[derive(Debug)]
-struct BidirListwiseJudge {
-    mlx_model: MlxTransformer,
+struct BidirJudge<B: NeuralBackend> {
+    judge: B::Judge,
     tokenizer: JudgeTokenizer,
-    head0_w_t: Array,
-    head0_b: Array,
-    head2_w_t: Array,
-    head2_b: Array,
 }
 
-impl BidirListwiseJudge {
-    fn load(
-        model_dir: &Path,
-        model_cfg: &ModelConfig,
-        mut raw: HashMap<String, Array>,
-    ) -> Result<Self, NeuralError> {
+impl<B: NeuralBackend> BidirJudge<B> {
+    fn new(model_dir: &Path, judge: B::Judge) -> Result<Self, NeuralError> {
         let tokenizer = if model_dir.join("merges.txt").is_file() {
             JudgeTokenizer::FullBpe(Box::new(HfBpeTokenizer::load_dir(model_dir)?))
         } else {
             JudgeTokenizer::Compact(load_compact_vocab(&model_dir.join("vocab.json"))?)
         };
-        let head0_w_t = transpose_2d(&take_tensor(&mut raw, "score_head.0.weight")?)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        let head0_b = take_tensor(&mut raw, "score_head.0.bias")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        let head2_w_t = transpose_2d(&take_tensor(&mut raw, "score_head.2.weight")?)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        let head2_b = take_tensor(&mut raw, "score_head.2.bias")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        eval_batch(&[&head0_w_t, &head0_b, &head2_w_t, &head2_b])?;
 
-        let mlx_model = MlxTransformer::from_raw_tensors(model_cfg, &mut raw)?;
-
-        // Warm up bidirectional Metal shaders on a tiny synthetic beam.
+        // Warm up bidirectional device kernels on a tiny synthetic beam.
         let warm_ids = encode_bidir_judge_input(&tokenizer, "今天", "tianqi", &["天气", "甜气"]);
-        let _ = Self::eval_deltas_inner(
-            &mlx_model,
-            &head0_w_t,
-            &head0_b,
-            &head2_w_t,
-            &head2_b,
-            &warm_ids.0,
-            &warm_ids.1,
-        );
+        let _ = judge.score_markers(&warm_ids.0, &warm_ids.1);
 
-        Ok(Self {
-            mlx_model,
-            tokenizer,
-            head0_w_t,
-            head0_b,
-            head2_w_t,
-            head2_b,
-        })
+        Ok(Self { judge, tokenizer })
     }
 
     fn score_deltas(
@@ -224,57 +188,11 @@ impl BidirListwiseJudge {
         let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
         let (ids, markers) =
             encode_bidir_judge_input(&self.tokenizer, left_context, raw_input, &texts);
-        Self::eval_deltas_inner(
-            &self.mlx_model,
-            &self.head0_w_t,
-            &self.head0_b,
-            &self.head2_w_t,
-            &self.head2_b,
-            &ids,
-            &markers,
-        )
-    }
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn eval_deltas_inner(
-        mlx_model: &MlxTransformer,
-        head0_w_t: &Array,
-        head0_b: &Array,
-        head2_w_t: &Array,
-        head2_b: &Array,
-        ids: &[u32],
-        markers: &[usize],
-    ) -> Result<Vec<f32>, NeuralError> {
         if ids.is_empty() || markers.is_empty() {
             return Ok(vec![0.0; markers.len()]);
         }
-        let h_all =
-            mlx_model.forward_hidden_sequence_with_mask(ids, AttentionMask::Bidirectional)?;
-        let marker_i32: Vec<i32> = markers.iter().map(|&p| p as i32).collect();
-        let idx_arr = Array::from_slice(&marker_i32, &[marker_i32.len() as i32]);
-        let cand_h = take_axis(&h_all, &idx_arr, 1)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        let h1 = silu(
-            &cand_h
-                .matmul(head0_w_t)
-                .map_err(|e| NeuralError::Safetensors(e.to_string()))?
-                .add(head0_b)
-                .map_err(|e| NeuralError::Safetensors(e.to_string()))?,
-        )
-        .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        let raw_scores = h1
-            .matmul(head2_w_t)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?
-            .add(head2_b)
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?
-            .reshape(&[marker_i32.len() as i32])
-            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-        eval([&raw_scores]).map_err(|e| NeuralError::Safetensors(e.to_string()))?;
-
-        let raw_slice = raw_scores.as_slice::<f32>();
-        Ok(center_judge_deltas(raw_slice))
+        let raw = self.judge.score_markers(&ids, &markers)?;
+        Ok(center_judge_deltas(&raw))
     }
 }
 
@@ -353,22 +271,22 @@ fn load_compact_vocab(path: &Path) -> Result<CompactVocab, NeuralError> {
 }
 
 #[derive(Debug)]
-enum Tier2Engine {
-    CausalLm(Box<CausalTier2>),
-    BidirJudge(Box<BidirListwiseJudge>),
+enum Tier2Engine<B: NeuralBackend> {
+    CausalLm(Box<CausalTier2<B>>),
+    BidirJudge(Box<BidirJudge<B>>),
 }
 
 /// Confidence-gated Tier-2 local MLX reranker supporting either a bidirectional cross-encoder
 /// (`BidirListwiseJudge` 8L `~88 MB` / 4L `~45 MB`) or a causal Qwen3-Base model (`1.7B`/`4B`).
 #[derive(Debug)]
-pub struct Tier2Reranker {
-    engine: Tier2Engine,
+pub struct Tier2Reranker<B: NeuralBackend> {
+    engine: Tier2Engine<B>,
     config: Tier2Config,
     escalations: u64,
     total_queries: u64,
 }
 
-impl Tier2Reranker {
+impl<B: NeuralBackend> Tier2Reranker<B> {
     /// Loads a Tier-2 model directory onto Apple Silicon Metal unified memory, auto-detecting
     /// `BidirListwiseJudge` (`score_head.0.weight` in `model.safetensors` /
     /// `judge_fp16.safetensors`) vs causal `Qwen3-Base` (`vocab.json` + `merges.txt`).
@@ -380,58 +298,49 @@ impl Tier2Reranker {
         let cfg_bytes = fs::read(model_dir.join("config.json"))?;
         let model_cfg: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
 
-        // Check for a single-file bidirectional listwise judge (`judge_fp16.safetensors` or
-        // `model.safetensors` containing `score_head.0.weight`, supporting both 36K CompactVocab
-        // and Full-BPE Qwen3 tokenizers).
-        let judge_candidates = [
-            model_dir.join("judge_fp16.safetensors"),
-            model_dir.join("model.safetensors"),
-        ];
-        if let Some(st_path) = judge_candidates.into_iter().find(|p| p.is_file()) {
-            let raw = Array::load_safetensors(&st_path).map_err(|e| {
-                NeuralError::Safetensors(format!("MLX load_safetensors failed: {e}"))
-            })?;
-            if raw.contains_key("score_head.0.weight") {
-                let judge = BidirListwiseJudge::load(model_dir, &model_cfg, raw)?;
-                return Ok(Self {
-                    engine: Tier2Engine::BidirJudge(Box::new(judge)),
-                    config,
-                    escalations: 0,
-                    total_queries: 0,
-                });
-            }
+        // Header-only detection of a bidirectional listwise judge bundle (`score_head.0.weight`
+        // in `judge_fp16.safetensors` / `model.safetensors`), supporting both 36K CompactVocab and
+        // Full-BPE Qwen3 tokenizers. The backend's `try_load` decides and loads.
+        if let Some(judge) = B::Judge::try_load(model_dir, &model_cfg)? {
+            let judge = BidirJudge::<B>::new(model_dir, judge)?;
+            return Ok(Self {
+                engine: Tier2Engine::BidirJudge(Box::new(judge)),
+                config,
+                escalations: 0,
+                total_queries: 0,
+            });
         }
 
         let tokenizer = HfBpeTokenizer::load_dir(model_dir)?;
-        let mlx_model = MlxTransformer::load_safetensors_dir(&model_cfg, model_dir)?;
+        let model = B::Lm::load_dir(&model_cfg, model_dir)?;
 
         let closure_token_ids: Vec<u32> = ["。", "，", "！", "？", "\n"]
             .into_iter()
             .filter_map(|p| tokenizer.encode_single_piece(p))
             .collect();
 
-        let mut kv_cache = MlxPrefixCache::new();
-        // Warm up prefix prefill and batched `[K, L]` Metal shaders during load.
+        let mut kv_cache = PrefixCacheOf::<B>::default();
+        // Warm up prefix prefill and batched `[K, L]` device kernels during load.
         let warm_prefix = tokenizer.encode("。，");
         if !warm_prefix.is_empty() {
-            let _ = mlx_model.ensure_prefix_cached_with_scales(&warm_prefix, &[], &mut kv_cache);
+            let _ = model.ensure_prefix_cached_with_scales(&warm_prefix, &[], &mut kv_cache);
             let warm_cands = vec![
                 tokenizer.encode("今天天气不错"),
                 tokenizer.encode("今天天气不差"),
             ];
-            let _ = mlx_model.score_candidates_with_closure(
+            let _ = model.score_candidates_with_closure(
                 &kv_cache,
                 &warm_cands,
                 &[],
                 &closure_token_ids,
                 config.closure_weight,
             );
-            kv_cache = MlxPrefixCache::new();
+            kv_cache = PrefixCacheOf::<B>::default();
         }
 
         Ok(Self {
             engine: Tier2Engine::CausalLm(Box::new(CausalTier2 {
-                mlx_model,
+                model,
                 tokenizer,
                 kv_cache,
                 closure_token_ids,
@@ -574,8 +483,8 @@ impl Tier2Reranker {
     }
 }
 
-fn score_causal_tier2(
-    causal: &mut CausalTier2,
+fn score_causal_tier2<B: NeuralBackend>(
+    causal: &mut CausalTier2<B>,
     config: Tier2Config,
     left_context: &str,
     raw_input: &str,
@@ -602,7 +511,7 @@ fn score_causal_tier2(
         prefix_ids.push(causal.tokenizer.bos_token_id());
     }
     causal
-        .mlx_model
+        .model
         .ensure_prefix_cached_with_scales(&prefix_ids, &[], &mut causal.kv_cache)
         .ok()?;
 
@@ -637,7 +546,7 @@ fn score_causal_tier2(
     }
 
     causal
-        .mlx_model
+        .model
         .score_candidates_with_closure(
             &causal.kv_cache,
             &cand_seqs,

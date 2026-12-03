@@ -55,7 +55,7 @@ pub struct ModelConfig {
     #[serde(default)]
     pub conditioning: Option<String>,
     /// Optional Self-Normalizing LM Head constant `C ≈ E[logsumexp(logits)]`. When set on a
-    /// tied-embedding model, [`MlxTransformer`] skips the full `[B, vocab_size]` `lm_head`
+    /// tied-embedding model, the backend LM skips the full `[B, vocab_size]` `lm_head`
     /// projection + `logsumexp` and evaluates only the allowed candidate rows (`h @ E_sub^T - C`).
     #[serde(default)]
     pub snlm_log_z: Option<f32>,
@@ -249,6 +249,78 @@ impl TinyModelBuilder {
             serde_json::to_vec_pretty(&vocab_list)?,
         )?;
         std::fs::write(out_dir.join("model.safetensors"), serialized)?;
+        Ok(())
+    }
+}
+
+impl TinyModelBuilder {
+    /// Writes a synthetic Rank-`rank` `LoRA` adapter (`lora.safetensors`) across layer 0
+    /// `gate_proj`, `up_proj` and `down_proj`, using the backend-neutral `safetensors` writer.
+    ///
+    /// Replaces the `mlx_rs::Array::save_safetensors` code that used to live inside the
+    /// `chime-neural` unit tests, so the same test runs on every backend. The tensor values are
+    /// the exact formulas of the original test.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if serialization or file writing fails.
+    pub fn write_demo_lora(
+        path: &Path,
+        hidden: usize,
+        intermediate: usize,
+        rank: usize,
+    ) -> Result<(), NeuralError> {
+        let (d, inter) = (hidden, intermediate);
+        let mlp_in_low: Vec<f32> = (0..rank * d)
+            .map(|i| if i % 2 == 0 { 0.45 } else { -0.25 })
+            .collect();
+        let mlp_out_low: Vec<f32> = (0..inter * rank)
+            .map(|i| if i % 3 == 0 { 0.55 } else { 0.15 })
+            .collect();
+        let down_in_low: Vec<f32> = (0..rank * inter)
+            .map(|i| if i % 3 == 0 { 0.4 } else { -0.2 })
+            .collect();
+        let down_out_low: Vec<f32> = (0..d * rank)
+            .map(|i| if i % 2 == 0 { 0.5 } else { -0.35 })
+            .collect();
+        let mut raw: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        for proj in ["gate_proj", "up_proj"] {
+            insert_f32_tensor(
+                &mut raw,
+                &format!("model.layers.0.mlp.{proj}.lora_A"),
+                vec![rank, d],
+                &mlp_in_low,
+            );
+            insert_f32_tensor(
+                &mut raw,
+                &format!("model.layers.0.mlp.{proj}.lora_B"),
+                vec![inter, rank],
+                &mlp_out_low,
+            );
+        }
+        insert_f32_tensor(
+            &mut raw,
+            "model.layers.0.mlp.down_proj.lora_A",
+            vec![rank, inter],
+            &down_in_low,
+        );
+        insert_f32_tensor(
+            &mut raw,
+            "model.layers.0.mlp.down_proj.lora_B",
+            vec![d, rank],
+            &down_out_low,
+        );
+        let views: Vec<(&str, TensorView<'_>)> = raw
+            .iter()
+            .filter_map(|(name, (shape, bytes))| {
+                TensorView::new(Dtype::F32, shape.clone(), bytes)
+                    .ok()
+                    .map(|tv| (name.as_str(), tv))
+            })
+            .collect();
+        let serialized = safetensors::serialize(views, None)
+            .map_err(|e| NeuralError::Safetensors(e.to_string()))?;
+        std::fs::write(path, serialized)?;
         Ok(())
     }
 }

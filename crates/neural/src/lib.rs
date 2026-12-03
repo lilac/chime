@@ -50,6 +50,41 @@ pub use crate::{
     },
 };
 
+/// The backend used by the non-generic convenience API (`SafetensorsReranker`,
+/// `AsyncRerankHandle::spawn_from_dir*`): MLX, today's behaviour.
+pub type DefaultBackend = chime_mlx::MlxBackend;
+
+/// A task that must run monomorphized on the compute backend chosen **at runtime** (a rank-2
+/// polymorphic callback: Rust has no generic closures, so the generic method lives on a trait).
+///
+/// `chime-cli bench --backend mlx|candle|reference` implements this for the benchmark so one
+/// binary can A/B two engines on the same data without any `dyn` in the engines themselves.
+pub trait BackendVisitor {
+    /// What the task returns.
+    type Out;
+
+    /// Runs the task on backend `B`.
+    fn visit<B: NeuralBackend>(self) -> Self::Out;
+}
+
+/// Runs `visitor` on the engine named by `kind`, or fails with
+/// [`chime_nn::NnError::BackendUnavailable`] when that engine is not compiled into this binary.
+///
+/// # Errors
+///
+/// Returns [`NeuralError`] if `kind` is not compiled in.
+pub fn visit_backend<V: BackendVisitor>(
+    kind: chime_nn::BackendKind,
+    visitor: V,
+) -> Result<V::Out, NeuralError> {
+    match kind {
+        chime_nn::BackendKind::Mlx => Ok(visitor.visit::<chime_mlx::MlxBackend>()),
+        #[cfg(any(test, feature = "ref-backend"))]
+        chime_nn::BackendKind::Reference => Ok(visitor.visit::<ref_backend::RefBackend>()),
+        other => Err(chime_nn::NnError::BackendUnavailable(other.as_str()).into()),
+    }
+}
+
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoringMode {
@@ -164,31 +199,34 @@ impl CompactVocab {
     }
 }
 
-/// Thread-confined Apple Silicon Metal (`mlx-rs`) Qwen2.5 reranker owned exclusively by the worker
-/// actor.
+/// Thread-confined Qwen2.5/Qwen3 reranker, generic over the compute backend `B`, owned exclusively
+/// by the worker actor.
 #[derive(Debug)]
-pub struct SafetensorsReranker {
-    mlx_model: MlxTransformer,
+pub struct Reranker<B: NeuralBackend> {
+    model: B::Lm,
     vocab: CompactVocab,
     vocab_tokens: Vec<String>,
-    kv_cache: MlxPrefixCache,
-    beam_cache: RouteABeamCache<MlxBeamKv>,
+    kv_cache: PrefixCacheOf<B>,
+    beam_cache: RouteABeamCache<BeamKvOf<B>>,
     pinyin_index: Option<TokenPinyinIndex>,
-    tier2: Option<Tier2Reranker>,
-    smart_punct: Option<SmartPunctHead>,
-    eagle_ghost: Option<EagleGhostHead>,
+    tier2: Option<Tier2Reranker<B>>,
+    smart_punct: Option<B::SmartPunct>,
+    eagle_ghost: Option<B::Eagle>,
     closure_token_ids: Vec<u32>,
     closure_weight: f32,
     weight_scale: f32,
 }
 
-impl SafetensorsReranker {
-    /// Drops transient prefix/beam KV-cache snapshots and releases MLX Metal cached buffers back
-    /// to macOS unified memory (called on idle timeout and OS memory pressure).
+/// Source-compatible alias of the reranker on the build's [`DefaultBackend`].
+pub type SafetensorsReranker = Reranker<DefaultBackend>;
+
+impl<B: NeuralBackend> Reranker<B> {
+    /// Drops transient prefix/beam KV-cache snapshots and releases device cached buffers back
+    /// to the OS (called on idle timeout and OS memory pressure).
     pub fn trim_memory(&mut self) {
-        self.kv_cache = MlxPrefixCache::new();
+        self.kv_cache = PrefixCacheOf::<B>::default();
         self.beam_cache = RouteABeamCache::default();
-        let _ = mlx_rs::memory::clear_cache();
+        B::clear_cache();
     }
 
     /// Loads a `Chime` neural reranker directory (`config.json`, `vocab.json`, `model.safetensors`)
@@ -212,11 +250,11 @@ impl SafetensorsReranker {
         model_dir: &Path,
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
-        chime_mlx::configure_metallib(model_dir);
+        B::configure(model_dir);
         // Cap MLX Metal buffer-cache hoarding to 64 MiB so macOS IMK processes keep hot KV-cache
         // slabs warm even on 40-char long sentences without accumulating 1.5+ GiB of stale
         // variable-length IOAccelerator buffers (and idle 10s trim releases cached buffers to 0).
-        let _ = mlx_rs::memory::set_cache_limit(64 * 1024 * 1024);
+        B::set_cache_limit(64 * 1024 * 1024);
 
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
         let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
@@ -232,12 +270,12 @@ impl SafetensorsReranker {
         };
         let smart_punct_path = model_dir.join("smart_punct_head_fp16.safetensors");
         let smart_punct = if smart_punct_path.is_file() {
-            SmartPunctHead::load_safetensors(&smart_punct_path).ok()
+            B::SmartPunct::load_safetensors(&smart_punct_path).ok()
         } else {
             None
         };
         let eagle_ghost = if model_dir.join("eagle_ghost.safetensors").is_file() {
-            EagleGhostHead::load_dir(model_dir, &config).ok()
+            B::Eagle::load_dir(model_dir, &config).ok()
         } else {
             None
         };
@@ -247,35 +285,30 @@ impl SafetensorsReranker {
             .collect();
         let closure_weight = 1.05_f32;
 
-        let mut mlx_model =
-            MlxTransformer::load_safetensors_file(&config, &model_dir.join("model.safetensors"))?;
+        let mut model = B::Lm::load_file(&config, &model_dir.join("model.safetensors"))?;
         for spec in loras {
             if spec.path.exists() {
-                let _ = mlx_model.mount_lora_safetensors(spec);
+                let _ = model.mount_lora(spec);
             }
         }
-        let mut kv_cache = MlxPrefixCache::new();
+        let mut kv_cache = PrefixCacheOf::<B>::default();
         // Warm up all Metal GPU shader shape buckets (`past_kv=None` causal, `past_kv=Some`
         // single-step, and `past_kv=Some` multi-step causal + closure gather across typical batch
         // sizes) during background initialization so the first keystroke never hits Metal JIT!
         if config.vocab_size >= 2 {
             let t1 = 1.min(u32::try_from(config.vocab_size - 1).unwrap_or(0));
             let default_scales: Vec<f32> = loras.iter().map(|s| s.scale).collect();
-            let _ =
-                mlx_model.ensure_prefix_cached_with_scales(&[0], &default_scales, &mut kv_cache);
-            let _ = mlx_model.ensure_prefix_cached_with_scales(
+            let _ = model.ensure_prefix_cached_with_scales(&[0], &default_scales, &mut kv_cache);
+            let _ = model.ensure_prefix_cached_with_scales(
                 &[0, t1, t1],
                 &default_scales,
                 &mut kv_cache,
             );
-            let _ = mlx_model.ensure_prefix_cached_with_scales(
-                &[t1; 16],
-                &default_scales,
-                &mut kv_cache,
-            );
+            let _ =
+                model.ensure_prefix_cached_with_scales(&[t1; 16], &default_scales, &mut kv_cache);
             for b in [2usize, 6, 8] {
                 let dummy_batch: Vec<Vec<u32>> = vec![vec![0, t1, t1, 0]; b];
-                let _ = mlx_model.score_candidates_with_closure(
+                let _ = model.score_candidates_with_closure(
                     &kv_cache,
                     &dummy_batch,
                     &default_scales,
@@ -283,12 +316,12 @@ impl SafetensorsReranker {
                     closure_weight,
                 );
             }
-            kv_cache = MlxPrefixCache::new();
-            let _ = mlx_rs::memory::clear_cache();
+            kv_cache = PrefixCacheOf::<B>::default();
+            B::clear_cache();
         }
 
         Ok(Self {
-            mlx_model,
+            model,
             vocab,
             vocab_tokens,
             kv_cache,
@@ -358,16 +391,12 @@ impl SafetensorsReranker {
         if prompt_ids.len() < 2 {
             return None;
         }
-        let h_seq = self.mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
-        let seq_len = h_seq.shape()[1];
-        let h_last =
-            mlx_rs::ops::indexing::TryIndexOp::try_index(&h_seq, (.., (seq_len - 1)..seq_len, ..))
-                .ok()?;
+        let h_seq = self.model.forward_hidden_sequence(&prompt_ids).ok()?;
 
         let punct_pred = if want_punct {
             self.smart_punct
                 .as_ref()
-                .and_then(|head| head.predict(&h_last).ok())
+                .and_then(|head| head.predict_last(&h_seq).ok())
         } else {
             None
         };
@@ -389,7 +418,7 @@ impl SafetensorsReranker {
         if want_eagle
             && let Some(eagle) = &self.eagle_ghost
             && let Ok(Some(phrase)) =
-                eagle.draft_phrase(&self.mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
+                eagle.draft_phrase(&self.model, &prompt_ids, &h_seq, &self.vocab_tokens)
         {
             return Some(phrase);
         }
@@ -416,7 +445,7 @@ impl SafetensorsReranker {
     ///
     /// Returns [`NeuralError`] if loading the Tier-2 bundle fails.
     pub fn attach_tier2(&mut self, model_dir: &Path, cfg: Tier2Config) -> Result<(), NeuralError> {
-        let t2 = Tier2Reranker::load_dir(model_dir, cfg)?;
+        let t2 = Tier2Reranker::<B>::load_dir(model_dir, cfg)?;
         self.tier2 = Some(t2);
         Ok(())
     }
@@ -449,7 +478,7 @@ impl SafetensorsReranker {
     /// (`pinyin_char_v1`).
     #[must_use]
     pub fn is_pinyin_conditioned(&self) -> bool {
-        self.mlx_model.config().is_pinyin_conditioned()
+        self.model.config().is_pinyin_conditioned()
     }
 
     fn build_route_a_prefix_ids(
@@ -607,7 +636,7 @@ impl SafetensorsReranker {
         let is_pc = self.is_pinyin_conditioned();
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
         let lora_scales = self
-            .mlx_model
+            .model
             .compute_lora_scales(app_bundle_id, left_context, &[]);
 
         let eos_slice = [self.vocab.bos_token];
@@ -623,7 +652,7 @@ impl SafetensorsReranker {
         };
 
         decode_constrained_beam_cancellable(
-            &self.mlx_model,
+            &self.model,
             &mut self.kv_cache,
             pinyin_index,
             left_context,
@@ -994,11 +1023,11 @@ impl SafetensorsReranker {
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
 
         let lora_scales =
-            self.mlx_model
+            self.model
                 .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         if self
-            .mlx_model
+            .model
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
@@ -1024,7 +1053,7 @@ impl SafetensorsReranker {
             };
             (&self.closure_token_ids, w)
         };
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.model.score_candidates_with_closure(
             &self.kv_cache,
             &encoded,
             &lora_scales,
@@ -1044,11 +1073,11 @@ impl SafetensorsReranker {
     /// Number of mounted `Multi-LoRA` sidecar adapters.
     #[must_use]
     pub fn lora_count(&self) -> usize {
-        self.mlx_model.lora_count()
+        self.model.lora_count()
     }
 
     /// Computes zero-meaned conditional log-likelihood bonuses `log P(cand | left_context)` on
-    /// Metal GPU while mutating the owned `MlxPrefixCache` in place (zero locks!).
+    /// the device while mutating the owned prefix cache in place (zero locks!).
     pub fn score_candidates(&mut self, left_context: &str, candidate_texts: &[String]) -> Vec<f32> {
         self.score_candidates_with_app(left_context, "", candidate_texts)
     }
@@ -1147,7 +1176,7 @@ impl SafetensorsReranker {
         }
 
         let lora_scales =
-            self.mlx_model
+            self.model
                 .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         // Candidate Longest Common Prefix (LCP) KV-Cache reuse: when all valid candidates share
@@ -1217,7 +1246,7 @@ impl SafetensorsReranker {
         };
 
         if self
-            .mlx_model
+            .model
             .ensure_prefix_cached_with_scales(&effective_prefix, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
@@ -1228,7 +1257,7 @@ impl SafetensorsReranker {
             ScoringMode::ClosedSentence => self.closure_weight,
             ScoringMode::OpenContextual | ScoringMode::BeamPrefixGuidance => 0.0,
         };
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.model.score_candidates_with_closure(
             &self.kv_cache,
             &scoring_encoded,
             &lora_scales,
@@ -1241,7 +1270,7 @@ impl SafetensorsReranker {
         // Lossless-CJK vocabularies (`>= 32K`, retaining 100% of all Qwen3 CJK BPE tokens) have
         // no pruned-word subword-split inflation, so `split_pen = 0.0`; compact pruned `< 32K`
         // vocabularies retain the `1.85` subword-compression compensation.
-        let split_pen = if self.mlx_model.config().vocab_size >= 32_768 {
+        let split_pen = if self.model.config().vocab_size >= 32_768 {
             0.0
         } else {
             1.85
@@ -1329,17 +1358,17 @@ impl SafetensorsReranker {
         }
 
         let lora_scales = self
-            .mlx_model
+            .model
             .compute_lora_scales("", left_context, candidate_texts);
         if self
-            .mlx_model
+            .model
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
             return vec![None; candidate_texts.len()];
         }
 
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.model.score_candidates_with_closure(
             &self.kv_cache,
             &encoded,
             &lora_scales,
@@ -1416,8 +1445,8 @@ impl SafetensorsReranker {
 
     /// Returns the loaded model configuration.
     #[must_use]
-    pub const fn config(&self) -> &ModelConfig {
-        self.mlx_model.config()
+    pub fn config(&self) -> &ModelConfig {
+        self.model.config()
     }
 }
 
@@ -1425,14 +1454,33 @@ impl SafetensorsReranker {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_should_load_safetensors_on_mlx_metal_and_batch_score() {
+    /// Instantiates every generic backend test once per compiled-in engine. Adding a backend
+    /// means adding one `#[cfg(feature = ...)] mod` arm below; no test body changes. The candle
+    /// arm is added by the PR that lands `CandleLm` (the skeleton cannot pass these tests, and
+    /// `--all-features` must stay green until then):
+    ///
+    /// ```text
+    /// #[cfg(feature = "candle")]
+    /// mod on_candle { $( #[test] fn $name() { super::$name::<chime_candle::CandleBackend>(); } )+ }
+    /// ```
+    macro_rules! backend_tests {
+        ($($name:ident),+ $(,)?) => {
+            mod on_ref {
+                $( #[test] fn $name() { super::$name::<crate::ref_backend::RefBackend>(); } )+
+            }
+            mod on_mlx {
+                $( #[test] fn $name() { super::$name::<chime_mlx::MlxBackend>(); } )+
+            }
+        };
+    }
+
+    fn should_load_safetensors_and_batch_score<B: NeuralBackend>() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")])
             .unwrap_or_else(|_| std::process::abort());
 
         let mut reranker =
-            SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
+            Reranker::<B>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
 
         let cands = vec!["量化".to_string(), "亮化".to_string()];
         let scores1 = reranker.score_candidates("端侧模型", &cands);
@@ -1441,65 +1489,27 @@ mod tests {
         assert!((scores1[0] - scores2[0]).abs() < 1e-4);
         assert!(
             scores1[0] > scores1[1],
-            "trained pair 量化 should outscore 亮化 on MLX Metal: {scores1:?}"
+            "trained pair 量化 should outscore 亮化: {scores1:?}"
         );
     }
 
-    #[test]
-    fn test_should_mount_multi_lora_sidecar_and_shift_scores_with_routing() {
+    fn should_mount_multi_lora_sidecar_and_shift_scores_with_routing<B: NeuralBackend>() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")])
             .unwrap_or_else(|_| std::process::abort());
 
         let mut base_reranker =
-            SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
-        let d = i32::try_from(base_reranker.config().hidden_size).unwrap_or(16);
+            Reranker::<B>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
         let cands = vec!["量化".to_string(), "亮化".to_string()];
         let base_scores =
             base_reranker.score_candidates_with_app("端侧模型", "md.obsidian", &cands);
 
-        // Synthesize a Rank-4 LoRA adapter across layer 0 `gate_proj`, `up_proj`, and `down_proj`!
-        let inter = i32::try_from(base_reranker.config().intermediate_size).unwrap_or(32);
-        let rank = 4_i32;
-        let mlp_in_low: Vec<f32> = (0..usize::try_from(rank * d).unwrap_or(64))
-            .map(|i| if i % 2 == 0 { 0.45 } else { -0.25 })
-            .collect();
-        let mlp_out_low: Vec<f32> = (0..usize::try_from(inter * rank).unwrap_or(128))
-            .map(|i| if i % 3 == 0 { 0.55 } else { 0.15 })
-            .collect();
-        let down_in_low: Vec<f32> = (0..usize::try_from(rank * inter).unwrap_or(128))
-            .map(|i| if i % 3 == 0 { 0.4 } else { -0.2 })
-            .collect();
-        let down_out_low: Vec<f32> = (0..usize::try_from(d * rank).unwrap_or(64))
-            .map(|i| if i % 2 == 0 { 0.5 } else { -0.35 })
-            .collect();
+        // Synthesize a Rank-4 LoRA adapter across layer 0 `gate_proj`, `up_proj`, and `down_proj`
+        // with the backend-neutral `safetensors` writer (no `mlx_rs::Array` in test code).
         let lora_path = dir.path().join("lora.safetensors");
-        let mut tensors = HashMap::new();
-        tensors.insert(
-            "model.layers.0.mlp.gate_proj.lora_A".to_string(),
-            mlx_rs::Array::from_slice(&mlp_in_low, &[rank, d]),
-        );
-        tensors.insert(
-            "model.layers.0.mlp.gate_proj.lora_B".to_string(),
-            mlx_rs::Array::from_slice(&mlp_out_low, &[inter, rank]),
-        );
-        tensors.insert(
-            "model.layers.0.mlp.up_proj.lora_A".to_string(),
-            mlx_rs::Array::from_slice(&mlp_in_low, &[rank, d]),
-        );
-        tensors.insert(
-            "model.layers.0.mlp.up_proj.lora_B".to_string(),
-            mlx_rs::Array::from_slice(&mlp_out_low, &[inter, rank]),
-        );
-        tensors.insert(
-            "model.layers.0.mlp.down_proj.lora_A".to_string(),
-            mlx_rs::Array::from_slice(&down_in_low, &[rank, inter]),
-        );
-        tensors.insert(
-            "model.layers.0.mlp.down_proj.lora_B".to_string(),
-            mlx_rs::Array::from_slice(&down_out_low, &[d, rank]),
-        );
-        mlx_rs::Array::save_safetensors(&tensors, None, &lora_path)
+        let inter = base_reranker.config().intermediate_size;
+        let d = base_reranker.config().hidden_size;
+        TinyModelBuilder::write_demo_lora(&lora_path, d, inter, 4)
             .unwrap_or_else(|_| std::process::abort());
 
         let spec = LoraMountSpec {
@@ -1508,7 +1518,7 @@ mod tests {
             scale: 2.0,
             routing: LoraRouting::Developer,
         };
-        let mut lora_reranker = SafetensorsReranker::load_dir_with_loras(dir.path(), &[spec])
+        let mut lora_reranker = Reranker::<B>::load_dir_with_loras(dir.path(), &[spec])
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(lora_reranker.lora_count(), 1);
 
@@ -1526,27 +1536,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_batched_candidate_scoring_matches_individual_and_poetic_cadence_routing() {
+    fn batched_candidate_scoring_matches_individual_and_poetic_cadence_routing<B: NeuralBackend>() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("今天", "使用"), ("使用", "模型")])
             .unwrap_or_else(|_| std::process::abort());
         let reranker =
-            SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
-        let mut cache = MlxPrefixCache::new();
+            Reranker::<B>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
+        let mut cache = PrefixCacheOf::<B>::default();
         reranker
-            .mlx_model
+            .model
             .ensure_prefix_cached(&[0, 2, 3], &mut cache)
             .unwrap_or_else(|_| std::process::abort());
 
         let batch = vec![vec![2_u32], vec![2, 3], vec![3, 2, 3, 2]];
         let batched_lps = reranker
-            .mlx_model
+            .model
             .score_candidates_joint_lps(&cache, &batch)
             .unwrap_or_else(|_| std::process::abort());
         for (idx, single) in batch.iter().enumerate() {
             let solo = reranker
-                .mlx_model
+                .model
                 .score_candidates_joint_lps(&cache, std::slice::from_ref(single))
                 .unwrap_or_else(|_| std::process::abort());
             assert!(
@@ -1580,9 +1589,8 @@ mod tests {
         );
     }
 
-    #[test]
     #[allow(clippy::too_many_lines)]
-    fn test_route_a_constrained_beam_and_incremental_kv_cache() {
+    fn route_a_constrained_beam_and_incremental_kv_cache<B: NeuralBackend>() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("今天", "使用"), ("使用", "模型")])
             .unwrap_or_else(|_| std::process::abort());
@@ -1615,7 +1623,7 @@ mod tests {
         .unwrap_or_else(|_| std::process::abort());
 
         let mut slm_fresh =
-            SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
+            Reranker::<B>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
         assert!(slm_fresh.has_constrained_decoder());
 
         let fresh = slm_fresh.decode_constrained(
@@ -1636,7 +1644,7 @@ mod tests {
         // Incremental keystroke path (`jintianshiyongmo` -> `jintianshiyongmoxing`) must match
         // fresh decode via `RouteABeamCache`!
         let mut slm_inc =
-            SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
+            Reranker::<B>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
         let _prefix = slm_inc.decode_constrained(
             "",
             "md.obsidian",
@@ -1705,8 +1713,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_smart_punct_and_eagle_ghost_on_real_bundle() {
+    fn smart_punct_and_eagle_ghost_on_real_bundle<B: NeuralBackend>() {
+        // The reference backend is dense-f32 only and cannot load the quantized production bundle.
+        if B::KIND == chime_nn::BackendKind::Reference {
+            return;
+        }
         let model_dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/base_neural");
         if !model_dir
@@ -1716,8 +1727,7 @@ mod tests {
         {
             return;
         }
-        let slm =
-            SafetensorsReranker::load_dir(&model_dir).unwrap_or_else(|_| std::process::abort());
+        let slm = Reranker::<B>::load_dir(&model_dir).unwrap_or_else(|_| std::process::abort());
         assert!(slm.has_smart_punct());
         assert!(slm.has_eagle_ghost());
 
@@ -1752,4 +1762,116 @@ mod tests {
             "expected clean anti-repetition EAGLE-1L phrase, got {draft:?}"
         );
     }
+
+    /// Side-by-side A/B: the same bundle, the same inputs, two backends in ONE test binary.
+    /// This is the pattern the conformance suite uses (`RefBackend` vs `MlxBackend` today,
+    /// `MlxBackend` vs `CandleBackend` tomorrow).
+    #[test]
+    fn ab_ref_vs_mlx_scores_and_route_a_match() {
+        use crate::ref_backend::RefBackend;
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        TinyModelBuilder::write_demo_bundle(dir.path(), &[("今天", "使用"), ("使用", "模型")])
+            .unwrap_or_else(|_| std::process::abort());
+        let vocab_tokens: Vec<String> = serde_json::from_slice(
+            &std::fs::read(dir.path().join("vocab.json")).unwrap_or_else(|_| std::process::abort()),
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        let tid = |s: &str| {
+            u32::try_from(vocab_tokens.iter().position(|t| t == s).unwrap_or(0)).unwrap_or(0)
+        };
+        let tp = serde_json::json!({
+            "vocab_size": vocab_tokens.len(),
+            "cjk": [[tid("今天"), [["jin", "tian"]]], [tid("使用"), [["shi", "yong"]]], [tid("模型"), [["mo", "xing"]]]],
+            "trad": [], "en": [], "en_multi": []
+        });
+        std::fs::write(dir.path().join("token_pinyin.json"), tp.to_string())
+            .unwrap_or_else(|_| std::process::abort());
+
+        let mut a =
+            Reranker::<RefBackend>::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
+        let mut b = Reranker::<chime_mlx::MlxBackend>::load_dir(dir.path())
+            .unwrap_or_else(|_| std::process::abort());
+
+        let cands: Vec<String> = ["今天", "使用", "模型"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let (sa, sb) = (
+            a.score_candidates("今天使用", &cands),
+            b.score_candidates("今天使用", &cands),
+        );
+        for (x, y) in sa.iter().zip(&sb) {
+            assert!(
+                (x - y).abs() < 1e-3,
+                "score_candidates ref={sa:?} mlx={sb:?}"
+            );
+        }
+        let run = |r: &mut dyn FnMut() -> Vec<NeuralBeamCandidate>| r();
+        let ra = run(&mut || {
+            a.decode_constrained(
+                "",
+                "",
+                "jintianshiyongmoxing",
+                ShuangpinScheme::Full,
+                FuzzyConfig::default(),
+                true,
+                ScoringMode::ClosedSentence,
+                6,
+            )
+        });
+        let rb = run(&mut || {
+            b.decode_constrained(
+                "",
+                "",
+                "jintianshiyongmoxing",
+                ShuangpinScheme::Full,
+                FuzzyConfig::default(),
+                true,
+                ScoringMode::ClosedSentence,
+                6,
+            )
+        });
+        assert_eq!(
+            ra.first().map(|c| c.text.as_str()),
+            rb.first().map(|c| c.text.as_str())
+        );
+        assert!(
+            (ra[0].score - rb[0].score).abs() < 5e-3,
+            "route-a score ref={} mlx={}",
+            ra[0].score,
+            rb[0].score
+        );
+        assert_eq!(
+            ra.len(),
+            rb.len(),
+            "candidate list length ref={} mlx={}",
+            ra.len(),
+            rb.len()
+        );
+    }
+
+    #[test]
+    fn visit_backend_runs_the_task_on_the_requested_engine_and_rejects_missing_ones() {
+        struct KindOf;
+        impl BackendVisitor for KindOf {
+            type Out = chime_nn::BackendKind;
+
+            fn visit<B: NeuralBackend>(self) -> chime_nn::BackendKind {
+                B::KIND
+            }
+        }
+        assert_eq!(
+            visit_backend(chime_nn::BackendKind::Reference, KindOf).ok(),
+            Some(chime_nn::BackendKind::Reference)
+        );
+        assert!(visit_backend(chime_nn::BackendKind::Candle, KindOf).is_err());
+    }
+
+    backend_tests!(
+        should_load_safetensors_and_batch_score,
+        should_mount_multi_lora_sidecar_and_shift_scores_with_routing,
+        batched_candidate_scoring_matches_individual_and_poetic_cadence_routing,
+        route_a_constrained_beam_and_incremental_kv_cache,
+        smart_punct_and_eagle_ghost_on_real_bundle,
+    );
 }

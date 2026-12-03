@@ -1,4 +1,4 @@
-//! Dedicated actor thread owning the non-`Send` `mlx_rs::Array` Metal GPU reranker + `Multi-LoRA`
+//! Dedicated actor thread owning the (possibly non-`Send`) device reranker + `Multi-LoRA`
 //! sidecar adapters, communicating strictly via `flume` channels.
 
 use std::{
@@ -15,8 +15,8 @@ use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use flume::{Receiver, Sender, TrySendError};
 
 use crate::{
-    BeamCancelToken, LoraMountSpec, ModelConfig, NeuralBeamCandidate, NeuralError,
-    SafetensorsReranker, ScoringMode, Tier2Config,
+    BeamCancelToken, LoraMountSpec, ModelConfig, NeuralBackend, NeuralBeamCandidate, NeuralError,
+    Reranker, ScoringMode, Tier2Config,
 };
 
 /// Request for Route A (Pinyin-constrained autoregressive neural beam search + exact-lexicon
@@ -186,8 +186,8 @@ pub struct AsyncRerankHandle {
 }
 
 impl AsyncRerankHandle {
-    /// Spawns a dedicated actor thread that loads `model_dir` onto Metal GPU and owns the
-    /// `SafetensorsReranker` exclusively without locks.
+    /// Spawns a dedicated actor thread that loads `model_dir` onto the build's
+    /// [`crate::DefaultBackend`] and owns the reranker exclusively without locks.
     ///
     /// # Errors
     ///
@@ -197,13 +197,50 @@ impl AsyncRerankHandle {
     }
 
     /// Spawns a dedicated actor thread loading `model_dir` plus zero or more `Multi-LoRA` sidecar
-    /// adapters onto Metal GPU.
+    /// adapters onto the build's [`crate::DefaultBackend`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if loading the base model fails.
+    pub fn spawn_from_dir_with_loras(
+        model_dir: &Path,
+        loras: Vec<LoraMountSpec>,
+    ) -> Result<Self, NeuralError> {
+        Self::spawn_with_backend::<crate::DefaultBackend>(model_dir, loras)
+    }
+
+    /// Runtime backend selection (`chime-cli bench --backend`, A/B harnesses):
+    /// dispatches to [`Self::spawn_with_backend`] for the compiled-in engines. The returned
+    /// handle type is identical for every backend, so nothing above this call is generic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if `kind` is not compiled into this binary or loading fails.
+    pub fn spawn_dyn(
+        kind: chime_nn::BackendKind,
+        model_dir: &Path,
+        loras: Vec<LoraMountSpec>,
+    ) -> Result<Self, NeuralError> {
+        match kind {
+            chime_nn::BackendKind::Mlx => {
+                Self::spawn_with_backend::<chime_mlx::MlxBackend>(model_dir, loras)
+            }
+            #[cfg(any(test, feature = "ref-backend"))]
+            chime_nn::BackendKind::Reference => {
+                Self::spawn_with_backend::<crate::ref_backend::RefBackend>(model_dir, loras)
+            }
+            other => Err(chime_nn::NnError::BackendUnavailable(other.as_str()).into()),
+        }
+    }
+
+    /// Spawns the actor on an explicit compute backend `B` (A/B tests, `--backend` CLI flag). The
+    /// returned handle is backend-agnostic: only the thread body is monomorphized.
     ///
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading the base model fails.
     #[allow(clippy::too_many_lines)]
-    pub fn spawn_from_dir_with_loras(
+    pub fn spawn_with_backend<B: NeuralBackend>(
         model_dir: &Path,
         loras: Vec<LoraMountSpec>,
     ) -> Result<Self, NeuralError> {
@@ -222,7 +259,7 @@ impl AsyncRerankHandle {
         let worker_route_a_seq = Arc::clone(&route_a_seq);
 
         std::thread::spawn(move || {
-            let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
+            let mut reranker = match Reranker::<B>::load_dir_with_loras(&dir_owned, &loras) {
                 Ok(r) => {
                     let _ = init_tx.send(Ok((
                         r.config().clone(),
@@ -683,8 +720,8 @@ impl AsyncRerankHandle {
     }
 }
 
-fn apply_configure_tier2(
-    reranker: &mut SafetensorsReranker,
+fn apply_configure_tier2<B: NeuralBackend>(
+    reranker: &mut Reranker<B>,
     flag: &AtomicBool,
     saved_spec: &mut Option<(PathBuf, Tier2Config)>,
     last_used: &mut Instant,
@@ -717,8 +754,8 @@ fn apply_configure_tier2(
     let _ = reply_tx.send(res);
 }
 
-fn run_route_a_request(
-    reranker: &mut SafetensorsReranker,
+fn run_route_a_request<B: NeuralBackend>(
+    reranker: &mut Reranker<B>,
     req: &RouteADecodeRequest,
 ) -> Vec<NeuralBeamCandidate> {
     let dyn_ents = reranker.prepare_dynamic_entities(&req.dynamic_entities);
@@ -737,8 +774,8 @@ fn run_route_a_request(
     crate::apply_session_entity_bonus(&req.session_entities, &mut out);
     out
 }
-fn run_route_a_tier1_only_cancellable(
-    reranker: &mut SafetensorsReranker,
+fn run_route_a_tier1_only_cancellable<B: NeuralBackend>(
+    reranker: &mut Reranker<B>,
     req: &RouteADecodeRequest,
     cancel: Option<BeamCancelToken<'_>>,
 ) -> Vec<NeuralBeamCandidate> {
@@ -766,8 +803,8 @@ fn run_route_a_tier1_only_cancellable(
     out
 }
 
-struct ActorStepCtx<'a> {
-    reranker: &'a mut SafetensorsReranker,
+struct ActorStepCtx<'a, B: NeuralBackend> {
+    reranker: &'a mut Reranker<B>,
     cmd_rx: &'a Receiver<ActorCmd>,
     queue: &'a mut VecDeque<ActorCmd>,
     result_tx: &'a Sender<RerankResult>,
@@ -851,8 +888,8 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
     });
 }
 
-fn recv_next_cmd(
-    reranker: &mut SafetensorsReranker,
+fn recv_next_cmd<B: NeuralBackend>(
+    reranker: &mut Reranker<B>,
     cmd_rx: &Receiver<ActorCmd>,
     idle_limit: Duration,
     tier2_last_used: Instant,
@@ -902,7 +939,7 @@ fn recv_next_cmd(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_route_a_timed(
+fn execute_route_a_timed<B: NeuralBackend>(
     session_id: u64,
     generation_id: u64,
     seq: u64,
@@ -910,7 +947,7 @@ fn execute_route_a_timed(
     dispatched_at: Instant,
     req: &RouteADecodeRequest,
     sync_reply_tx: &Sender<Vec<NeuralBeamCandidate>>,
-    ctx: &mut ActorStepCtx<'_>,
+    ctx: &mut ActorStepCtx<'_, B>,
 ) -> bool {
     let cancel = BeamCancelToken::new(ctx.route_a_seq, seq);
     if cancel.is_cancelled() {
@@ -1005,10 +1042,10 @@ fn execute_route_a_timed(
     }
 }
 
-fn execute_rerank_job(
+fn execute_rerank_job<B: NeuralBackend>(
     job: &RerankJob,
     sync_reply_tx: Option<&Sender<Vec<f32>>>,
-    ctx: &mut ActorStepCtx<'_>,
+    ctx: &mut ActorStepCtx<'_, B>,
 ) {
     let bonuses = ctx.reranker.score_candidates_with_scoring_mode(
         &job.left_context,
@@ -1030,7 +1067,7 @@ fn execute_rerank_job(
     });
 }
 
-fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
+fn execute_actor_cmd<B: NeuralBackend>(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_, B>) -> bool {
     match cmd {
         ActorCmd::Async(job) => execute_rerank_job(&job, None, ctx),
         ActorCmd::TimedOrAsync { job, sync_reply_tx } => {
@@ -1215,6 +1252,28 @@ mod tests {
             }
         ));
         assert!(matches!(&q[2], ActorCmd::Async(j) if j.generation_id == 11));
+    }
+
+    #[test]
+    fn actor_thread_runs_end_to_end_on_the_reference_backend() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        crate::TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")])
+            .unwrap_or_else(|_| std::process::abort());
+        let handle =
+            AsyncRerankHandle::spawn_dyn(chime_nn::BackendKind::Reference, dir.path(), Vec::new())
+                .unwrap_or_else(|_| std::process::abort());
+        let cands = vec!["量化".to_string(), "亮化".to_string()];
+        let scores = handle.score_sync("端侧模型", &cands);
+        assert_eq!(scores.len(), 2);
+        assert!(
+            scores[0] > scores[1],
+            "trained pair must win through the actor: {scores:?}"
+        );
+        assert!(
+            AsyncRerankHandle::spawn_dyn(chime_nn::BackendKind::Candle, dir.path(), Vec::new())
+                .is_err(),
+            "a backend that is not compiled in must be rejected, not silently substituted"
+        );
     }
 
     #[test]
