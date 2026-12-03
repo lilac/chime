@@ -52,9 +52,9 @@ chime-candle = { version = "0.27.0", path = "crates/candle" }
 chime-mlx = { version = "0.27.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.27.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.27.0", path = "crates/lexicon" }
-chime-neural = { version = "0.27.0", path = "crates/neural" }
+chime-neural = { version = "0.27.0", path = "crates/neural", default-features = false }
 chime-decoder = { version = "0.27.0", path = "crates/decoder" }
-chime-core = { version = "0.27.0", path = "crates/core" }
+chime-core = { version = "0.27.0", path = "crates/core", default-features = false }
 chime-voice = { version = "0.27.0", path = "crates/voice" }
 chime-rewrite = { version = "0.27.0", path = "crates/rewrite" }
 

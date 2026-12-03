@@ -204,5 +204,6 @@ mod tests {
     }
 
     conformance!(reference_backend_matches_python_mlx_oracle: crate::ref_backend::RefBackend);
+    #[cfg(chime_mlx)]
     conformance!(mlx_backend_matches_python_mlx_oracle: chime_mlx::MlxBackend);
 }

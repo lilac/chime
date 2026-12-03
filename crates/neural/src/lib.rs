@@ -2,6 +2,12 @@
 //! with persistent `MlxPrefixCache` and actor-isolated background worker for sub-5ms rescoring.
 
 #![forbid(unsafe_code)]
+// Builds without the MLX engine (backend-free shared-logic tests, candle-only skeleton builds)
+// leave the helpers that only the MLX engine consumes unused; the candle engines will use them.
+#![cfg_attr(
+    not(chime_mlx),
+    allow(dead_code, unused_variables, clippy::needless_pass_by_value)
+)]
 
 pub mod backend;
 pub mod beam_decoder;
@@ -12,7 +18,9 @@ pub mod conformance;
 #[cfg(any(test, feature = "conformance"))]
 pub mod golden;
 pub mod lora;
+#[cfg(chime_mlx)]
 pub mod mlx_backend;
+#[cfg(chime_mlx)]
 mod mlx_impl;
 pub mod pinyin_trie;
 #[cfg(any(test, feature = "ref-backend"))]
@@ -25,11 +33,16 @@ pub mod worker;
 
 use std::{collections::HashMap, path::Path};
 
+#[cfg(chime_mlx)]
 pub use chime_mlx::MlxBackend;
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(chime_mlx)]
+pub use crate::mlx_backend::{
+    EagleGhostHead, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SmartPunctHead,
+};
 pub use crate::{
     backend::{
         AttentionMask, BeamKvOf, CausalLm, GhostDrafter, ListwiseJudge, NeuralBackend, PrefixCache,
@@ -40,9 +53,6 @@ pub use crate::{
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
     },
     lora::{LoraAdapterInfo, LoraMountSpec, LoraRouting},
-    mlx_backend::{
-        EagleGhostHead, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SmartPunctHead,
-    },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
@@ -53,8 +63,14 @@ pub use crate::{
 };
 
 /// The backend used by the non-generic convenience API (`SafetensorsReranker`,
-/// `AsyncRerankHandle::spawn_from_dir*`): MLX, today's behaviour.
+/// `AsyncRerankHandle::spawn_from_dir*`): `mlx` while it is compiled in (today's behaviour), else
+/// `candle`. Flipping the project default to candle = swapping these two `cfg` conditions (and the
+/// default features of `core`/`ffi`/`cli`); no other source changes.
+#[cfg(chime_mlx)]
 pub type DefaultBackend = chime_mlx::MlxBackend;
+/// The backend used by the non-generic convenience API.
+#[cfg(all(feature = "candle", not(chime_mlx)))]
+pub type DefaultBackend = chime_candle::CandleBackend;
 
 /// A task that must run monomorphized on the compute backend chosen **at runtime** (a rank-2
 /// polymorphic callback: Rust has no generic closures, so the generic method lives on a trait).
@@ -80,6 +96,7 @@ pub fn visit_backend<V: BackendVisitor>(
     visitor: V,
 ) -> Result<V::Out, NeuralError> {
     match kind {
+        #[cfg(chime_mlx)]
         chime_nn::BackendKind::Mlx => Ok(visitor.visit::<chime_mlx::MlxBackend>()),
         #[cfg(feature = "candle")]
         chime_nn::BackendKind::Candle => Ok(visitor.visit::<chime_candle::CandleBackend>()),
@@ -120,6 +137,7 @@ pub enum NeuralError {
     Safetensors(String),
 }
 
+#[cfg(chime_mlx)]
 impl From<chime_mlx::MlxError> for NeuralError {
     fn from(err: chime_mlx::MlxError) -> Self {
         Self::Safetensors(err.to_string())
@@ -223,6 +241,7 @@ pub struct Reranker<B: NeuralBackend> {
 }
 
 /// Source-compatible alias of the reranker on the build's [`DefaultBackend`].
+#[cfg(any(chime_mlx, feature = "candle"))]
 pub type SafetensorsReranker = Reranker<DefaultBackend>;
 
 impl<B: NeuralBackend> Reranker<B> {
@@ -1473,6 +1492,7 @@ mod tests {
             mod on_ref {
                 $( #[test] fn $name() { super::$name::<crate::ref_backend::RefBackend>(); } )+
             }
+            #[cfg(chime_mlx)]
             mod on_mlx {
                 $( #[test] fn $name() { super::$name::<chime_mlx::MlxBackend>(); } )+
             }
@@ -1771,6 +1791,7 @@ mod tests {
     /// Side-by-side A/B: the same bundle, the same inputs, two backends in ONE test binary.
     /// This is the pattern the conformance suite uses (`RefBackend` vs `MlxBackend` today,
     /// `MlxBackend` vs `CandleBackend` tomorrow).
+    #[cfg(chime_mlx)]
     #[test]
     fn ab_ref_vs_mlx_scores_and_route_a_match() {
         use crate::ref_backend::RefBackend;
@@ -1871,6 +1892,20 @@ mod tests {
         );
         #[cfg(not(feature = "candle"))]
         assert!(visit_backend(chime_nn::BackendKind::Candle, KindOf).is_err());
+    }
+
+    /// Documents and enforces the `DefaultBackend` selection rule: `mlx` while it is compiled in,
+    /// otherwise `candle`.
+    #[cfg(any(chime_mlx, feature = "candle"))]
+    #[test]
+    fn default_backend_is_mlx_while_compiled_in_else_candle() {
+        use chime_nn::{Backend, BackendKind};
+        let want = if cfg!(chime_mlx) {
+            BackendKind::Mlx
+        } else {
+            BackendKind::Candle
+        };
+        assert_eq!(<DefaultBackend as Backend>::KIND, want);
     }
 
     backend_tests!(

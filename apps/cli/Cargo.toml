@@ -14,14 +14,20 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+default = ["mlx"]
+mlx = ["chime-core/backend-mlx", "chime-neural/mlx"]
 candle = ["chime-core/backend-candle", "chime-neural/candle"]
 
 [dependencies]
 anyhow = { workspace = true }
-chime-core = { workspace = true }
+chime-core = { workspace = true, features = ["neural-mlx"] }
 chime-decoder = { workspace = true }
 chime-lexicon = { workspace = true }
 chime-neural = { workspace = true }
 chime-nn = { workspace = true }
 chime-phonetics = { workspace = true }
 clap = { workspace = true }
+
+# Off Apple, candle is the only backend and is always on.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+chime-neural = { workspace = true, features = ["candle"] }

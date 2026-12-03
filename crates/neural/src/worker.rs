@@ -192,6 +192,7 @@ impl AsyncRerankHandle {
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading or validating the model inside the worker thread fails.
+    #[cfg(any(chime_mlx, feature = "candle"))]
     pub fn spawn_from_dir(model_dir: &Path) -> Result<Self, NeuralError> {
         Self::spawn_from_dir_with_loras(model_dir, Vec::new())
     }
@@ -202,6 +203,7 @@ impl AsyncRerankHandle {
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading the base model fails.
+    #[cfg(any(chime_mlx, feature = "candle"))]
     pub fn spawn_from_dir_with_loras(
         model_dir: &Path,
         loras: Vec<LoraMountSpec>,
@@ -222,6 +224,7 @@ impl AsyncRerankHandle {
         loras: Vec<LoraMountSpec>,
     ) -> Result<Self, NeuralError> {
         match kind {
+            #[cfg(chime_mlx)]
             chime_nn::BackendKind::Mlx => {
                 Self::spawn_with_backend::<chime_mlx::MlxBackend>(model_dir, loras)
             }

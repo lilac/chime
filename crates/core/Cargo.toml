@@ -10,8 +10,12 @@ description = "Session state machine, smart punctuation, paging, neural async co
 workspace = true
 
 [features]
-default = ["neural-mlx"]
+default = ["neural-mlx", "backend-mlx"]
+# Legacy gate name, kept so the ~67 `#[cfg(feature = "neural-mlx")]` sites stay untouched.
+# Meaning: "the neural reranker (`chime-neural`) is compiled in", whichever backend provides it.
 neural-mlx = ["dep:chime-neural"]
+neural = ["neural-mlx"]
+backend-mlx = ["neural-mlx", "chime-neural/mlx"]
 backend-candle = ["neural-mlx", "chime-neural/candle"]
 
 [dependencies]
@@ -23,6 +27,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+# Off Apple, candle is the only backend and is always on.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+chime-neural = { workspace = true, optional = true, features = ["candle"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

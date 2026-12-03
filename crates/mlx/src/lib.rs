@@ -3,6 +3,7 @@
 //! Centralizes fused dense/quantized [`Linear`] projections (`QKV` / `GateUp`), tied [`Embedding`]
 //! lookup + projection, pre-allocated [`ChunkedKvCache`], and `mlx.metallib` discovery so both the
 //! Pinyin and Voice engines share one zero-duplication, batched-eval Metal kernel layer.
+#![cfg(target_vendor = "apple")]
 
 mod eagle;
 mod embedding;

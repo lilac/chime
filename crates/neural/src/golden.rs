@@ -881,5 +881,6 @@ mod tests {
         )+};
     }
 
+    #[cfg(chime_mlx)]
     real_golden!(mlx_reproduces_the_shared_real_goldens: chime_mlx::MlxBackend);
 }

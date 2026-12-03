@@ -9,7 +9,9 @@ description = "Shared Apple Silicon MLX Metal primitives (fused Linear, quantize
 [lints]
 workspace = true
 
-[dependencies]
+# MLX only exists on Apple targets. Everywhere else this member is an empty crate (see `#![cfg]` in
+# src/lib.rs), so `cargo build --workspace [--all-features]` on Linux never resolves mlx-rs / mlx-sys.
+[target.'cfg(target_vendor = "apple")'.dependencies]
 chime-nn = { workspace = true }
 mlx-rs = { workspace = true }
 serde = { workspace = true }
