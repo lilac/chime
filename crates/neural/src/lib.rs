@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod beam_decoder;
+pub mod lora;
 pub mod mlx_backend;
 pub mod pinyin_trie;
 pub mod tier2;
@@ -21,9 +22,10 @@ pub use crate::{
         BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
     },
+    lora::{LoraAdapterInfo, LoraMountSpec, LoraRouting},
     mlx_backend::{
-        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter,
-        MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        AttentionMask, EagleGhostHead, MlxBeamKv, MlxLoraAdapter, MlxPrefixCache, MlxTransformer,
+        SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
