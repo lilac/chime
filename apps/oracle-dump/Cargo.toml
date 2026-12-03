@@ -1,0 +1,24 @@
+[package]
+name = "chime-oracle-dump"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "ORACLE-TREE ONLY: runs the real Rust-MLX neural engine on the inputs of every golden group of /Users/USER/chime-port/golden/neural and writes golden/neural/real_engine/<group>.{safetensors,json}"
+
+[[bin]]
+name = "oracle-dump"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+chime-mlx = { workspace = true }
+chime-phonetics = { workspace = true }
+chime-neural = { workspace = true, features = ["oracle-hooks"] }
+mlx-rs = { workspace = true }
+safetensors = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
