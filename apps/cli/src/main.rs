@@ -1600,8 +1600,14 @@ impl StdioExternalReranker {
             .stderr(std::process::Stdio::inherit())
             .spawn()
             .with_context(|| format!("failed to spawn external reranker: {cmd_line}"))?;
-        let stdin = child.stdin.take().context("external reranker missing stdin")?;
-        let stdout = child.stdout.take().context("external reranker missing stdout")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("external reranker missing stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("external reranker missing stdout")?;
         Ok(Self {
             io: std::sync::Mutex::new((
                 std::io::BufWriter::new(stdin),
