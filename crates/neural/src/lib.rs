@@ -5,10 +5,18 @@
 
 pub mod backend;
 pub mod beam_decoder;
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+#[cfg(any(test, feature = "conformance"))]
+pub mod golden;
 pub mod lora;
 pub mod mlx_backend;
 mod mlx_impl;
 pub mod pinyin_trie;
+#[cfg(any(test, feature = "ref-backend"))]
+pub mod ref_backend;
+#[cfg(test)]
+mod test_support;
 pub mod tier2;
 pub mod transformer;
 pub mod worker;

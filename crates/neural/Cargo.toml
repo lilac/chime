@@ -9,6 +9,12 @@ description = "Sub-10ms on-device Qwen2.5-arch Safetensors SLM reranker with Pre
 [lints]
 workspace = true
 
+[features]
+# Expose the pure-Rust reference backend outside of unit tests (conformance oracle).
+ref-backend = []
+# Expose the golden-fixture conformance harness to backend crates' own tests.
+conformance = ["ref-backend"]
+
 [dependencies]
 chime-mlx = { workspace = true }
 chime-nn = { workspace = true }
