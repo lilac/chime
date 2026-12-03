@@ -27,6 +27,17 @@ pub enum RewriteError {
     Cancelled,
 }
 
+impl From<chime_nn::NnError> for RewriteError {
+    fn from(err: chime_nn::NnError) -> Self {
+        match err {
+            chime_nn::NnError::MissingTensor(key) => {
+                Self::InvalidPack(format!("missing tensor `{key}` in model safetensors"))
+            }
+            other => Self::Parse(other.to_string()),
+        }
+    }
+}
+
 impl From<chime_mlx::MlxError> for RewriteError {
     fn from(err: chime_mlx::MlxError) -> Self {
         match err {

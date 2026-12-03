@@ -1,0 +1,16 @@
+[package]
+name = "chime-nn"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tensor-free foundation shared by every Chime compute backend: Backend marker trait, byte-level BPE, quantization config and neutral errors"
+
+[lints]
+workspace = true
+
+[dependencies]
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

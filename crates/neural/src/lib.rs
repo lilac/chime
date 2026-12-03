@@ -70,6 +70,12 @@ impl From<chime_mlx::MlxError> for NeuralError {
     }
 }
 
+impl From<chime_nn::NnError> for NeuralError {
+    fn from(err: chime_nn::NnError) -> Self {
+        Self::Safetensors(err.to_string())
+    }
+}
+
 /// Compact vocabulary mapping UTF-8 word/character/subword pieces to token indices
 /// (`0..vocab_size`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

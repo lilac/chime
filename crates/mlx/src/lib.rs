@@ -4,7 +4,6 @@
 //! lookup + projection, pre-allocated [`ChunkedKvCache`], and `mlx.metallib` discovery so both the
 //! Pinyin and Voice engines share one zero-duplication, batched-eval Metal kernel layer.
 
-mod bpe;
 mod eagle;
 mod embedding;
 mod kv_cache;
@@ -12,11 +11,11 @@ mod linear;
 
 use std::{collections::HashMap, hash::BuildHasher, path::Path};
 
-pub use bpe::{ByteLevelBpe, build_gpt2_byte_encoder, pretokenize_qwen3};
+pub use chime_nn::{ByteLevelBpe, QuantConfig, build_gpt2_byte_encoder, pretokenize_qwen3};
 pub use eagle::{EagleBackboneShape, EagleConfig, EagleDraftHead, EagleKvState};
 pub use embedding::Embedding;
 pub use kv_cache::ChunkedKvCache;
-pub use linear::{Linear, LoraOverlay, QuantConfig};
+pub use linear::{Linear, LoraOverlay};
 use mlx_rs::{Array, transforms::eval};
 
 /// Errors produced by shared `chime-mlx` Metal primitives.
@@ -36,6 +35,16 @@ pub enum MlxError {
     /// Underlying `mlx-rs` / Metal runtime error.
     #[error("MLX error: {0}")]
     Mlx(String),
+}
+
+impl From<chime_nn::NnError> for MlxError {
+    fn from(err: chime_nn::NnError) -> Self {
+        match err {
+            chime_nn::NnError::MissingTensor(k) => Self::MissingTensor(k),
+            chime_nn::NnError::InvalidDim { name, value } => Self::InvalidDim { name, value },
+            other => Self::Mlx(other.to_string()),
+        }
+    }
 }
 
 /// Converts a `usize` tensor dimension into MLX's `i32` shape type without lossy `as` casts.

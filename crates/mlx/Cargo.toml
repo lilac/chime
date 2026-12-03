@@ -10,6 +10,7 @@ description = "Shared Apple Silicon MLX Metal primitives (fused Linear, quantize
 workspace = true
 
 [dependencies]
+chime-nn = { workspace = true }
 mlx-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

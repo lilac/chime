@@ -221,6 +221,7 @@ dependencies = [
 name = "chime-mlx"
 version = "0.27.0"
 dependencies = [
+ "chime-nn",
  "mlx-rs",
  "serde",
  "serde_json",
@@ -232,6 +233,7 @@ name = "chime-neural"
 version = "0.27.0"
 dependencies = [
  "chime-mlx",
+ "chime-nn",
  "chime-phonetics",
  "flume",
  "mlx-rs",
@@ -240,6 +242,16 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "chime-nn"
+version = "0.27.0"
+dependencies = [
+ "safetensors",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -258,6 +270,7 @@ name = "chime-rewrite"
 version = "0.27.0"
 dependencies = [
  "chime-mlx",
+ "chime-nn",
  "mlx-rs",
  "safetensors",
  "serde",
@@ -272,6 +285,7 @@ version = "0.27.0"
 dependencies = [
  "chime-lexicon",
  "chime-mlx",
+ "chime-nn",
  "chime-phonetics",
  "flume",
  "mlx-rs",

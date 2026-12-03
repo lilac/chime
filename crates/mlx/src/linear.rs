@@ -3,22 +3,13 @@
 
 use std::{collections::HashMap, hash::BuildHasher};
 
+use chime_nn::QuantConfig;
 use mlx_rs::{
     Array,
     ops::{QuantizedMatmulOptions, concatenate, quantized_matmul},
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{MlxError, map_mlx_err, take_tensor, transpose_2d};
-
-/// Affine group-wise weight quantization parameters shared across MLX models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuantConfig {
-    /// Elements per quantization group (e.g. `64`).
-    pub group_size: i32,
-    /// Bit-width per weight (`3`, `4`, `6`, or `8`).
-    pub bits: i32,
-}
 
 /// Pre-transposed FP16 low-rank adapter overlay (`delta = (x @ a_t) @ b_t_scaled`) stacked
 /// dynamically on top of an immutable dense or quantized [`Linear`] projection.

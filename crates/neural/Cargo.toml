@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 chime-mlx = { workspace = true }
+chime-nn = { workspace = true }
 chime-phonetics = { workspace = true }
 flume = { workspace = true }
 mlx-rs = { workspace = true }

@@ -43,6 +43,7 @@ rstest = "0.29"
 tempfile = "3.27"
 
 # Workspace crates
+chime-nn = { version = "0.27.0", path = "crates/nn" }
 chime-mlx = { version = "0.27.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.27.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.27.0", path = "crates/lexicon" }
