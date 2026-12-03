@@ -9,6 +9,16 @@ description = "Sub-10ms on-device Qwen2.5-arch Safetensors SLM reranker with Pre
 [lints]
 workspace = true
 
+[features]
+default = []
+# ORACLE-TREE ONLY (never in the Chime repo): cross-validation hooks used by apps/oracle-dump. Adds an
+# append-only `mlx_backend::oracle` module plus a few `#[cfg]`-gated one-line captures inside the product
+# functions; with the feature off the product code is byte-for-byte what main 878a62e compiles.
+oracle-hooks = []
+# ORACLE-TREE ONLY: split CPU-encode / GPU-wait timing of the model API calls (apps/oracle-bench). Replaces the
+# product's `eval(x)` by `async_eval(x); eval(x)` with Instant stamps at the 4 sync points.
+oracle-timing = []
+
 [dependencies]
 chime-mlx = { workspace = true }
 chime-phonetics = { workspace = true }

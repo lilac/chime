@@ -747,6 +747,8 @@ impl MlxTransformer {
             .map(|&id| i32::try_from(id).unwrap_or(0))
             .collect();
         if target_i32.is_empty() {
+            #[cfg(feature = "oracle-hooks")]
+            oracle::record_prefix(0, None, 0, true, 0);
             return Ok(());
         }
 
@@ -772,6 +774,8 @@ impl MlxTransformer {
             && common == cache.cached_tokens.len()
             && !cache.next_token_log_probs.is_empty()
         {
+            #[cfg(feature = "oracle-hooks")]
+            oracle::record_prefix(target_i32.len(), None, common, true, 0);
             return Ok(());
         }
 
@@ -809,7 +813,15 @@ impl MlxTransformer {
         )
         .map_err(mlx_err)?;
 
+        #[cfg(not(feature = "oracle-timing"))]
         eval(
+            std::iter::once(&lp_arr)
+                .chain(new_keys.iter())
+                .chain(new_vals.iter()),
+        )
+        .map_err(mlx_err)?;
+        #[cfg(feature = "oracle-timing")]
+        oracle_timing::timed_eval(
             std::iter::once(&lp_arr)
                 .chain(new_keys.iter())
                 .chain(new_vals.iter()),
@@ -821,6 +833,8 @@ impl MlxTransformer {
         cache.lora_sig = sig;
         cache.cached_tokens.extend_from_slice(delta);
         cache.next_token_log_probs = lp_arr.as_slice::<f32>().to_vec();
+        #[cfg(feature = "oracle-hooks")]
+        oracle::record_prefix(target_i32.len(), Some(keep), common, false, delta.len());
         Ok(())
     }
 
@@ -988,7 +1002,12 @@ impl MlxTransformer {
             &cache.values,
             lora_scales,
         )?;
+        #[cfg(feature = "oracle-hooks")]
+        oracle::log_score_call(cands.len(), batch_size, step_len, use_closure);
+        #[cfg(not(feature = "oracle-timing"))]
         eval([&gathered]).map_err(mlx_err)?;
+        #[cfg(feature = "oracle-timing")]
+        oracle_timing::timed_eval([&gathered]).map_err(mlx_err)?;
 
         let slice = gathered.as_slice::<f32>();
         for (row_idx, &c_idx) in active_rows.iter().enumerate() {
@@ -1356,6 +1375,16 @@ impl MlxTransformer {
         let is_hetero = min_len < max_len;
         let all_same_parent =
             b_usize > 1 && beam_parents.windows(2).all(|w| std::ptr::eq(w[0], w[1]));
+        #[cfg(feature = "oracle-hooks")]
+        oracle::log_beam_call(
+            b_usize,
+            allowed_next_ids.len(),
+            min_len,
+            max_len,
+            is_hetero,
+            all_same_parent,
+            need_child_kvs,
+        );
         let vocab_max = i32::try_from(self.config.vocab_size.saturating_sub(1)).unwrap_or(0);
         let d = self.config.hidden_size as i32;
         let n_heads = self.config.num_attention_heads as i32;
@@ -1643,6 +1672,8 @@ impl MlxTransformer {
 
         let out_norm =
             rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)?;
+        #[cfg(feature = "oracle-hooks")]
+        oracle::capture_beam_step(&out_norm, is_hetero, all_same_parent, b_usize);
         let m_usize = allowed_next_ids.len();
         let m_i32 = m_usize as i32;
         let allowed_row: Vec<i32> = allowed_next_ids
@@ -1696,7 +1727,10 @@ impl MlxTransformer {
         };
 
         if !need_child_kvs {
+            #[cfg(not(feature = "oracle-timing"))]
             eval([&gathered]).map_err(mlx_err)?;
+            #[cfg(feature = "oracle-timing")]
+            oracle_timing::timed_eval([&gathered]).map_err(mlx_err)?;
             return Ok((gathered.as_slice::<f32>().to_vec(), Vec::new()));
         }
 
@@ -1766,7 +1800,10 @@ impl MlxTransformer {
                 to_eval.push(v);
             }
         }
+        #[cfg(not(feature = "oracle-timing"))]
         eval(to_eval).map_err(mlx_err)?;
+        #[cfg(feature = "oracle-timing")]
+        oracle_timing::timed_eval(to_eval).map_err(mlx_err)?;
 
         let gathered_vec = gathered.as_slice::<f32>().to_vec();
         Ok((gathered_vec, child_kvs))
@@ -2267,4 +2304,539 @@ fn is_clean_ghost_piece(piece: &str) -> bool {
 
 fn mlx_err(e: impl std::fmt::Display) -> NeuralError {
     NeuralError::Safetensors(e.to_string())
+}
+
+// =====================================================================================================
+// ORACLE-TREE ONLY (cargo features `oracle-hooks` / `oracle-timing`; never part of the Chime repo).
+// Everything below is append-only: no product function above is changed except by one-line
+// `#[cfg]`-gated captures that are compiled out when the features are off. See
+// /Users/USER/chime-port/oracle/rust-dump/neural/README.md.
+// =====================================================================================================
+
+/// Split CPU-encode / GPU-wait timing of the product's `eval()` sync points (`oracle-timing`).
+#[cfg(feature = "oracle-timing")]
+pub mod oracle_timing {
+    use std::{cell::Cell, time::Instant};
+
+    use mlx_rs::{
+        Array,
+        error::Exception,
+        transforms::{async_eval, eval},
+    };
+
+    /// Stamps of the last timed sync point on this thread.
+    #[derive(Debug, Clone, Copy)]
+    pub struct SplitStamps {
+        /// Graph fully built (lazy), about to submit.
+        pub pre_eval: Instant,
+        /// `async_eval` returned: graph traversed, kernels encoded, command buffer(s) committed.
+        pub submitted: Instant,
+        /// `eval` returned: GPU finished.
+        pub done: Instant,
+    }
+
+    thread_local! {
+        static LAST: Cell<Option<SplitStamps>> = const { Cell::new(None) };
+        static ENABLED: Cell<bool> = const { Cell::new(true) };
+    }
+
+    /// With `false`, the sync points run the product's plain `eval` (no stamps): lets one process
+    /// time the product path and the split path back to back.
+    pub fn set_enabled(on: bool) {
+        ENABLED.with(|c| c.set(on));
+    }
+
+    /// Takes (and clears) the stamps recorded by the last timed sync point of this thread.
+    #[must_use]
+    pub fn take() -> Option<SplitStamps> {
+        LAST.with(Cell::take)
+    }
+
+    pub(super) fn timed_eval<'a, I>(arrays: I) -> Result<(), Exception>
+    where
+        I: IntoIterator<Item = &'a Array>,
+    {
+        let items: Vec<&Array> = arrays.into_iter().collect();
+        if !ENABLED.with(Cell::get) {
+            LAST.with(|c| c.set(None));
+            return eval(items.iter().copied());
+        }
+        let pre_eval = Instant::now();
+        async_eval(items.iter().copied())?;
+        let submitted = Instant::now();
+        eval(items.iter().copied())?;
+        let done = Instant::now();
+        LAST.with(|c| {
+            c.set(Some(SplitStamps {
+                pre_eval,
+                submitted,
+                done,
+            }));
+        });
+        Ok(())
+    }
+}
+
+/// Cross-validation hooks (`oracle-hooks`): accessors, per-layer collection, captures and call
+/// logging.
+#[cfg(feature = "oracle-hooks")]
+#[allow(clippy::all, clippy::pedantic, missing_docs)]
+pub mod oracle {
+    use std::{
+        cell::RefCell,
+        io::Write,
+        sync::{Mutex, OnceLock},
+    };
+
+    use chime_mlx::{EagleDraftHead, Embedding as MlxEmbedding, Linear as MlxLinear};
+    use mlx_rs::{
+        Array, Dtype as MlxDtype,
+        fast::rms_norm,
+        nn::{log_softmax, silu},
+        transforms::eval,
+    };
+
+    use super::{
+        AttentionMask, EagleGhostHead, MlxPrefixCache, MlxTransformer, SmartPunctHead,
+        apply_stacked_lora, mlx_err,
+    };
+    use crate::NeuralError;
+
+    // ---------------------------------------------------------------- captures (thread-local
+    // sinks)
+    /// What `step_beams_gather_lps_inner` computed right before the head.
+    #[derive(Debug, Clone)]
+    pub struct BeamStepCapture {
+        /// `[B, 1, D]` final-normed hidden of the B beams (f16).
+        pub out_norm: Array,
+        /// `hetero` | `same_parent` | `single` | `concat` (the branch the product took).
+        pub path: &'static str,
+    }
+
+    /// Reuse decision of one `ensure_prefix_cached_with_scales` call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PrefixStats {
+        /// Target length (0 for an empty target).
+        pub target_len: usize,
+        /// Tokens kept from the cache (`None` for an early return: exact hit / empty target).
+        pub keep: Option<usize>,
+        /// Longest common prefix with the cached tokens (0 when the LoRA signature differs).
+        pub common: usize,
+        /// Early return (exact hit or empty target).
+        pub hit: bool,
+        /// Tokens run through the model.
+        pub delta_len: usize,
+    }
+
+    thread_local! {
+        static BEAM: RefCell<Option<BeamStepCapture>> = const { RefCell::new(None) };
+        static PREFIX: RefCell<Option<PrefixStats>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn capture_beam_step(
+        out_norm: &Array,
+        is_hetero: bool,
+        same_parent: bool,
+        b: usize,
+    ) {
+        let path = if is_hetero {
+            "hetero"
+        } else if b > 1 && same_parent {
+            "same_parent"
+        } else if b == 1 {
+            "single"
+        } else {
+            "concat"
+        };
+        BEAM.with(|c| {
+            *c.borrow_mut() = Some(BeamStepCapture {
+                out_norm: out_norm.clone(),
+                path,
+            });
+        });
+    }
+
+    /// Takes the capture of the last `step_beams_gather_lps*` call on this thread.
+    #[must_use]
+    pub fn take_beam_step_capture() -> Option<BeamStepCapture> {
+        BEAM.with(|c| c.borrow_mut().take())
+    }
+
+    pub(super) fn record_prefix(
+        target_len: usize,
+        keep: Option<usize>,
+        common: usize,
+        hit: bool,
+        delta_len: usize,
+    ) {
+        let st = PrefixStats {
+            target_len,
+            keep,
+            common,
+            hit,
+            delta_len,
+        };
+        PREFIX.with(|c| *c.borrow_mut() = Some(st));
+        log_line(&format!(
+            "prefix target={target_len} keep={} common={common} hit={hit} delta={delta_len}",
+            keep.map_or(-1_i64, |k| i64::try_from(k).unwrap_or(-1)),
+        ));
+    }
+
+    /// Takes the reuse decision of the last `ensure_prefix_cached_with_scales` call on this thread.
+    #[must_use]
+    pub fn take_prefix_stats() -> Option<PrefixStats> {
+        PREFIX.with(|c| c.borrow_mut().take())
+    }
+
+    // ---------------------------------------------------------------- optional call log
+    // (ORACLE_STEP_LOG)
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+
+    fn log_line(line: &str) {
+        let f = LOG.get_or_init(|| {
+            std::env::var_os("ORACLE_STEP_LOG").and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+                    .map(Mutex::new)
+            })
+        });
+        if let Some(m) = f
+            && let Ok(mut file) = m.lock()
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    pub(super) fn log_beam_call(
+        b: usize,
+        m: usize,
+        min_len: usize,
+        max_len: usize,
+        hetero: bool,
+        same_parent: bool,
+        need_kv: bool,
+    ) {
+        log_line(&format!(
+            "step b={b} m={m} min_len={min_len} max_len={max_len} hetero={hetero} \
+             same_parent={same_parent} need_kv={need_kv}"
+        ));
+    }
+
+    pub(super) fn log_score_call(n_cands: usize, active: usize, step_len: usize, closure: bool) {
+        log_line(&format!(
+            "score cands={n_cands} active={active} step_len={step_len} closure={closure}"
+        ));
+    }
+
+    // ---------------------------------------------------------------- views of private state
+    /// Borrowed view of one decoder layer's tensors.
+    #[derive(Debug, Clone, Copy)]
+    pub struct LayerRefs<'a> {
+        pub input_norm: &'a Array,
+        pub q_norm: Option<&'a Array>,
+        pub k_norm: Option<&'a Array>,
+        pub qkv_proj: &'a MlxLinear,
+        pub o_proj: &'a MlxLinear,
+        pub post_attn_norm: &'a Array,
+        pub gate_up_proj: &'a MlxLinear,
+        pub down_proj: &'a MlxLinear,
+    }
+
+    /// Everything `forward_hidden_sequence_with_mask` computes plus the per-layer residuals and
+    /// K/V.
+    #[derive(Debug, Clone)]
+    pub struct ForwardCollect {
+        /// `[1, L, D]` embedding rows (dequantized, f16).
+        pub embed: Array,
+        /// Residual stream after every decoder layer (before the final norm), `[1, L, D]` each.
+        pub residuals: Vec<Array>,
+        /// Per-layer post-RoPE keys `[1, n_kv, L, head_dim]`.
+        pub keys: Vec<Array>,
+        /// Per-layer values `[1, n_kv, L, head_dim]`.
+        pub vals: Vec<Array>,
+        /// Final-normed hidden `[1, L, D]`.
+        pub h_final: Array,
+    }
+
+    impl MlxPrefixCache {
+        /// Cached token ids.
+        #[must_use]
+        pub fn oracle_cached_tokens(&self) -> &[i32] {
+            &self.cached_tokens
+        }
+        /// LoRA signature (`round(1000 * scale)` per adapter slot).
+        #[must_use]
+        pub fn oracle_lora_sig(&self) -> &[i32] {
+            &self.lora_sig
+        }
+        /// Per-layer cached keys.
+        #[must_use]
+        pub fn oracle_keys(&self) -> &[Array] {
+            &self.keys
+        }
+        /// Per-layer cached values.
+        #[must_use]
+        pub fn oracle_values(&self) -> &[Array] {
+            &self.values
+        }
+    }
+
+    impl EagleGhostHead {
+        /// The underlying shared EAGLE draft head.
+        #[must_use]
+        pub fn oracle_head(&self) -> &EagleDraftHead {
+            &self.head
+        }
+    }
+
+    /// The product's private `is_clean_ghost_piece` (EAGLE phrase gate).
+    #[must_use]
+    pub fn is_clean_ghost_piece(piece: &str) -> bool {
+        super::is_clean_ghost_piece(piece)
+    }
+
+    impl crate::SafetensorsReranker {
+        /// The product's private `build_route_a_prefix_ids` (legacy / not pinyin-conditioned branch
+        /// included).
+        #[must_use]
+        pub fn oracle_prefix_ids(
+            &self,
+            left_context: &str,
+            raw_input: &str,
+            scheme: chime_phonetics::ShuangpinScheme,
+        ) -> Vec<u32> {
+            self.build_route_a_prefix_ids(left_context, raw_input, scheme)
+        }
+
+        /// The product's `CompactVocab::encode` of the loaded vocabulary.
+        #[must_use]
+        pub fn oracle_encode(&self, text: &str, prepend_bos: bool) -> Vec<u32> {
+            self.vocab.encode(text, prepend_bos)
+        }
+
+        /// The product's closure token ids (`。，？！`) and weight.
+        #[must_use]
+        pub fn oracle_closure(&self) -> (Vec<u32>, f32) {
+            (self.closure_token_ids.clone(), self.closure_weight)
+        }
+    }
+
+    impl SmartPunctHead {
+        /// Same graph as `predict_with_codeswitch` (f32 MLP); returns the raw `[7]` logits and the
+        /// optional `[2]` code-switch logits instead of the argmax/probability.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`NeuralError`] if Metal execution fails.
+        pub fn oracle_logits(
+            &self,
+            h_last: &Array,
+        ) -> Result<(Vec<f32>, Option<Vec<f32>>), NeuralError> {
+            let hf = h_last.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+            let h1 = silu(
+                &hf.matmul(&self.fc1_w_t)
+                    .map_err(mlx_err)?
+                    .add(&self.fc1_b)
+                    .map_err(mlx_err)?,
+            )
+            .map_err(mlx_err)?;
+            let logits = h1
+                .matmul(&self.fc2_w_t)
+                .map_err(mlx_err)?
+                .add(&self.fc2_b)
+                .map_err(mlx_err)?
+                .reshape(&[7])
+                .map_err(mlx_err)?;
+            let cs_logits = if let (Some(cw), Some(cb)) = (self.cs_w_t.as_ref(), self.cs_b.as_ref())
+            {
+                Some(
+                    h1.matmul(cw)
+                        .map_err(mlx_err)?
+                        .add(cb)
+                        .map_err(mlx_err)?
+                        .reshape(&[2])
+                        .map_err(mlx_err)?,
+                )
+            } else {
+                None
+            };
+            if let Some(csl) = cs_logits.as_ref() {
+                eval([&logits, csl]).map_err(mlx_err)?;
+            } else {
+                eval([&logits]).map_err(mlx_err)?;
+            }
+            Ok((
+                logits.as_slice::<f32>().to_vec(),
+                cs_logits.map(|c| c.as_slice::<f32>().to_vec()),
+            ))
+        }
+    }
+
+    impl MlxTransformer {
+        /// Quantized token embedding (also the tied `lm_head` source).
+        #[must_use]
+        pub fn oracle_embed_tokens(&self) -> &MlxEmbedding {
+            &self.embed_tokens
+        }
+        /// The (tied) `lm_head` projection.
+        #[must_use]
+        pub fn oracle_lm_head(&self) -> &MlxLinear {
+            &self.lm_head
+        }
+        /// `model.norm.weight`.
+        #[must_use]
+        pub fn oracle_final_norm(&self) -> &Array {
+            &self.final_norm
+        }
+        /// Tensors of decoder layer `l`.
+        #[must_use]
+        pub fn oracle_layer(&self, l: usize) -> LayerRefs<'_> {
+            let ly = &self.layers[l];
+            LayerRefs {
+                input_norm: &ly.input_norm,
+                q_norm: ly.q_norm.as_ref(),
+                k_norm: ly.k_norm.as_ref(),
+                qkv_proj: &ly.qkv_proj,
+                o_proj: &ly.o_proj,
+                post_attn_norm: &ly.post_attn_norm,
+                gate_up_proj: &ly.gate_up_proj,
+                down_proj: &ly.down_proj,
+            }
+        }
+        /// Ids of the mounted adapters in mount order.
+        #[must_use]
+        pub fn oracle_adapter_ids(&self) -> Vec<String> {
+            self.loras.iter().map(|a| a.id.clone()).collect()
+        }
+        /// `base_scale` of the mounted adapters in mount order (what `ensure_prefix_cached`
+        /// passes).
+        #[must_use]
+        pub fn oracle_default_scales(&self) -> Vec<f32> {
+            self.loras.iter().map(|a| a.base_scale).collect()
+        }
+
+        fn oracle_stacked(&self, layer: usize, proj: &str) -> Option<&super::MlxStackedLoraProj> {
+            let sl = self.stacked_loras.get(layer)?;
+            match proj {
+                "q" => sl.q.as_ref(),
+                "k" => sl.k.as_ref(),
+                "v" => sl.v.as_ref(),
+                "o" => sl.o.as_ref(),
+                "gate" => sl.gate.as_ref(),
+                "up" => sl.up.as_ref(),
+                "down" => sl.down.as_ref(),
+                _ => None,
+            }
+        }
+
+        /// `(adapter_index, rank)` slices of the stacked LoRA projection (`q|k|v|o|gate|up|down`).
+        #[must_use]
+        pub fn oracle_lora_slices(&self, layer: usize, proj: &str) -> Option<Vec<(usize, usize)>> {
+            self.oracle_stacked(layer, proj).map(|s| s.slices.clone())
+        }
+
+        /// The product's `apply_stacked_lora(out, x, stacked[layer][proj], scales)`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`NeuralError`] if an MLX op fails.
+        pub fn oracle_apply_stacked_lora(
+            &self,
+            layer: usize,
+            proj: &str,
+            out: Array,
+            x: &Array,
+            lora_scales: &[f32],
+        ) -> Result<Array, NeuralError> {
+            apply_stacked_lora(out, x, self.oracle_stacked(layer, proj), lora_scales)
+        }
+
+        /// `forward_hidden_sequence_with_mask` (same loop, same `forward_layer`) that additionally
+        /// keeps the embedding, the residual after every layer and the per-layer K/V, and takes
+        /// explicit LoRA scales (the product always passes `&[]` there).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`NeuralError::Safetensors`] if `tokens` is empty or an MLX op fails.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        pub fn oracle_forward_collect(
+            &self,
+            tokens: &[u32],
+            attn_mask: AttentionMask,
+            lora_scales: &[f32],
+        ) -> Result<ForwardCollect, NeuralError> {
+            let len = tokens.len();
+            if len == 0 {
+                return Err(NeuralError::Safetensors(
+                    "oracle_forward_collect requires non-empty tokens".to_string(),
+                ));
+            }
+            let vocab_max = (self.config.vocab_size as i32).saturating_sub(1);
+            let ids: Vec<i32> = tokens
+                .iter()
+                .map(|&t| i32::try_from(t).unwrap_or(0).clamp(0, vocab_max))
+                .collect();
+            let d = self.config.hidden_size as i32;
+            let mut hidden = self.embed_tokens.lookup_batch(&ids, 1, len as i32, d)?;
+            let embed = hidden.clone();
+            let mut residuals = Vec::with_capacity(self.layers.len());
+            let mut keys = Vec::with_capacity(self.layers.len());
+            let mut vals = Vec::with_capacity(self.layers.len());
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                let (h, k, v) = self.forward_layer(
+                    l_idx,
+                    layer,
+                    &hidden,
+                    1,
+                    len as i32,
+                    0,
+                    None,
+                    lora_scales,
+                    attn_mask,
+                )?;
+                residuals.push(h.clone());
+                keys.push(k);
+                vals.push(v);
+                hidden = h;
+            }
+            let h_final = rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps)
+                .map_err(mlx_err)?;
+            Ok(ForwardCollect {
+                embed,
+                residuals,
+                keys,
+                vals,
+                h_final,
+            })
+        }
+
+        /// Full B=1 causal forward over `tokens`, `lm_head` on EVERY position, `log_softmax` over
+        /// the whole vocabulary: `[L, V]` f32 (the product's `forward_batched_gather_lps` without
+        /// the gather).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`NeuralError`] if an MLX op fails.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        pub fn oracle_all_position_logprobs(
+            &self,
+            tokens: &[u32],
+            lora_scales: &[f32],
+        ) -> Result<Array, NeuralError> {
+            let fc = self.oracle_forward_collect(tokens, AttentionMask::Causal, lora_scales)?;
+            let logits = self
+                .lm_head
+                .forward(&fc.h_final)?
+                .as_dtype(MlxDtype::Float32)
+                .map_err(mlx_err)?;
+            log_softmax(&logits, -1)
+                .map_err(mlx_err)?
+                .reshape(&[tokens.len() as i32, self.config.vocab_size as i32])
+                .map_err(mlx_err)
+        }
+    }
 }
