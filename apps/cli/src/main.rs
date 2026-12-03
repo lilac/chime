@@ -1966,13 +1966,28 @@ fn run_large_bench(
                     out.push('"');
                     out
                 }
+                // ORACLE-TREE ONLY: CHIME_DUMP_BITS=1 appends the exact f32 bit patterns of
+                // score/lm/chan (`,"bits":[score,lm,chan]`) so run-to-run determinism can be
+                // checked bitwise; with the variable unset the line is byte-identical to the
+                // product's.
+                let with_bits = std::env::var_os("CHIME_DUMP_BITS").is_some();
                 let c_json: Vec<String> = ncands
                     .iter()
                     .take(5)
                     .map(|c| {
+                        let bits = if with_bits {
+                            format!(
+                                ",\"bits\":[{},{},{}]",
+                                c.score.to_bits(),
+                                c.lm_log_prob.to_bits(),
+                                c.channel_cost.to_bits()
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(
                             "{{\"text\":{},\"score\":{:.5},\"lm\":{:.5},\"chan\":{:.5},\"exact\":\
-                             {}}}",
+                             {}{bits}}}",
                             esc(&c.text),
                             c.score,
                             c.lm_log_prob,

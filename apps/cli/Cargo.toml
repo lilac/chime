@@ -13,6 +13,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# ORACLE-TREE ONLY: log every model-API call (batch, allowed-id count, KV lengths, ...) to $ORACLE_STEP_LOG
+oracle-hooks = ["chime-neural/oracle-hooks"]
+
 [dependencies]
 anyhow = { workspace = true }
 chime-core = { workspace = true }
