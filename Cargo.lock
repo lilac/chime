@@ -244,6 +244,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chime-oracle-bench"
+version = "0.27.0"
+dependencies = [
+ "anyhow",
+ "chime-neural",
+ "mlx-rs",
+ "serde_json",
+]
+
+[[package]]
 name = "chime-oracle-dump"
 version = "0.27.0"
 dependencies = [

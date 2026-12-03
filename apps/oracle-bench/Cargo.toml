@@ -1,0 +1,26 @@
+[package]
+name = "chime-oracle-bench"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "ORACLE-TREE ONLY: latency baseline of the real Rust-MLX model API (ensure_prefix_cached_with_scales, step_beams_gather_lps[_no_kv], score_candidates_*) for the candle port"
+
+[[bin]]
+name = "oracle-bench"
+path = "src/main.rs"
+
+[features]
+# Splits every API call into graph-build / encode+submit / GPU-wait using chime-neural's `oracle-timing` feature
+# (async_eval + eval instead of eval at the 4 sync points). OFF = the pristine product code path.
+split = ["chime-neural/oracle-timing"]
+
+[dependencies]
+anyhow = { workspace = true }
+chime-neural = { workspace = true }
+mlx-rs = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
