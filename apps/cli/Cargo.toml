@@ -13,6 +13,9 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+candle = ["chime-core/backend-candle", "chime-neural/candle"]
+
 [dependencies]
 anyhow = { workspace = true }
 chime-core = { workspace = true }

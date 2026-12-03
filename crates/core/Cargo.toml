@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = ["neural-mlx"]
 neural-mlx = ["dep:chime-neural"]
+backend-candle = ["neural-mlx", "chime-neural/candle"]
 
 [dependencies]
 chime-decoder = { workspace = true }

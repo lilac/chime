@@ -225,10 +225,15 @@ impl AsyncRerankHandle {
             chime_nn::BackendKind::Mlx => {
                 Self::spawn_with_backend::<chime_mlx::MlxBackend>(model_dir, loras)
             }
+            #[cfg(feature = "candle")]
+            chime_nn::BackendKind::Candle => {
+                Self::spawn_with_backend::<chime_candle::CandleBackend>(model_dir, loras)
+            }
             #[cfg(any(test, feature = "ref-backend"))]
             chime_nn::BackendKind::Reference => {
                 Self::spawn_with_backend::<crate::ref_backend::RefBackend>(model_dir, loras)
             }
+            #[allow(unreachable_patterns)]
             other => Err(chime_nn::NnError::BackendUnavailable(other.as_str()).into()),
         }
     }
@@ -1269,6 +1274,7 @@ mod tests {
             scores[0] > scores[1],
             "trained pair must win through the actor: {scores:?}"
         );
+        #[cfg(not(feature = "candle"))]
         assert!(
             AsyncRerankHandle::spawn_dyn(chime_nn::BackendKind::Candle, dir.path(), Vec::new())
                 .is_err(),

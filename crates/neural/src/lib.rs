@@ -5,6 +5,8 @@
 
 pub mod backend;
 pub mod beam_decoder;
+#[cfg(feature = "candle")]
+mod candle;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 #[cfg(any(test, feature = "conformance"))]
@@ -79,8 +81,11 @@ pub fn visit_backend<V: BackendVisitor>(
 ) -> Result<V::Out, NeuralError> {
     match kind {
         chime_nn::BackendKind::Mlx => Ok(visitor.visit::<chime_mlx::MlxBackend>()),
+        #[cfg(feature = "candle")]
+        chime_nn::BackendKind::Candle => Ok(visitor.visit::<chime_candle::CandleBackend>()),
         #[cfg(any(test, feature = "ref-backend"))]
         chime_nn::BackendKind::Reference => Ok(visitor.visit::<ref_backend::RefBackend>()),
+        #[allow(unreachable_patterns)]
         other => Err(chime_nn::NnError::BackendUnavailable(other.as_str()).into()),
     }
 }
@@ -1864,6 +1869,7 @@ mod tests {
             visit_backend(chime_nn::BackendKind::Reference, KindOf).ok(),
             Some(chime_nn::BackendKind::Reference)
         );
+        #[cfg(not(feature = "candle"))]
         assert!(visit_backend(chime_nn::BackendKind::Candle, KindOf).is_err());
     }
 

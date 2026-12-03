@@ -1,0 +1,24 @@
+[package]
+name = "chime-candle"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable candle tensor kit (affine-quantized Linear/Embedding, KV caches, fused ops) for Chime neural, voice and rewrite engines"
+
+[lints]
+workspace = true
+
+[dependencies]
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+chime-nn = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+# Apple targets (macOS + iOS): Metal and Accelerate are always compiled in and chosen at run time
+# (`ComputeDevice`). Deliberately NOT cargo features: `cargo ... --all-features` must stay buildable
+# on every host (a `cuda`/`mkl` feature would break `make test` / `make lint` on a Mac).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+candle-core = { workspace = true, features = ["metal", "accelerate"] }
+candle-nn = { workspace = true, features = ["metal", "accelerate"] }

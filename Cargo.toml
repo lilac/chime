@@ -42,8 +42,13 @@ toml = "1.2"
 rstest = "0.29"
 tempfile = "3.27"
 
+# candle (crates.io release). Metal and Accelerate are enabled per target in `crates/candle`.
+candle-core = { version = "0.11", default-features = false }
+candle-nn = { version = "0.11", default-features = false }
+
 # Workspace crates
 chime-nn = { version = "0.27.0", path = "crates/nn" }
+chime-candle = { version = "0.27.0", path = "crates/candle" }
 chime-mlx = { version = "0.27.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.27.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.27.0", path = "crates/lexicon" }

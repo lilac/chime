@@ -10,6 +10,8 @@ description = "Sub-10ms on-device Qwen2.5-arch Safetensors SLM reranker with Pre
 workspace = true
 
 [features]
+# Portable candle backend: CPU everywhere, Metal + Accelerate on Apple targets.
+candle = ["dep:chime-candle"]
 # Expose the pure-Rust reference backend outside of unit tests (conformance oracle).
 ref-backend = []
 # Expose the golden-fixture conformance harness to backend crates' own tests.
@@ -19,6 +21,7 @@ conformance = ["ref-backend"]
 chime-mlx = { workspace = true }
 chime-nn = { workspace = true }
 chime-phonetics = { workspace = true }
+chime-candle = { workspace = true, optional = true }
 flume = { workspace = true }
 mlx-rs = { workspace = true }
 safetensors = { workspace = true }
