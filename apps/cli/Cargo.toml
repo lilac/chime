@@ -19,5 +19,6 @@ chime-core = { workspace = true }
 chime-decoder = { workspace = true }
 chime-lexicon = { workspace = true }
 chime-neural = { workspace = true }
+chime-nn = { workspace = true }
 chime-phonetics = { workspace = true }
 clap = { workspace = true }

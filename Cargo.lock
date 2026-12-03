@@ -160,6 +160,7 @@ dependencies = [
  "chime-decoder",
  "chime-lexicon",
  "chime-neural",
+ "chime-nn",
  "chime-phonetics",
  "clap",
 ]

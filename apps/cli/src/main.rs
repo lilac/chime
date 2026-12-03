@@ -286,6 +286,11 @@ enum Commands {
         /// mid-sentence beam guidance + final rerank evaluation).
         #[arg(long)]
         external_reranker: Option<String>,
+        /// Compute backend for the neural engine (`mlx`, `candle`, `reference`). Defaults to the
+        /// backend this binary was built with (`DefaultBackend`); a backend that is not compiled
+        /// in is rejected, never substituted.
+        #[arg(long)]
+        backend: Option<chime_nn::BackendKind>,
     },
 }
 
@@ -699,6 +704,7 @@ fn main() -> Result<()> {
             beam_width,
             incremental,
             external_reranker,
+            backend,
         } => {
             let tier2_opt = tier2.as_deref().map(|dir| {
                 (
@@ -711,23 +717,27 @@ fn main() -> Result<()> {
                     },
                 )
             });
-            run_large_bench(
-                &mut stdout,
-                &tsv,
-                dict.as_deref(),
-                &pack,
-                neural.as_deref(),
-                tier2_opt,
-                failures_out.as_deref(),
-                dump_cands.as_deref(),
-                entities.as_deref(),
-                record.as_deref(),
-                &tag,
-                route_a,
-                beam_width,
-                incremental,
-                external_reranker.as_deref(),
-            )?;
+            let kind = backend.unwrap_or(<chime_neural::DefaultBackend as chime_nn::Backend>::KIND);
+            chime_neural::visit_backend(
+                kind,
+                BenchJob {
+                    out: &mut stdout,
+                    tsv_path: &tsv,
+                    dict_path: dict.as_deref(),
+                    pack_dirs: &pack,
+                    neural_path: neural.as_deref(),
+                    tier2_spec: tier2_opt,
+                    failures_out: failures_out.as_deref(),
+                    dump_cands_out: dump_cands.as_deref(),
+                    entities_path: entities.as_deref(),
+                    record_path: record.as_deref(),
+                    tag: &tag,
+                    route_a,
+                    beam_width,
+                    incremental,
+                    external_reranker_cmd: external_reranker.as_deref(),
+                },
+            )??;
         }
     }
     Ok(())
@@ -1690,12 +1700,55 @@ impl chime_decoder::NeuralReranker for StdioExternalReranker {
     }
 }
 
+/// `chime bench` as a task that runs monomorphized on the runtime-selected backend.
+struct BenchJob<'a, W: Write> {
+    out: &'a mut W,
+    tsv_path: &'a Path,
+    dict_path: Option<&'a Path>,
+    pack_dirs: &'a [PathBuf],
+    neural_path: Option<&'a Path>,
+    tier2_spec: Option<(&'a Path, chime_neural::Tier2Config)>,
+    failures_out: Option<&'a Path>,
+    dump_cands_out: Option<&'a Path>,
+    entities_path: Option<&'a Path>,
+    record_path: Option<&'a Path>,
+    tag: &'a str,
+    route_a: bool,
+    beam_width: usize,
+    incremental: bool,
+    external_reranker_cmd: Option<&'a str>,
+}
+
+impl<W: Write> chime_neural::BackendVisitor for BenchJob<'_, W> {
+    type Out = Result<()>;
+
+    fn visit<B: chime_neural::NeuralBackend>(self) -> Result<()> {
+        run_large_bench::<B>(
+            self.out,
+            self.tsv_path,
+            self.dict_path,
+            self.pack_dirs,
+            self.neural_path,
+            self.tier2_spec,
+            self.failures_out,
+            self.dump_cands_out,
+            self.entities_path,
+            self.record_path,
+            self.tag,
+            self.route_a,
+            self.beam_width,
+            self.incremental,
+            self.external_reranker_cmd,
+        )
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
     clippy::cast_precision_loss
 )]
-fn run_large_bench(
+fn run_large_bench<B: chime_neural::NeuralBackend>(
     out: &mut impl Write,
     tsv_path: &Path,
     dict_path: Option<&Path>,
@@ -1726,7 +1779,7 @@ fn run_large_bench(
 
     let mut route_a_slm = if route_a {
         let np = neural_path.context("--route-a requires --neural <model_dir>")?;
-        let mut slm = chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?;
+        let mut slm = chime_neural::Reranker::<B>::load_dir_with_loras(np, &lora_specs)?;
         if let Some((t2_dir, t2_cfg)) = tier2_spec {
             slm.attach_tier2(t2_dir, t2_cfg)?;
         }
@@ -1742,7 +1795,7 @@ fn run_large_bench(
         && let Some(np) = neural_path
         && np.join("model.safetensors").exists()
     {
-        let slm = AsyncRerankHandle::spawn_from_dir_with_loras(np, lora_specs)?;
+        let slm = AsyncRerankHandle::spawn_with_backend::<B>(np, lora_specs)?;
         LatticeDecoder::new().with_reranker(Box::new(SyncNeuralAdapter { inner: slm }))
     } else {
         LatticeDecoder::new()
