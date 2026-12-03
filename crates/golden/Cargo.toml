@@ -1,0 +1,15 @@
+[package]
+name = "chime-golden"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-side golden fixture loader and tolerance judge shared by every backend's tests (dev-only)"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+safetensors = { workspace = true }
+serde_json = { workspace = true }

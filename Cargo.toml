@@ -49,6 +49,7 @@ candle-nn = { version = "0.11", default-features = false }
 # Workspace crates
 chime-nn = { version = "0.27.0", path = "crates/nn" }
 chime-candle = { version = "0.27.0", path = "crates/candle" }
+chime-golden = { version = "0.27.0", path = "crates/golden" }
 chime-mlx = { version = "0.27.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.27.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.27.0", path = "crates/lexicon" }

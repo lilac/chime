@@ -308,6 +308,7 @@ version = "0.27.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "chime-golden",
  "chime-nn",
  "serde",
  "thiserror 2.0.21",
@@ -361,6 +362,14 @@ dependencies = [
  "chime-voice",
  "mlx-rs",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "chime-golden"
+version = "0.27.0"
+dependencies = [
+ "safetensors",
  "serde_json",
 ]
 

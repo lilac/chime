@@ -22,3 +22,6 @@ thiserror = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 candle-core = { workspace = true, features = ["metal", "accelerate"] }
 candle-nn = { workspace = true, features = ["metal", "accelerate"] }
+
+[dev-dependencies]
+chime-golden = { workspace = true }
