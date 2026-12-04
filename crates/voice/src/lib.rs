@@ -14,6 +14,7 @@ mod backend;
 mod deliver_hygiene;
 mod edit_tagger;
 mod edit_tagger_mlx;
+mod engine;
 mod error;
 mod mel;
 mod mel_mlx;
@@ -25,17 +26,22 @@ mod postprocess;
 mod protocol;
 mod session;
 mod spec_decode;
+#[cfg(test)]
+mod testing;
 mod tokenizer;
 mod vad;
 mod worker;
 
 pub use crate::{
-    backend::{TagHeads, TaggerNet, VoiceBackend},
+    backend::{
+        AsrDevice, AsrLoadInfo, AudioCache, AudioCacheOf, DecodeOut, TagHeads, TaggerNet,
+        VoiceBackend,
+    },
     edit_tagger::{EditTagDecision, EditTagger, reconstruct_from_tags, split_edit_atoms},
+    engine::{AsrEngine, AsrStreamCache},
     error::VoiceError,
     mel::{HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, compute_level, has_speech_energy},
     mel_mlx::WhisperMelExtractor,
-    model::{Qwen3AsrEngine, StreamCache},
     model_config::{
         AudioTowerConfig, PreviewCancel, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,
     },
@@ -53,3 +59,9 @@ pub type DefaultBackend = chime_mlx::MlxBackend;
 
 /// Source-compatible alias: the edit tagger on the build's [`DefaultBackend`].
 pub type BidirEditTagger = EditTagger<DefaultBackend>;
+
+/// Source-compatible alias: the ASR engine on the build's [`DefaultBackend`].
+pub type Qwen3AsrEngine = AsrEngine<DefaultBackend>;
+
+/// Source-compatible alias: the streaming cache of [`Qwen3AsrEngine`].
+pub type StreamCache = AsrStreamCache<DefaultBackend>;

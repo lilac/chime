@@ -1,4 +1,9 @@
-//! Pure-Rust Apple Silicon Metal GPU inference for `Qwen3-ASR-0.6B` powered by `mlx-rs 0.34`.
+//! MLX (Apple Silicon Metal / Accelerate) implementation of the ASR device seam
+//! ([`AsrDevice`]) for `Qwen3-ASR-0.6B` powered by `mlx-rs 0.34`.
+//!
+//! This is the former `Qwen3AsrEngine` with its policy layer (prompts, retry/recovery,
+//! `LocalAgreement-2`, version provenance) moved to the backend-generic `engine.rs`, and its pure
+//! speculative-decoding policy moved to `spec_decode.rs`. Every tensor op below is unchanged.
 //!
 //! Supports arbitrary per-component MLX affine quantization (`4`/`8`/`16`-bit, `group_size=64`)
 //! matching the packs produced by `tools/quantize_qwen3_asr.py`.
@@ -7,7 +12,7 @@ use std::{collections::HashMap, fs, path::Path};
 
 use chime_mlx::{
     ChunkedKvCache as KvCache, EagleBackboneShape, EagleDraftHead, EagleKvState, Embedding, Linear,
-    LoraOverlay, QuantConfig, configure_metallib, eval_batch, take_tensor,
+    LoraOverlay, QuantConfig, eval_batch, take_tensor,
 };
 use mlx_rs::{
     Array, Dtype,
@@ -25,15 +30,13 @@ use mlx_rs::{
 
 use crate::{
     VoiceError,
-    mel::has_speech_energy,
+    backend::{AsrDevice, AsrLoadInfo, AudioCache, DecodeOut},
     mel_mlx::WhisperMelExtractor,
     model_config::{LoraAdapterConfig, PreviewCancel, VoiceModelConfig, parse_lora_tensor_key},
     spec_decode::{
         MAX_SPEC_DRAFT, PreviewVerifyDrafter, PromptLookupDrafter, SpecVerifyOutcome,
-        SpeculativeDrafter, detect_repetition_loop, feat_out_len, is_suspicious_asr_output,
-        longest_common_prefix, pack_spec_verify_ids,
+        SpeculativeDrafter, detect_repetition_loop, feat_out_len, pack_spec_verify_ids,
     },
-    tokenizer::{ASR_TEXT_TAG, Qwen3Tokenizer, parse_asr_output},
 };
 
 /// Linear projection backed by shared [`chime_mlx::Linear`] plus optional bias and static FP16
@@ -222,55 +225,29 @@ struct DecoderLayer {
     down_proj: LinearWeight,
 }
 
-/// Cross-preview incremental streaming cache for a single active utterance.
-///
-/// Reuses:
-/// 1. Finalized 8.0-second `AuT` audio encoder windows (`[n_full * 104, 1024]`) so long dictations
-///    never re-encode completed acoustic blocks (auto-invalidated if utterance peak loudness shifts
-///    by more than `0.25` log10 units).
-/// 2. `LocalAgreement-2` stable decoded prefix token IDs so subsequent streaming previews and final
-///    flush prefill agreed tokens in one parallel Metal pass instead of re-decoding them serially
-///    one token at a time.
+/// Device-side per-utterance cache of finalized `AuT` windows (the MLX half of the former
+/// `StreamCache`).
 #[derive(Debug, Default)]
-pub struct StreamCache {
+#[allow(clippy::struct_field_names)]
+pub struct MlxAudioCache {
     cached_full_windows: usize,
     cached_mel_max: f32,
     cached_window_feats: Option<Array>,
-    last_system_prompt: String,
-    prev_out_ids: Vec<i32>,
-    stable_prefix_ids: Vec<i32>,
 }
 
-impl StreamCache {
-    /// Resets all cached acoustic features and agreed decoder prefix tokens (e.g. after rolling
-    /// the active 16-second PCM window).
-    pub fn reset(&mut self) {
+impl AudioCache for MlxAudioCache {
+    fn reset(&mut self) {
         self.cached_full_windows = 0;
         self.cached_mel_max = 0.0;
         self.cached_window_feats = None;
-        self.last_system_prompt.clear();
-        self.prev_out_ids.clear();
-        self.stable_prefix_ids.clear();
-    }
-
-    /// Invalidates cached acoustic windows and forced prefix tokens when the PCM timeline changes
-    /// (e.g. extreme dead-silence compression), while retaining `prev_out_ids` as a zero-loss
-    /// speculative verification draft for final flush.
-    pub fn reset_audio_keep_draft(&mut self) {
-        self.cached_full_windows = 0;
-        self.cached_mel_max = 0.0;
-        self.cached_window_feats = None;
-        self.stable_prefix_ids.clear();
     }
 }
 
-/// Complete on-device MLX `Qwen3-ASR-0.6B` engine (Mel + `AuT` Encoder + Qwen3 Decoder +
-/// Tokenizer).
+/// MLX `Qwen3-ASR-0.6B` device: Mel + `AuT` Encoder + Qwen3 Decoder (+ `EAGLE` drafter + `LoRA`).
 #[derive(Debug)]
-pub struct Qwen3AsrEngine {
+pub struct MlxAsrDevice {
     cfg: VoiceModelConfig,
     mel: WhisperMelExtractor,
-    tokenizer: Qwen3Tokenizer,
     conv_w: [Array; 3],
     conv_b: [Array; 3],
     conv_out: LinearWeight,
@@ -284,43 +261,18 @@ pub struct Qwen3AsrEngine {
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
     eagle: Option<EagleDraftHead>,
-    active_lora_count: usize,
-    model_version: String,
 }
 
-impl Qwen3AsrEngine {
-    /// Loads a quantized Chime `Qwen3-ASR-0.6B` voice pack directory into Metal GPU memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
+impl MlxAsrDevice {
+    /// Loads the MLX tensors of a quantized voice pack (`cfg` was parsed by the shared engine).
     #[allow(clippy::too_many_lines)]
-    pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        configure_metallib(dir);
-
-        let cfg_path = dir.join("voice_config.json");
-        let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
-            VoiceError::InvalidPack(format!("cannot read {}: {e}", cfg_path.display()))
-        })?;
-        let cfg: VoiceModelConfig = serde_json::from_str(&cfg_raw)
-            .map_err(|e| VoiceError::Parse(format!("invalid voice_config.json: {e}")))?;
-
+    fn load_device(dir: &Path, cfg: &VoiceModelConfig) -> Result<(Self, AsrLoadInfo), VoiceError> {
         let st_path = dir.join("model.safetensors");
-        if !st_path.is_file() {
-            return Err(VoiceError::InvalidPack(format!(
-                "missing {}",
-                st_path.display()
-            )));
-        }
-
         let mel = WhisperMelExtractor::new()?;
-        let tokenizer = Qwen3Tokenizer::from_dir(dir)?;
 
         let mut raw = Array::load_safetensors(&st_path)
             .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
         let (mut lora_map, lora_names) = load_lora_overlays(dir)?;
-        let active_lora_count = lora_names.len();
-        let model_version = crate::model_config::resolve_model_version(dir, &lora_names);
 
         let gs = cfg.quantization.group_size;
         let abits = cfg.quantization.audio_bits;
@@ -453,380 +405,39 @@ impl Qwen3AsrEngine {
 
         let pos_emb = build_sinusoidal_pos_emb(cfg.audio.max_source_positions, cfg.audio.d_model)?;
 
-        let eagle = load_optional_eagle_draft(dir, &cfg)?;
+        let eagle = load_optional_eagle_draft(dir, cfg)?;
+        let has_eagle = eagle.is_some();
 
-        Ok(Self {
-            cfg,
-            mel,
-            tokenizer,
-            conv_w,
-            conv_b,
-            conv_out,
-            pos_emb,
-            audio_layers,
-            ln_post_w,
-            ln_post_b,
-            proj1,
-            proj2,
-            embed,
-            decoder_layers,
-            final_norm,
-            eagle,
-            active_lora_count,
-            model_version,
-        })
+        Ok((
+            Self {
+                cfg: cfg.clone(),
+                mel,
+                conv_w,
+                conv_b,
+                conv_out,
+                pos_emb,
+                audio_layers,
+                ln_post_w,
+                ln_post_b,
+                proj1,
+                proj2,
+                embed,
+                decoder_layers,
+                final_norm,
+                eagle,
+            },
+            AsrLoadInfo {
+                lora_names,
+                has_eagle,
+            },
+        ))
     }
 
-    /// Returns `true` when an optional 1L/2L `EAGLE-3` speculative draft head is mounted.
-    #[must_use]
-    pub const fn has_eagle_drafter(&self) -> bool {
-        self.eagle.is_some()
-    }
-
-    /// Returns the loaded voice pack version stamp (e.g. `wave9-a8e8d4@fb1977f5`, plus any active
-    /// external `LoRA` adapters) for flight-recorder provenance logging.
-    #[must_use]
-    pub fn model_version(&self) -> &str {
-        &self.model_version
-    }
-
-    /// Returns the number of external pluggable MLX `LoRA` adapters (`lora.safetensors` and
-    /// `adapters/*.safetensors`) currently attached on top of the immutable quantized base pack.
-    #[must_use]
-    pub const fn active_lora_count(&self) -> usize {
-        self.active_lora_count
-    }
-
-    /// Returns `true` when this voice pack natively supports end-to-end `mode: written`
-    /// spoken-to-written prose conditioning via `system_prompt`.
-    #[must_use]
-    pub const fn supports_written_style(&self) -> bool {
-        self.cfg.supports_written_style
-    }
-
-    /// Returns `true` when this voice pack natively supports two-pass `mode: deliver` pure-text
-    /// global delivery (`[APPEND]`/`[REWRITE]`/`[NOOP]`) on the resident 28-layer Qwen3 decoder.
-    #[must_use]
-    pub const fn supports_deliver_mode(&self) -> bool {
-        self.cfg.supports_deliver_mode
-    }
-
-    /// Runs a tiny 1-token forward pass to pre-compile Metal GPU pipelines right after loading
-    /// while the user is speaking their first syllable, eliminating first-utterance cold jitter.
-    pub fn warmup(&self) {
-        let silence = vec![0.0_f32; 3200]; // 0.2s
-        if let Ok(mel) = self.mel.extract(&silence)
-            && let Ok(feats) = self.encode_audio(&mel)
-        {
-            let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts("");
-            let _ = self.decode_greedy(&prefix_ids, &feats, &suffix_ids, 2);
-        }
-        if self.supports_deliver_mode() {
-            // Pre-compile the fixed `L = 8` (`qmv` warp-aligned) Prompt-Lookup Speculative
-            // Verification Metal kernel so the very first Pass 2 `deliver_text` and Pass 1 final
-            // flush have zero JIT stall.
-            let _ = self.deliver_text("mode: deliver", "测试一下语音输入速度。", 20);
-        }
-    }
-
-    /// Transcribes `16 kHz` mono `f32` PCM into UTF-8 text (with native punctuation and ITN).
-    ///
-    /// Optional `system_prompt` injects personal entities / domain terms / recent context for
-    /// biasing without altering model weights.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] if inference fails.
-    pub fn transcribe(
-        &self,
-        pcm_16k: &[f32],
-        system_prompt: &str,
-        max_tokens: usize,
-    ) -> Result<String, VoiceError> {
-        if !has_speech_energy(pcm_16k) {
-            return Ok(String::new());
-        }
-        let mel = self.mel.extract(pcm_16k)?;
-        let audio_feats = self.encode_audio(&mel)?;
-        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
-        let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
-        let (mut out_ids, mut hit_loop) =
-            self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
-        if !system_prompt.is_empty()
-            && is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
-        {
-            let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
-            let (retry_ids, retry_loop) =
-                self.decode_greedy(&empty_prefix, &audio_feats, &empty_suffix, max_tokens)?;
-            out_ids = retry_ids;
-            hit_loop = retry_loop;
-        }
-        let _ = hit_loop;
-        let raw = self.tokenizer.decode_raw(&out_ids);
-        let (_lang, text) = parse_asr_output(&raw);
-        Ok(text)
-    }
-
-    /// Runs Pass 2 (`mode: deliver`) pure text-to-text global delivery directly on the resident
-    /// 28-layer Qwen3 decoder (skipping `audio_tower`, zero extra memory).
-    ///
-    /// Uses zero-weight *Prompt-Lookup Speculative Decoding* over the tokenized `(prev, draft)`
-    /// source span: every forward pass verifies up to `K = 6` contiguous copied draft tokens in
-    /// one Metal memory-bandwidth read with O(1) `KvCache` rewind, yielding 100% bit-exact greedy
-    /// equivalence at `2x-3.5x` lower latency.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] if inference fails.
-    pub fn deliver_text(
-        &self,
-        system_prompt: &str,
-        user_text: &str,
-        max_tokens: usize,
-    ) -> Result<String, VoiceError> {
-        self.deliver_text_inner(system_prompt, user_text, max_tokens, true)
-    }
-
-    /// Standard autoregressive greedy Pass 2 delivery (reference baseline for bit-exactness and
-    /// speedup verification against [`Self::deliver_text`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] if inference fails.
-    pub fn deliver_text_greedy(
-        &self,
-        system_prompt: &str,
-        user_text: &str,
-        max_tokens: usize,
-    ) -> Result<String, VoiceError> {
-        self.deliver_text_inner(system_prompt, user_text, max_tokens, false)
-    }
-
-    fn deliver_text_inner(
-        &self,
-        system_prompt: &str,
-        user_text: &str,
-        max_tokens: usize,
-        speculative: bool,
-    ) -> Result<String, VoiceError> {
-        if user_text.trim().is_empty() {
-            return Ok(String::new());
-        }
-        let prompt_ids = self
-            .tokenizer
-            .build_chat_prompt_ids(system_prompt, user_text);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
-        let p_emb = self.embed.lookup_ids(&p_arr)?;
-        let cs = p_emb.shape();
-        let x = p_emb
-            .reshape(&[1, cs[0], cs[1]])
-            .map_err(|e| VoiceError::Mlx(format!("deliver prompt reshape failed: {e}")))?;
-        let (out_ids, _hit_loop) = if speculative {
-            let draft_ids = self.tokenizer.encode_plain(user_text);
-            let prev_ids = system_prompt
-                .lines()
-                .find_map(|ln| ln.strip_prefix("prev:"))
-                .map_or_default(|p| self.tokenizer.encode_plain(p.trim()));
-            self.decode_speculative_from_embeds(&x, &prev_ids, &draft_ids, max_tokens)?
-        } else {
-            self.decode_greedy_from_embeds(&x, &[], max_tokens)?
-        };
-        Ok(self.tokenizer.decode_raw(&out_ids).trim().to_string())
-    }
-
-    /// Incremental streaming transcription backed by [`StreamCache`]:
-    /// - Reuses cached 8.0-second completed `AuT` audio windows when peak loudness is stable.
-    /// - Prefills `LocalAgreement-2` stable prefix tokens in ONE parallel Metal pass instead of
-    ///   re-decoding them serially, reducing long-utterance preview and final-flush latency by
-    ///   `3x-5x` while preserving full context on the trailing window.
-    /// - Automatically detects multi-token repetition loops or implausible token/sec prompt-echo
-    ///   hallucinations, purging any poisoned `stable_prefix_ids` and retrying cleanly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] if inference fails.
-    pub fn transcribe_streaming(
-        &self,
-        pcm_16k: &[f32],
-        system_prompt: &str,
-        max_tokens: usize,
-        cache: &mut StreamCache,
-        is_final: bool,
-    ) -> Result<String, VoiceError> {
-        Ok(self
-            .transcribe_streaming_cancellable(
-                pcm_16k,
-                system_prompt,
-                max_tokens,
-                cache,
-                is_final,
-                None,
-            )?
-            .unwrap_or_default())
-    }
-
-    /// Cancellable variant of [`Self::transcribe_streaming`]: returns `Ok(None)` immediately when
-    /// `cancel` fires (e.g. key-up `HostMsg::Flush` arriving mid-preview), leaving `cache`
-    /// uncorrupted so finalization starts with zero stale-preview wait.
-    ///
-    /// On `is_final == true`, also runs mathematically bit-exact speculative prefix verification
-    /// over `cache.prev_out_ids[forced_len..]` in parallel Metal batches (`L = 16` / `L = 32`),
-    /// eliminating serial re-decoding of the trailing preview window with zero accuracy loss.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] if inference fails.
-    #[allow(clippy::too_many_lines)]
-    pub fn transcribe_streaming_cancellable(
-        &self,
-        pcm_16k: &[f32],
-        system_prompt: &str,
-        max_tokens: usize,
-        cache: &mut StreamCache,
-        is_final: bool,
-        cancel: Option<PreviewCancel<'_>>,
-    ) -> Result<Option<String>, VoiceError> {
-        if !has_speech_energy(pcm_16k) {
-            return Ok(Some(String::new()));
-        }
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
-            return Ok(None);
-        }
-        if cache.last_system_prompt != system_prompt {
-            cache.reset();
-            system_prompt.clone_into(&mut cache.last_system_prompt);
-        }
-
-        let (mel, mel_max) = self.mel.extract_with_max(pcm_16k)?;
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
-            return Ok(None);
-        }
-        let audio_feats = self.encode_audio_cached(&mel, mel_max, cache)?;
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
-            return Ok(None);
-        }
-        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
-        let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
-
-        // On live preview (`is_final == false`), LocalAgreement-2 `stable_prefix_ids` accelerates
-        // responsiveness. On final flush (`is_final == true`), NEVER teacher-force unverified
-        // mid-speech preview tokens (`forced_len = 0`) — instead pass the entire `prev_out_ids`
-        // through lossless parallel `PreviewVerifyDrafter` (`verify_draft`). This runs in the same
-        // single parallel Metal verification pass on the happy path (~60 ms) while mathematically
-        // guaranteeing 100% bit-exactness with cold full-audio decoding whenever a mid-speech
-        // pause hallucinated or misheard a boundary syllable (#470, #473).
-        let forced_len = if is_final {
-            0
-        } else {
-            cache.stable_prefix_ids.len()
-        };
-        let had_forced_prefix = forced_len > 0;
-        let forced_prefix = &cache.stable_prefix_ids[..forced_len];
-        let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
-        // On final flush, speculatively verify the entire latest streaming preview in parallel
-        // Metal batches instead of blindly forcing `stable_prefix_ids` — guaranteed 100% bit-exact
-        // with full-audio cold greedy decoding.
-        let verify_draft: &[i32] = if is_final && !cache.prev_out_ids.is_empty() {
-            &cache.prev_out_ids
-        } else {
-            &[]
-        };
-
-        let (mut out_ids, mut hit_loop, cancelled) = self.decode_greedy_with_prefix_inner(
-            &prefix_ids,
-            &audio_feats,
-            &suffix_ids,
-            forced_prefix,
-            verify_draft,
-            decode_budget,
-            cancel,
-        )?;
-        if cancelled {
-            return Ok(None);
-        }
-        let mut suspicious =
-            is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
-
-        // Recovery 1: if a repetition loop or abnormal token/sec hallucination occurs with a
-        // cached prefix, purge `stable_prefix_ids` and re-decode cleanly from scratch.
-        if suspicious && had_forced_prefix {
-            cache.stable_prefix_ids.clear();
-            cache.prev_out_ids.clear();
-            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
-                &prefix_ids,
-                &audio_feats,
-                &suffix_ids,
-                &[],
-                &[],
-                max_tokens,
-                cancel,
-            )?;
-            if r_cancelled {
-                return Ok(None);
-            }
-            out_ids = r_ids;
-            hit_loop = r_loop;
-            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
-        }
-
-        // Recovery 2: if prompt-echo / loop still persists (e.g. quiet onset with bias prompt),
-        // retry with an empty system prompt so the decoder attends purely to acoustics.
-        if suspicious && !system_prompt.is_empty() {
-            cache.stable_prefix_ids.clear();
-            cache.prev_out_ids.clear();
-            let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
-            let (r_ids, r_loop, r_cancelled) = self.decode_greedy_with_prefix_inner(
-                &empty_prefix,
-                &audio_feats,
-                &empty_suffix,
-                &[],
-                &[],
-                max_tokens,
-                cancel,
-            )?;
-            if r_cancelled {
-                return Ok(None);
-            }
-            out_ids = r_ids;
-            hit_loop = r_loop;
-            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
-        }
-
-        // Never freeze `LocalAgreement-2` prefix tokens during the first 1.0 s of audio onset or
-        // whenever output is flagged as suspicious/looping.
-        if !is_final {
-            if suspicious {
-                cache.stable_prefix_ids.clear();
-                cache.prev_out_ids.clear();
-            } else {
-                const MIN_STABLE_LOCK_SAMPLES: usize = 16_000;
-                if pcm_16k.len() >= MIN_STABLE_LOCK_SAMPLES {
-                    let lcp = longest_common_prefix(&cache.prev_out_ids, &out_ids);
-                    if let Some(tag_pos) = out_ids[..lcp].iter().position(|&id| id == asr_tag_id) {
-                        const TAIL_SAFETY_MARGIN: usize = 6;
-                        let candidate_stable = lcp.saturating_sub(TAIL_SAFETY_MARGIN);
-                        if candidate_stable > cache.stable_prefix_ids.len()
-                            && candidate_stable > tag_pos + 1
-                        {
-                            cache.stable_prefix_ids = out_ids[..candidate_stable].to_vec();
-                        }
-                    }
-                }
-                cache.prev_out_ids.clone_from(&out_ids);
-            }
-        }
-
-        let raw = self.tokenizer.decode_raw(&out_ids);
-        let (_lang, text) = parse_asr_output(&raw);
-        Ok(Some(text))
-    }
-
-    fn encode_audio_cached(
+    fn encode_audio_cached_impl(
         &self,
         mel: &Array,
         mel_max: f32,
-        cache: &mut StreamCache,
+        cache: &mut MlxAudioCache,
     ) -> Result<Array, VoiceError> {
         let feat_len = usize::try_from(mel.shape()[1]).unwrap_or(0);
         let win_mel = self.cfg.audio.n_window_infer;
@@ -1103,25 +714,6 @@ impl Qwen3AsrEngine {
             .map_err(|e| VoiceError::Mlx(format!("audio trim padded frames failed: {e}")))
     }
 
-    fn decode_greedy(
-        &self,
-        prefix_ids: &[i32],
-        audio_feats: &Array,
-        suffix_ids: &[i32],
-        max_tokens: usize,
-    ) -> Result<(Vec<i32>, bool), VoiceError> {
-        let (ids, hit_loop, _) = self.decode_greedy_with_prefix_inner(
-            prefix_ids,
-            audio_feats,
-            suffix_ids,
-            &[],
-            &[],
-            max_tokens,
-            None,
-        )?;
-        Ok((ids, hit_loop))
-    }
-
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn decode_greedy_with_prefix_inner(
         &self,
@@ -1299,6 +891,8 @@ impl Qwen3AsrEngine {
         x: &Array,
         prev_ids: &[i32],
         draft_ids: &[i32],
+        append_tag: Vec<i32>,
+        rewrite_tag: Vec<i32>,
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
         let n_layers = self.decoder_layers.len();
@@ -1308,8 +902,6 @@ impl Qwen3AsrEngine {
         let first_tok = self.decoder_step(x, &mut caches, &mut offset)?;
         let next_tok = first_tok.item_cast::<i32>();
         let mut out_ids = Vec::with_capacity(max_tokens.min(256));
-        let append_tag = self.tokenizer.encode_plain("[APPEND]");
-        let rewrite_tag = self.tokenizer.encode_plain("[REWRITE]");
         let mut drafter = PromptLookupDrafter::new(prev_ids, draft_ids, append_tag, rewrite_tag);
         let outcome = self.run_speculative_verify_loop(
             &mut drafter,
@@ -1706,7 +1298,7 @@ const EAGLE_DRAFT_K: usize = 4;
 /// Lossless 1L/2L `EAGLE-3` speculative drafter for Pass 1 acoustic transcription powered by
 /// [`chime_mlx::EagleDraftHead`] with O(1) KV cache rewind on verification divergence.
 struct EagleVoiceDrafter<'a> {
-    engine: &'a Qwen3AsrEngine,
+    engine: &'a MlxAsrDevice,
     eagle: &'a EagleDraftHead,
     kv: EagleKvState,
     committed_kv_len: i32,
@@ -1716,7 +1308,7 @@ struct EagleVoiceDrafter<'a> {
 
 impl<'a> EagleVoiceDrafter<'a> {
     fn new(
-        engine: &'a Qwen3AsrEngine,
+        engine: &'a MlxAsrDevice,
         eagle: &'a EagleDraftHead,
         prefill_normed_h: Array,
         prefill_embeds: &Array,
@@ -1869,6 +1461,112 @@ fn build_sinusoidal_pos_emb(length: usize, channels: usize) -> Result<Array, Voi
         .map_err(|e| VoiceError::Mlx(format!("pos_emb cast failed: {e}")))?;
     eval([&arr]).map_err(|e| VoiceError::Mlx(format!("pos_emb eval failed: {e}")))?;
     Ok(arr)
+}
+
+impl AsrDevice for MlxAsrDevice {
+    type Mel = Array;
+    type AudioFeats = Array;
+    type AudioCache = MlxAudioCache;
+
+    fn load(dir: &Path, cfg: &VoiceModelConfig) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        Self::load_device(dir, cfg)
+    }
+
+    fn mel_with_max(&self, pcm_16k: &[f32]) -> Result<(Array, f32), VoiceError> {
+        self.mel.extract_with_max(pcm_16k)
+    }
+
+    fn encode_audio(&self, mel: &Array) -> Result<Array, VoiceError> {
+        Self::encode_audio(self, mel)
+    }
+
+    fn encode_audio_cached(
+        &self,
+        mel: &Array,
+        mel_max: f32,
+        cache: &mut MlxAudioCache,
+    ) -> Result<Array, VoiceError> {
+        self.encode_audio_cached_impl(mel, mel_max, cache)
+    }
+
+    fn decode_greedy(
+        &self,
+        prefix_ids: &[i32],
+        audio_feats: &Array,
+        suffix_ids: &[i32],
+        forced_prefix: &[i32],
+        verify_draft: &[i32],
+        max_tokens: usize,
+        cancel: Option<PreviewCancel<'_>>,
+    ) -> Result<DecodeOut, VoiceError> {
+        let (ids, hit_loop, cancelled) = self.decode_greedy_with_prefix_inner(
+            prefix_ids,
+            audio_feats,
+            suffix_ids,
+            forced_prefix,
+            verify_draft,
+            max_tokens,
+            cancel,
+        )?;
+        Ok(DecodeOut {
+            ids,
+            hit_loop,
+            cancelled,
+        })
+    }
+
+    fn deliver_greedy(
+        &self,
+        prompt_ids: &[i32],
+        max_tokens: usize,
+    ) -> Result<DecodeOut, VoiceError> {
+        let x = self.prompt_embeds(prompt_ids)?;
+        let (ids, hit_loop) = self.decode_greedy_from_embeds(&x, &[], max_tokens)?;
+        Ok(DecodeOut {
+            ids,
+            hit_loop,
+            cancelled: false,
+        })
+    }
+
+    fn deliver_speculative(
+        &self,
+        prompt_ids: &[i32],
+        prev_ids: &[i32],
+        draft_ids: &[i32],
+        append_tag: Vec<i32>,
+        rewrite_tag: Vec<i32>,
+        max_tokens: usize,
+    ) -> Result<DecodeOut, VoiceError> {
+        let x = self.prompt_embeds(prompt_ids)?;
+        let (ids, hit_loop) = self.decode_speculative_from_embeds(
+            &x,
+            prev_ids,
+            draft_ids,
+            append_tag,
+            rewrite_tag,
+            max_tokens,
+        )?;
+        Ok(DecodeOut {
+            ids,
+            hit_loop,
+            cancelled: false,
+        })
+    }
+}
+
+impl MlxAsrDevice {
+    /// Embeds a tokenized chat prompt into `[1, L, D]` (the first half of the former
+    /// `deliver_text_inner`).
+    fn prompt_embeds(&self, prompt_ids: &[i32]) -> Result<Array, VoiceError> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let p_arr = Array::from_slice(prompt_ids, &[prompt_ids.len() as i32]);
+        let p_emb = self.embed.lookup_ids(&p_arr)?;
+        let cs = p_emb.shape();
+        p_emb
+            .reshape(&[1, cs[0], cs[1]])
+            .map_err(|e| VoiceError::Mlx(format!("deliver prompt reshape failed: {e}")))
+    }
 }
 
 #[cfg(test)]
