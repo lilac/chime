@@ -1,14 +1,19 @@
 //! Candle implementation of the voice backend seam: `impl VoiceBackend for CandleBackend`.
 //!
 //! Ownership: WS-V2 for this file and `asr`, `decoder`, `dec_lora`, `stream`, `spec` and `tests`;
-//! WS-V1 for `audio_tower` and `audio_lora`; WS-E for `eagle` and `tagger`. The seam landing ships
-//! a compiling skeleton whose entry points return a descriptive error, so that `--features
-//! candle` builds, and a candle-only voice worker fails loudly instead of silently falling back to
-//! another engine, from day one. Replace the bodies; do not change the trait signatures
-//! (`crate::backend`) without a seam-owner review.
+//! WS-V1 for `audio_tower` and `audio_lora`; WS-E for `eagle` and `tagger`. The candle voice engine
+//! is `AsrEngine<CandleBackend>` (the shared policy of `engine.rs`: prompts, retry and recovery,
+//! `LocalAgreement-2`, provenance) over two device types:
 //!
-//! Every file below is declared here so that no workstream edits a file it does not own: the
-//! placeholder types live in the file of the workstream that will replace them.
+//! * [`asr::CandleAsrDevice`], the `AsrDevice`: host log-mel, audio tower (`audio_tower`, with its
+//!   adapters from `audio_lora`), the 28-layer decoder (`decoder`, `dec_lora`), the greedy loop,
+//!   the lossless verification loop (`spec`) and the window cache (`stream`);
+//! * [`tagger::CandleTaggerNet`], the edit tagger (WS-E).
+//!
+//! The decoder is the kit's [`chime_candle::block::Qwen3Block`] stacked 28 times over affine
+//! quantized weights, one preallocated KV arena per call appended in place (no concatenation per
+//! token), one host synchronization per generated token (the `u32` argmax), and no `unsafe`.
+//! Read the module docs of `decoder` and `spec` for the numerics and the speculative contract.
 
 mod asr;
 mod audio_lora;
@@ -24,17 +29,9 @@ mod tests;
 
 use chime_candle::CandleBackend;
 
-use crate::{VoiceBackend, VoiceError};
+use crate::VoiceBackend;
 
 impl VoiceBackend for CandleBackend {
     type Asr = asr::CandleAsrDevice;
     type Tagger = tagger::CandleTaggerNet;
-}
-
-/// The error every skeleton entry point returns until its owner lands the real implementation.
-fn not_implemented<T>(what: &str) -> Result<T, VoiceError> {
-    Err(VoiceError::Backend {
-        backend: "candle",
-        message: format!("{what}: the candle voice engine is not implemented yet"),
-    })
 }

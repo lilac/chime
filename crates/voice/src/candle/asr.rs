@@ -1,76 +1,208 @@
-//! Candle ASR device (ownership: WS-V2). Landing skeleton: every method returns an error.
+//! Candle ASR device (ownership: WS-V2): [`CandleAsrDevice`], the candle implementation of
+//! [`AsrDevice`] that `AsrEngine<CandleBackend>` (`engine.rs`) drives. It composes the parts built
+//! by the other files of this directory:
 //!
-//! To come: `load` (`model.safetensors`, `lora.safetensors`, `adapters/*.safetensors`,
-//! `eagle_draft*.safetensors`), `mel_with_max` through `crate::host_mel`, `encode_audio(_cached)`
-//! over the audio tower and the 104-feature window cache, `decode_greedy` with forced prefix,
-//! parallel preview verification and `EAGLE` drafting, `deliver_greedy` and `deliver_speculative`
-//! on the shared drafters of `crate::spec_decode`.
+//! * the **host log-mel** (`crate::host_mel`, WS-V1): a 128-bin Whisper mel from 16 kHz PCM on the
+//!   host (a real FFT of size 400; candle has no FFT), uploaded as the `f32` tensor `[128, T]`;
+//! * the **audio tower** (`audio_tower`, WS-V1): the `AuT` encoder with its 8-second window cache
+//!   and the optional acoustic `LoRA` overlays, `[S, d_text]` features in the activation dtype;
+//! * the **decoder** (`decoder`, `spec`, `dec_lora`): the 28-layer Qwen3 decoder over the kit with
+//!   a single in-place KV arena per call, the greedy loop, the lossless verification loop and the
+//!   Pass 2 loops;
+//! * the **window cache** (`stream`).
+//!
+//! # Loading
+//!
+//! `load` reads `voice_config.json` through the shared engine (`VoiceModelConfig`), then
+//! `model.safetensors` (mixed bit widths: audio 8 or 4, embedding 8 or 6, decoder 4 or 3, all
+//! group 64, through the kit loader), and the external adapters of the pack
+//! (`lora.safetensors`, then the sorted `adapters/*.safetensors`, with their scale rules). One
+//! pass over the adapter files yields the overlays of both halves: the acoustic ones (the shipped
+//! `acoustic_enc_r24` of the Pro pack) go to the audio tower, the decoder ones to `dec_lora`, and
+//! `AsrLoadInfo::lora_names` lists every adapter that attached at least one overlay, once, in mount
+//! order, exactly like the reference device. The tokenizer assets are loaded by the shared engine.
+//!
+//! # Provenance
+//!
+//! The device is the same for the 0.6B and the Pro pack: every size and bit width comes from the
+//! pack's configuration, and no pack ships an `EAGLE` draft head today (`has_eagle` is `false`;
+//! the verification loop takes any `SpeculativeDrafter<Tensor>`, so the drafter of WS-E mounts
+//! without a change to the loop).
 
 use std::path::Path;
 
-use super::{not_implemented, stream::CandleAudioCache};
-use crate::{AsrDevice, AsrLoadInfo, DecodeOut, PreviewCancel, VoiceError, VoiceModelConfig};
+use chime_candle::{
+    device::{Device, Tensor, default_device},
+    loader::load_raw_tensors,
+};
 
-/// Candle ASR device: mel front-end, audio tower, Qwen3 decoder, `EAGLE` drafter and `LoRA`.
+use super::{
+    audio_lora::load_overlays,
+    audio_tower::{AudioTower, activation_dtype, mel_tensor},
+    decoder::{Decoded, Decoder},
+    spec,
+    stream::CandleAudioCache,
+};
+use crate::{
+    AsrDevice, AsrLoadInfo, DecodeOut, PreviewCancel, VoiceError, VoiceModelConfig,
+    host_mel::host_log_mel,
+};
+
+impl From<Decoded> for DecodeOut {
+    fn from(out: Decoded) -> Self {
+        Self {
+            ids: out.ids,
+            hit_loop: out.hit_loop,
+            cancelled: out.cancelled,
+        }
+    }
+}
+
+/// Candle ASR device: mel front-end, audio tower, Qwen3 decoder, `LoRA` overlays.
 #[derive(Debug)]
-pub struct CandleAsrDevice;
+pub struct CandleAsrDevice {
+    device: Device,
+    tower: AudioTower,
+    decoder: Decoder,
+}
+
+impl CandleAsrDevice {
+    /// Loads the pack in `dir` onto `device` (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::InvalidPack`] for a missing file or tensor or a shape that disagrees with
+    /// `cfg`, [`VoiceError::Backend`] when the device fails.
+    pub(super) fn load_on(
+        dir: &Path,
+        cfg: &VoiceModelConfig,
+        device: &Device,
+    ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        let weights = dir.join("model.safetensors");
+        let mut raw = load_raw_tensors(&weights, device).map_err(|e| {
+            VoiceError::InvalidPack(format!("cannot load {}: {e}", weights.display()))
+        })?;
+        // One pass over the adapter files: the acoustic overlays go to the tower, the decoder
+        // ones to the decoder, and an adapter is counted when it attached anything (the rule of
+        // `load_lora_overlays`).
+        let mut loaded = load_overlays(dir, activation_dtype(device), device, |_| true)?;
+        let tower = AudioTower::load(&mut raw, &mut loaded.overlays, cfg)?;
+        let decoder = Decoder::load(&mut raw, &mut loaded.overlays, cfg, device)?;
+        if tower.output_dim() != decoder.hidden() {
+            return Err(VoiceError::InvalidPack(format!(
+                "audio tower output is {} wide, the decoder hidden size is {}",
+                tower.output_dim(),
+                decoder.hidden()
+            )));
+        }
+        Ok((
+            Self {
+                device: device.clone(),
+                tower,
+                decoder,
+            },
+            AsrLoadInfo {
+                lora_names: loaded.names,
+                has_eagle: false,
+            },
+        ))
+    }
+
+    /// The device the model runs on.
+    pub(super) const fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// The decoder (conformance tests and benchmarks drive its steps directly).
+    pub(super) const fn decoder(&self) -> &Decoder {
+        &self.decoder
+    }
+
+    /// The audio tower.
+    pub(super) const fn tower(&self) -> &AudioTower {
+        &self.tower
+    }
+}
 
 impl AsrDevice for CandleAsrDevice {
-    type Mel = ();
-    type AudioFeats = ();
+    type Mel = Tensor;
+    type AudioFeats = Tensor;
     type AudioCache = CandleAudioCache;
 
-    fn load(_dir: &Path, _cfg: &VoiceModelConfig) -> Result<(Self, AsrLoadInfo), VoiceError> {
-        not_implemented("AsrDevice::load")
+    fn load(dir: &Path, cfg: &VoiceModelConfig) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        Self::load_on(dir, cfg, &default_device())
     }
 
-    fn mel_with_max(&self, _pcm_16k: &[f32]) -> Result<((), f32), VoiceError> {
-        not_implemented("AsrDevice::mel_with_max")
+    fn mel_with_max(&self, pcm_16k: &[f32]) -> Result<(Tensor, f32), VoiceError> {
+        let mel = host_log_mel(pcm_16k);
+        let tensor = mel_tensor(&mel, &self.device)?;
+        Ok((tensor, mel.log10_max))
     }
 
-    fn encode_audio(&self, _mel: &()) -> Result<(), VoiceError> {
-        not_implemented("AsrDevice::encode_audio")
+    fn encode_audio(&self, mel: &Tensor) -> Result<Tensor, VoiceError> {
+        self.tower.encode(mel)
     }
 
     fn encode_audio_cached(
         &self,
-        _mel: &(),
-        _mel_max: f32,
-        _cache: &mut CandleAudioCache,
-    ) -> Result<(), VoiceError> {
-        not_implemented("AsrDevice::encode_audio_cached")
+        mel: &Tensor,
+        mel_max: f32,
+        cache: &mut CandleAudioCache,
+    ) -> Result<Tensor, VoiceError> {
+        self.tower.encode_cached(mel, mel_max, cache.windows_mut())
     }
 
     fn decode_greedy(
         &self,
-        _prefix_ids: &[i32],
-        _audio_feats: &(),
-        _suffix_ids: &[i32],
-        _forced_prefix: &[i32],
-        _verify_draft: &[i32],
-        _max_tokens: usize,
-        _cancel: Option<PreviewCancel<'_>>,
+        prefix_ids: &[i32],
+        audio_feats: &Tensor,
+        suffix_ids: &[i32],
+        forced_prefix: &[i32],
+        verify_draft: &[i32],
+        max_tokens: usize,
+        cancel: Option<PreviewCancel<'_>>,
     ) -> Result<DecodeOut, VoiceError> {
-        not_implemented("AsrDevice::decode_greedy")
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok(Decoded::cancelled().into());
+        }
+        let x = self
+            .decoder
+            .prompt_embeds(prefix_ids, audio_feats, suffix_ids, forced_prefix)?;
+        self.decoder
+            .decode(&x, forced_prefix, verify_draft, max_tokens, cancel)
+            .map(Into::into)
     }
 
     fn deliver_greedy(
         &self,
-        _prompt_ids: &[i32],
-        _max_tokens: usize,
+        prompt_ids: &[i32],
+        max_tokens: usize,
     ) -> Result<DecodeOut, VoiceError> {
-        not_implemented("AsrDevice::deliver_greedy")
+        let x = self.decoder.text_embeds(prompt_ids)?;
+        self.decoder
+            .decode(&x, &[], &[], max_tokens, None)
+            .map(Into::into)
     }
 
     fn deliver_speculative(
         &self,
-        _prompt_ids: &[i32],
-        _prev_ids: &[i32],
-        _draft_ids: &[i32],
-        _append_tag: Vec<i32>,
-        _rewrite_tag: Vec<i32>,
-        _max_tokens: usize,
+        prompt_ids: &[i32],
+        prev_ids: &[i32],
+        draft_ids: &[i32],
+        append_tag: Vec<i32>,
+        rewrite_tag: Vec<i32>,
+        max_tokens: usize,
     ) -> Result<DecodeOut, VoiceError> {
-        not_implemented("AsrDevice::deliver_speculative")
+        let x = self.decoder.text_embeds(prompt_ids)?;
+        spec::deliver_speculative(
+            &self.decoder,
+            &x,
+            prev_ids,
+            draft_ids,
+            append_tag,
+            rewrite_tag,
+            max_tokens,
+        )
+        .map(Into::into)
     }
 }
