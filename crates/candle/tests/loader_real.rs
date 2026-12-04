@@ -22,7 +22,7 @@ use chime_candle::{
     device::{DType, Device, name},
     loader::{load_raw_tensors, read_header},
 };
-use common::{devices, model_path};
+use common::{devices, model_path, reference, seen_from_loaded};
 use safetensors::{Dtype, SafeTensors};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -178,4 +178,92 @@ fn the_voice_packs_load_tensor_for_tensor_equal() {
             check_pack(&path);
         }
     }
+}
+
+/// Every `*.safetensors` file below `dir`, recursively.
+fn safetensors_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            safetensors_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "safetensors") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every model file on this machine (the packs, the adapters, the drafters, the VAD weights of the
+/// app bundle, ...) passes the strict validation of the loader: the header the loader reads is the
+/// one the `safetensors` crate reads (names, dtypes, shapes, byte ranges), and the files up to
+/// 64 MB load tensor for tensor equal to the crate on every device (the three big packs are
+/// covered above).
+#[test]
+fn every_local_safetensors_file_is_read_like_the_crate() {
+    let Some(root) = model_path("") else {
+        return;
+    };
+    let mut files = Vec::new();
+    safetensors_files(&root, &mut files);
+    assert!(!files.is_empty(), "no safetensors file below {root:?}");
+    let (mut headers, mut loaded, mut tensors) = (0, 0, 0);
+    for path in &files {
+        let bytes = std::fs::read(path).expect("read");
+        let (n, meta) = SafeTensors::read_metadata(&bytes)
+            .unwrap_or_else(|e| panic!("{}: the crate rejects a real file: {e}", path.display()));
+        let header = read_header(path)
+            .unwrap_or_else(|e| panic!("{}: the loader rejects a real file: {e}", path.display()));
+        assert_eq!(header.len(), meta.tensors().len(), "{}", path.display());
+        let data_len = (bytes.len() - 8 - n) as u64;
+        let mut end = 0;
+        for info in &header {
+            let want = meta.info(&info.name).expect("the crate lists the tensor");
+            assert_eq!(
+                (info.offset, info.offset + info.bytes),
+                (want.data_offsets.0 as u64, want.data_offsets.1 as u64),
+                "{}: {} byte range",
+                path.display(),
+                info.name
+            );
+            assert_eq!(info.shape, want.shape, "{} {}", path.display(), info.name);
+            assert_eq!(
+                safetensors::Dtype::from(info.dtype),
+                want.dtype,
+                "{} {}",
+                path.display(),
+                info.name
+            );
+            end = end.max(info.offset + info.bytes);
+        }
+        assert_eq!(
+            end,
+            data_len,
+            "{}: the tensors tile the data",
+            path.display()
+        );
+        headers += 1;
+        tensors += header.len();
+        if bytes.len() <= 64 << 20 {
+            let want = reference(&bytes).expect("the crate reads it");
+            for device in devices() {
+                let raw = load_raw_tensors(path, &device)
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert!(
+                    seen_from_loaded(&raw) == want,
+                    "{} on {}: tensors differ",
+                    path.display(),
+                    name(&device)
+                );
+            }
+            loaded += 1;
+        }
+    }
+    eprintln!(
+        "{headers} files / {tensors} tensors validated like the crate, {loaded} of them loaded \
+         bit-exactly on {:?}",
+        devices().iter().map(name).collect::<Vec<_>>()
+    );
 }

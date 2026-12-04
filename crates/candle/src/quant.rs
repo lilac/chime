@@ -19,7 +19,7 @@ pub use candle_nn::affine::AffineQTensor;
 use chime_nn::QuantConfig;
 
 use crate::{
-    device::{DType, Device, Error, Result, Tensor},
+    device::{DType, Device, Error, Result, Tensor, cast},
     loader::{RawTensors, take},
 };
 
@@ -241,7 +241,7 @@ impl Linear {
     pub fn dense_weight(&self, dtype: DType) -> Result<Tensor> {
         match self {
             Self::Affine { w, .. } => w.dequantize(dtype),
-            Self::Dense { weight_t, .. } => weight_t.t()?.to_dtype(dtype)?.contiguous(),
+            Self::Dense { weight_t, .. } => cast(&weight_t.t()?, dtype)?.contiguous(),
         }
     }
 
@@ -289,17 +289,29 @@ pub(crate) fn affine_from_tensors(
 ) -> Result<AffineQTensor> {
     let (_, packed) = weight.dims2()?;
     let (_, groups) = scales.dims2()?;
-    let k = groups * spec.group_size;
-    let implied = (packed * 32).checked_div(k).unwrap_or(0);
-    if implied != spec.bits || packed * 32 != spec.bits * k {
-        return Err(Error::Msg(format!(
+    // The spec is caller input: every product is overflow checked (a spec that overflows cannot
+    // match any tensor).
+    let mismatch = |implied: Option<usize>, k: Option<usize>| {
+        Error::Msg(format!(
             "`{prefix}`: weight {:?} with scales {:?} is not {}-bit with groups of {} (the shapes \
-             imply {implied} bits over k = {k})",
+             imply {} bits over k = {})",
             weight.shape(),
             scales.shape(),
             spec.bits,
-            spec.group_size
-        )));
+            spec.group_size,
+            implied.map_or_else(|| "?".to_string(), |v| v.to_string()),
+            k.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        ))
+    };
+    let k = groups
+        .checked_mul(spec.group_size)
+        .ok_or_else(|| mismatch(None, None))?;
+    let bits_of_weight = packed
+        .checked_mul(32)
+        .ok_or_else(|| mismatch(None, Some(k)))?;
+    let implied = bits_of_weight.checked_div(k).unwrap_or(0);
+    if implied != spec.bits || Some(bits_of_weight) != spec.bits.checked_mul(k) {
+        return Err(mismatch(Some(implied), Some(k)));
     }
     AffineQTensor::new(weight, scales, biases, spec.bits, spec.group_size)
         .map_err(|e| Error::Msg(format!("`{prefix}`: {e}")))
@@ -318,11 +330,11 @@ pub(crate) fn dense_matmul(x: &Tensor, w_t: &Tensor) -> Result<Tensor> {
         w_t.dtype()
     };
     let rows: usize = lead_dims.iter().product();
-    let x2 = to_dtype(&x.contiguous()?, compute)?.reshape((rows, k))?;
-    let y = x2.matmul(&to_dtype(w_t, compute)?)?;
+    let x2 = cast(&x.contiguous()?, compute)?.reshape((rows, k))?;
+    let y = x2.matmul(&cast(w_t, compute)?)?;
     let mut out_dims = lead_dims.to_vec();
     out_dims.push(w_t.dim(1)?);
-    to_dtype(&y.reshape(out_dims)?, x.dtype())
+    cast(&y.reshape(out_dims)?, x.dtype())
 }
 
 /// Promotes F16 / BF16 dense parameters that live on the CPU to F32 (see [`Linear::Dense`]).
@@ -330,17 +342,8 @@ fn promote_on_cpu(weight: Tensor, bias: Option<Tensor>) -> Result<(Tensor, Optio
     if !weight.device().is_cpu() || !matches!(weight.dtype(), DType::F16 | DType::BF16) {
         return Ok((weight, bias));
     }
-    let bias = bias.map(|b| to_dtype(&b, DType::F32)).transpose()?;
-    Ok((to_dtype(&weight, DType::F32)?, bias))
-}
-
-/// `t` in `dtype` (a clone when it already is).
-fn to_dtype(t: &Tensor, dtype: DType) -> Result<Tensor> {
-    if t.dtype() == dtype {
-        Ok(t.clone())
-    } else {
-        t.to_dtype(dtype)
-    }
+    let bias = bias.map(|b| cast(&b, DType::F32)).transpose()?;
+    Ok((cast(&weight, DType::F32)?, bias))
 }
 
 /// F16, BF16 or F32 only.
@@ -358,11 +361,7 @@ fn add_bias(y: Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
     let Some(b) = bias else {
         return Ok(y);
     };
-    if b.dtype() == y.dtype() {
-        y.broadcast_add(b)
-    } else {
-        y.broadcast_add(&b.to_dtype(y.dtype())?)
-    }
+    y.broadcast_add(&cast(b, y.dtype())?)
 }
 
 /// Concatenates the biases of fused parts; a part without bias contributes zeros. `None` when no
@@ -374,7 +373,7 @@ fn concat_biases(parts: &[&Linear]) -> Result<Option<Tensor>> {
     let mut cols = Vec::with_capacity(parts.len());
     for p in parts {
         cols.push(match p.bias() {
-            Some(b) => b.to_dtype(proto.dtype())?,
+            Some(b) => cast(b, proto.dtype())?,
             None => Tensor::zeros(p.out_features(), proto.dtype(), proto.device())?,
         });
     }
@@ -535,6 +534,40 @@ mod tests {
                     &reference(&lin, &x),
                 );
                 assert!(max < 1e-4, "f32 dense max {max}");
+            }
+        }
+    }
+
+    /// A projection of no row is empty whatever the activation dtype (a zero-length cast or
+    /// matmul dispatch panics on Metal and poisons the device for the process).
+    #[test]
+    fn forward_of_no_rows_is_empty_in_every_activation_dtype() {
+        for device in devices() {
+            let (n, k) = (48, 64);
+            let spec = QuantSpec::new(4, 64);
+            let mut raw = quantized_raw("a", n, k, spec, 3, &device, true);
+            let affine = Linear::load(&mut raw, "a", Some(spec)).unwrap();
+            let mut raw = RawTensors::from([(
+                "d.weight".to_string(),
+                tensor(&noise(n * k, 1, 0.5), &[n, k], DType::F16, &device).unwrap(),
+            )]);
+            let dense = Linear::load(&mut raw, "d", None).unwrap();
+            for lin in [&affine, &dense] {
+                for dtype in [DType::F16, DType::BF16, DType::F32] {
+                    let none = tensor(&[], &[0, k], dtype, &device).unwrap();
+                    let y = lin.forward(&none).unwrap();
+                    assert_eq!((y.dims(), y.dtype()), (&[0, n][..], dtype));
+                    let y = lin
+                        .forward(&tensor(&[], &[2, 0, k], dtype, &device).unwrap())
+                        .unwrap();
+                    assert_eq!((y.dims(), y.dtype()), (&[2, 0, n][..], dtype));
+                    // an empty input of the wrong width is still an error
+                    let wrong = tensor(&[], &[3, 0], dtype, &device).unwrap();
+                    assert!(lin.forward(&wrong).is_err());
+                }
+                // the device still computes
+                let x = tensor(&noise(k, 2, 1.0), &[1, k], DType::F16, &device).unwrap();
+                assert_eq!(lin.forward(&x).unwrap().dims(), &[1, n]);
             }
         }
     }

@@ -22,22 +22,12 @@ mod prefix_plan;
 mod tests;
 
 use chime_candle::CandleBackend;
-use chime_nn::NnError;
 
-use crate::{NeuralBackend, NeuralError};
+use crate::NeuralBackend;
 
 impl NeuralBackend for CandleBackend {
     type Lm = lm::CandleLm;
     type SmartPunct = heads::CandleSmartPunct;
     type Eagle = heads::CandleEagle;
     type Judge = judge::CandleJudge;
-}
-
-/// The error every skeleton entry point returns until its owner lands the real implementation.
-fn not_implemented<T>(what: &str) -> Result<T, NeuralError> {
-    Err(NnError::Backend {
-        backend: "candle",
-        message: format!("{what}: the candle neural engine is not implemented yet"),
-    }
-    .into())
 }

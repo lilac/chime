@@ -20,25 +20,23 @@
 // MlxBackend there. They load the `TinyModelBuilder` demo bundle, so they need no fixtures.
 crate::backend_tests! {
     on_candle for chime_candle::CandleBackend {
-        #[ignore = "candle engine not landed"] should_load_safetensors_and_batch_score,
-        #[ignore = "candle engine not landed"] should_mount_multi_lora_sidecar_and_shift_scores_with_routing,
-        #[ignore = "candle engine not landed"] batched_candidate_scoring_matches_individual_and_poetic_cadence_routing,
-        #[ignore = "candle engine not landed"] route_a_constrained_beam_and_incremental_kv_cache,
-        #[ignore = "candle engine not landed"] smart_punct_and_eagle_ghost_on_real_bundle,
+        should_load_safetensors_and_batch_score,
+        should_mount_multi_lora_sidecar_and_shift_scores_with_routing,
+        batched_candidate_scoring_matches_individual_and_poetic_cadence_routing,
+        route_a_constrained_beam_and_incremental_kv_cache,
+        smart_punct_and_eagle_ghost_on_real_bundle,
     }
 }
 
 // N.1: tiny random bundles (exact and SNLM heads, heterogeneous beams, chained steps, closure
 // scoring) against the independent Python MLX oracle, within 2e-4. CHIME_SEAM_GOLDEN.
 crate::conformance!(
-    #[ignore = "candle engine not landed"]
     candle_backend_matches_python_mlx_oracle: chime_candle::CandleBackend
 );
 
 // N.1: the executable seam laws L1-L5 (prefix reuse, step == prefix path, batch == solo calls,
 // immutable parents and chained children, candidate scoring) on the same tiny bundles.
 crate::seam_laws!(
-    #[ignore = "candle engine not landed"]
     candle_backend_obeys_the_seam_laws: chime_candle::CandleBackend
 );
 
@@ -46,13 +44,332 @@ crate::seam_laws!(
 // tolerances. CHIME_REAL_GOLDEN_DIR may name `golden/neural` or its `alt_mlx_0.32.2` build (the
 // MLX build Chime ships); run both.
 crate::real_golden!(
-    #[ignore = "candle engine not landed"]
     candle_reproduces_the_shared_real_goldens: chime_candle::CandleBackend
 );
 
 // E.3: a synthetic Tier-2 judge bundle (F32 and F16) loads, scores markers like the dense-f32
 // reference and reranks through `Tier2Reranker`. Needs no fixtures.
 crate::judge_roundtrip!(
-    #[ignore = "candle engine not landed"]
     candle_judge_matches_the_reference_on_a_synthetic_bundle: chime_candle::CandleBackend
 );
+
+/// Engine-level tests of the candle LM on the `TinyModelBuilder` bundle (no fixtures needed): the
+/// cost and error contracts of the seam that the shared suites above do not pin.
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_possible_truncation
+)]
+mod engine {
+    use std::{path::Path, time::Instant};
+
+    use chime_candle::CandleBackend;
+
+    use crate::{
+        CausalLm, LoraMountSpec, LoraRouting, ModelConfig, NeuralBackend, PrefixCache,
+        PrefixCacheOf, TinyModelBuilder, beam_decoder::BeamSearchConfig,
+    };
+
+    type Lm = <CandleBackend as NeuralBackend>::Lm;
+    type Cache = PrefixCacheOf<CandleBackend>;
+
+    /// A tiny bundle in a temporary directory and its model.
+    fn tiny() -> (tempfile::TempDir, ModelConfig, Lm) {
+        let dir = tempfile::tempdir().unwrap();
+        TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化"), ("今天", "使用")])
+            .unwrap();
+        let cfg: ModelConfig =
+            serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap())
+                .unwrap();
+        let lm = Lm::load_dir(&cfg, dir.path()).unwrap();
+        (dir, cfg, lm)
+    }
+
+    fn prefilled(lm: &Lm, ids: &[u32]) -> Cache {
+        let mut cache = Cache::default();
+        lm.ensure_prefix_cached_with_scales(ids, &[], &mut cache)
+            .unwrap();
+        cache
+    }
+
+    /// Gate N.5: cloning the KV handle of a 20-token context is a pair of reference-count bumps.
+    #[test]
+    fn beam_kv_clone_of_a_20_token_context_is_far_below_10_microseconds() {
+        let (_dir, cfg, lm) = tiny();
+        let ids: Vec<u32> = (0..20)
+            .map(|i| 1 + i % (cfg.vocab_size as u32 - 1))
+            .collect();
+        let kv = prefilled(&lm, &ids).to_beam_kv();
+        assert_eq!(kv.seq_len(), 20);
+        let n = 200_000u32;
+        let started = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(std::hint::black_box(&kv).clone());
+        }
+        let per_clone = started.elapsed() / n;
+        eprintln!("BeamKv::clone + drop of a 20-token context: {per_clone:?}");
+        assert!(
+            per_clone < std::time::Duration::from_micros(10),
+            "clone took {per_clone:?}"
+        );
+    }
+
+    /// Gate N.5: no `dyn` anywhere in the engine (code, not comments).
+    #[test]
+    fn the_engine_sources_have_no_dyn_dispatch() {
+        for (name, src) in [
+            ("lm.rs", include_str!("lm.rs")),
+            ("loader.rs", include_str!("loader.rs")),
+            ("prefix.rs", include_str!("prefix.rs")),
+            ("prefix_plan.rs", include_str!("prefix_plan.rs")),
+            ("beam.rs", include_str!("beam.rs")),
+            ("lora.rs", include_str!("lora.rs")),
+        ] {
+            for (n, line) in src.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|w| w == "dyn"),
+                    "{name}:{}: dynamic dispatch in the engine: {line}",
+                    n + 1
+                );
+            }
+        }
+    }
+
+    /// B8: every failure is an error, never a panic (and a failed update empties the cache).
+    #[test]
+    fn failures_are_errors_and_a_failed_prefix_update_leaves_an_empty_cache() {
+        let (dir, cfg, mut lm) = tiny();
+        // loading
+        assert!(Lm::load_dir(&cfg, &dir.path().join("missing")).is_err());
+        assert!(Lm::load_file(&cfg, &dir.path().join("missing.safetensors")).is_err());
+        let mut wrong = cfg.clone();
+        wrong.vocab_size += 1;
+        assert!(Lm::load_dir(&wrong, dir.path()).is_err(), "vocab mismatch");
+        wrong = cfg.clone();
+        wrong.num_key_value_heads = 3;
+        assert!(
+            Lm::load_dir(&wrong, dir.path()).is_err(),
+            "bad head grouping"
+        );
+        // forwards and steps
+        assert!(lm.forward_hidden_sequence(&[]).is_err());
+        let cache = prefilled(&lm, &[1, 2, 3]);
+        let root = cache.to_beam_kv();
+        for (parents, toks, allowed) in [
+            (vec![], vec![], vec![1_u32]),
+            (vec![&root], vec![1, 2], vec![1]),
+            (vec![&root], vec![1], vec![]),
+        ] {
+            let (lps, kvs) = lm
+                .step_beams_gather_lps(&parents, &toks, &allowed, &[])
+                .unwrap();
+            assert!(lps.is_empty() && kvs.is_empty());
+            assert_eq!(
+                lm.step_beams_gather_lps_no_kv(&parents, &toks, &allowed, &[])
+                    .unwrap(),
+                Vec::<f32>::new()
+            );
+        }
+        // an adapter that is not there, is not a safetensors file, or does not fit
+        let spec = |id: &str, path: &Path| LoraMountSpec {
+            id: id.into(),
+            path: path.into(),
+            scale: 1.0,
+            routing: LoraRouting::Always,
+        };
+        assert!(lm.mount_lora(&spec("a", &dir.path().join("none"))).is_err());
+        let junk = dir.path().join("junk.safetensors");
+        std::fs::write(&junk, b"definitely not safetensors").unwrap();
+        assert!(lm.mount_lora(&spec("a", &junk)).is_err());
+        let narrow = dir.path().join("narrow.safetensors");
+        TinyModelBuilder::write_demo_lora(&narrow, cfg.hidden_size + 2, cfg.intermediate_size, 2)
+            .unwrap();
+        assert!(lm.mount_lora(&spec("a", &narrow)).is_err(), "wrong width");
+        assert_eq!(lm.lora_count(), 0, "failed mounts leave nothing behind");
+        // re-mounting an id replaces it
+        let good = dir.path().join("lora.safetensors");
+        TinyModelBuilder::write_demo_lora(&good, cfg.hidden_size, cfg.intermediate_size, 3)
+            .unwrap();
+        lm.mount_lora(&spec("a", &good)).unwrap();
+        lm.mount_lora(&spec("b", &good)).unwrap();
+        lm.mount_lora(&spec("a", &good)).unwrap();
+        let ids: Vec<&str> = lm.lora_adapters().map(|a| a.id).collect();
+        assert_eq!(ids, ["b", "a"], "a re-mounted id moves to the end");
+        // a prefix longer than the rotary tables fails cleanly and empties the cache
+        let mut cache = prefilled(&lm, &[1, 2, 3]);
+        let too_long = vec![1_u32; 5000];
+        assert!(
+            lm.ensure_prefix_cached_with_scales(&too_long, &[], &mut cache)
+                .is_err()
+        );
+        assert!(cache.next_token_log_probs().is_empty() && cache.is_empty());
+        lm.ensure_prefix_cached_with_scales(&[1, 2, 3], &[], &mut cache)
+            .unwrap();
+        assert_eq!(cache.next_token_log_probs().len(), cfg.vocab_size);
+    }
+
+    /// B2: children are values. They stay valid after their parents and the cache are gone, and
+    /// two steps from a root equal the prefix path over the extended context.
+    #[test]
+    fn children_outlive_their_parents_and_agree_with_the_prefix_path() {
+        let (_dir, cfg, lm) = tiny();
+        assert!(
+            cfg.snlm_log_z.is_none(),
+            "the exact head is what the prefix path computes"
+        );
+        let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
+        let (child, expected) = {
+            let cache = prefilled(&lm, &[1, 2, 3]);
+            let root = cache.to_beam_kv();
+            let (_, kids) = lm
+                .step_beams_gather_lps(&[&root], &[4], &allowed, &[])
+                .unwrap();
+            let after = prefilled(&lm, &[1, 2, 3, 4, 5]);
+            (
+                kids.into_iter().next().unwrap(),
+                after.next_token_log_probs().to_vec(),
+            )
+        };
+        assert_eq!(child.seq_len(), 4);
+        let (lps, grand) = lm
+            .step_beams_gather_lps(&[&child], &[5], &allowed, &[])
+            .unwrap();
+        assert_eq!(grand[0].seq_len(), 5);
+        for (i, (&got, &want)) in lps.iter().zip(&expected).enumerate() {
+            assert!((got - want).abs() < 2e-4, "id {i}: {got} vs {want}");
+        }
+    }
+
+    /// Beams claim arena positions that the kit hands back only when no handle is alive: the
+    /// cache moves to a fresh arena once its current one has grown, children made before stay
+    /// valid and keep stepping correctly (mixed with handles of the new arena).
+    #[test]
+    fn the_prefix_cache_moves_to_a_fresh_arena_after_the_beams_grew_it() {
+        let (_dir, cfg, lm) = tiny();
+        let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
+        let mut cache = prefilled(&lm, &[1, 2, 3]);
+        let initial = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        // Keep one lineage alive (like the replay cache of the beam search) while 260 positions
+        // are claimed: the arena has to grow beyond its headroom.
+        let mut kept = cache.to_beam_kv();
+        let mut path = vec![1_u32, 2, 3];
+        for i in 0..260_u32 {
+            let tok = 1 + i % 5;
+            let root = cache.to_beam_kv();
+            let (_, kids) = lm
+                .step_beams_gather_lps(&[&kept, &root], &[tok, tok], &allowed[..4], &[])
+                .unwrap();
+            kept = kids.into_iter().next().unwrap();
+            path.push(tok);
+        }
+        let grown = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        assert!(grown > initial, "the arena grew: {initial} -> {grown}");
+        // the next prefix update (a hit) compacts
+        lm.ensure_prefix_cached_with_scales(&[1, 2, 3], &[], &mut cache)
+            .unwrap();
+        let after = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        assert!(after <= 3 + 192, "fresh arena: {after}");
+        assert_eq!(cache.len(), 3);
+        // the old lineage still steps correctly: equal to the prefix path of its whole history
+        let (lps, _) = lm
+            .step_beams_gather_lps(&[&kept], &[4], &allowed, &[])
+            .unwrap();
+        path.push(4);
+        let fresh = prefilled(&lm, &path);
+        for (i, (&got, &want)) in lps.iter().zip(fresh.next_token_log_probs()).enumerate() {
+            assert!((got - want).abs() < 2e-4, "id {i}: {got} vs {want}");
+        }
+        // and mixing it with a handle of the new arena in one step is the same as stepping alone
+        let root = cache.to_beam_kv();
+        let (mixed, _) = lm
+            .step_beams_gather_lps(&[&kept, &root], &[4, 4], &allowed, &[])
+            .unwrap();
+        let m = allowed.len();
+        for i in 0..m {
+            assert!((mixed[i] - lps[i]).abs() < 2e-4, "mixed row 0, id {i}");
+        }
+        let one = prefilled(&lm, &[1, 2, 3, 4]);
+        for (i, &want) in one.next_token_log_probs().iter().enumerate() {
+            assert!((mixed[m + i] - want).abs() < 2e-4, "mixed row 1, id {i}");
+        }
+    }
+
+    /// The root of a cache that holds no token steps like a one-token prefix, and cannot be
+    /// mixed with filled parents (an error, not a panic).
+    #[test]
+    fn the_root_of_an_empty_cache_is_a_valid_zero_length_context() {
+        let (_dir, cfg, lm) = tiny();
+        let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
+        let empty = Cache::default().to_beam_kv();
+        assert_eq!(empty.seq_len(), 0);
+        let (lps, kids) = lm
+            .step_beams_gather_lps(&[&empty, &empty], &[3, 3], &allowed, &[])
+            .unwrap();
+        assert!(kids.iter().all(|k| k.seq_len() == 1));
+        let one = prefilled(&lm, &[3]);
+        let want = one.next_token_log_probs();
+        for row in 0..2 {
+            for (i, &w) in want.iter().enumerate() {
+                assert!((lps[row * allowed.len() + i] - w).abs() < 2e-4);
+            }
+        }
+        let filled = prefilled(&lm, &[1, 2]).to_beam_kv();
+        assert!(
+            lm.step_beams_gather_lps(&[&empty, &filled], &[3, 3], &allowed, &[])
+                .is_err()
+        );
+    }
+
+    /// `lm_head_top1` (consumed by the EAGLE head) agrees with the cached distribution: the argmax
+    /// over the ids above the two specials, with the probability renormalized over them.
+    #[test]
+    fn lm_head_top1_masks_the_special_tokens() {
+        let (_dir, _cfg, lm) = tiny();
+        let cache = prefilled(&lm, &[1, 2, 3]);
+        let lps = cache.next_token_log_probs();
+        let hidden = lm.forward_hidden_sequence(&[1, 2, 3]).unwrap();
+        let last = hidden.tensor().narrow(1, 2, 1).unwrap();
+        let (id, prob) = lm.lm_head_top1(&last).unwrap();
+        let (best, best_lp) =
+            lps.iter()
+                .enumerate()
+                .skip(2)
+                .fold(
+                    (0, f32::NEG_INFINITY),
+                    |acc, (i, &v)| if v > acc.1 { (i, v) } else { acc },
+                );
+        assert_eq!(id as usize, best);
+        let lse = lps
+            .iter()
+            .skip(2)
+            .map(|v| f64::from(*v).exp())
+            .sum::<f64>()
+            .ln();
+        let want = (f64::from(best_lp) - lse).exp() as f32;
+        assert!((prob - want).abs() < 1e-4, "{prob} vs {want}");
+    }
+
+    /// The beam config used by the product is untouched by the engine (a compile-time anchor for
+    /// the `BeamSearchConfig` import used by the benchmark harness of this workstream).
+    #[test]
+    fn the_default_beam_config_is_constructible() {
+        let _ = BeamSearchConfig::default();
+    }
+}
