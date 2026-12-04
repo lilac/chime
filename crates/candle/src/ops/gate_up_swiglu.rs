@@ -1,0 +1,142 @@
+//! `silu(gate) * up` of `Linear::forward(rms_norm(x))` for a fused gate/up projection.
+
+use candle_nn::affine::{Activation, Fusion};
+
+use crate::{
+    block::silu_mul,
+    device::{Error, Result, Tensor},
+    norm::rms_norm,
+    quant::Linear,
+};
+
+/// `silu(gate) * up` where `[gate | up] = gate_up.forward(&rms_norm(x, norm_weight, eps))` and the
+/// fused projection has `2 * intermediate` outputs (the gate rows first): the post-attention norm,
+/// the projection and the `SwiGLU` activation in one kernel when `gate_up` is an affine-quantized
+/// projection without bias on Metal that the kernel covers (K a multiple of 128, 1 to 24 rows, the
+/// norm weight in the dtype of `x`), the composed code otherwise. The result has `intermediate`
+/// columns.
+///
+/// # Errors
+///
+/// Fails when the projection does not have `2 * intermediate` outputs, or on a shape, dtype or
+/// device mismatch.
+pub fn rms_norm_gate_up_swiglu(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    gate_up: &Linear,
+    intermediate: usize,
+) -> Result<Tensor> {
+    if gate_up.out_features() != 2 * intermediate {
+        return Err(Error::Msg(format!(
+            "gate/up projection has {} outputs, expected 2 * {intermediate}",
+            gate_up.out_features()
+        )));
+    }
+    if let Linear::Affine { w, bias: None } = gate_up
+        && norm_weight.dtype() == x.dtype()
+    {
+        let fusion = Fusion::new()
+            .rms_norm(norm_weight, eps)
+            .activation(Activation::GatedSilu);
+        if w.fused_kernel_available(x, &fusion) {
+            return w.matmul_t_fused(x, &fusion);
+        }
+    }
+    composed(x, norm_weight, eps, gate_up, intermediate)
+}
+
+/// The kit code that the fused kernel replaces: norm, projection, two slices, `silu_mul`.
+fn composed(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    gate_up: &Linear,
+    intermediate: usize,
+) -> Result<Tensor> {
+    let post = rms_norm(x, norm_weight, eps)?;
+    let gu = gate_up.forward(&post)?;
+    let last = gu.rank() - 1;
+    let gate = gu.narrow(last, 0, intermediate)?;
+    let up = gu.narrow(last, intermediate, intermediate)?;
+    silu_mul(&gate, &up)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::float_cmp
+)]
+mod tests {
+    use super::*;
+    use crate::{
+        device::{
+            DType,
+            testing::{devices, noise, tensor, to_f32},
+        },
+        ops::testing::{activations, dense, errors, floor, linear, linear_truth, norm_truth},
+    };
+
+    fn silu(v: f64) -> f64 {
+        v / (1.0 + (-v).exp())
+    }
+
+    #[test]
+    fn matches_the_composed_code() {
+        for device in devices() {
+            let (k, inter) = (256usize, 192usize);
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let lin = linear(2 * inter, k, 8, false, &device);
+            let dense_lin = dense(&lin, &device);
+            for rows in [1usize, 2, 5, 8, 12, 18, 24, 25, 48] {
+                let x = activations(rows, k, 30 + rows as u64, &device);
+                let got = rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter).unwrap();
+                let want = composed(&x, &weight, 1e-6, &lin, inter).unwrap();
+                assert_eq!(
+                    (got.dims(), got.dtype()),
+                    (&[1, rows, inter][..], DType::F16)
+                );
+                if device.is_cpu() {
+                    assert_eq!(
+                        to_f32(&got).unwrap(),
+                        to_f32(&want).unwrap(),
+                        "cpu rows={rows}"
+                    );
+                }
+                let gu = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                let truth: Vec<f64> = gu
+                    .chunks(2 * inter)
+                    .flat_map(|row| {
+                        (0..inter)
+                            .map(|i| silu(row[i]) * row[inter + i])
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let (fused_max, _) = errors(&got, &truth);
+                let (composed_max, _) = errors(&want, &truth);
+                assert!(
+                    fused_max <= 1.3 * composed_max + floor(&truth),
+                    "{device:?} rows={rows}: fused {fused_max} composed {composed_max}"
+                );
+                let a = rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &dense_lin, inter).unwrap();
+                let b = composed(&x, &weight, 1e-6, &dense_lin, inter).unwrap();
+                assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
+            }
+            // the projection must have 2 * intermediate outputs
+            let x = activations(2, k, 40, &device);
+            assert!(rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter + 1).is_err());
+        }
+    }
+}

@@ -20,16 +20,20 @@
 //! Composed from candle kernels a decode step of several rows costs 17 dispatches per layer
 //! (norm, fused QKV, q/k copy, q/k norm, q/k scale, q/k rotation, two KV appends, attention,
 //! `o_proj`, residual + norm, fused gate/up, silu, mul, `down_proj`, residual; 16 for a single
-//! row, which needs no copy). Every call site is a function of the kit (`norm`, `rope`, `kv`,
-//! `attn`, [`silu_mul`]) so that the fused kernels of WS-O replace them one by one; the fusion
-//! points the profile of the real engine asks for first are the q/k norm + rotation + KV append
-//! and the residual epilogues.
+//! row, which needs no copy). With the fused ops of [`crate::ops`] (the default, see
+//! [`FusionPolicy`]) the input norm runs inside the QKV product, the residual add inside `o_proj`
+//! and `down_proj`, and the post-attention norm, the gate/up product and `silu(gate) * up` are one
+//! kernel: 6 dispatches fewer per layer (the ones whose operands have no active adapter: the `LoRA`
+//! paths keep the composed code). Every call site is a function of the kit (`norm`, `rope`, `kv`,
+//! `attn`, [`silu_mul`], `ops`) so that further fused kernels replace them one by one; the fusion
+//! points left are the q/k norm + rotation + KV append.
 
 use crate::{
     device::{Device, Error, Result, Tensor},
     loader::{RawTensors, take},
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
+    ops::{FusionPolicy, linear_residual, rms_norm_gate_up_swiglu, rms_norm_linear},
     quant::{Linear, QuantSpec},
     rope::{RopeTables, RowPositions, rope_rows},
 };
@@ -103,6 +107,7 @@ pub struct Qwen3Block {
     gate_up: Linear,
     down: Linear,
     loras: BlockLoras,
+    fusion: FusionPolicy,
 }
 
 impl Qwen3Block {
@@ -150,6 +155,7 @@ impl Qwen3Block {
             gate_up: Linear::concat_outputs(&[&gate, &up])?,
             down,
             loras: BlockLoras::default(),
+            fusion: FusionPolicy::default(),
         };
         block.check_shapes(prefix)?;
         Ok(block)
@@ -240,6 +246,18 @@ impl Qwen3Block {
         self.loras = loras;
     }
 
+    /// Chooses the fused operations the layer runs (the default is [`FusionPolicy::default`]: all
+    /// of them, or what `CHIME_CANDLE_FUSION` says).
+    pub fn set_fusion(&mut self, fusion: FusionPolicy) {
+        self.fusion = fusion;
+    }
+
+    /// The fused operations the layer runs.
+    #[must_use]
+    pub const fn fusion(&self) -> FusionPolicy {
+        self.fusion
+    }
+
     /// Runs the layer on `x[batch, seq, hidden]`.
     ///
     /// `attend(q, k, v)` receives the rotated queries `[batch, n_heads, seq, head_dim]`, the
@@ -261,18 +279,26 @@ impl Qwen3Block {
         let (batch, seq, _) = x.dims3()?;
         let c = &self.cfg;
         let scales = ctx.lora_scales;
-        let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
+        let active = |s: &Option<LoraStack>| s.as_ref().is_some_and(|s| s.is_active(scales));
+        let adapters = active(&self.loras.q) || active(&self.loras.k) || active(&self.loras.v);
 
-        // Fused QKV, split into per-head views [b, t, heads, d].
-        let qkv = self.qkv.forward(&normed)?;
-        let adapters = [&self.loras.q, &self.loras.k, &self.loras.v]
-            .into_iter()
-            .any(|s| s.as_ref().is_some_and(|s| s.is_active(scales)));
+        // Input norm and the fused QKV projection, split into per-head views [b, t, heads, d]. The
+        // adapters of q, k and v read the normalized hidden state: with one active the norm runs
+        // on its own.
+        let (qkv, normed) = if self.fusion.norm_linear && !adapters {
+            (
+                rms_norm_linear(x, &self.input_norm, c.rms_eps, &self.qkv)?,
+                None,
+            )
+        } else {
+            let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
+            (self.qkv.forward(&normed)?, Some(normed))
+        };
         let (q, k, v) = match &self.qk_norm {
             Some((ones, weight)) if !adapters => {
                 self.qk_fused(&qkv, (ones, weight), ctx, (batch, seq))?
             }
-            _ => self.qk_separate(&qkv, &normed, ctx, (batch, seq))?,
+            _ => self.qk_separate(&qkv, normed.as_ref(), ctx, (batch, seq))?,
         };
 
         let attn = attend(&q, &k, &v)?;
@@ -280,22 +306,56 @@ impl Qwen3Block {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((batch, seq, c.q_dim()))?;
-        let mut o = self.o_proj.forward(&flat)?;
-        if let Some(stack) = &self.loras.o {
-            o = stack.apply(&o, &flat, scales)?;
-        }
 
-        let (resid, post) = add_rms_norm(x, &o, &self.post_norm, c.rms_eps)?;
-        let gu = self.gate_up.forward(&post)?;
-        let mut gate = gu.narrow(2, 0, c.intermediate)?;
-        let mut up = gu.narrow(2, c.intermediate, c.intermediate)?;
-        if let Some(stack) = &self.loras.gate {
-            gate = stack.apply(&gate, &post, scales)?;
+        // o_proj and the residual connection; the post-attention norm follows (it runs inside the
+        // gate/up product when that one is fused).
+        let gate_up_fused =
+            self.fusion.gate_up && !active(&self.loras.gate) && !active(&self.loras.up);
+        let mut post = None;
+        let resid = if self.fusion.residual && !active(&self.loras.o) {
+            linear_residual(&flat, &self.o_proj, x)?
+        } else {
+            let mut o = self.o_proj.forward(&flat)?;
+            if let Some(stack) = &self.loras.o {
+                o = stack.apply(&o, &flat, scales)?;
+            }
+            if gate_up_fused {
+                x.broadcast_add(&o)?
+            } else {
+                let (resid, normed) = add_rms_norm(x, &o, &self.post_norm, c.rms_eps)?;
+                post = Some(normed);
+                resid
+            }
+        };
+
+        // Feed-forward: gate/up, silu(gate) * up, down_proj and the residual connection.
+        let act = if gate_up_fused {
+            rms_norm_gate_up_swiglu(
+                &resid,
+                &self.post_norm,
+                c.rms_eps,
+                &self.gate_up,
+                c.intermediate,
+            )?
+        } else {
+            let post = match post {
+                Some(p) => p,
+                None => rms_norm(&resid, &self.post_norm, c.rms_eps)?,
+            };
+            let gu = self.gate_up.forward(&post)?;
+            let mut gate = gu.narrow(2, 0, c.intermediate)?;
+            let mut up = gu.narrow(2, c.intermediate, c.intermediate)?;
+            if let Some(stack) = &self.loras.gate {
+                gate = stack.apply(&gate, &post, scales)?;
+            }
+            if let Some(stack) = &self.loras.up {
+                up = stack.apply(&up, &post, scales)?;
+            }
+            silu_mul(&gate, &up)?
+        };
+        if self.fusion.residual && !active(&self.loras.down) {
+            return linear_residual(&act, &self.down, &resid);
         }
-        if let Some(stack) = &self.loras.up {
-            up = stack.apply(&up, &post, scales)?;
-        }
-        let act = silu_mul(&gate, &up)?;
         let mut down = self.down.forward(&act)?;
         if let Some(stack) = &self.loras.down {
             down = stack.apply(&down, &act, scales)?;
@@ -337,7 +397,7 @@ impl Qwen3Block {
     fn qk_separate(
         &self,
         qkv: &Tensor,
-        normed: &Tensor,
+        normed: Option<&Tensor>,
         ctx: &StepCtx<'_>,
         (batch, seq): (usize, usize),
     ) -> Result<(Tensor, Tensor, Tensor)> {
@@ -366,7 +426,7 @@ impl Qwen3Block {
     fn split_qkv(
         &self,
         qkv: &Tensor,
-        normed: &Tensor,
+        normed: Option<&Tensor>,
         scales: &[f32],
         (batch, seq): (usize, usize),
     ) -> Result<(Tensor, Tensor, Tensor)> {
@@ -381,6 +441,12 @@ impl Qwen3Block {
                 all.narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?,
             ));
         }
+        // An active adapter reads the normalized hidden state, which is then always there.
+        let normed = normed.ok_or_else(|| {
+            Error::Msg(
+                "an adapter is active on q, k or v but the normalized state is missing".into(),
+            )
+        })?;
         let part =
             |start: usize, len: usize, heads: usize, stack: &Option<LoraStack>| -> Result<Tensor> {
                 let view = qkv.narrow(2, start, len)?;
@@ -425,6 +491,7 @@ impl Qwen3Block {
             gate_up: self.gate_up.to_device(device)?,
             down: self.down.to_device(device)?,
             loras: self.loras.to_device(device)?,
+            fusion: self.fusion,
         })
     }
 }
@@ -846,6 +913,66 @@ mod tests {
                             "bias={bias} t={t} start={start} on {}",
                             crate::device::name(&device)
                         ),
+                        &to_f32(&y).unwrap(),
+                        &want,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every combination of the fused ops gives the result of the composed block (the
+    /// `FusionPolicy` is the only difference), within the tolerance of the reference comparison,
+    /// with 1 to 18 rows (kernels on Metal for the sizes they cover).
+    #[test]
+    fn every_fusion_policy_matches_the_reference() {
+        for device in devices() {
+            let mut raw = layer_raw("model.layers.3", false, &device);
+            let reference = Reference::from_raw("model.layers.3", &raw);
+            let mut block =
+                Qwen3Block::load(&mut raw, "model.layers.3", CFG, Some(QuantSpec::new(4, 64)))
+                    .unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            for policy in [
+                FusionPolicy::all(),
+                FusionPolicy::none(),
+                FusionPolicy {
+                    norm_linear: true,
+                    ..FusionPolicy::none()
+                },
+                FusionPolicy {
+                    gate_up: true,
+                    ..FusionPolicy::none()
+                },
+                FusionPolicy {
+                    residual: true,
+                    ..FusionPolicy::none()
+                },
+            ] {
+                block.set_fusion(policy);
+                assert_eq!(block.fusion(), policy);
+                for t in [1usize, 5, 9, 18] {
+                    let (x, rows) = inputs(t, 90 + t as u64, &device);
+                    let pos = rope.offset(2, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let y = block
+                        .forward(&x, &ctx, |q, k, v| {
+                            sdpa(
+                                q,
+                                k,
+                                v,
+                                CFG.attn_scale(),
+                                if t > 1 { Mask::Causal } else { Mask::None },
+                            )
+                        })
+                        .unwrap();
+                    let want = flatten(&reference.forward(&rows, 2, false, &no_lora));
+                    assert_close(
+                        &format!("{policy:?} t={t} on {}", crate::device::name(&device)),
                         &to_f32(&y).unwrap(),
                         &want,
                     );
