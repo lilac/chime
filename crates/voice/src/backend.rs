@@ -93,8 +93,15 @@ pub trait AsrDevice: Sized + Debug {
     /// Returns [`VoiceError`] on device failure.
     fn encode_audio(&self, mel: &Self::Mel) -> Result<Self::AudioFeats, VoiceError>;
 
-    /// Audio tower reusing finalized 8-second windows from `cache` (invalidated when the utterance
-    /// peak loudness `mel_max` shifts by more than `0.25` log10 units).
+    /// Audio tower reusing finalized 8-second windows from `cache`.
+    ///
+    /// The cache is dropped, and rebuilt by a full encode, when it holds more windows than `mel`
+    /// has completed or when the utterance peak loudness shifted by more than `0.05` log10 units:
+    /// `|mel_max - cached_mel_max| > 0.05` (strict, in `f32`). `cached_mel_max` is the `mel_max` of
+    /// the call that last filled or extended the cache; a cache hit does not refresh it. This is
+    /// the rule of the reference device (`MlxAsrDevice::encode_audio_cached_impl`). It decides
+    /// whether finalized windows are re-encoded from the current mel or reused from an earlier
+    /// call, so every device must apply the same rule.
     ///
     /// # Errors
     ///
