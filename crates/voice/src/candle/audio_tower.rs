@@ -1503,15 +1503,8 @@ mod tests {
         ]
     }
 
-    /// Loads the audio tower of a pack on `device` (cached per pack and device).
-    fn tower(pack: &Path, device: &Device) -> Arc<AudioTower> {
-        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Arc<AudioTower>>>> =
-            OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (pack.to_path_buf(), device_name(device));
-        if let Some(hit) = cache.lock().unwrap().get(&key) {
-            return Arc::clone(hit);
-        }
+    /// Loads the audio tower of a pack on `device`.
+    fn load_tower(pack: &Path, device: &Device) -> AudioTower {
         let cfg: VoiceModelConfig = serde_json::from_slice(
             &fs::read(pack.join("voice_config.json")).expect("voice_config.json"),
         )
@@ -1531,7 +1524,19 @@ mod tests {
             "overlays nobody took: {:?}",
             loaded.overlays.keys().collect::<Vec<_>>()
         );
-        let tower = Arc::new(tower);
+        tower
+    }
+
+    /// The tower of a pack on `device`, loaded once per pack and device.
+    fn tower(pack: &Path, device: &Device) -> Arc<AudioTower> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Arc<AudioTower>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (pack.to_path_buf(), device_name(device));
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return Arc::clone(hit);
+        }
+        let tower = Arc::new(load_tower(pack, device));
         cache.lock().unwrap().insert(key, Arc::clone(&tower));
         tower
     }
@@ -1548,21 +1553,26 @@ mod tests {
                 let [q, k, v] = &**parts;
                 [q.base.clone(), k.base.clone(), v.base.clone()]
             }
-            QkvProjections::Fused { proj, .. } => std::array::from_fn(|i| match proj {
-                Linear::Affine { w, .. } => Linear::Affine {
-                    w: w.narrow_rows(i * dim, dim).unwrap(),
-                    bias: None,
-                },
-                Linear::Dense { weight_t, .. } => Linear::Dense {
-                    weight_t: weight_t
-                        .narrow(1, i * dim, dim)
-                        .unwrap()
-                        .contiguous()
-                        .unwrap(),
-                    bias: None,
-                },
-            }),
+            QkvProjections::Fused { proj, .. } => split_qkv_of(proj, dim),
         }
+    }
+
+    /// The three row blocks of a fused `[3 * dim, in]` projection.
+    fn split_qkv_of(proj: &Linear, dim: usize) -> [Linear; 3] {
+        std::array::from_fn(|i| match proj {
+            Linear::Affine { w, .. } => Linear::Affine {
+                w: w.narrow_rows(i * dim, dim).unwrap(),
+                bias: None,
+            },
+            Linear::Dense { weight_t, .. } => Linear::Dense {
+                weight_t: weight_t
+                    .narrow(1, i * dim, dim)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap(),
+                bias: None,
+            },
+        })
     }
 
     // ----------------------------------------------------------------------------------------
@@ -3426,6 +3436,275 @@ mod tests {
                     rel(&states[0][l], &golden),
                     rel(&states[1][l], &states[0][l])
                 );
+            }
+        }
+    }
+
+    /// The fused `q, k, v` projection against three separate products in one process, runs
+    /// interleaved (the GPU is shared: only same-session pairs are comparable).
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_qkv_fusion_against_separate_projections() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let n = bench_iters(40);
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue;
+                }
+                let fused = load_tower(&pack, &device);
+                let mut split = load_tower(&pack, &device);
+                let dim = split.cfg.d_model;
+                for layer in &mut split.layers {
+                    let QkvProjections::Fused { proj, bias } = &layer.qkv else {
+                        continue;
+                    };
+                    let parts = std::array::from_fn(|i| {
+                        let [q, k, v] = split_qkv_of(proj, dim);
+                        let base = [q, k, v][i].clone();
+                        AudioLinear {
+                            base,
+                            bias: bias.as_ref().map(|b| b.narrow(0, i * dim, dim).unwrap()),
+                            loras: Vec::new(),
+                            ones: Vec::new(),
+                        }
+                    });
+                    layer.qkv = QkvProjections::Split(Box::new(parts));
+                }
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for round in 0..n + 5 {
+                    for (tower, sink) in [(&fused, &mut a), (&split, &mut b)] {
+                        let t0 = Instant::now();
+                        let _ = tower.encode(&mel).unwrap();
+                        device.synchronize().unwrap();
+                        if round >= 5 {
+                            sink.push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+                summary(
+                    &format!("{tag} on {}: fused qkv", device_name(&device)),
+                    a.clone(),
+                );
+                summary(
+                    &format!("{tag} on {}: separate q, k, v", device_name(&device)),
+                    b.clone(),
+                );
+                a.sort_by(f64::total_cmp);
+                b.sort_by(f64::total_cmp);
+                eprintln!(
+                    "  {tag}: separate - fused = {:.3} ms at the minimum, {:.3} ms at the median",
+                    b[0] - a[0],
+                    percentile(&b, 0.5) - percentile(&a, 0.5)
+                );
+            }
+        }
+    }
+
+    /// Which ops of an encoder layer an ablation run leaves out.
+    #[derive(Clone, Copy, Default)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct Skip {
+        sdpa: bool,
+        attn_copy: bool,
+        norms: bool,
+        bias: bool,
+        gelu: bool,
+        residual: bool,
+    }
+
+    /// One encoder layer with some ops left out (the values are meaningless, the GPU work of the
+    /// rest is the real one). Needs a layer with fused `q, k, v` and no overlay.
+    fn layer_ablated(
+        layer: &EncoderLayer,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+        heads: usize,
+        skip: Skip,
+    ) -> Tensor {
+        let (b, s, d) = x.dims3().unwrap();
+        let scale = ((d / heads) as f32).powf(-0.5);
+        let norm = |t: &Tensor, w: &Tensor, bias: &Tensor| {
+            if skip.norms {
+                t.clone()
+            } else {
+                layer_norm(t, w, Some(bias), LAYER_NORM_EPS).unwrap()
+            }
+        };
+        let add_bias = |y: Tensor, bias: &Option<Tensor>| match bias {
+            Some(bias) if !skip.bias => y.broadcast_add(bias).unwrap(),
+            _ => y,
+        };
+        let hn = norm(x, &layer.attn_ln_w, &layer.attn_ln_b);
+        let QkvProjections::Fused { proj, bias } = &layer.qkv else {
+            panic!("the ablation needs a fused layer");
+        };
+        let y = add_bias(proj.forward(&hn).unwrap(), bias)
+            .reshape((b, s, 3, heads, d / heads))
+            .unwrap();
+        let part = |i: usize| {
+            y.narrow(2, i, 1)
+                .unwrap()
+                .squeeze(2)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+        };
+        let (q, k, v) = (part(0), part(1), part(2));
+        let attn = if skip.sdpa {
+            q
+        } else {
+            sdpa(&q, &k, &v, scale, mask.map_or(Mask::None, Mask::Additive)).unwrap()
+        };
+        let attn = if skip.attn_copy {
+            hn.clone()
+        } else {
+            attn.transpose(1, 2).unwrap().reshape((b, s, d)).unwrap()
+        };
+        let o = add_bias(layer.out.base.forward(&attn).unwrap(), &layer.out.bias);
+        let h1 = if skip.residual { o } else { x.add(&o).unwrap() };
+        let hn = norm(&h1, &layer.final_ln_w, &layer.final_ln_b);
+        let f1 = add_bias(layer.fc1.base.forward(&hn).unwrap(), &layer.fc1.bias);
+        let g = if skip.gelu { f1 } else { gelu(&f1).unwrap() };
+        let f2 = add_bias(layer.fc2.base.forward(&g).unwrap(), &layer.fc2.bias);
+        if skip.residual {
+            f2
+        } else {
+            h1.add(&f2).unwrap()
+        }
+    }
+
+    /// The marginal cost of each kind of op in the encoder pipeline: the 15 s clip's windows go
+    /// through all layers with one kind of op left out, interleaved with the full encoder in one
+    /// process, so that the deltas are same-session measurements (isolated per-op timings
+    /// overestimate: small ops overlap on the GPU).
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_encoder_ablations() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let n = bench_iters(30);
+        let variants: [(&str, Skip); 10] = [
+            ("full", Skip::default()),
+            (
+                "no sdpa",
+                Skip {
+                    sdpa: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no attention output copy",
+                Skip {
+                    attn_copy: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no sdpa, no copy",
+                Skip {
+                    sdpa: true,
+                    attn_copy: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no layer norms",
+                Skip {
+                    norms: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no bias adds",
+                Skip {
+                    bias: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no gelu",
+                Skip {
+                    gelu: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no residual adds",
+                Skip {
+                    residual: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "no norms, bias, gelu, residual",
+                Skip {
+                    norms: true,
+                    bias: true,
+                    gelu: true,
+                    residual: true,
+                    ..Skip::default()
+                },
+            ),
+            (
+                "products only",
+                Skip {
+                    sdpa: true,
+                    attn_copy: true,
+                    norms: true,
+                    bias: true,
+                    gelu: true,
+                    residual: true,
+                },
+            ),
+        ];
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue;
+                }
+                let tower = tower(&pack, &device);
+                let FrontEnd { hidden, win_cnn } = tower.front_end(&mel).unwrap();
+                let (h0, mask) = tower.windows(&hidden, win_cnn).unwrap();
+                let heads = tower.cfg.encoder_attention_heads;
+                let mut times: Vec<Vec<f64>> = vec![Vec::new(); variants.len()];
+                for round in 0..n + 3 {
+                    for (i, (_, skip)) in variants.iter().enumerate() {
+                        let t0 = Instant::now();
+                        let mut h = h0.clone();
+                        for layer in &tower.layers {
+                            h = layer_ablated(layer, &h, mask.as_ref(), heads, *skip);
+                        }
+                        device.synchronize().unwrap();
+                        if round >= 3 {
+                            times[i].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+                for t in &mut times {
+                    t.sort_by(f64::total_cmp);
+                }
+                let full = percentile(&times[0], 0.5);
+                eprintln!(
+                    "encoder ablations of {tag} on {} ({} layers, median of {n}, ms):",
+                    device_name(&device),
+                    tower.layers.len()
+                );
+                for ((name, _), t) in variants.iter().zip(&times) {
+                    let med = percentile(t, 0.5);
+                    eprintln!(
+                        "  {name:<34} min {:>7.3} median {med:>7.3}  saves {:>6.3}",
+                        t[0],
+                        full - med
+                    );
+                }
             }
         }
     }
