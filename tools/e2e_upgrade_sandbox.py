@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -27,6 +28,13 @@ def sha256_file(path: Path) -> str:
 
 def check_metallib_macos14_compat(app_bundle: Path) -> None:
     metallib = app_bundle / "Contents/Resources/mlx.metallib"
+    if os.environ.get("CHIME_BACKEND", "mlx") == "candle":
+        # `make BACKEND=candle macos-bundle` (the Makefile exports CHIME_BACKEND): the candle engine
+        # compiles its Metal kernels at run time, so the bundle carries no metallib at all.
+        if metallib.exists():
+            raise AssertionError(f"candle bundle must not carry {metallib}")
+        print("  [PASS] candle backend: no mlx.metallib bundled (Metal kernels compile at run time)")
+        return
     if not metallib.is_file():
         raise AssertionError(f"missing bundled mlx.metallib: {metallib}")
     raw = metallib.read_bytes()
