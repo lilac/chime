@@ -422,14 +422,21 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
             );
             // the fused ops are what the goldens judged on the GPU
             if chime_candle::device::is_gpu(&device) {
-                use chime_candle::ops::{qk_rope_append, ragged_sdpa};
+                use chime_candle::ops::{fused_attention, qk_rope_append, ragged_sdpa};
                 assert!(
                     !qk_rope_append::enabled() || qk_rope_append::calls() > 0,
                     "the fused q / k norm + rope + append never ran"
                 );
                 assert!(
-                    !ragged_sdpa::enabled() || ragged_sdpa::calls() > 0,
+                    !ragged_sdpa::enabled() || ragged_sdpa::calls() + fused_attention::calls() > 0,
                     "the fused ragged attention never ran"
+                );
+                assert!(
+                    !(fused_attention::enabled()
+                        && qk_rope_append::enabled()
+                        && ragged_sdpa::enabled())
+                        || fused_attention::calls() > 0,
+                    "the one-dispatch attention never ran"
                 );
             }
             assert!(

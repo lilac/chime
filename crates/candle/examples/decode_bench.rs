@@ -51,12 +51,15 @@ fn prompt(n: usize) -> Vec<u32> {
 }
 
 fn set_variant(name: &str) {
-    use chime_candle::ops::{qk_rope_append, ragged_sdpa};
+    use chime_candle::ops::{fused_attention, qk_rope_append, ragged_sdpa};
     let on = |op: &str| name == "all" || name.split('+').any(|o| o == op);
-    ragged_sdpa::set_enabled(on("f3"));
-    qk_rope_append::set_enabled(on("f2"));
+    ragged_sdpa::set_enabled(on("f3") || on("f23"));
+    qk_rope_append::set_enabled(on("f2") || on("f23"));
+    fused_attention::set_enabled(on("f23"));
     assert!(
-        name == "base" || name == "all" || name.split('+').all(|o| ["f2", "f3"].contains(&o)),
+        name == "base"
+            || name == "all"
+            || name.split('+').all(|o| ["f2", "f3", "f23"].contains(&o)),
         "unknown variant {name}"
     );
 }
