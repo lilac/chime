@@ -13,7 +13,9 @@
 //!    `[n, 128, 100, 1]` (height = mel bins) and rounded to `f16`.
 //! 2. **Three stride-2 convolutions**, `3x3`, padding 1, 480 channels, each followed by a bias and
 //!    the exact (erf) GELU: `[n, 128, 100, 1] -> [n, 64, 50, 480] -> [n, 32, 25, 480] -> [n, 16,
-//!    13, 480]`.
+//!    13, 480]`. They run as `StridedConv` (an `NHWC` gather for the first stage, nine shifted
+//!    windows of parity planes for the others, one matrix product each), not through the kit's
+//!    `conv2d_nhwc`, which is the reference of the tests and 5 times slower on Metal.
 //! 3. **`conv_out`**, a bias-free quantized projection of the channel-major flatten `[n, 13, 480 *
 //!    16]` (index `c * 16 + f`) to `[n, 13, d_model]`, plus the sinusoidal position table `[..13]`,
 //!    which restarts at 0 in every chunk.
@@ -63,11 +65,15 @@
 // Remove when `CandleAsrDevice` (WS-V2) mounts the audio tower: until then only the tests use it.
 #![allow(dead_code)]
 
-use std::fmt::Display;
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    sync::{Mutex, PoisonError},
+};
 
 use chime_candle::{
     attn::{Mask, sdpa},
-    conv::{Conv2dNhwc, gelu},
+    conv::gelu,
     device::{DType, Device, Result as DeviceResult, Tensor},
     loader::RawTensors,
     lora::{LoraOverlay, apply_loras},
@@ -194,6 +200,284 @@ impl AudioLinear {
             Some(b) => y.broadcast_add(b),
             None => Ok(y),
         }
+    }
+}
+
+/// A `3x3` convolution with stride 2 and padding 1 over `NHWC` activations (`conv + bias`), in the
+/// weight layout of the pack, `[c_out, 3, 3, c_in]` (OHWI).
+///
+/// The kit's `conv2d_nhwc` is not used in the tower. It converts to candle's `NCHW` around the
+/// convolution (two transposing copies of the activations, which run at about 5 GB/s) and candle's
+/// Metal `im2col` reads the channel planes of an `NCHW` tensor with the channel as its fastest
+/// destination index (one 2-byte read per thread from a new cache line). Measured on the 15 s
+/// clip (0.6B pack, M5 Max, quiet machine) the three stages cost 15.7 + 23.8 + 5.8 ms through the
+/// kit, 0.4 + 6.2 + 1.8 ms with the strategies below, and their matrix products alone take
+/// 0.1 + 4.2 + 1.3 ms. Both strategies keep the `NHWC` layout from end to end, so every
+/// activation is read and written along contiguous channel rows and nothing is transposed; the
+/// arithmetic is that of the kit (products accumulated in f32 over all the taps, one rounding to
+/// the activation dtype). The kit stays the reference of the tests, and a fused kernel (WS-O)
+/// would replace both strategies.
+#[derive(Debug)]
+enum StridedConv {
+    /// Few input channels (the first stage, `c_in = 1`): one gather and one product.
+    Gather(GatherConv),
+    /// Many input channels: nine shifted products over the four parity planes.
+    Planes(PlaneConv),
+}
+
+impl StridedConv {
+    /// Prepares the convolution from the file weight `[c_out, 3, 3, c_in]` and bias `[c_out]`.
+    fn new(weight: &Tensor, bias: &Tensor, dtype: DType) -> DeviceResult<Self> {
+        let (c_out, kh, kw, c_in) = weight.dims4()?;
+        if (kh, kw) != (3, 3) || bias.dims() != [c_out] {
+            return Err(device_msg(format!(
+                "convolution weight {:?} / bias {:?}: a 3x3 kernel and one bias per output \
+                 channel are required",
+                weight.shape(),
+                bias.shape()
+            )));
+        }
+        let weight = weight.to_dtype(dtype)?.contiguous()?;
+        let bias = bias.to_dtype(dtype)?;
+        if c_in < PLANE_MIN_CHANNELS {
+            GatherConv::new(&weight, &bias, c_in).map(Self::Gather)
+        } else {
+            PlaneConv::new(&weight, &bias, c_in).map(Self::Planes)
+        }
+    }
+
+    /// `conv(x) + bias` for `x [n, h, w, c_in]`: `[n, ceil(h / 2), ceil(w / 2), c_out]`.
+    fn forward(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        match self {
+            Self::Gather(conv) => conv.forward(x),
+            Self::Planes(conv) => conv.forward(x),
+        }
+    }
+}
+
+/// From this many input channels on a convolution runs as shifted products over parity planes.
+const PLANE_MIN_CHANNELS: usize = 16;
+
+/// The extents of the output of a stride-2, `3x3`, padding-1 convolution.
+fn conv_out_extent(extent: usize) -> usize {
+    extent.div_ceil(2)
+}
+
+/// The gather strategy: the 9 taps of every output position are gathered as rows of channels
+/// (`index_select` over the pixels, a pixel being a contiguous row of `c_in` channels) into
+/// `[positions, 10 * c_in]`, whose tenth block is a pixel of ones that multiplies the bias (kept in
+/// the first column of the last weight block), and one product with the weight
+/// `[c_out, 10 * c_in]` gives `conv + bias` in `NHWC` order.
+///
+/// `index_select` moves one element per thread (about 4 G elements/s), which is fine for the
+/// first stage (460k elements) and not for 55M.
+#[derive(Debug)]
+struct GatherConv {
+    /// `[c_out, 10 * c_in]`: the OHWI weight flattened, then the bias block.
+    weight: Tensor,
+    c_in: usize,
+    /// Tap rows of one chunk by input `(height, width)`: `[1, out_h * out_w * 10]` `u32` pixel
+    /// numbers: `height * width` is the zero pixel (padding), `height * width + 1` the ones.
+    taps: Mutex<HashMap<(usize, usize), Tensor>>,
+}
+
+impl GatherConv {
+    fn new(weight: &Tensor, bias: &Tensor, c_in: usize) -> DeviceResult<Self> {
+        let c_out = weight.dim(0)?;
+        let taps = weight.reshape((c_out, 9 * c_in))?;
+        // the bias multiplies the pixel of ones: a block of c_in columns, bias in the first
+        Ok(Self {
+            weight: Tensor::cat(&[&taps, &bias_block(bias, c_in)?], 1)?,
+            c_in,
+            taps: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The pixel number of every tap of one chunk of `height x width` pixels.
+    fn tap_rows(&self, height: usize, width: usize) -> DeviceResult<Tensor> {
+        let mut cache = self.taps.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = cache.get(&(height, width)) {
+            return Ok(hit.clone());
+        }
+        let (out_h, out_w) = (conv_out_extent(height), conv_out_extent(width));
+        let pixels = height * width;
+        let mut ids = Vec::with_capacity(out_h * out_w * 10);
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                for ky in 0..3 {
+                    for kx in 0..3 {
+                        // the input row and column of the tap, shifted by the padding of 1
+                        let (iy, ix) = ((2 * oy + ky).checked_sub(1), (2 * ox + kx).checked_sub(1));
+                        let pixel = match (iy, ix) {
+                            (Some(iy), Some(ix)) if iy < height && ix < width => iy * width + ix,
+                            _ => pixels,
+                        };
+                        ids.push(u32::try_from(pixel).unwrap_or(u32::MAX));
+                    }
+                }
+                ids.push(u32::try_from(pixels + 1).unwrap_or(u32::MAX));
+            }
+        }
+        let len = ids.len();
+        let tensor = Tensor::from_vec(ids, (1, len), self.weight.device())?;
+        cache.insert((height, width), tensor.clone());
+        Ok(tensor)
+    }
+
+    fn forward(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        let (n, height, width, c_in) = x.dims4()?;
+        if c_in != self.c_in {
+            return Err(device_msg(format!(
+                "convolution: input {:?} has {c_in} channels, the weight takes {}",
+                x.shape(),
+                self.c_in
+            )));
+        }
+        let (out_h, out_w) = (conv_out_extent(height), conv_out_extent(width));
+        let c_out = self.weight.dim(0)?;
+        let pixels = height * width;
+        // every chunk gets two more pixels at its end: zeros (the padding) and ones (the bias)
+        let mut tail = vec![0.0_f32; n * 2 * c_in];
+        for chunk in tail.chunks_mut(2 * c_in) {
+            chunk[c_in..].fill(1.0);
+        }
+        let tail = Tensor::from_vec(tail, (n, 2, c_in), &Device::Cpu)?
+            .to_dtype(x.dtype())?
+            .to_device(x.device())?;
+        let rows = Tensor::cat(&[&x.reshape((n, pixels, c_in))?, &tail], 1)?
+            .reshape((n * (pixels + 2), c_in))?;
+        let offsets: Vec<u32> = (0..n)
+            .map(|j| u32::try_from(j * (pixels + 2)).unwrap_or(u32::MAX))
+            .collect();
+        let offsets = Tensor::from_vec(offsets, (n, 1), x.device())?;
+        let ids = self
+            .tap_rows(height, width)?
+            .broadcast_add(&offsets)?
+            .flatten_all()?;
+        rows.index_select(&ids, 0)?
+            .reshape((n * out_h * out_w, 10 * c_in))?
+            .matmul(&self.weight.t()?)?
+            .reshape((n, out_h, out_w, c_out))
+    }
+}
+
+/// The values of a tensor on the host as `f32`.
+fn host_f32(t: &Tensor) -> DeviceResult<Vec<f32>> {
+    t.to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()
+}
+
+/// The parity-plane strategy. With padding 1 and stride 2 the input pixel `(2 oy + ky, 2 ox + kx)`
+/// (padded coordinates) of tap `(ky, kx)` lies in the plane of the pixels with the parities
+/// `(ky % 2, kx % 2)`, at the plane position `(oy + ky / 2, ox + kx / 2)`. So after extracting the
+/// four parity planes (two contiguous-block copies each, no transposition), the tap of the output
+/// row `r = (n * h2 + oy) * w2 + ox` is the plane row `r + (ky / 2) * w2 + kx / 2`: a *shifted
+/// window of consecutive rows* of one plane, every row being a pixel of `c_in` contiguous
+/// channels. The nine windows and a block of ones (the bias) are concatenated along the channels
+/// (ten row copies into the `[rows, 9 * c_in + 32]` patch matrix, in the `(ky, kx, c)` order of the
+/// weight) and one product with the weight `[c_out, 9 * c_in + 32]` gives `conv + bias` in `NHWC`
+/// order, accumulated in `f32` over the whole `9 * c_in + 32` like the kit and the reference
+/// engine. The planes are one block wider and taller than the output (`h2 = ceil(h / 2) + 1`,
+/// `w2 = ceil(w / 2) + 1`), so the last row and the last column of every image compute garbage
+/// that two block copies drop.
+#[derive(Debug)]
+struct PlaneConv {
+    /// `[c_out, 9 * c_in + ONES_BLOCK]`: the OHWI weight flattened, then the bias block.
+    weight: Tensor,
+    c_in: usize,
+}
+
+/// Width of the block of ones that carries the bias in a patch matrix: the first column holds the
+/// bias, the others zero, and `9 * c_in + 32` stays a multiple of the tile depth of the product.
+const ONES_BLOCK: usize = 32;
+
+/// `[c_out, width]` with the bias in the first column and zeros elsewhere, in the bias dtype.
+fn bias_block(bias: &Tensor, width: usize) -> DeviceResult<Tensor> {
+    let values = host_f32(bias)?;
+    let mut block = vec![0.0_f32; values.len() * width];
+    for (row, b) in block.chunks_mut(width).zip(values) {
+        row[0] = b;
+    }
+    Tensor::from_vec(block, (bias.dim(0)?, width), &Device::Cpu)?
+        .to_dtype(bias.dtype())?
+        .to_device(bias.device())
+}
+
+impl PlaneConv {
+    fn new(weight: &Tensor, bias: &Tensor, c_in: usize) -> DeviceResult<Self> {
+        let c_out = weight.dim(0)?;
+        let taps = weight.reshape((c_out, 9 * c_in))?;
+        Ok(Self {
+            weight: Tensor::cat(&[&taps, &bias_block(bias, ONES_BLOCK)?], 1)?,
+            c_in,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        let (n, height, width, c_in) = x.dims4()?;
+        if c_in != self.c_in {
+            return Err(device_msg(format!(
+                "convolution: input {:?} has {c_in} channels, the weight takes {}",
+                x.shape(),
+                self.c_in
+            )));
+        }
+        let (out_h, out_w) = (conv_out_extent(height), conv_out_extent(width));
+        let (h2, w2) = (out_h + 1, out_w + 1);
+        let c_out = self.weight.dim(0)?;
+        // padding: one zero row / column before, the rest after, up to 2 * h2 and 2 * w2
+        let padded = x
+            .pad_with_zeros(1, 1, 2 * h2 - height - 1)?
+            .pad_with_zeros(2, 1, 2 * w2 - width - 1)?;
+        // parity planes: first the column parity (adjacent pixels pair up along the width), then
+        // the row parity (adjacent rows pair up in groups of `w2 * c_in`)
+        let pairs = padded.reshape((n * 2 * h2 * w2, 2, c_in))?;
+        let mut by_column = Vec::with_capacity(2);
+        for col in 0..2 {
+            by_column.push(pairs.narrow(1, col, 1)?.contiguous()?.reshape((
+                n * h2,
+                2,
+                w2 * c_in,
+            ))?);
+        }
+        let mut planes = Vec::with_capacity(4); // index = row parity * 2 + column parity
+        for row in 0..2 {
+            for cols in &by_column {
+                planes.push(
+                    cols.narrow(1, row, 1)?
+                        .contiguous()?
+                        .reshape((n * h2 * w2, c_in))?,
+                );
+            }
+        }
+        // the nine tap windows and the ones, side by side
+        let rows = n * h2 * w2 - (w2 + 1);
+        let mut patches = Vec::with_capacity(10);
+        for ky in 0..3 {
+            for kx in 0..3 {
+                patches.push(planes[(ky % 2) * 2 + kx % 2].narrow(
+                    0,
+                    (ky / 2) * w2 + kx / 2,
+                    rows,
+                )?);
+            }
+        }
+        patches.push(Tensor::ones((rows, ONES_BLOCK), x.dtype(), x.device())?);
+        let rows_full = Tensor::cat(&patches, 1)?
+            .matmul(&self.weight.t()?)?
+            .pad_with_zeros(0, 0, w2 + 1)?;
+        // drop the garbage column of every row of blocks, then the garbage row of every image: two
+        // block copies (a strided elementwise kernel does the same at a fifth of the speed)
+        rows_full
+            .reshape((n * h2, w2 * c_out))?
+            .narrow(1, 0, out_w * c_out)?
+            .contiguous()?
+            .reshape((n, h2, out_w * c_out))?
+            .narrow(1, 0, out_h)?
+            .contiguous()?
+            .reshape((n, out_h, out_w, c_out))
     }
 }
 
@@ -343,7 +627,7 @@ pub(super) struct AudioTower {
     cfg: AudioTowerConfig,
     device: Device,
     dtype: DType,
-    conv: Vec<Conv2dNhwc>,
+    conv: Vec<StridedConv>,
     conv_out: AudioLinear,
     /// `[max_source_positions, d_model]`, activation dtype.
     pos_emb: Tensor,
@@ -406,8 +690,7 @@ impl AudioTower {
                 .remove(&format!("{prefix}.bias"))
                 .ok_or_else(|| missing(&format!("{prefix}.bias")))?;
             conv.push(
-                Conv2dNhwc::new(&weight, Some(&offset), (2, 2), (1, 1))
-                    .map_err(|e| backend_err(&prefix, e))?,
+                StridedConv::new(&weight, &offset, dtype).map_err(|e| backend_err(&prefix, e))?,
             );
         }
         let conv_out = AudioLinear::load(raw, overlays, "audio_tower.conv_out", spec, dtype)?;
@@ -2272,5 +2555,59 @@ mod tests {
             !production.contains(".gelu()"),
             "Tensor::gelu is the tanh approximation"
         );
+    }
+
+    #[test]
+    fn both_convolution_strategies_equal_the_kit_convolution() {
+        let _serial = serial();
+        for device in devices() {
+            let dtype = activation_dtype(&device);
+            // odd and even extents, few channels (gather) and many (parity planes), one chunk and
+            // several, degenerate sizes
+            for (n, h, w, c_in, c_out) in [
+                (2usize, 8usize, 7usize, 3usize, 5usize),
+                (1, 9, 9, 6, 6),
+                (3, 128, 100, 1, 16),
+                (2, 64, 33, 8, 8),
+                (1, 1, 1, 2, 3),
+                (2, 5, 1, 4, 4),
+                (2, 8, 7, 16, 5),
+                (1, 9, 9, 24, 6),
+                (3, 64, 50, 32, 8),
+                (2, 32, 25, 16, 12),
+                (1, 16, 13, 48, 16),
+                (1, 1, 1, 16, 3),
+                (2, 6, 1, 32, 4),
+                (1, 2, 2, 17, 2),
+            ] {
+                let x = f16_tensor(&noise(n * h * w * c_in, 3, 1.0), &[n, h, w, c_in], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let weight = f16_tensor(
+                    &noise(c_out * 9 * c_in, 4, 0.5),
+                    &[c_out, 3, 3, c_in],
+                    &device,
+                );
+                let bias = f16_tensor(&noise(c_out, 5, 0.5), &[c_out], &device);
+                let conv = StridedConv::new(&weight, &bias, dtype).unwrap();
+                assert_eq!(
+                    matches!(conv, StridedConv::Gather(_)),
+                    c_in < PLANE_MIN_CHANNELS
+                );
+                let got = conv.forward(&x).unwrap();
+                let kit = chime_candle::conv::conv2d_nhwc(&x, &weight, Some(&bias), (2, 2), (1, 1))
+                    .unwrap();
+                assert_eq!(got.dims(), kit.dims(), "{n}x{h}x{w}x{c_in}");
+                assert_eq!(got.dtype(), dtype);
+                let (max, rel) = gap(&got, &kit);
+                assert!(
+                    rel < same_math(&device),
+                    "{n}x{h}x{w}x{c_in} -> {c_out} on {}: max {max:.3e} rel {rel:.3e}",
+                    device_name(&device)
+                );
+                // a second call (the cache of tap rows) gives the same result
+                assert_eq!(host(&conv.forward(&x).unwrap()), host(&got));
+            }
+        }
     }
 }
