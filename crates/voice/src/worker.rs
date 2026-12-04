@@ -20,9 +20,11 @@ use std::{
 use chime_lexicon::CompiledDict;
 
 use crate::{
-    BidirEditTagger, Qwen3AsrEngine, StreamCache, VoiceError, VoiceOutputStyle,
+    VoiceError, VoiceOutputStyle,
+    backend::VoiceBackend,
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
-    edit_tagger::{EditTagDecision, normalize_script_punctuation_and_spacing},
+    edit_tagger::{EditTagDecision, EditTagger, normalize_script_punctuation_and_spacing},
+    engine::{AsrEngine, AsrStreamCache},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model_config::PreviewCancel,
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
@@ -1144,7 +1146,7 @@ enum DeliveryPipeline {
 }
 
 impl DeliveryPipeline {
-    fn resolve(eng: &Qwen3AsrEngine, style: VoiceOutputStyle) -> Self {
+    fn resolve<B: VoiceBackend>(eng: &AsrEngine<B>, style: VoiceOutputStyle) -> Self {
         if eng.supports_deliver_mode() && style == VoiceOutputStyle::WrittenPolish {
             Self::TwoPassDeliver
         } else if eng.supports_written_style() && style == VoiceOutputStyle::WrittenPolish {
@@ -1165,7 +1167,7 @@ impl DeliveryPipeline {
         }
     }
 
-    fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
+    fn pass1_prompt<B: VoiceBackend>(self, utt: &ActiveUtterance<B>) -> String {
         match self {
             // Pass 1 in TwoPassDeliver is strictly a pure acoustic transducer (`""`).
             // All screen, personal, and pack entity grounding runs exclusively through
@@ -1190,8 +1192,8 @@ struct DeliverPass2Outcome {
     post_guard_text: String,
 }
 
-fn retry_append_only_deliver(
-    eng: &Qwen3AsrEngine,
+fn retry_append_only_deliver<B: VoiceBackend>(
+    eng: &AsrEngine<B>,
     rag_hits: &[String],
     draft: &str,
     max_tokens: usize,
@@ -1337,7 +1339,11 @@ fn repair_doubled_letter_english_typos(
     out
 }
 
-fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
+fn finalize_pass2_text<B: VoiceBackend>(
+    utt: &ActiveUtterance<B>,
+    rag_hits: &[String],
+    raw: &str,
+) -> String {
     let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(raw);
     let spell_fixed = match utt.en_dict.as_deref() {
         Some(dict) => repair_doubled_letter_english_typos(&pack_fixed, dict, rag_hits),
@@ -1346,9 +1352,9 @@ fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) ->
     normalize_script_punctuation_and_spacing(&spell_fixed)
 }
 
-fn try_edit_tagger_pass2(
-    tagger: &BidirEditTagger,
-    utt: &ActiveUtterance,
+fn try_edit_tagger_pass2<B: VoiceBackend>(
+    tagger: &EditTagger<B>,
+    utt: &ActiveUtterance<B>,
     draft: &str,
     rag_hits: &[String],
     allow_rewrite: bool,
@@ -1423,7 +1429,7 @@ fn try_edit_tagger_pass2(
     }
 }
 
-fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
+fn retrieve_pass2_rag_hits<B: VoiceBackend>(utt: &ActiveUtterance<B>, draft: &str) -> Vec<String> {
     let mut rag_hits = utt.pack_rag.retrieve_for_draft(draft, 4);
     for hit in utt.phonetic_memory.retrieve_for_draft(draft, 6) {
         if !rag_hits.contains(&hit) && rag_hits.len() < 8 {
@@ -1433,10 +1439,10 @@ fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
     rag_hits
 }
 
-fn execute_deliver_pass2(
-    eng: &Qwen3AsrEngine,
-    edit_tagger: Option<&BidirEditTagger>,
-    utt: &ActiveUtterance,
+fn execute_deliver_pass2<B: VoiceBackend>(
+    eng: &AsrEngine<B>,
+    edit_tagger: Option<&EditTagger<B>>,
+    utt: &ActiveUtterance<B>,
     draft: &str,
     allow_rewrite: bool,
     max_tokens: usize,
@@ -1546,7 +1552,7 @@ fn execute_deliver_pass2(
     }
 }
 
-struct ActiveUtterance {
+struct ActiveUtterance<B: VoiceBackend> {
     session_id: u64,
     system_prompt: String,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
@@ -1564,10 +1570,10 @@ struct ActiveUtterance {
     last_preview_at: Instant,
     last_emitted: String,
     last_emitted_replace: bool,
-    stream_cache: StreamCache,
+    stream_cache: AsrStreamCache<B>,
 }
 
-impl ActiveUtterance {
+impl<B: VoiceBackend> ActiveUtterance<B> {
     fn new(
         session_id: u64,
         system_prompt: &str,
@@ -1601,7 +1607,7 @@ impl ActiveUtterance {
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
             last_emitted_replace: false,
-            stream_cache: StreamCache::default(),
+            stream_cache: AsrStreamCache::default(),
         }
     }
 
@@ -1657,8 +1663,8 @@ impl ActiveUtterance {
 /// Runs Pass 2 Chime Deliver Mode (self-correction, filler removal, punctuation & ITN polish) on
 /// a single Pass 1 draft for in-process mobile/embedded callers (`chime_voice_inprocess_flush`).
 #[must_use]
-pub fn deliver_single_utterance(
-    eng: &Qwen3AsrEngine,
+pub fn deliver_single_utterance<B: VoiceBackend>(
+    eng: &AsrEngine<B>,
     raw_draft: &str,
     system_prompt: &str,
     style: VoiceOutputStyle,
@@ -1717,7 +1723,7 @@ pub fn deliver_single_utterance(
 ///
 /// Returns [`VoiceError`] on fatal I/O errors.
 #[allow(clippy::too_many_lines)]
-pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
+pub fn run_stdio_worker_with<B: VoiceBackend>(idle_timeout: Duration) -> Result<(), VoiceError> {
     let (tx, rx) = mpsc::channel::<Result<InboundHostFrame, VoiceError>>();
     let control_gen = Arc::new(AtomicU64::new(0));
     let control_gen_reader = Arc::clone(&control_gen);
@@ -1750,11 +1756,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
     let mut stdout = io::stdout().lock();
     let mut loaded_dir: Option<PathBuf> = None;
-    let mut engine: Option<Qwen3AsrEngine> = None;
-    let mut edit_tagger: Option<BidirEditTagger> = None;
+    let mut engine: Option<AsrEngine<B>> = None;
+    let mut edit_tagger: Option<EditTagger<B>> = None;
     let mut neural_vad: Option<CausalMelVad> = None;
     let mut prompt_cache = WorkerPromptCache::default();
-    let mut current: Option<ActiveUtterance> = None;
+    let mut current: Option<ActiveUtterance<B>> = None;
     let mut pending_frame: Option<InboundHostFrame> = None;
 
     loop {
@@ -1810,10 +1816,10 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 let needs_load =
                     loaded_dir.as_deref() != Some(dir_path.as_path()) || engine.is_none();
                 if needs_load {
-                    match Qwen3AsrEngine::load_from_dir(Path::new(&model_dir)) {
+                    match AsrEngine::<B>::load_from_dir(Path::new(&model_dir)) {
                         Ok(loaded) => {
                             edit_tagger = discover_edit_tagger_dir(&dir_path)
-                                .and_then(|d| BidirEditTagger::load_from_dir(&d).ok());
+                                .and_then(|d| EditTagger::<B>::load_from_dir(&d).ok());
                             neural_vad = discover_vad_model_path(&dir_path)
                                 .and_then(|p| CausalMelVad::load_from_file(&p).ok());
                             engine = Some(loaded);
@@ -2039,11 +2045,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     Ok(())
 }
 
-fn finish_utterance<W: io::Write>(
-    engine: Option<&Qwen3AsrEngine>,
-    edit_tagger: Option<&BidirEditTagger>,
+fn finish_utterance<B: VoiceBackend, W: io::Write>(
+    engine: Option<&AsrEngine<B>>,
+    edit_tagger: Option<&EditTagger<B>>,
     neural_vad: Option<&CausalMelVad>,
-    utt: Option<ActiveUtterance>,
+    utt: Option<ActiveUtterance<B>>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
     let Some(mut utt) = utt else {
@@ -2084,11 +2090,11 @@ fn finish_utterance<W: io::Write>(
     res
 }
 
-fn finish_utterance_inner<W: io::Write>(
-    eng: &Qwen3AsrEngine,
-    edit_tagger: Option<&BidirEditTagger>,
+fn finish_utterance_inner<B: VoiceBackend, W: io::Write>(
+    eng: &AsrEngine<B>,
+    edit_tagger: Option<&EditTagger<B>>,
     neural_vad: Option<&CausalMelVad>,
-    utt: &mut ActiveUtterance,
+    utt: &mut ActiveUtterance<B>,
     wav_path: Option<String>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
@@ -2183,10 +2189,10 @@ fn finish_utterance_inner<W: io::Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_two_pass_deliver<W: io::Write>(
-    eng: &Qwen3AsrEngine,
-    edit_tagger: Option<&BidirEditTagger>,
-    utt: &mut ActiveUtterance,
+fn finish_two_pass_deliver<B: VoiceBackend, W: io::Write>(
+    eng: &AsrEngine<B>,
+    edit_tagger: Option<&EditTagger<B>>,
+    utt: &mut ActiveUtterance<B>,
     final_pcm: &[f32],
     vad_stats: Option<crate::vad::VadTrimStats>,
     allow_replace: bool,
@@ -2273,9 +2279,9 @@ fn finish_two_pass_deliver<W: io::Write>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_single_pass<W: io::Write>(
-    eng: &Qwen3AsrEngine,
-    utt: &mut ActiveUtterance,
+fn finish_single_pass<B: VoiceBackend, W: io::Write>(
+    eng: &AsrEngine<B>,
+    utt: &mut ActiveUtterance<B>,
     pipeline: DeliveryPipeline,
     final_pcm: &[f32],
     allow_replace: bool,
@@ -2333,7 +2339,7 @@ mod tests {
     #[test]
     fn effective_prompt_formats_prev_and_bias_cleanly() {
         let mut cache = WorkerPromptCache::default();
-        let utt = ActiveUtterance::new(
+        let utt = ActiveUtterance::<crate::testing::MockBackend>::new(
             1,
             "基座, Fn",
             "一直摁住F1的。",
@@ -2359,7 +2365,7 @@ mod tests {
 
         // Second utterance with identical prompt reuses cached Arc<PhoneticMemoryIndex> &
         // Arc<PackDictRag>!
-        let utt2 = ActiveUtterance::new(
+        let utt2 = ActiveUtterance::<crate::testing::MockBackend>::new(
             2,
             "基座, Fn",
             "",

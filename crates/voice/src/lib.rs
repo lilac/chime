@@ -51,7 +51,7 @@ pub use crate::{
     session::{StartSessionRequest, VoiceCoordinator, VoiceSnapshot, VoiceState},
     tokenizer::{Qwen3Tokenizer, parse_asr_output},
     vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
-    worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
+    worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker_with},
 };
 
 /// The backend behind the non-generic convenience aliases (`mlx`, today's behaviour).
@@ -65,3 +65,13 @@ pub type Qwen3AsrEngine = AsrEngine<DefaultBackend>;
 
 /// Source-compatible alias: the streaming cache of [`Qwen3AsrEngine`].
 pub type StreamCache = AsrStreamCache<DefaultBackend>;
+
+/// Runs the isolated stdio ASR worker on the build's [`DefaultBackend`] (what
+/// `Chime --voice-worker` executes).
+///
+/// # Errors
+///
+/// Returns [`VoiceError`] on fatal protocol or I/O failure.
+pub fn run_stdio_worker(idle_timeout: std::time::Duration) -> Result<(), VoiceError> {
+    run_stdio_worker_with::<DefaultBackend>(idle_timeout)
+}
