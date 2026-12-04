@@ -250,9 +250,7 @@ impl CandleLm {
             positions: &positions,
             lora_scales,
         };
-        let hidden = self.layers(hidden, &ctx, |l, q, k, v| {
-            step.attend(l, q, k, v, self.attn_scale)
-        })?;
+        let hidden = self.layers_with(hidden, &ctx, |l| step.layer(l, self.attn_scale))?;
         arena.commit(step).map_err(err)?;
         // Only the last row is projected through the head (the distribution after the prefix).
         let last = hidden

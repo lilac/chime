@@ -130,9 +130,7 @@ impl CandleLm {
             lora_scales,
         };
         let hidden = self.embed.lookup_batch(step_tokens, rows, 1).map_err(err)?;
-        let hidden = self.layers(hidden, &ctx, |l, q, k, v| {
-            step.attend(l, q, k, v, self.attn_scale)
-        })?;
+        let hidden = self.layers_with(hidden, &ctx, |l| step.layer(l, self.attn_scale))?;
         let normed = rms_norm(&hidden, &self.final_norm, self.cfg.rms_norm_eps)
             .and_then(|h| h.reshape((rows, self.cfg.hidden_size)))
             .map_err(err)?;
@@ -259,9 +257,7 @@ impl CandleLm {
             .embed
             .lookup_batch(&tokens, total_rows, 1)
             .map_err(err)?;
-        let hidden = self.layers(hidden, &ctx, |l, q, k, v| {
-            step.attend(l, q, k, v, self.attn_scale)
-        })?;
+        let hidden = self.layers_with(hidden, &ctx, |l| step.layer(l, self.attn_scale))?;
         let normed = rms_norm(&hidden, &self.final_norm, self.cfg.rms_norm_eps)
             .and_then(|h| h.reshape((total_rows, self.cfg.hidden_size)))
             .map_err(err)?;
@@ -339,6 +335,26 @@ impl CandleLm {
         for (layer, block) in self.blocks.iter().enumerate() {
             hidden = block
                 .forward(&hidden, ctx, |q, k, v| attend(layer, q, k, v))
+                .map_err(err)?;
+        }
+        Ok(hidden)
+    }
+
+    /// [`Self::layers`] with the layer handle of a KV owner (`step.layer(l, scale)`) instead of a
+    /// closure: the handle can fuse the q / k norm, the rotation, the cache write and the attention.
+    pub(super) fn layers_with<A, L>(
+        &self,
+        mut hidden: Tensor,
+        ctx: &StepCtx<'_>,
+        layer_attend: A,
+    ) -> Result<Tensor, NeuralError>
+    where
+        A: Fn(usize) -> L,
+        L: chime_candle::attn::LayerAttend,
+    {
+        for (layer, block) in self.blocks.iter().enumerate() {
+            hidden = block
+                .forward_layer(&hidden, ctx, layer_attend(layer))
                 .map_err(err)?;
         }
         Ok(hidden)
