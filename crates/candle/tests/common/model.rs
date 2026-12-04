@@ -12,7 +12,7 @@
 
 use chime_candle::{
     block::{BlockConfig, Qwen3Block, StepCtx},
-    device::{DType, Device, Tensor},
+    device::{DType, Device, Tensor, cast},
     embedding::Embedding,
     kv::{BeamKvHandle, KvArena, KvShape, RaggedStep},
     loader::{RawTensors, load_raw_tensors, take},
@@ -155,12 +155,13 @@ impl Model {
             .expect("norm")
             .reshape((b, CFG.hidden))
             .expect("rows");
-        let dots = self
-            .embed
-            .rows_dot(&normed, allowed)
-            .expect("rows_dot")
-            .to_dtype(DType::F32)
-            .expect("f32");
+        // `cast`, not `to_dtype`: `allowed` may be empty and a cast of an empty tensor panics on
+        // Metal.
+        let dots = cast(
+            &self.embed.rows_dot(&normed, allowed).expect("rows_dot"),
+            DType::F32,
+        )
+        .expect("f32");
         self.last_encode.set(started.elapsed());
         let scores: Vec<f32> = dots
             .flatten_all()

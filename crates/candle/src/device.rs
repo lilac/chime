@@ -14,6 +14,37 @@
 //! The module also re-exports the candle types that appear in the signatures of the whole kit, so
 //! that the engine crates, which depend on `chime-candle` only, name them through the kit and
 //! always get exactly the candle build (the Chime fork) the kit was compiled against.
+//!
+//! # Empty tensors
+//!
+//! A tensor with no element (a step of no rows, a prompt of no tokens, an empty parent handle, no
+//! candidate rows) is a legal input of every kit function that computes with activations, and
+//! gives an empty result of the right shape (the documented exception: attention over no key
+//! returns zeros). That is the guarantee, on every device: such a call neither panics nor fails
+//! nor leaves the device unusable. It is tested for every public entry point on the CPU and on
+//! Metal (the sweep of `tests/degenerate_inputs.rs` and the unit tests of each module).
+//!
+//! It takes care on Metal. Several of candle's Metal kernels (casts, `index_select`,
+//! comparisons, reductions, convolutions, ...) size their grid by dividing by the element count,
+//! so running one on zero elements panics, and because the panic happens while the device's
+//! command lock is held, every later Metal call of the process fails with a `PoisonError`. The
+//! kit therefore answers empty inputs itself (an empty tensor, zeros or an error) instead of
+//! running those kernels, and every such guard is covered by a test that fails on Metal without
+//! it, **except four** (the fused attention of no query, the ragged attention of no row, and the
+//! KV copy and the KV append of no position): there the pinned fork's kernels tolerate an empty
+//! dispatch, so the guard is defensive and no test can see it (neither candle nor its allocator
+//! exposes a dispatch counter). Whether a given call dispatches nothing is therefore an
+//! implementation detail, not a promise; the promise is the one of the first paragraph.
+//!
+//! Engines that post-process kit results with plain candle calls (`to_dtype`, `index_select`,
+//! ...) must apply the same rule to the empty results: [`cast`] is the safe `to_dtype`.
+//!
+//! # No GPU, no abort
+//!
+//! Creating the Metal device can fail, and candle's constructor even panics on a machine without
+//! any Metal device (a virtual machine, a sandbox, a headless runner). [`default_device`] and
+//! [`select`] treat both as "no GPU": the default device is then the CPU and an explicit GPU
+//! request is an error. See [`gpu_available`].
 
 use std::sync::{
     OnceLock,
@@ -22,6 +53,11 @@ use std::sync::{
 
 pub use candle_core::{D, DType, Device, Error, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
+
+/// The most rows a *count argument* of the kit may ask for (rows of a step, copies of a start
+/// position, candidate rows): the real values are tens to a few thousand. A larger request is an
+/// error, so that a hostile count cannot make the kit allocate or loop without bound.
+pub(crate) const MAX_ROWS: usize = 1 << 20;
 
 /// Set by [`set_force_cpu`]; read by [`default_device`] and [`select`].
 static FORCE_CPU: AtomicBool = AtomicBool::new(false);
@@ -53,17 +89,30 @@ pub fn force_cpu() -> bool {
 /// in, no GPU, or the device could not be created).
 fn gpu() -> Option<&'static Device> {
     GPU.get_or_init(|| {
-        let device = if cfg!(target_vendor = "apple") {
-            Device::new_metal(0).ok()
+        if cfg!(target_vendor = "apple") {
+            create_gpu(|| Device::new_metal(0))
         } else {
             None
-        };
-        if let Some(d) = &device {
-            apply_cache_limit(d);
         }
-        device
     })
     .as_ref()
+}
+
+/// Runs the GPU constructor `create`; `None` when it fails **or panics**.
+///
+/// This is the one `catch_unwind` of the kit, and it has a reason: candle's `MetalDevice::new`
+/// selects the GPU with `Device::all().swap_remove(ordinal)`, which panics (index out of bounds)
+/// instead of returning an error when the machine has no Metal device (a VM, a sandbox without GPU
+/// access, a headless CI runner), and the panic would abort the process of an IME that is
+/// perfectly able to run on the CPU. The call is guarded where the device is created and nowhere
+/// else: nothing of the kit exists yet that an unwind could leave inconsistent (the result is
+/// cached by the caller, so the failed creation is not retried).
+fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
+    let device = std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
+        .ok()?
+        .ok()?;
+    apply_cache_limit(&device);
+    Some(device)
 }
 
 /// Applies the requested allocator cache cap to `device` (a Metal device; no-op for others and
@@ -112,7 +161,9 @@ pub fn gpu_available() -> bool {
 }
 
 /// The device a model should be loaded on when the caller expresses no preference: the CPU when
-/// [`force_cpu`] is set or no GPU exists, the shared Metal device otherwise.
+/// [`force_cpu`] is set or no GPU exists, the shared Metal device otherwise. A GPU that cannot be
+/// created (candle returns an error, or panics on a machine without a Metal device) is "no GPU":
+/// the result is the CPU, never an abort.
 ///
 /// Cheap after the first call (a `Device` is a reference-counted handle); every call returns the
 /// same Metal device, so engines loaded one after the other share one allocator and one command
@@ -183,6 +234,32 @@ pub fn nn_error(err: Error) -> NnError {
     NnError::Backend {
         backend: "candle",
         message: format!("{err}"),
+    }
+}
+
+/// Whether `t` has no element (some dimension is zero): the tensors no kernel may be dispatched
+/// on (see the module docs).
+#[must_use]
+pub(crate) fn is_empty(t: &Tensor) -> bool {
+    t.elem_count() == 0
+}
+
+/// `t` converted to `dtype`: a clone when it already has that dtype, and a fresh empty tensor of
+/// the same shape, **without a cast kernel**, when it has no element.
+///
+/// `Tensor::to_dtype` of an empty tensor panics on Metal (and poisons the device for the process),
+/// see the module docs; this is the cast to use on a tensor that may be empty.
+///
+/// # Errors
+///
+/// Fails when the conversion or the allocation fails.
+pub fn cast(t: &Tensor, dtype: DType) -> Result<Tensor> {
+    if t.dtype() == dtype {
+        Ok(t.clone())
+    } else if is_empty(t) {
+        Tensor::zeros(t.shape(), dtype, t.device())
+    } else {
+        t.to_dtype(dtype)
     }
 }
 
@@ -377,6 +454,27 @@ mod tests {
     }
 
     #[test]
+    fn a_gpu_that_cannot_be_created_is_no_gpu_and_not_an_abort() {
+        // (the two `panicked at` lines this test prints are the panics it provokes and catches)
+        // an error of the constructor
+        assert!(create_gpu(|| Err(Error::Msg("no GPU".into()))).is_none());
+        // a panic of the constructor: candle indexes the list of Metal devices, which is empty on
+        // a machine without one
+        let no_devices: Vec<Device> = Vec::new();
+        assert!(create_gpu(|| Ok(no_devices[0].clone())).is_none());
+        assert!(create_gpu(|| panic!("no Metal device")).is_none());
+        // a constructor that works gives its device
+        assert!(create_gpu(|| Ok(Device::Cpu)).is_some_and(|d| d.is_cpu()));
+        // the process-wide answer is stable and consistent with the default device
+        assert_eq!(gpu_available(), gpu().is_some());
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_force_cpu(false);
+        assert_eq!(default_device().is_cpu(), !gpu_available());
+    }
+
+    #[test]
     fn lists_the_test_devices() {
         // Visible with `--nocapture`: whether the Metal arms of the kit's tests really run.
         let names: Vec<_> = testing::devices().iter().map(name).collect();
@@ -385,6 +483,28 @@ mod tests {
             gpu_available()
         );
         assert_eq!(names[0], "cpu");
+    }
+
+    #[test]
+    fn cast_converts_and_survives_empty_tensors_on_every_device() {
+        for device in testing::devices() {
+            let x = testing::tensor(&[1.5, -2.0, 3.25], &[3], DType::F32, &device).unwrap();
+            assert!(!is_empty(&x));
+            let h = cast(&x, DType::F16).unwrap();
+            assert_eq!(h.dtype(), DType::F16);
+            assert_eq!(testing::to_f32(&h).unwrap(), [1.5, -2.0, 3.25]);
+            assert_eq!(cast(&x, DType::F32).unwrap().dtype(), DType::F32);
+            // `Tensor::to_dtype` of an empty tensor panics on Metal: `cast` does not run a kernel
+            for dims in [&[0usize, 4][..], &[2, 0, 3], &[0]] {
+                let empty = testing::tensor(&[], dims, DType::F16, &device).unwrap();
+                assert!(is_empty(&empty));
+                for dtype in [DType::F32, DType::BF16, DType::F16, DType::U32] {
+                    let c = cast(&empty, dtype).unwrap();
+                    assert_eq!((c.dims(), c.dtype()), (dims, dtype));
+                    assert_eq!(c.device().location(), device.location());
+                }
+            }
+        }
     }
 
     #[test]

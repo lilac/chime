@@ -15,7 +15,10 @@
 
 pub mod model;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use chime_candle::device::{DType, Device, Tensor, name, select};
 use chime_golden::{Golden, HostTensor, judge};
@@ -182,4 +185,28 @@ impl Verdicts {
             "every tolerance-carrying tensor of {group} must be judged"
         );
     }
+}
+
+/// One tensor as a reader sees it: name, dtype, shape, bytes.
+pub type Seen = (String, safetensors::Dtype, Vec<usize>, Vec<u8>);
+
+/// The tensors of a safetensors file according to the reference reader
+/// (`safetensors::SafeTensors::deserialize`), sorted by name; `Err` when it rejects the file.
+pub fn reference(bytes: &[u8]) -> Result<Vec<Seen>, String> {
+    let st = safetensors::SafeTensors::deserialize(bytes).map_err(|e| e.to_string())?;
+    let mut out: Vec<Seen> = st
+        .tensors()
+        .into_iter()
+        .map(|(n, v)| (n, v.dtype(), v.shape().to_vec(), v.data().to_vec()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Loaded tensors as a reader sees them: serialized back through the `safetensors` crate (the
+/// bytes of every tensor are read back from its device) and parsed again.
+pub fn seen_from_loaded(raw: &HashMap<String, Tensor>) -> Vec<Seen> {
+    let views: Vec<(&str, &Tensor)> = raw.iter().map(|(k, t)| (k.as_str(), t)).collect();
+    let bytes = safetensors::serialize(views, None).unwrap();
+    reference(&bytes).unwrap()
 }

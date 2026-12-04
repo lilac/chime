@@ -12,7 +12,7 @@
 
 use candle_nn::ops;
 
-use crate::device::{Result, Tensor};
+use crate::device::{Result, Tensor, cast};
 
 /// `x * rsqrt(mean(x^2) + eps) * weight` over the last dimension (`weight` has that size).
 ///
@@ -29,11 +29,7 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
 
 /// `t` in the dtype of `like` (a clone when it already is).
 fn same_dtype(t: &Tensor, like: &Tensor) -> Result<Tensor> {
-    if t.dtype() == like.dtype() {
-        Ok(t.clone())
-    } else {
-        t.to_dtype(like.dtype())
-    }
+    cast(t, like.dtype())
 }
 
 /// Per-head RMS norm of a `[.., n_heads, head_dim]` (or `[.., head_dim]`) tensor: the q-norm and
