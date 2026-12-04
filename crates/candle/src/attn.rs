@@ -13,9 +13,11 @@
 //!
 //! On Metal the fork's fused `candle_nn::ops::sdpa` runs (vector kernels for up to 8 query rows,
 //! a tiled kernel above; both honour an additive mask, **also for `q_len == 1`**, which upstream
-//! candle gets wrong: the kit carries a mask-honouring test). On the CPU, and for head sizes
-//! the Metal kernels do not support, a composed implementation ([`sdpa_composed`], also the
-//! correctness reference of any fused kernel) computes the same function.
+//! candle gets wrong: the kit carries a mask-honouring test). On the CPU the same function runs
+//! the fork's CPU kernel (any head size; a key that a tree mask removes from every query of a
+//! task is not read). For head sizes the Metal kernels do not support, a composed implementation
+//! ([`sdpa_composed`], also the correctness reference of any fused kernel) computes the same
+//! function.
 //!
 //! # Ragged beams with a shared prefix
 //!
@@ -142,6 +144,9 @@ const FUSED_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 
 /// Whether the fork's fused attention can run this problem (otherwise the composed code does).
 fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
+    if q.device().is_cpu() {
+        return cpu_supported(q, d, mask);
+    }
     if !q.device().is_metal()
         || !FUSED_HEAD_DIMS.contains(&d.head_dim)
         // The fork's fused kernel also accepts a query of no row and answers the same empty
@@ -172,6 +177,29 @@ fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
                 && md[3] == d.kv_len
                 && (md[3] == 1 || m.stride()[3] == 1)
                 && m.device().same_device(q.device())
+        }
+    }
+}
+
+/// Whether the fork's CPU attention kernel (`candle_nn::ops::sdpa` on the CPU) can run this
+/// problem: any head size, a float dtype, and the mask shapes of the Metal kernels.
+fn cpu_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
+    if is_empty(q) || d.kv_len == 0 || !matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32) {
+        return false;
+    }
+    match mask {
+        Mask::None => true,
+        Mask::Causal => d.q_len <= d.kv_len,
+        Mask::Additive(m) => {
+            let md = m.dims();
+            d.q_len <= d.kv_len
+                && md.len() == 4
+                && (md[0] == 1 || md[0] == d.batch)
+                && (md[1] == 1 || md[1] == d.n_heads)
+                && (md[2] == 1 || md[2] == d.q_len)
+                && md[3] == d.kv_len
+                && (md[3] == 1 || m.stride()[3] == 1)
+                && m.device().is_cpu()
         }
     }
 }

@@ -26,7 +26,7 @@
 //! and the residual epilogues.
 
 use crate::{
-    device::{Device, Error, Result, Tensor, is_empty},
+    device::{DType, Device, Error, Result, Tensor, is_empty},
     loader::{RawTensors, take},
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
@@ -477,13 +477,26 @@ impl Qwen3Block {
     }
 }
 
-/// `silu(gate) * up`, elementwise (the `SwiGLU` activation of the feed-forward).
+/// `silu(gate) * up`, elementwise (the `SwiGLU` activation of the feed-forward). On the CPU one
+/// kernel of the fork does both operations (`candle_nn::ops::silu_mul`, the same roundings, `gate`
+/// and `up` may be the two halves of the fused projection); elsewhere they run one after the
+/// other.
+///
+/// `BF16` always runs the two generic operations: the kernel rounds the product to nearest,
+/// candle's vector multiplication of `bf16` on the CPU truncates it, and the bf16 conformance
+/// matrix of the edit tagger on the CPU (`tests::tagger::edit_tagger_tensors_match_the_real_engine
+/// _on_cpu_and_metal`) was calibrated with the truncating one: with the kernel its tensor
+/// `fr446_debug.utt` is 1.9 times off the tolerance (0.7 times with the generic operations), the
+/// rest of the matrix stays within it either way.
 ///
 /// # Errors
 ///
 /// Fails on a shape or dtype mismatch.
 pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-    gate.silu()?.mul(up)
+    if gate.dtype() == DType::BF16 {
+        return gate.silu()?.mul(up);
+    }
+    candle_nn::ops::silu_mul(gate, up)
 }
 
 #[cfg(test)]
@@ -1352,6 +1365,21 @@ mod tests {
                 .collect();
             let (max, _) = diff(&to_f32(&silu_mul(&g, &u).unwrap()).unwrap(), &want);
             assert!(max < 0.02, "{max}");
+        }
+    }
+
+    /// `BF16` runs the two generic operations on every device (see the doc of `silu_mul`): the
+    /// same bits as `silu` followed by `mul`.
+    #[test]
+    fn silu_mul_of_bf16_is_the_two_generic_operations() {
+        for device in devices() {
+            let g = tensor(&noise(96, 3, 4.0), &[3, 32], DType::BF16, &device).unwrap();
+            let u = tensor(&noise(96, 4, 2.0), &[3, 32], DType::BF16, &device).unwrap();
+            let want = g.silu().unwrap().mul(&u).unwrap();
+            assert_eq!(
+                to_f32(&silu_mul(&g, &u).unwrap()).unwrap(),
+                to_f32(&want).unwrap()
+            );
         }
     }
 }
