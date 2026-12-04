@@ -39,6 +39,22 @@ fn main() {
         || vec![0, 6, 12, 24],
         |l| l.iter().map(|v| v.parse().unwrap()).collect(),
     );
+    // The cost of the small uploads of a step: tensors of a few u32 words from the host.
+    println!("upload of n u32 words (us): n p10 p50 p95");
+    for n in [1usize, 8, 64, 400] {
+        let words: Vec<u32> = (0..n as u32).collect();
+        let mut samples = Vec::new();
+        for i in 0..2040 {
+            let t = Instant::now();
+            let tensor = chime_candle::device::Tensor::from_slice(&words, n, &device).unwrap();
+            if i >= 40 {
+                samples.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            drop(tensor);
+        }
+        let (p10, p50, p95) = p10_50_95(&samples);
+        println!("{n:>4} {p10:>8.1} {p50:>8.1} {p95:>8.1}");
+    }
     let shape = KvShape {
         layers: 12,
         n_kv: 8,
