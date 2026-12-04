@@ -14,6 +14,7 @@ mod deliver_hygiene;
 mod edit_tagger;
 mod error;
 mod mel;
+mod mel_mlx;
 mod model;
 mod model_config;
 mod phonetic_rag;
@@ -27,10 +28,8 @@ mod worker;
 pub use crate::{
     edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},
     error::VoiceError,
-    mel::{
-        HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
-        has_speech_energy,
-    },
+    mel::{HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, compute_level, has_speech_energy},
+    mel_mlx::WhisperMelExtractor,
     model::{Qwen3AsrEngine, StreamCache},
     model_config::{
         AudioTowerConfig, PreviewCancel, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,

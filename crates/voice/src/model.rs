@@ -25,7 +25,8 @@ use mlx_rs::{
 
 use crate::{
     VoiceError,
-    mel::{WhisperMelExtractor, has_speech_energy},
+    mel::has_speech_energy,
+    mel_mlx::WhisperMelExtractor,
     model_config::{LoraAdapterConfig, PreviewCancel, VoiceModelConfig, parse_lora_tensor_key},
     tokenizer::{ASR_TEXT_TAG, Qwen3Tokenizer, parse_asr_output},
 };
