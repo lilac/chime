@@ -17,10 +17,13 @@
 //!
 //! # Dispatches per layer
 //!
-//! Composed from candle kernels a decode step costs ~21 dispatches per layer (norm, fused QKV,
-//! q/k copy + norm + `RoPE`, two KV appends, attention, output re-layout, `o_proj`, residual,
-//! norm, fused gate/up, silu, mul, `down_proj`, residual). Every call site is a function of the kit
-//! (`norm`, `rope`, `kv`, `attn`) so that the fused kernels of WS-O replace them one by one.
+//! Composed from candle kernels a decode step of several rows costs 17 dispatches per layer
+//! (norm, fused QKV, q/k copy, q/k norm, q/k scale, q/k rotation, two KV appends, attention,
+//! `o_proj`, residual + norm, fused gate/up, silu, mul, `down_proj`, residual; 16 for a single
+//! row, which needs no copy). Every call site is a function of the kit (`norm`, `rope`, `kv`,
+//! `attn`, [`silu_mul`]) so that the fused kernels of WS-O replace them one by one; the fusion
+//! points the profile of the real engine asks for first are the q/k norm + rotation + KV append
+//! and the residual epilogues.
 
 use crate::{
     device::{Device, Error, Result, Tensor},

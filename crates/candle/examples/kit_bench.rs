@@ -203,7 +203,44 @@ fn parents_for(
     }
 }
 
+/// `--name a,b,c` from the arguments after the sub-command.
+fn list_arg(name: &str) -> Option<Vec<String>> {
+    let args: Vec<String> = std::env::args().collect();
+    let at = args.iter().position(|a| a == name)?;
+    Some(args.get(at + 1)?.split(',').map(str::to_string).collect())
+}
+
 fn steps() {
+    // `steps [--kv 16,64] [--cases single:1,hetero:8]` restricts the grid.
+    let kvs: Vec<usize> = list_arg("--kv").map_or_else(
+        || vec![4, 8, 16, 64, 128, 256],
+        |l| l.iter().map(|v| v.parse().expect("--kv")).collect(),
+    );
+    let cases: Vec<(String, usize)> = list_arg("--cases").map_or_else(
+        || {
+            [
+                ("single", 1usize),
+                ("same", 8),
+                ("same", 12),
+                ("concat", 8),
+                ("concat", 12),
+                ("hetero", 8),
+                ("hetero", 12),
+                ("hetero", 18),
+            ]
+            .iter()
+            .map(|&(k, b)| (k.to_string(), b))
+            .collect()
+        },
+        |l| {
+            l.iter()
+                .map(|c| {
+                    let (k, b) = c.split_once(':').expect("--cases kind:B");
+                    (k.to_string(), b.parse().expect("B"))
+                })
+                .collect()
+        },
+    );
     let device = default_device();
     println!(
         "device {}; model-API step = plan + 12 layers + SNLM head over M=32 ids + host readback; \
@@ -217,17 +254,8 @@ fn steps() {
     );
     let model = Model::load(&pack(), &device);
     let ids = allowed(32);
-    for (kind, b) in [
-        ("single", 1usize),
-        ("same", 8),
-        ("same", 12),
-        ("concat", 8),
-        ("concat", 12),
-        ("hetero", 8),
-        ("hetero", 12),
-        ("hetero", 18),
-    ] {
-        for kv in [4usize, 8, 16, 64, 128, 256] {
+    for (kind, b) in cases.iter().map(|(k, b)| (k.as_str(), *b)) {
+        for &kv in &kvs {
             let tokens = prompt(kv);
             let mut arena: KvArena = model.prefill(&tokens).2;
             let root = arena.to_beam_kv();

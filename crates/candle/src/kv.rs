@@ -9,7 +9,7 @@
 //! them: `concatenate_gpu` + `copy_gpu_inplace` are ~28% / ~18% of `step_beams_gather_lps_inner`
 //! (PLAN 5c). This module never concatenates and never copies a parent:
 //!
-//! * **One arena per prefix.** [`KvArena`] owns one `[layers, 2, n_kv, capacity, head_dim]` device
+//! * **One arena per prefix.** [`KvArena`] owns one `[2 * layers, n_kv, capacity, head_dim]` device
 //!   tensor (all layers and both K and V in one buffer; one allocation, one-dispatch copies).
 //!   Positions are **append-only**: a position, once written, is never overwritten while anyone can
 //!   still see it. Appending is one `kv_append_rows` dispatch per layer and tensor (the fork's
@@ -19,12 +19,17 @@
 //!   chain node; **forking a beam copies nothing**, siblings share the parent's prefix *and*
 //!   suffix. Handles are immutable values: a step never mutates its parents, children stay valid
 //!   after their parents are dropped.
-//! * **A step is a tree-attention pass.** [`RaggedStep`] folds the `B` rows of a step into the
-//!   query dimension of one batch row over the shared arena and tells the attention which arena
-//!   positions each row sees (a plan built once per step, see `attn::RaggedPlan`): ragged lengths
-//!   need no padding, and the `B` new key/value rows are written in one append per layer. Candidate
-//!   scoring uses the same pass with an explicit tree (`RowParent::Row`), so `N` candidate tokens
-//!   are `N` rows, not a padded `[B, L_max]` rectangle.
+//! * **A step is a tree-attention pass.** [`RaggedStep`] advances the `B` rows of a step over the
+//!   shared arena and tells the attention which arena positions each row sees (a plan built once
+//!   per step, see `attn::RaggedPlan`): ragged lengths need no padding, and the `B` new key/value
+//!   rows are written in one append per layer. Candidate scoring uses the same pass with an
+//!   explicit tree (`RowParent::Row`), so `N` candidate tokens are `N` rows, not a padded `[B,
+//!   L_max]` rectangle.
+//!
+//! One step at a time: a [`RaggedStep`] or a [`CachedStep`] claims the arena from planning to
+//! `finish` / `commit` / drop, because every step allocates its positions at the free tail. A
+//! second ragged step planned meanwhile is an error (not a silent overlap); the owner's `begin`
+//! moves to a copy-on-write storage instead.
 //!
 //! The representation is private behind the handle types so that a paged / block-table layout and a
 //! fused ragged flash-decode kernel (WS-O) can replace it without touching the engines.
@@ -58,7 +63,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -101,6 +106,9 @@ struct ArenaStorage {
     values: Vec<Tensor>,
     /// First position nobody has claimed: positions `>= tail` are free.
     tail: AtomicUsize,
+    /// Set while a step is in flight (see [`Claim`]); shared by a storage and the storages it
+    /// grew into, which are one lineage as far as positions go.
+    claimed: Arc<AtomicBool>,
     /// Set when a step needed more room: the storage that holds a copy of `0..tail` and carries
     /// on (the positions of this storage stay valid in it).
     grown: OnceLock<Arc<ArenaStorage>>,
@@ -120,6 +128,10 @@ impl fmt::Debug for ArenaStorage {
 impl ArenaStorage {
     /// A zero-initialized storage of `cap` positions.
     fn new(shape: KvShape, cap: usize, device: &Device) -> Result<Arc<Self>> {
+        Self::build(shape, cap, device).map(Arc::new)
+    }
+
+    fn build(shape: KvShape, cap: usize, device: &Device) -> Result<Self> {
         if shape.layers == 0 || shape.n_kv == 0 || shape.head_dim == 0 || cap == 0 {
             return Err(Error::Msg(format!(
                 "kv arena: empty geometry {shape:?} x {cap}"
@@ -137,7 +149,7 @@ impl ArenaStorage {
         let values = (0..shape.layers)
             .map(|l| view(2 * l + 1))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(Self {
+        Ok(Self {
             shape,
             cap,
             device: device.clone(),
@@ -145,8 +157,9 @@ impl ArenaStorage {
             keys,
             values,
             tail: AtomicUsize::new(0),
+            claimed: Arc::new(AtomicBool::new(false)),
             grown: OnceLock::new(),
-        }))
+        })
     }
 
     /// The storage that carries on after growth (follows the forwarding pointers).
@@ -175,11 +188,16 @@ impl ArenaStorage {
     }
 
     /// A new storage of at least `cap` positions holding a copy of positions `0..len` of `self`.
-    fn fork(&self, len: usize, cap: usize) -> Result<Arc<Self>> {
-        let new = Self::new(self.shape, cap.max(len).max(1), &self.device)?;
+    /// A grown successor (`successor`) continues the lineage and shares the in-flight flag; a
+    /// copy-on-write fork of the owner starts an independent one.
+    fn fork(&self, len: usize, cap: usize, successor: bool) -> Result<Arc<Self>> {
+        let mut new = Self::build(self.shape, cap.max(len).max(1), &self.device)?;
+        if successor {
+            new.claimed = Arc::clone(&self.claimed);
+        }
         new.copy_prefix_from(self, len)?;
         new.tail.store(len, Ordering::SeqCst);
-        Ok(new)
+        Ok(Arc::new(new))
     }
 
     /// Returns `self` or, when `needed` positions do not fit, the grown successor (created and
@@ -190,7 +208,7 @@ impl ArenaStorage {
             return Ok(cur);
         }
         let cap = (2 * cur.cap).max(needed + GROW_HEADROOM);
-        let new = cur.fork(cur.tail.load(Ordering::SeqCst), cap)?;
+        let new = cur.fork(cur.tail.load(Ordering::SeqCst), cap, true)?;
         // Single-threaded owner: nobody else can have set it since `resolve`.
         let _ = cur.grown.set(Arc::clone(&new));
         Ok(cur.grown.get().map_or(new, Arc::clone))
@@ -237,6 +255,36 @@ impl ArenaStorage {
         self.check_new(v, rows, "values")?;
         kv_append_rows(&self.keys[layer], k, offsets)?;
         kv_append_rows(&self.values[layer], v, offsets)
+    }
+}
+
+/// The claim of the step in flight on an arena lineage (RAII): every step allocates its positions
+/// at the free tail, so two steps in flight would overwrite each other. Released when the step is
+/// finished, committed or dropped.
+#[derive(Debug)]
+struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    /// Claims the lineage of `storage`; `None` when a step is already in flight on it.
+    fn try_new(storage: &ArenaStorage) -> Option<Self> {
+        storage
+            .claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(&storage.claimed)))
+    }
+
+    fn busy() -> Error {
+        Error::Msg(
+            "kv arena: another step is in flight on this arena: finish, commit or drop it first"
+                .into(),
+        )
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -321,7 +369,7 @@ impl KvArena {
         if Arc::strong_count(&self.storage) == 1 {
             self.storage.tail.store(keep, Ordering::SeqCst);
         } else {
-            self.storage = self.storage.fork(keep, self.storage.cap)?;
+            self.storage = self.storage.fork(keep, self.storage.cap, false)?;
         }
         self.offset = keep;
         Ok(())
@@ -342,7 +390,8 @@ impl KvArena {
     ///
     /// # Errors
     ///
-    /// Fails when the storage cannot be grown or allocated.
+    /// Fails when the storage cannot be grown or allocated, or when another step is in flight on
+    /// this arena (commit or drop it first).
     pub fn begin(&mut self, new_tokens: usize) -> Result<CachedStep> {
         self.adopt_grown();
         if Arc::strong_count(&self.storage) == 1 {
@@ -357,8 +406,9 @@ impl KvArena {
             } else {
                 self.storage.cap
             };
-            self.storage = self.storage.fork(self.offset, cap)?;
+            self.storage = self.storage.fork(self.offset, cap, false)?;
         }
+        let claim = Claim::try_new(&self.storage).ok_or_else(Claim::busy)?;
         let start = u32::try_from(self.offset)
             .map_err(|_| Error::Msg("kv arena: offset overflow".into()))?;
         Ok(CachedStep {
@@ -366,6 +416,7 @@ impl KvArena {
             start: self.offset,
             len: new_tokens,
             offsets: Tensor::from_vec(vec![start], 1, &self.storage.device)?,
+            _claim: Arc::new(claim),
         })
     }
 
@@ -457,6 +508,8 @@ pub struct CachedStep {
     start: usize,
     len: usize,
     offsets: Tensor,
+    /// Keeps the arena claimed until the last clone of the step is gone.
+    _claim: Arc<Claim>,
 }
 
 impl CachedStep {
@@ -633,6 +686,8 @@ impl Context {
 /// then one [`Self::attend`] per layer, then [`Self::finish`].
 #[derive(Debug)]
 pub struct RaggedStep {
+    /// Released when the step is finished or dropped.
+    _claim: Claim,
     storage: Arc<ArenaStorage>,
     /// First arena position of the step's rows.
     start: usize,
@@ -652,8 +707,9 @@ impl RaggedStep {
     ///
     /// # Errors
     ///
-    /// Fails on an empty list, on a `Row` that does not refer to an earlier row, or when the
-    /// arena cannot be grown or the plan cannot be uploaded.
+    /// Fails on an empty list, on a `Row` that does not refer to an earlier row, when the arena
+    /// cannot be grown or the plan cannot be uploaded, or when another step is in flight on the
+    /// arena of the first handle (finish or drop it first).
     pub fn new(parents: &[RowParent<'_>]) -> Result<Self> {
         let rows = parents.len();
         let first = parents
@@ -664,6 +720,9 @@ impl RaggedStep {
             })
             .ok_or_else(|| Error::Msg("ragged step: needs at least one handle".into()))?;
         let primary = first.store.resolve();
+        // One step at a time: claim the lineage before anything is allocated or grown (a grown
+        // successor shares the flag).
+        let claim = Claim::try_new(&primary).ok_or_else(Claim::busy)?;
         let (mut imports, row_import) = classify_parents(parents, &primary)?;
         if imports
             .iter()
@@ -682,6 +741,7 @@ impl RaggedStep {
             resolve_rows(parents, &imports, &row_import, &primary, start)?;
         let plan = RaggedPlan::new(keys, start + rows, primary.shape.dtype, &primary.device)?;
         Ok(Self {
+            _claim: claim,
             offsets: Tensor::from_vec(vec![to_word(start)?], 1, &primary.device)?,
             storage: primary,
             start,
@@ -1156,9 +1216,13 @@ mod tests {
         let step = a.begin(2).unwrap();
         assert!(b.commit(step).is_err());
         let s1 = a.begin(1).unwrap();
-        let s2 = a.begin(1).unwrap();
+        assert!(a.begin(1).is_err(), "a second step while one is in flight");
         a.commit(s1).unwrap();
-        assert!(a.commit(s2).is_err(), "a second step at the same offset");
+        let s2 = a.begin(1).unwrap();
+        drop(s2); // a dropped step releases the arena
+        let s3 = a.begin(1).unwrap();
+        a.commit(s3).unwrap();
+        assert_eq!(a.offset(), 2);
         assert!(
             KvArena::new(
                 KvShape {
@@ -1342,6 +1406,7 @@ mod tests {
             assert!(s4.finish(false).unwrap().is_empty());
             let s5 = RaggedStep::beams(&[&grand[3]]).unwrap();
             check_step(&s5, &[vec![0, 1, 2, 3, 4, 5, 12, 23]], &[42], 500, &device);
+            drop(s5);
 
             // children outlive the owner and their parents
             let (g0, k2) = (grand[0].clone(), kids[2].clone());
@@ -1354,6 +1419,37 @@ mod tests {
                 600,
                 &device,
             );
+        }
+    }
+
+    #[test]
+    fn only_one_step_is_in_flight_per_arena() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 8, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2], 1, &device);
+            let root = arena.to_beam_kv();
+            let first = RaggedStep::beams(&[&root]).unwrap();
+            // a second ragged step, a candidate pass and the owner's append are refused meanwhile
+            assert!(RaggedStep::beams(&[&root, &root]).is_err());
+            assert!(RaggedStep::candidates(&root, &[2]).is_err());
+            assert!(arena.begin(1).is_err());
+            drop(first);
+            // released by a drop, by finish with and without the children, and by a failed plan
+            let s = RaggedStep::beams(&[&root]).unwrap();
+            assert!(s.finish(false).unwrap().is_empty());
+            assert!(RaggedStep::new(&[RowParent::Row(0)]).is_err());
+            let s = RaggedStep::beams(&[&root]).unwrap();
+            let kids = s.finish(true).unwrap();
+            // the grown arena is the same lineage: a step that grows it holds the claim of both
+            let many: Vec<&BeamKvHandle> = vec![&kids[0]; 20];
+            let grower = RaggedStep::beams(&many).unwrap();
+            assert!(
+                RaggedStep::beams(&[&root]).is_err(),
+                "still one lineage after growth"
+            );
+            assert!(root.same_arena(&kids[0]));
+            drop(grower);
+            assert!(RaggedStep::beams(&[&root]).is_ok());
         }
     }
 
@@ -1500,6 +1596,7 @@ mod tests {
                 99,
                 &device,
             );
+            drop(s);
             // the beams grew the arena: the owner follows it, and as handles are still alive its
             // next append copies instead of overwriting what the beams claimed
             assert!(arena.capacity() > start_cap);
