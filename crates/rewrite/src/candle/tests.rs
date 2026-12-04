@@ -1,6 +1,6 @@
 //! Candle arms of the rewrite test suites and the gates R.1 to R.3 of WS-R (ownership: WS-R).
 //!
-//! Two layers, from cheap to expensive:
+//! Three layers, from cheap to expensive:
 //!
 //! 1. **Self-contained** (no fixtures, run everywhere, on the CPU and on Metal): [`reference`]
 //!    compares a random tiny pack (dense or 4-bit, tied or not, with and without the rewrite
@@ -14,6 +14,7 @@
 //!    dump bit for bit (in [`sampling`]), R.2 the three greedy rewrites of the A/B driver equal to
 //!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and passes;
 //!    `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
+//! 3. **R.3 latency** ([`latency`], `#[ignore]`, run by hand under `with-bench-lock`).
 //!
 //! | variable | meaning |
 //! |---|---|
@@ -55,6 +56,7 @@
 mod adapter;
 mod generic;
 mod golden;
+mod latency;
 mod reference;
 mod sampling;
 
