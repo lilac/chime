@@ -21,6 +21,10 @@
 //! `acoustic_enc_r24` of the Pro pack) go to the audio tower, the decoder ones to `dec_lora`, and
 //! `AsrLoadInfo::lora_names` lists every adapter that attached at least one overlay, once, in mount
 //! order, exactly like the reference device. The tokenizer assets are loaded by the shared engine.
+//! The load ends with a warm-up (`warm_up`: a 1 s and a 12 s silence through the tower and the
+//! decoder), so that the first dictation does not compile Metal kernels: a binary that the system
+//! shader cache has not seen yet spends 8 to 16 s there (measured: 8.6 s and 16.5 s of `load` on
+//! this machine, 0.2 s with a warm cache), the MLX engine's own load takes 0.45 s.
 //!
 //! # Provenance
 //!
