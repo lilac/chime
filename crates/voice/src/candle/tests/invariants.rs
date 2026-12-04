@@ -42,11 +42,12 @@ use serde_json::Value;
 use super::{
     super::{
         asr::CandleAsrDevice,
+        decoder::Decoder,
         probe::{self, Probe},
     },
     fixtures::{
         Fixtures, Pack, asr_json, asr_tensors, clip_pcm, device_name, devices, engine, fixtures,
-        host, ids_of, load_device, read_json, read_wav, serial, speech_clips, tol_lp,
+        host, ids_of, load_device, read_json, read_wav, serial, speech_clips, tol_lp, top5,
     },
 };
 use crate::{AsrDevice, AsrStreamCache, PreviewCancel, has_speech_energy};
@@ -735,6 +736,88 @@ fn stress_random_drafts_never_change_the_output() {
                 device_name(&device)
             );
             assert_eq!(equal, total, "{pack:?}");
+        }
+    }
+}
+
+/// How far a verification row is from the single-step row of the same token: the logits of the
+/// `valid` rows of an 8-row verification pass against the logits of the same tokens fed one at a
+/// time (same prefix, same cache), on the real packs. The guarantee of the verification loop is
+/// "never changes the output"; this measures how much numerical room that rests on (the batch and
+/// the single-row kernels of the quantized matmul and of the attention are different kernels).
+#[test]
+#[ignore = "measurement: prints the logit differences between verification rows and single steps"]
+fn measure_verification_rows_against_single_steps() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    for device in devices().into_iter().filter(|d| !d.is_cpu()) {
+        for pack in Pack::ALL {
+            if !fx.has_pack(pack) {
+                continue;
+            }
+            let dev = load_device(fx, pack, &device);
+            let dec = dev.decoder();
+            let asr = asr_json(fx, pack);
+            let tensors = asr_tensors(fx, pack);
+            let (mut rows, mut identical, mut worst, mut flips) =
+                (0_usize, 0_usize, 0.0_f64, 0_usize);
+            for clip in speech_clips(asr) {
+                let c = &asr["clips"][clip.as_str()];
+                let out_ids = ids_of(&c["out_ids"]);
+                if out_ids.len() < 10 {
+                    continue;
+                }
+                let feats = tensors[&format!("{clip}.audio.proj_out")]
+                    .to_device(&device)
+                    .unwrap()
+                    .to_dtype(dec.dtype())
+                    .unwrap();
+                let x = dec
+                    .prompt_embeds(
+                        &ids_of(&c["prefix_ids"]),
+                        &feats,
+                        &ids_of(&c["suffix_ids"]),
+                        &[],
+                    )
+                    .unwrap();
+                let (_, len, _) = x.dims3().unwrap();
+                // single steps: the logits after each of the first 7 tokens
+                let mut arena = dec.lease(Decoder::arena_positions(len, 64)).unwrap();
+                let _ = dec.prefill(&x, &mut arena).unwrap();
+                let base = arena.offset();
+                let mut single = Vec::new();
+                for &t in &out_ids[..7] {
+                    let e = dec.text_embeds(&[t]).unwrap();
+                    let h = dec.forward(&e, &mut arena).unwrap();
+                    single.push(host(&dec.logits(&h).unwrap()));
+                }
+                // one verification pass over the same 7 tokens (padded to 8 rows)
+                arena.truncate(base).unwrap();
+                let ids = crate::spec_decode::pack_spec_verify_ids(out_ids[0], &out_ids[1..7]);
+                let e = dec.text_embeds(&ids).unwrap();
+                let h = dec.forward(&e, &mut arena).unwrap();
+                let batch = host(&dec.logits(&h.narrow(1, 0, 7).unwrap()).unwrap());
+                let vocab = single[0].len();
+                for (r, row) in single.iter().enumerate() {
+                    let b = &batch[r * vocab..(r + 1) * vocab];
+                    let d = row
+                        .iter()
+                        .zip(b)
+                        .map(|(a, b)| f64::from((a - b).abs()))
+                        .fold(0.0_f64, f64::max);
+                    rows += 1;
+                    identical += usize::from(d == 0.0);
+                    worst = worst.max(d);
+                    flips += usize::from(top5(row).0[0] != top5(b).0[0]);
+                }
+            }
+            eprintln!(
+                "VERIFY-ROWS {pack:?} on {}: {identical} of {rows} rows bit-identical to the \
+                 single-step logits, worst max|dlogit| {worst:.4}, argmax differs on {flips}",
+                device_name(&device)
+            );
         }
     }
 }
