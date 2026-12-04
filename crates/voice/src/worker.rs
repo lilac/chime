@@ -20,9 +20,9 @@ use std::{
 use chime_lexicon::CompiledDict;
 
 use crate::{
-    VoiceError, VoiceOutputStyle,
+    BidirEditTagger, VoiceError, VoiceOutputStyle,
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
-    edit_tagger::{BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing},
+    edit_tagger::{EditTagDecision, normalize_script_punctuation_and_spacing},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
     model::{Qwen3AsrEngine, StreamCache},
     model_config::PreviewCancel,

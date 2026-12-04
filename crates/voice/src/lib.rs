@@ -10,11 +10,14 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
 mod deliver_hygiene;
 mod edit_tagger;
+mod edit_tagger_mlx;
 mod error;
 mod mel;
 mod mel_mlx;
+mod mlx_impl;
 mod model;
 mod model_config;
 mod phonetic_rag;
@@ -27,7 +30,8 @@ mod vad;
 mod worker;
 
 pub use crate::{
-    edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},
+    backend::{TagHeads, TaggerNet, VoiceBackend},
+    edit_tagger::{EditTagDecision, EditTagger, reconstruct_from_tags, split_edit_atoms},
     error::VoiceError,
     mel::{HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, compute_level, has_speech_energy},
     mel_mlx::WhisperMelExtractor,
@@ -43,3 +47,9 @@ pub use crate::{
     vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
     worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
 };
+
+/// The backend behind the non-generic convenience aliases (`mlx`, today's behaviour).
+pub type DefaultBackend = chime_mlx::MlxBackend;
+
+/// Source-compatible alias: the edit tagger on the build's [`DefaultBackend`].
+pub type BidirEditTagger = EditTagger<DefaultBackend>;
