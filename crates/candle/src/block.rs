@@ -20,10 +20,13 @@
 //! Composed from candle kernels a decode step of several rows costs 17 dispatches per layer
 //! (norm, fused QKV, q/k copy, q/k norm, q/k scale, q/k rotation, two KV appends, attention,
 //! `o_proj`, residual + norm, fused gate/up, silu, mul, `down_proj`, residual; 16 for a single
-//! row, which needs no copy). Every call site is a function of the kit (`norm`, `rope`, `kv`,
-//! `attn`, [`silu_mul`]) so that the fused kernels of WS-O replace them one by one; the fusion
-//! points the profile of the real engine asks for first are the q/k norm + rotation + KV append
-//! and the residual epilogues.
+//! row, which needs no copy). Through [`Qwen3Block::forward_layer`] with the layer handle of the
+//! KV owner (`step.layer(l, scale)`) the seven attention dispatches become two
+//! ([`crate::ops::qk_rope_append`] and [`crate::ops::ragged_sdpa`]) or, for the rows of a beam
+//! step, one ([`crate::ops::fused_attention`]); the rest of the fusion points of the profile of
+//! the real engine (norm + QKV, the gate/up epilogue, the residual epilogues) are the business
+//! of the other WS-O ops. Every call site is a function of the kit (`norm`, `rope`, `kv`,
+//! `attn`, [`silu_mul`]) so that the fused kernels replace the composed code one by one.
 
 use crate::{
     attn::{LayerAttend, RawQkv},
