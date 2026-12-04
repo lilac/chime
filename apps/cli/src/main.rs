@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod ledger;
 
 use std::{
     fs,
@@ -27,7 +28,10 @@ use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuild
 use chime_phonetics::ShuangpinScheme;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::backend::{BACKEND_HELP, BackendOpt};
+use crate::{
+    backend::{BACKEND_HELP, BackendOpt},
+    ledger::LedgerRow,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -275,7 +279,8 @@ enum Commands {
         #[arg(long)]
         entities: Option<PathBuf>,
         /// Optional JSONL ledger path (`benchmarks/history.jsonl`) to append continuous tracking
-        /// scores.
+        /// scores. The row of an engine other than MLX ends with a `"backend"` field (`candle`,
+        /// `reference`); a row without it was written by MLX.
         #[arg(long)]
         record: Option<PathBuf>,
         /// Optional run tag recorded in `--record` JSONL (e.g. `v0.8.0-dev` or `v0.8.0-holdout`).
@@ -2352,13 +2357,22 @@ fn run_large_bench<B: chime_neural::NeuralBackend>(
             .create(true)
             .append(true)
             .open(rec_file)?;
-        writeln!(
-            f,
-            "{{\"timestamp\":{ts},\"version\":{:?},\"tag\":{tag:?},\"suite\":{suite_name:?},\"\
-             cases\":{total},\"acc_at_1\":{acc1:.2},\"hit_at_3\":{h3:.2},\"hit_at_5\":{h5:.2},\"\
-             mrr\":{mrr_val:.4},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99}}}",
-            env!("CARGO_PKG_VERSION")
-        )?;
+        let row = LedgerRow {
+            timestamp: ts,
+            version: env!("CARGO_PKG_VERSION"),
+            tag,
+            suite: suite_name,
+            cases: total,
+            acc_at_1: acc1,
+            hit_at_3: h3,
+            hit_at_5: h5,
+            mrr: mrr_val,
+            p50_us: p50,
+            p95_us: p95,
+            p99_us: p99,
+            backend: B::KIND,
+        };
+        writeln!(f, "{}", row.to_line())?;
     }
     Ok(())
 }
