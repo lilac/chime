@@ -14,6 +14,19 @@
 //! an in-place offset change, `KvArena::truncate`). When every draft token matches, the prediction
 //! after the last row is the next anchor for free, so a pass commits `accepted + 1` tokens.
 //!
+//! # `EAGLE`
+//!
+//! No shipped voice pack has a draft head (`has_eagle_drafter()` is false in production, see
+//! `golden/voice/ARCHITECTURE.md` section 9.3), and the candle head of WS-E (`eagle.rs`) is not in
+//! this tree, so the device never mounts one. The loop is ready for it: a drafter that
+//! `needs_hidden()` is handed, after every pass, the final-normed hidden states of the `1 + draft`
+//! valid rows (`[1, 1 + draft.len(), hidden]`, `Decoder::argmax_rows` with `want_hidden`), exactly
+//! as the reference device does, and the synthetic tests drive such a drafter (and check that it
+//! cannot change the output). What the reference also does and this device does not yet is the
+//! `EagleVoiceDrafter` set-up: the normed hidden states of the whole prompt after the prefill
+//! (`decoder_prefill_with_hidden`) and the prompt embeddings shifted by one token; both are
+//! available from `Decoder::forward` / `embed_ids` the day the head exists.
+//!
 //! The loop mirrors the reference one step for step, including the order of the guards
 //! (cancellation, end of sequence, hand-off, repetition loop, budget), because the policy values
 //! it returns (`stopped`, `handoff`, `cancelled`) tell the caller whether plain decoding goes on.
