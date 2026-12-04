@@ -47,6 +47,7 @@ impl From<chime_nn::NnError> for RewriteError {
     }
 }
 
+#[cfg(chime_mlx)]
 impl From<chime_mlx::MlxError> for RewriteError {
     fn from(err: chime_mlx::MlxError) -> Self {
         match err {

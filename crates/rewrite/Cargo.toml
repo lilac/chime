@@ -4,23 +4,32 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "100% offline MLX Metal Qwen3 Instruct selected-text voice rewrite engine and isolated worker protocol for Chime"
+description = "100% offline Qwen3 Instruct selected-text voice rewrite engine (MLX or candle) and isolated worker protocol for Chime"
 
 [lints]
 workspace = true
 
 [features]
+# Per-package default = today's engine until the flip (swap to `candle`). Workspace dependents
+# inherit `default-features = false` from the root table, so they must opt in explicitly.
+default = ["mlx"]
+# MLX Metal backend. The dependencies live in the Apple target table: on any other target this
+# feature is a no-op and the `chime_mlx` cfg alias (build.rs) stays false.
+mlx = ["dep:chime-mlx", "dep:mlx-rs"]
 # Portable candle backend: CPU everywhere, Metal + Accelerate on Apple targets.
 candle = ["dep:chime-candle"]
+ref-backend = []
 
 [dependencies]
-chime-candle = { workspace = true, optional = true }
-chime-mlx = { workspace = true }
 chime-nn = { workspace = true }
-mlx-rs = { workspace = true }
+chime-candle = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+chime-mlx = { workspace = true, optional = true }
+mlx-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 safetensors = { workspace = true }

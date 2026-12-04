@@ -1010,11 +1010,11 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
 /// §2.1`).
 #[unsafe(no_mangle)]
 pub extern "C" fn chime_rewrite_worker_main() -> i32 {
-    #[cfg(feature = "rewrite-mlx")]
+    #[cfg(feature = "rewrite")]
     {
         chime_rewrite::run_worker_main()
     }
-    #[cfg(not(feature = "rewrite-mlx"))]
+    #[cfg(not(feature = "rewrite"))]
     {
         1
     }
@@ -1032,7 +1032,7 @@ pub unsafe extern "C" fn chime_classify_selection_intent(
     spoken_utterance: *const c_char,
     explicit_rewrite: bool,
 ) -> i32 {
-    #[cfg(feature = "rewrite-mlx")]
+    #[cfg(feature = "rewrite")]
     {
         if selected_text.is_null() || spoken_utterance.is_null() {
             return i32::from(explicit_rewrite);
@@ -1046,7 +1046,7 @@ pub unsafe extern "C" fn chime_classify_selection_intent(
             chime_rewrite::SelectionIntent::DirectReplace => 0,
         }
     }
-    #[cfg(not(feature = "rewrite-mlx"))]
+    #[cfg(not(feature = "rewrite"))]
     {
         let _ = (selected_text, spoken_utterance);
         i32::from(explicit_rewrite)

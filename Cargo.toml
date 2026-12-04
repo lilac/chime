@@ -57,7 +57,7 @@ chime-neural = { version = "0.27.0", path = "crates/neural", default-features = 
 chime-decoder = { version = "0.27.0", path = "crates/decoder" }
 chime-core = { version = "0.27.0", path = "crates/core", default-features = false }
 chime-voice = { version = "0.27.0", path = "crates/voice" }
-chime-rewrite = { version = "0.27.0", path = "crates/rewrite" }
+chime-rewrite = { version = "0.27.0", path = "crates/rewrite", default-features = false }
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }

@@ -13,13 +13,21 @@
 //!   cancellation and 60-second idle auto-exit.
 
 #![forbid(unsafe_code)]
+// Builds without the MLX engine (backend-free shared-logic tests, candle-only skeleton builds)
+// leave the helpers that only the MLX engine consumes unused; the candle engines will use them.
+#![cfg_attr(
+    not(chime_mlx),
+    allow(dead_code, unused_variables, clippy::needless_pass_by_value)
+)]
 
 pub mod backend;
 #[cfg(feature = "candle")]
 mod candle;
 pub mod error;
 pub mod intent;
+#[cfg(chime_mlx)]
 mod mlx_impl;
+#[cfg(chime_mlx)]
 mod mlx_lm;
 pub mod model;
 pub mod prompt;
@@ -42,13 +50,20 @@ pub use worker::{
     DEFAULT_IDLE_EXIT_SECS, InboundRewriteCommand, OutboundRewriteEvent, run_worker_main_with,
 };
 
-/// The backend behind the non-generic convenience API (`mlx`, today's behaviour).
+/// The backend behind the non-generic convenience API: `mlx` while it is compiled in, else
+/// `candle` (see `chime_neural::DefaultBackend`; the three crates must agree).
+#[cfg(chime_mlx)]
 pub type DefaultBackend = chime_mlx::MlxBackend;
+/// The backend behind the non-generic convenience API.
+#[cfg(all(feature = "candle", not(chime_mlx)))]
+pub type DefaultBackend = chime_candle::CandleBackend;
 
 /// Source-compatible alias: the rewrite model on the build's [`DefaultBackend`].
+#[cfg(any(chime_mlx, feature = "candle"))]
 pub type DefaultRewriteModel = Qwen3RewriteModel<DefaultBackend>;
 
 /// Runs the isolated `Chime --rewrite-worker` loop on the build's [`DefaultBackend`].
+#[cfg(any(chime_mlx, feature = "candle"))]
 #[must_use]
 pub fn run_worker_main() -> i32 {
     run_worker_main_with::<DefaultBackend>()

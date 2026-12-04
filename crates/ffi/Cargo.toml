@@ -16,7 +16,10 @@ workspace = true
 default = ["neural-mlx", "voice-mlx", "rewrite-mlx"]
 neural-mlx = ["chime-core/backend-mlx"]
 voice-mlx = ["dep:chime-voice", "dep:mlx-rs"]
-rewrite-mlx = ["dep:chime-rewrite", "dep:mlx-rs"]
+# `rewrite` is the backend-agnostic "engine present" gate used by the code (was `rewrite-mlx`).
+rewrite = ["dep:chime-rewrite"]
+rewrite-mlx = ["rewrite", "chime-rewrite/mlx"]
+rewrite-candle = ["rewrite", "chime-rewrite/candle"]
 
 [dependencies]
 chime-core = { workspace = true, default-features = false }
@@ -25,3 +28,7 @@ chime-rewrite = { workspace = true, optional = true }
 mlx-rs = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# Off Apple, candle is the only backend and is always on.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+chime-rewrite = { workspace = true, optional = true, features = ["candle"] }

@@ -1124,6 +1124,7 @@ mod tests {
     /// ```
     macro_rules! backend_tests {
         ($($name:ident),+ $(,)?) => {
+            #[cfg(chime_mlx)]
             mod on_mlx {
                 $( #[test] fn $name() { super::$name::<chime_mlx::MlxBackend>(); } )+
             }
