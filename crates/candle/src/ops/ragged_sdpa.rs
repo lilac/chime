@@ -2,13 +2,13 @@
 //!
 //! The rows of a beam step have different lengths and extend one shared prompt, so the arena of
 //! the step holds the keys of every row side by side. The composed attention (`attn::sdpa` over the
-//! arena broadcast to the rows with a dense additive mask) reads the mask of the whole arena tail
-//! for every row and head; the fork's `candle_nn::attention::sdpa_ragged` instead reads, per row,
-//! only the keys of its [`RaggedKeys`] (the shared prompt run plus the row's own positions): the
-//! cost follows the length of a row, not the length of the arena, and no dense mask is built or
-//! uploaded. It is the fast path of [`crate::attn::sdpa_ragged`]; the composed code stays the
-//! fallback (CPU, other head sizes, or the switch below turned off) and the reference of the
-//! tests.
+//! arena broadcast to the rows with a dense additive mask) reads the mask of the whole window of
+//! the arena for every row and head; the fork's `candle_nn::attention::sdpa_ragged` instead
+//! reads, per row, only the keys of its [`RaggedKeys`] (the shared prompt run plus the row's own
+//! positions): the cost follows the length of a row, not the size of the arena, and no dense mask
+//! is built or uploaded. It is the fast path of [`crate::attn::sdpa_ragged`]; the composed code
+//! stays the fallback (CPU, other head sizes, or the switch below turned off) and the reference of
+//! the tests.
 //!
 //! The switch is process wide: `CHIME_CANDLE_RAGGED_SDPA=0` in the environment (read once) or
 //! [`set_enabled`]. Plans remember the setting they were built with
