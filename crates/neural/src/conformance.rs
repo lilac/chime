@@ -1,6 +1,6 @@
 //! Backend conformance harness: runs one golden fixture directory against any [`NeuralBackend`].
 //!
-//! A fixture directory (see `design/generic.proto/oracle-demo/gen_tiny_rand_golden.py`) holds
+//! A fixture directory (see `oracle/tiny/gen_tiny_rand_golden.py` in the port workspace) holds
 //! `config.json`, `model.safetensors`, `lora.safetensors`, `cases.json` and
 //! `expected.safetensors` produced by an *independent* oracle (Python MLX, one beam at a time).
 //! Every backend crate calls [`run_tiny_rand`] from its own `#[test]`, so MLX, candle and the
@@ -181,29 +181,7 @@ pub fn run_tiny_rand<B: NeuralBackend>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn golden_dir(variant: &str) -> Option<std::path::PathBuf> {
-        let root = std::env::var_os("CHIME_SEAM_GOLDEN")?;
-        Some(std::path::PathBuf::from(root).join(variant))
-    }
-
-    macro_rules! conformance {
-        ($($name:ident: $backend:ty),+ $(,)?) => {$(
-            #[test]
-            fn $name() {
-                for variant in ["exact", "snlm"] {
-                    let Some(dir) = golden_dir(variant) else { return };
-                    match run_tiny_rand::<$backend>(&dir, 2e-4) {
-                        Ok(rep) => eprintln!("{} {variant}: worst |diff| {rep:?}", stringify!($name)),
-                        Err(msg) => panic!("{} {variant}: {msg}", stringify!($name)),
-                    }
-                }
-            }
-        )+};
-    }
-
-    conformance!(reference_backend_matches_python_mlx_oracle: crate::ref_backend::RefBackend);
+    crate::conformance!(reference_backend_matches_python_mlx_oracle: crate::ref_backend::RefBackend);
     #[cfg(chime_mlx)]
-    conformance!(mlx_backend_matches_python_mlx_oracle: chime_mlx::MlxBackend);
+    crate::conformance!(mlx_backend_matches_python_mlx_oracle: chime_mlx::MlxBackend);
 }

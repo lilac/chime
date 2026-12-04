@@ -197,7 +197,15 @@ struct Tolerances {
 impl Tolerances {
     #[allow(clippy::cast_possible_truncation)]
     fn load(dir: &Path) -> Result<Self, String> {
-        let v = read_json(&dir.join("tolerances.json"))?;
+        // The shipped-build goldens (`golden/neural/alt_mlx_0.32.2`) are judged with the tolerances
+        // of the golden root, which sits one level above them.
+        let own = dir.join("tolerances.json");
+        let path = if own.is_file() {
+            own
+        } else {
+            dir.join("..").join("tolerances.json")
+        };
+        let v = read_json(&path)?;
         let mut tensors = HashMap::new();
         for (k, e) in v
             .get("tensors")
@@ -847,40 +855,9 @@ pub fn run_real_goldens<B: NeuralBackend>(p: &RealGoldenPaths) -> Result<RealGol
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// `CHIME_REAL_GOLDEN_DIR` (golden/neural), `CHIME_REAL_MODEL_DIR` (models/base/neural),
-    /// `CHIME_REAL_LORA_CLASSICS` / `CHIME_REAL_LORA_TECH` (the two `lora.safetensors`). The tests
-    /// return early when they are unset, so CI without the model packs stays green.
-    fn paths() -> Option<RealGoldenPaths> {
-        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-        Some(RealGoldenPaths {
-            golden_dir: var("CHIME_REAL_GOLDEN_DIR")?,
-            model_dir: var("CHIME_REAL_MODEL_DIR")?,
-            classics_lora: var("CHIME_REAL_LORA_CLASSICS")?,
-            tech_lora: var("CHIME_REAL_LORA_TECH")?,
-        })
-    }
-
-    #[allow(unused_macros)] // only invoked per compiled-in engine (`mlx` today)
-    macro_rules! real_golden {
-        ($($name:ident: $backend:ty),+ $(,)?) => {$(
-            #[test]
-            fn $name() {
-                let Some(p) = paths() else { return };
-                let rep = match run_real_goldens::<$backend>(&p) {
-                    Ok(rep) => rep,
-                    Err(e) => {
-                        eprintln!("{} failed to run: {e}", stringify!($name));
-                        std::process::abort()
-                    }
-                };
-                eprintln!("{}\n{}", stringify!($name), rep.summary());
-                assert!(rep.all_passed(), "{}", rep.summary());
-            }
-        )+};
-    }
-
+    // `CHIME_REAL_GOLDEN_DIR`, `CHIME_REAL_MODEL_DIR`, `CHIME_REAL_LORA_CLASSICS` and
+    // `CHIME_REAL_LORA_TECH` select the fixtures (`test_support::real_golden_paths`); the arms of
+    // the other engines are invoked from their own directories (`candle/tests.rs`).
     #[cfg(chime_mlx)]
-    real_golden!(mlx_reproduces_the_shared_real_goldens: chime_mlx::MlxBackend);
+    crate::real_golden!(mlx_reproduces_the_shared_real_goldens: chime_mlx::MlxBackend);
 }
