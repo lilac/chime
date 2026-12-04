@@ -129,6 +129,20 @@ pub(super) fn activation_dtype(device: &Device) -> DType {
     }
 }
 
+/// `y + other` where `other` broadcasts to the shape of `y` (a bias row, the position table).
+///
+/// On a GPU candle's `broadcast_add` runs the strided binary kernel, about 10 times slower per
+/// element than the contiguous one: 40 to 60 us for a `[208, n]` activation, 72 of them per tower
+/// call (3.2 of 11.8 ms of the 0.6B encoder). Materializing the broadcast (a stride-0 view is a
+/// uniform-block copy) and adding contiguously takes 12 to 15 us; the additions are the same.
+fn add_broadcast(y: &Tensor, other: &Tensor) -> DeviceResult<Tensor> {
+    if y.device().is_cpu() {
+        y.broadcast_add(other)
+    } else {
+        y.add(&other.broadcast_as(y.shape())?.contiguous()?)
+    }
+}
+
 /// The mel of the host front end as the `f32` tensor `[128, T]` the tower takes, on `device`.
 ///
 /// # Errors
@@ -209,7 +223,7 @@ impl AudioLinear {
             y = apply_loras(&y, x, &self.loras, &self.ones)?;
         }
         match &self.bias {
-            Some(b) => y.broadcast_add(b),
+            Some(b) => add_broadcast(&y, b),
             None => Ok(y),
         }
     }
@@ -534,7 +548,7 @@ impl QkvProjections {
             Self::Fused { proj, bias } => {
                 let mut y = proj.forward(hn)?;
                 if let Some(b) = bias {
-                    y = y.broadcast_add(b)?;
+                    y = add_broadcast(&y, b)?;
                 }
                 // `[B, S, 3, heads, head_dim]`: the three projections are views of one buffer
                 let y = y.reshape((batch, seq, 3, n_heads, head_dim))?;
@@ -887,7 +901,10 @@ impl AudioTower {
                 .contiguous()?
                 .reshape((chunks, frames, channels * freqs))?;
         let projected = self.conv_out.forward(&flat)?;
-        projected.broadcast_add(&self.pos_emb.narrow(0, 0, frames)?.unsqueeze(0)?)
+        add_broadcast(
+            &projected,
+            &self.pos_emb.narrow(0, 0, frames)?.unsqueeze(0)?,
+        )
     }
 
     /// Keeps the valid rows of every chunk of `x [n, T, d]` and concatenates them: `[S, d]`,
@@ -2773,6 +2790,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn broadcast_adds_equal_candles_broadcast_add_bit_for_bit() {
+        let _serial = serial();
+        for device in devices() {
+            let dtype = activation_dtype(&device);
+            for (shape, other) in [
+                (vec![208usize, 896], vec![896usize]),
+                (vec![2, 104, 2688], vec![2688]),
+                (vec![1, 13, 64], vec![1, 13, 64]),
+                (vec![16, 13, 896], vec![1, 13, 896]),
+                (vec![1, 3], vec![3]),
+            ] {
+                let n: usize = shape.iter().product();
+                let m: usize = other.iter().product();
+                let y = f16_tensor(&noise(n, 1, 4.0), &shape, &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let b = f16_tensor(&noise(m, 2, 4.0), &other, &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let got = add_broadcast(&y, &b).unwrap();
+                let want = y.broadcast_add(&b).unwrap();
+                assert_eq!((got.dims(), got.dtype()), (want.dims(), want.dtype()));
+                assert_eq!(host(&got), host(&want), "{shape:?} + {other:?}");
+            }
+        }
+    }
+
     // ----------------------------------------------------------------------------------------
     // Benchmarks (ignored). Release build, one at a time, under `with-bench-lock`:
     //   with-bench-lock cargo test --release -p chime-voice --no-default-features \
@@ -3532,6 +3577,8 @@ mod tests {
         bias: bool,
         gelu: bool,
         residual: bool,
+        /// Add the biases as a materialized tile and a contiguous add instead of the broadcast.
+        tiled_bias: bool,
     }
 
     /// One encoder layer with some ops left out (the values are meaningless, the GPU work of the
@@ -3553,6 +3600,10 @@ mod tests {
             }
         };
         let add_bias = |y: Tensor, bias: &Option<Tensor>| match bias {
+            Some(bias) if skip.tiled_bias && !skip.bias => {
+                let tile = bias.broadcast_as(y.shape()).unwrap().contiguous().unwrap();
+                y.add(&tile).unwrap()
+            }
             Some(bias) if !skip.bias => y.broadcast_add(bias).unwrap(),
             _ => y,
         };
@@ -3607,7 +3658,7 @@ mod tests {
         };
         let _serial = serial();
         let n = bench_iters(30);
-        let variants: [(&str, Skip); 10] = [
+        let variants: [(&str, Skip); 11] = [
             ("full", Skip::default()),
             (
                 "no sdpa",
@@ -3678,6 +3729,14 @@ mod tests {
                     bias: true,
                     gelu: true,
                     residual: true,
+                    tiled_bias: false,
+                },
+            ),
+            (
+                "bias adds as tile + contiguous add",
+                Skip {
+                    tiled_bias: true,
+                    ..Skip::default()
                 },
             ),
         ];
@@ -3779,6 +3838,54 @@ mod tests {
                         device_name(&device)
                     ),
                     b,
+                );
+            }
+        }
+    }
+
+    /// Ways to add a row bias to `[rows, n]` activations: candle's broadcast add (a strided
+    /// binary kernel) against a materialized tile (one block copy) and a contiguous add.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_bias_add_variants() {
+        let _serial = serial();
+        for device in bench_devices() {
+            let dtype = activation_dtype(&device);
+            eprintln!(
+                "bias add variants on {} (us per call, back to back):",
+                device_name(&device)
+            );
+            for (rows, n) in [
+                (208usize, 896usize),
+                (208, 2688),
+                (208, 3584),
+                (104, 896),
+                (416, 896),
+            ] {
+                let y = f16_tensor(&noise(rows * n, 1, 1.0), &[rows, n], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let bias = f16_tensor(&noise(n, 2, 1.0), &[n], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let broadcast = per_op_us(&device, 50, || {
+                    let _ = y.broadcast_add(&bias).unwrap();
+                });
+                let tile = per_op_us(&device, 50, || {
+                    let _ = bias.broadcast_as((rows, n)).unwrap().contiguous().unwrap();
+                });
+                let tiled = bias.broadcast_as((rows, n)).unwrap().contiguous().unwrap();
+                let add = per_op_us(&device, 50, || {
+                    let _ = y.add(&tiled).unwrap();
+                });
+                let both = per_op_us(&device, 50, || {
+                    let _ = y
+                        .add(&bias.broadcast_as((rows, n)).unwrap().contiguous().unwrap())
+                        .unwrap();
+                });
+                eprintln!(
+                    "  [{rows}, {n}]: broadcast_add {broadcast:>6.1} | tile copy {tile:>6.1} + \
+                     contiguous add {add:>6.1} (together {both:>6.1})"
                 );
             }
         }
