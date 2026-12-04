@@ -12,9 +12,9 @@ use crate::{
 /// `silu(gate) * up` where `[gate | up] = gate_up.forward(&rms_norm(x, norm_weight, eps))` and the
 /// fused projection has `2 * intermediate` outputs (the gate rows first): the post-attention norm,
 /// the projection and the `SwiGLU` activation in one kernel when `gate_up` is an affine-quantized
-/// projection without bias on Metal that the kernel covers (K a multiple of 128, 1 to 24 rows, the
-/// norm weight in the dtype of `x`), the composed code otherwise. The result has `intermediate`
-/// columns.
+/// projection without bias on Metal that the kernel covers (K a multiple of 128, 1 to 24 rows, or
+/// up to 128 on a GPU with neural accelerators, the norm weight in the dtype of `x`), the composed
+/// code otherwise. The result has `intermediate` columns.
 ///
 /// # Errors
 ///
@@ -35,7 +35,7 @@ pub fn rms_norm_gate_up_swiglu(
     }
     if let Linear::Affine { w, bias: None } = gate_up
         && norm_weight.dtype() == x.dtype()
-        && super::rows_of(x) >= super::MIN_FUSED_ROWS
+        && super::fused_rows().gate_up.contains(super::rows_of(x))
     {
         let fusion = Fusion::new()
             .rms_norm(norm_weight, eps)

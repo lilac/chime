@@ -4,7 +4,8 @@
 //! bits {3, 4, 6, 8}, groups {32, 64, 128}, any `k` that is a multiple of the group (896, 1024,
 //! 3072, 2048 ... no GGML K-quant constraints), with CPU kernels (NEON, AVX2, portable) and Metal
 //! kernels (matrix-vector for 1 to a few rows, simdgroup kernels up to 48 rows, a tiled matrix
-//! kernel above). Every method here works on the CPU and on Metal.
+//! kernel above; on the GPUs with neural accelerators, M5 and later, kernels on those units from 4
+//! rows). Every method here works on the CPU and on Metal.
 //!
 //! # Performance contract
 //!

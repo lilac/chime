@@ -9,8 +9,9 @@ use crate::{
 
 /// `linear.forward(x) + residual` (`residual` has the shape of the result and the dtype of `x`),
 /// with the addition done inside the product kernel when the projection is an affine-quantized one
-/// on Metal that the kernel covers (K a multiple of 128, 1 to 48 rows) and the composed code
-/// otherwise. The projection's own bias is fused too.
+/// on Metal that the kernel covers (K a multiple of 128 and 1 to 48 rows, or on a GPU with neural
+/// accelerators K a multiple of 64 and any number of rows) and the composed code otherwise. The
+/// projection's own bias is fused too.
 ///
 /// # Errors
 ///
@@ -18,7 +19,7 @@ use crate::{
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
-        && super::rows_of(x) >= super::MIN_FUSED_ROWS
+        && super::fused_rows().residual.contains(super::rows_of(x))
         && residual.dims().last() == Some(&w.dims().0)
     {
         let fusion = Fusion::new().residual(residual);

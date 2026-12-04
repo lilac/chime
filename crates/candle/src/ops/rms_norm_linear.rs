@@ -10,8 +10,9 @@ use crate::{
 
 /// `linear.forward(&rms_norm(x, norm_weight, eps))`, with the norm done inside the product kernel
 /// (the activations are read once and the normalized ones never written) when the projection is
-/// an affine-quantized one on Metal that the kernel covers (K a multiple of 128, 1 to 48 rows,
-/// the norm weight in the dtype of `x`); every other case is the composed code.
+/// an affine-quantized one on Metal that the kernel covers (K a multiple of 128, 1 to 48 rows, or
+/// up to 128 on a GPU with neural accelerators, the norm weight in the dtype of `x`); every other
+/// case is the composed code.
 ///
 /// The projection's own bias is fused too.
 ///
@@ -26,7 +27,7 @@ pub fn rms_norm_linear(
 ) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && norm_weight.dtype() == x.dtype()
-        && super::rows_of(x) >= super::MIN_FUSED_ROWS
+        && super::fused_rows().norm_linear.contains(super::rows_of(x))
     {
         let fusion = Fusion::new().rms_norm(norm_weight, eps);
         let fusion = match bias {

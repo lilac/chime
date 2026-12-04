@@ -14,7 +14,8 @@
 //!
 //! [`FusionPolicy`] says which of them a [`Qwen3Block`](crate::block::Qwen3Block) uses; it
 //! defaults to all of them (the ops are exact fallbacks on the CPU, for dense weights, for sizes
-//! the kernels do not cover and, in the block, whenever an adapter is active on a fused projection)
+//! the kernels do not cover, for numbers of rows where fusing does not pay ([`FusedRows`]) and, in
+//! the block, whenever an adapter is active on a fused projection)
 //! and can be turned off for an A/B comparison with the environment variable `CHIME_CANDLE_FUSION`
 //! (`0` / `off` / `none`, or a comma separated list of `norm_linear`, `gate_up`, `residual`).
 //!
@@ -27,13 +28,109 @@ mod gate_up_swiglu;
 mod linear_residual;
 mod rms_norm_linear;
 
-/// The fewest activation rows from which the fused products are used. With fewer rows the product
-/// kernels of the fork that take the work around the product (the simdgroup-matrix kernel, which
-/// wastes 7 of every 8 columns of its multiply on one row) are slower than the vector kernels that
-/// the composed code runs, by more than the saved dispatches are worth (measured on an Apple M5
-/// Max: a step of one beam is 7 to 11 % slower with the fused ops, with 6 and more beams 12 to 18
-/// % faster).
-pub const MIN_FUSED_ROWS: usize = 5;
+/// The numbers of activation rows for which a fused product is used (inclusive). Outside, the
+/// vector kernels of the fork that the composed code runs are as fast or faster than the kernels
+/// that take the work around the product: with one row 7 of 8 columns of their multiply are wasted,
+/// which costs more than the dispatches saved are worth, and the norm of the input of a layer is
+/// not worth fusing from the second tile of 16 rows of the accelerator kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rows {
+    /// The fewest rows.
+    pub min: usize,
+    /// The most rows.
+    pub max: usize,
+}
+
+impl Rows {
+    /// Whether a product of `rows` activation rows is fused.
+    #[must_use]
+    pub const fn contains(&self, rows: usize) -> bool {
+        self.min <= rows && rows <= self.max
+    }
+}
+
+/// The row ranges of the three fused products. Measured on an Apple M5 Max in the model-API step of
+/// the Pinyin model (`examples/kit_bench.rs`, `ab`, the accelerator kernels on, one step of each
+/// policy after the other, 300 steps per policy, two sessions that agree to 1 %): fused `gate_up`
+/// is ahead from 2 rows (by 7, 9 and 11 to 13 % at 2, 3 and 4 rows and more, 8 % at 18 rows),
+/// `residual` from 2 rows (1 to 3 %), `norm_linear` from 4 rows (2.5 % ahead; 1.5 % behind at 2
+/// rows, even at 3, and 2 % behind at 18 rows, where the kernel takes two tiles of 16 rows), and
+/// none of them with one row (2 to 6 % behind). The environment variable
+/// `CHIME_CANDLE_FUSION_ROWS` overrides them for such measurements: `1` (every product from one
+/// row, no maximum), or a comma separated list like `norm_linear=4-16,gate_up=2,residual=2-`
+/// (`op=min`, `op=min-max`, `op=min-`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusedRows {
+    /// [`rms_norm_linear`].
+    pub norm_linear: Rows,
+    /// [`rms_norm_gate_up_swiglu`].
+    pub gate_up: Rows,
+    /// [`linear_residual`].
+    pub residual: Rows,
+}
+
+impl FusedRows {
+    /// The measured ranges.
+    pub const MEASURED: Self = Self {
+        norm_linear: Rows { min: 4, max: 16 },
+        gate_up: Rows {
+            min: 2,
+            max: usize::MAX,
+        },
+        residual: Rows {
+            min: 2,
+            max: usize::MAX,
+        },
+    };
+
+    /// Parses the value of `CHIME_CANDLE_FUSION_ROWS` (the other products keep the measured ranges;
+    /// unknown names and bad numbers are ignored).
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        let mut rows = Self::MEASURED;
+        if let Ok(min) = value.trim().parse::<usize>() {
+            let all = Rows {
+                min,
+                max: usize::MAX,
+            };
+            return Self {
+                norm_linear: all,
+                gate_up: all,
+                residual: all,
+            };
+        }
+        for item in value.split(',') {
+            let Some((name, range)) = item.split_once('=') else {
+                continue;
+            };
+            let (min, max) = match range.trim().split_once('-') {
+                Some((min, "")) => (min.trim().parse::<usize>(), Ok(usize::MAX)),
+                Some((min, max)) => (min.trim().parse::<usize>(), max.trim().parse::<usize>()),
+                None => (range.trim().parse::<usize>(), Ok(usize::MAX)),
+            };
+            let (Ok(min), Ok(max)) = (min, max) else {
+                continue;
+            };
+            let range = Rows { min, max };
+            match name.trim() {
+                "norm_linear" => rows.norm_linear = range,
+                "gate_up" => rows.gate_up = range,
+                "residual" => rows.residual = range,
+                _ => {}
+            }
+        }
+        rows
+    }
+}
+
+/// The ranges in force (the environment is read once per process).
+pub(crate) fn fused_rows() -> FusedRows {
+    static ROWS: OnceLock<FusedRows> = OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_FUSION_ROWS")
+            .map_or(FusedRows::MEASURED, |v| FusedRows::parse(&v))
+    })
+}
 
 /// Number of rows of `x` (the product of its leading dimensions).
 fn rows_of(x: &crate::device::Tensor) -> usize {
@@ -238,7 +335,40 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::FusionPolicy;
+    use super::{FusedRows, FusionPolicy, Rows};
+
+    #[test]
+    fn the_row_ranges_parse_the_environment_value() {
+        let from = |min| Rows {
+            min,
+            max: usize::MAX,
+        };
+        let all = |min| FusedRows {
+            norm_linear: from(min),
+            gate_up: from(min),
+            residual: from(min),
+        };
+        assert_eq!(FusedRows::parse("1"), all(1));
+        assert_eq!(FusedRows::parse(" 7 "), all(7));
+        assert_eq!(
+            FusedRows::parse("gate_up=3, residual = 5-9, norm_linear=2-"),
+            FusedRows {
+                norm_linear: from(2),
+                gate_up: from(3),
+                residual: Rows { min: 5, max: 9 },
+            }
+        );
+        assert_eq!(
+            FusedRows::parse("bogus,gate_up=x,other=2,residual=4-y"),
+            FusedRows::MEASURED
+        );
+        assert_eq!(FusedRows::parse(""), FusedRows::MEASURED);
+        let norm = FusedRows::MEASURED.norm_linear;
+        assert!(!norm.contains(3) && norm.contains(4) && norm.contains(16) && !norm.contains(17));
+        assert!(
+            !FusedRows::MEASURED.gate_up.contains(1) && FusedRows::MEASURED.gate_up.contains(1000)
+        );
+    }
 
     #[test]
     fn the_policy_parses_the_environment_value() {
