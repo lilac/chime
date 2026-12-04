@@ -1,26 +1,24 @@
 //! Candle arms of the rewrite test suites and the gates R.1 to R.3 of WS-R (ownership: WS-R).
 //!
-//! Three layers, from cheap to expensive:
+//! Two layers, from cheap to expensive:
 //!
 //! 1. **Self-contained** (no fixtures, run everywhere, on the CPU and on Metal): [`reference`]
 //!    compares a random tiny pack (dense or 4-bit, tied or not, with and without the rewrite
 //!    `LoRA`) logit for logit with an independent `f64` host implementation of the Qwen3 decoder,
-//!    through prefill, incremental decode and KV arena growth; [`generic`] runs the generation
-//!    tests of `model.rs` on a zero-weight pack; [`sampling`] pins the greedy tie rule and the
-//!    sampler.
+//!    through prefill, incremental decode and KV arena growth; [`generic`] runs the generation tests
+//!    of `model.rs` on a zero-weight pack; [`sampling`] pins the greedy tie rule and the sampler.
 //! 2. **Gates with the real packs and the real engine's dumps** ([`golden`], `golden/voice/
 //!    real_engine`, `models/rewrite-run-{lora,nolora}`): R.1 greedy token ids and first-step logits
 //!    per prompt under the near-tie rule of `golden/voice/tolerances.json`, the `rewrite_sampler`
 //!    dump bit for bit (in [`sampling`]), R.2 the three greedy rewrites of the A/B driver equal to
-//!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and passes;
-//!    `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
-//! 3. **R.3 latency** ([`latency`], `#[ignore]`, run by hand under `with-bench-lock`).
+//!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and
+//!    passes; `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
 //!
 //! | variable | meaning |
 //! |---|---|
 //! | `CHIME_VOICE_GOLDEN_DIR` | `golden/voice` (default: `CHIME_GOLDEN_DIR` itself or its sibling `../voice`) |
 //! | `CHIME_MODELS` | the model packs (`rewrite-run-lora`, `rewrite-run-nolora`; default `<golden/voice>/../../models`) |
-//! | `CHIME_TEST_DEVICES` | `cpu` (CPU only), `all` (CPU and GPU); default: the GPU when there is one |
+//! | `CHIME_TEST_DEVICES` | `cpu` (CPU only, product-API tests included), `all` (CPU and GPU); default: the GPU when there is one |
 //!
 //! ```text
 //! source $CHIME_PORT/env.sh
@@ -134,6 +132,15 @@ fn tiny_devices() -> Vec<Device> {
     }
     v.extend(gpu());
     v
+}
+
+/// Makes the tests that load through the product API (`Qwen3RewriteModel::load`, which picks
+/// `device::default_device()`) honour `CHIME_TEST_DEVICES=cpu`. The switch is process-wide and is
+/// never released, so tests running in parallel threads agree with each other.
+fn apply_device_request() {
+    if std::env::var("CHIME_TEST_DEVICES").is_ok_and(|s| s == "cpu") {
+        device::set_force_cpu(true);
+    }
 }
 
 /// The devices of the real-pack gates: the GPU when there is one (`cpu`: the CPU, `all`: both).

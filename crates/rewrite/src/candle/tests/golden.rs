@@ -8,7 +8,9 @@ use chime_candle::{
 };
 use serde_json::Value;
 
-use super::{model_pack, read_golden, read_json, real_devices, voice_golden_dir};
+use super::{
+    apply_device_request, model_pack, read_golden, read_json, real_devices, voice_golden_dir,
+};
 use crate::{
     ChatLm, Qwen3Config, Qwen3RewriteModel, SamplingConfig,
     candle::{lm::CandleChatLm, sample},
@@ -331,6 +333,7 @@ fn check_ab(variant: &str, expected: &[(usize, &str); 3]) {
     let Some(pack) = model_pack(&golden, &format!("rewrite-run-{variant}")) else {
         return;
     };
+    apply_device_request();
     let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
     for ((text, instruction), (tokens, want)) in AB_CASES.iter().zip(expected) {
         let mut deltas = 0usize;
@@ -367,6 +370,7 @@ fn r2_the_dumped_prompts_produce_the_dumped_text() {
         let Some(pack) = model_pack(&golden, &format!("rewrite-run-{variant}")) else {
             return;
         };
+        apply_device_request();
         let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
         let sampling = SamplingConfig {
             max_tokens: Some(160),

@@ -11,7 +11,7 @@ use chime_nn::build_gpt2_byte_encoder;
 use serde_json::Value;
 use tempfile::tempdir;
 
-use super::Pack;
+use super::{Pack, apply_device_request};
 use crate::{EosTokenIds, Qwen3Config, Qwen3RewriteModel, RewriteError, SamplingConfig};
 
 fn write_zero_tokenizer(dir: &Path, use_tokenizer_json: bool) -> (u32, u32) {
@@ -175,6 +175,7 @@ fn write_zero_pack(dir: &Path, sharded: bool, use_tokenizer_json: bool) {
 fn synthetic_tiny_qwen3_streams_and_cancels() {
     let tmp = tempdir().unwrap();
     write_zero_pack(tmp.path(), false, false);
+    apply_device_request();
     let model = Qwen3RewriteModel::<CandleBackend>::load(tmp.path()).unwrap();
 
     // 1. Streaming greedy decode produces exact deterministic output `OK!`.
@@ -238,6 +239,7 @@ fn synthetic_tiny_qwen3_streams_and_cancels() {
 fn sharded_safetensors_and_tokenizer_json_load_end_to_end() {
     let tmp = tempdir().unwrap();
     write_zero_pack(tmp.path(), true, true);
+    apply_device_request();
     let model = Qwen3RewriteModel::<CandleBackend>::load(tmp.path()).unwrap();
     let res = model
         .generate_stream("hello", "rewrite", &[], &SamplingConfig::greedy(), |_| true)
