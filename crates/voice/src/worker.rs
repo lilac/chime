@@ -24,7 +24,8 @@ use crate::{
     deliver_hygiene::{clean_deliver_residual_artifacts, strip_rolling_chunk_mid_phrase_period},
     edit_tagger::{BidirEditTagger, EditTagDecision, normalize_script_punctuation_and_spacing},
     mel::{SAMPLE_RATE, compress_long_silences, find_low_energy_split, has_speech_energy},
-    model::{PreviewCancel, Qwen3AsrEngine, StreamCache},
+    model::{Qwen3AsrEngine, StreamCache},
+    model_config::PreviewCancel,
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex},
     postprocess::clean_transcript_with_style,
     protocol::{

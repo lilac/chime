@@ -15,6 +15,7 @@ mod edit_tagger;
 mod error;
 mod mel;
 mod model;
+mod model_config;
 mod phonetic_rag;
 mod postprocess;
 mod protocol;
@@ -30,9 +31,9 @@ pub use crate::{
         HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
         has_speech_energy,
     },
-    model::{
-        AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
-        VoiceQuantConfig,
+    model::{Qwen3AsrEngine, StreamCache},
+    model_config::{
+        AudioTowerConfig, PreviewCancel, TextDecoderConfig, VoiceModelConfig, VoiceQuantConfig,
     },
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
