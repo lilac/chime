@@ -56,7 +56,9 @@ pub struct DecodeOut {
     pub ids: Vec<i32>,
     /// A repetition loop was detected and trimmed.
     pub hit_loop: bool,
-    /// The loop observed `cancel` and stopped early (`ids` is empty).
+    /// The loop observed `cancel` and stopped early. `ids` is then unspecified (the reference
+    /// device returns the tokens decoded so far on its `EAGLE` path, nothing on the others), so
+    /// callers must ignore it.
     pub cancelled: bool,
 }
 
