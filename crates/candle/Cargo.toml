@@ -14,6 +14,7 @@ candle-core = { workspace = true }
 candle-nn = { workspace = true }
 chime-nn = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Apple targets (macOS + iOS): Metal and Accelerate are always compiled in and chosen at run time
@@ -25,3 +26,4 @@ candle-nn = { workspace = true, features = ["metal", "accelerate"] }
 
 [dev-dependencies]
 chime-golden = { workspace = true }
+safetensors = { workspace = true }

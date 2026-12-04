@@ -310,7 +310,9 @@ dependencies = [
  "candle-nn",
  "chime-golden",
  "chime-nn",
+ "safetensors",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
