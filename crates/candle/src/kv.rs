@@ -10,12 +10,12 @@
 //! (PLAN 5c). This module never concatenates and never copies a parent:
 //!
 //! * **One arena per prefix.** [`KvArena`] owns one `[2 * layers, n_kv, capacity, head_dim]` device
-//!   tensor (all layers and both K and V in one buffer; one allocation, one-dispatch copies).
-//!   Positions are **append-only**: a position, once written, is never overwritten while anyone can
-//!   still see it. Appending is one `kv_append_rows` dispatch per layer and tensor (the fork's
+//!   tensor (all layers and both K and V in one buffer; one allocation, one-dispatch copies). A
+//!   position is **never overwritten while anyone can still see it** (see "Who holds which
+//!   position" below). Appending is one `kv_append_rows` dispatch per layer and tensor (the fork's
 //!   in-place kernel; no `concatenate`, no growth copy per step).
 //! * **Beams are handles.** A [`BeamKvHandle`] is `(arena, visible prefix range, persistent chain
-//!   of the positions it owns)`: cloning it is two reference-count bumps, creating a child is one
+//!   of the positions it owns)`: cloning it is three reference-count bumps, creating a child is one
 //!   chain node; **forking a beam copies nothing**, siblings share the parent's prefix *and*
 //!   suffix. Handles are immutable values: a step never mutates its parents, children stay valid
 //!   after their parents are dropped.
@@ -26,32 +26,51 @@
 //!   explicit tree (`RowParent::Row`), so `N` candidate tokens are `N` rows, not a padded `[B,
 //!   L_max]` rectangle.
 //! * **The attention reads only what a row sees.** The plan lists, per row, the shared prefix run
-//!   and the row's own positions; the fork's ragged decode kernel reads exactly those (the dense
-//!   `[rows, arena tail]` mask of the composed attention is only built when the composed code
-//!   runs), so the cost of a step follows the length of its rows, not the length of the arena tail
-//!   that every discarded beam leaves behind, and nothing is ever copied: this is the zero-copy
-//!   "tree" design of the decode-step spike with the purpose-built kernel that the spike's bound
-//!   asks for. Through [`RaggedStep::layer`] the whole attention of a layer (q / k norm, rotation,
-//!   cache write and attention) is one dispatch.
+//!   and the row's own positions, in any order and anywhere in the arena; the fork's ragged decode
+//!   kernel reads exactly those (the dense `[rows, window]` mask of the composed attention is only
+//!   built when the composed code runs), so the cost of a step follows the length of its rows, not
+//!   the size of the arena, and nothing is ever copied: this is the zero-copy "tree" design of the
+//!   decode-step spike with the purpose-built kernel that the spike's bound asks for. Through
+//!   [`RaggedStep::layer`] the whole attention of a layer (q / k norm, rotation, cache write and
+//!   attention) is one dispatch.
 //!
 //! One step at a time: a [`RaggedStep`] or a [`CachedStep`] claims the arena from planning to
-//! `finish` / `commit` / drop, because every step allocates its positions at the free tail. A
-//! second ragged step planned meanwhile is an error (not a silent overlap); the owner's `begin`
-//! moves to a copy-on-write storage instead.
+//! `finish` / `commit` / drop, because every step allocates its positions from the same free
+//! list. A second ragged step planned meanwhile is an error (not a silent overlap); the owner's
+//! `begin` moves to a copy-on-write storage instead.
 //!
-//! The representation is private behind the handle types so that a paged / block-table layout and a
-//! fused ragged flash-decode kernel (WS-O) can replace it without touching the engines.
+//! The representation is private behind the handle types so that a paged / block-table layout can
+//! replace it without touching the engines.
+//!
+//! # Who holds which position
+//!
+//! Every position of an arena has **holders**, counted exactly (`kv_positions.rs`): the owner's
+//! cached prefix (`0..offset()`, once per [`KvArena`] and clone), the lease that a handle keeps on
+//! the prefix range it was made from (shared by all its descendants), and the chain node of every
+//! position a beam wrote. Each holder is a value with a destructor, so a position is free again
+//! when the last handle that can read it is dropped, **while other handles of the same arena are
+//! alive** and without copying anything. The replay cache of a beam search keeps the handles of
+//! the last decode alive while the next one runs, so "no handle is alive" never happens; the arena
+//! nevertheless stays as large as the hypotheses that are alive, not as the history of all the
+//! decodes.
+//!
+//! The rows of a step get the lowest run of consecutive free positions above a reserve
+//! (a reserve of 16 positions above the end of the owner's prefix, which the owner keeps for its
+//! own growth), else the lowest anywhere, and the arena grows only when there is none.
+//! [`KvArena::window`] (one past the highest held position, the `kv_len` of the plan of a step)
+//! therefore follows the live context; only the composed attention, which reads a dense mask over
+//! the whole window, pays for it.
 //!
 //! # Copy-on-write
 //!
-//! Handles keep the arena alive through a reference count. The owner ([`KvArena`], i.e. the prefix
-//! cache) appends in place only while nobody else could be reading the positions it writes:
-//! extending at the end of the prefix is in place as long as no handle has allocated positions
-//! beyond it; truncating (`keep < offset`) is in place only while the arena is unshared;
-//! otherwise the owner moves to a fresh arena holding a copy of the kept prefix and the handles
-//! keep the old one. Handles of different arenas can be mixed in one step (a parent of a foreign
-//! arena is imported into the step's arena once; an empty one has nothing to import), so a step is
-//! always correct, never a silent `continue`.
+//! Handles keep the arena alive through a reference count. The owner ([`KvArena`], i.e. the
+//! prefix cache) writes in place whenever nobody can see the positions it writes: extending the
+//! prefix, truncating (always in place: nothing is copied) and appending over the rewound tail
+//! are in place unless a handle or a clone still sees one of the positions to write; then the
+//! owner moves to a fresh storage holding a copy of its prefix and the handles keep the old one.
+//! Handles of different arenas can be mixed in one step (a parent of a foreign arena is imported
+//! into the step's arena once; an empty one has nothing to import), so a step is always correct,
+//! never a silent `continue`.
 //!
 //! # Empty prefixes and steps
 //!
@@ -61,25 +80,24 @@
 //! panic on Metal when they run on zero positions (a gather, a cast) are never given any, see the
 //! empty-tensor notes of [`crate::device`].
 //!
-//! # Growth and reuse
+//! # Growth
 //!
-//! A step that needs more room than the arena has grows it into a new, larger storage that holds a
-//! copy of everything claimed so far; the old storage forwards to it, so every existing handle
-//! keeps working at the same positions and the owner adopts the new storage before its next
-//! mutation. Positions claimed by beams are reclaimed when the owner hands out a new root while no
-//! handle is alive (the usual "same prefix, next keystroke" flow runs in a constant arena); while
-//! handles are alive (a replay cache), the arena grows by doubling instead.
+//! A step that finds no run of free positions grows the arena into a new, larger storage that
+//! holds a copy of every position below the window; the old storage forwards to it, so every
+//! existing handle keeps working at the same positions and the owner adopts the new storage
+//! before its next mutation. With the positions of dead beams reclaimed one by one, a session
+//! reaches its size in the first decodes and stays there.
 //!
 //! # No host synchronization
 //!
 //! Nothing in this module reads a device tensor back: planning is host bookkeeping plus one small
-//! upload per step (positions, the append offset and the visibility mask).
+//! upload per step (positions, the append offset and the key plan).
 
 use std::{
     fmt,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -90,6 +108,11 @@ use crate::{
     device::{DType, Device, Error, Result, Tensor},
     ops::{fused_attention, qk_rope_append},
 };
+
+#[path = "kv_positions.rs"]
+mod positions;
+
+use positions::{Lease, Positions, Reservation};
 
 /// Extra positions a grown arena gets beyond what the growing step needs.
 const GROW_HEADROOM: usize = 64;
@@ -169,13 +192,13 @@ struct ArenaStorage {
     keys: Vec<Tensor>,
     /// The same for the values.
     values: Vec<Tensor>,
-    /// First position nobody has claimed: positions `>= tail` are free.
-    tail: AtomicUsize,
-    /// Set while a step is in flight (see [`Claim`]); shared by a storage and the storages it
-    /// grew into, which are one lineage as far as positions go.
+    /// Who still needs which position (see `kv_positions.rs`); shared by a storage and the
+    /// storages it grew into, which are one lineage as far as positions go.
+    positions: Arc<Positions>,
+    /// Set while a step is in flight (see [`Claim`]); shared like `positions`.
     claimed: Arc<AtomicBool>,
-    /// Set when a step needed more room: the storage that holds a copy of `0..tail` and carries
-    /// on (the positions of this storage stay valid in it).
+    /// Set when a step needed more room: the storage that holds a copy of every position below
+    /// the window and carries on (the positions of this storage stay valid in it).
     grown: OnceLock<Arc<ArenaStorage>>,
 }
 
@@ -184,7 +207,7 @@ impl fmt::Debug for ArenaStorage {
         f.debug_struct("ArenaStorage")
             .field("shape", &self.shape)
             .field("cap", &self.cap)
-            .field("tail", &self.tail.load(Ordering::Relaxed))
+            .field("positions", &self.positions)
             .field("grown", &self.grown.get().is_some())
             .finish_non_exhaustive()
     }
@@ -231,7 +254,7 @@ impl ArenaStorage {
             data,
             keys,
             values,
-            tail: AtomicUsize::new(0),
+            positions: Arc::new(Positions::default()),
             claimed: Arc::new(AtomicBool::new(false)),
             grown: OnceLock::new(),
         })
@@ -265,30 +288,53 @@ impl ArenaStorage {
     }
 
     /// A new storage of at least `cap` positions holding a copy of positions `0..len` of `self`.
-    /// A grown successor (`successor`) continues the lineage and shares the in-flight flag; a
-    /// copy-on-write fork of the owner starts an independent one.
+    /// A grown successor (`successor`) continues the lineage and shares its position accounting
+    /// and its in-flight flag; a copy-on-write fork of the owner starts an independent lineage
+    /// (nobody holds a position of it yet).
     fn fork(&self, len: usize, cap: usize, successor: bool) -> Result<Arc<Self>> {
         let mut new = Self::build(self.shape, cap.max(len).max(1), &self.device)?;
         if successor {
             new.claimed = Arc::clone(&self.claimed);
+            new.positions = Arc::clone(&self.positions);
         }
         new.copy_prefix_from(self, len)?;
-        new.tail.store(len, Ordering::SeqCst);
         Ok(Arc::new(new))
     }
 
     /// Returns `self` or, when `needed` positions do not fit, the grown successor (created and
-    /// registered as the forwarding target on first use).
+    /// registered as the forwarding target on first use). The successor holds a copy of every
+    /// position below the window, at the same positions, so every existing handle keeps working.
     fn with_room(self: &Arc<Self>, needed: usize) -> Result<Arc<Self>> {
         let cur = self.resolve();
         if needed <= cur.cap {
             return Ok(cur);
         }
         let cap = grown_capacity(&cur.shape, cur.cap, needed)?;
-        let new = cur.fork(cur.tail.load(Ordering::SeqCst), cap, true)?;
+        let new = cur.fork(cur.positions.window(), cap, true)?;
         // Single-threaded owner: nobody else can have set it since `resolve`.
         let _ = cur.grown.set(Arc::clone(&new));
         Ok(cur.grown.get().map_or(new, Arc::clone))
+    }
+
+    /// Holds `n` consecutive free positions (growing the lineage when it has none): the storage to
+    /// use, which may be a grown successor of `self`, and the first position.
+    fn allocate(self: &Arc<Self>, n: usize) -> Result<(Arc<Self>, usize)> {
+        let mut cur = self.resolve();
+        if let Some(start) = cur.positions.alloc(n, cur.cap) {
+            return Ok((cur, start));
+        }
+        let needed = cur
+            .positions
+            .window()
+            .checked_add(n)
+            .ok_or_else(|| Error::Msg("kv arena: the positions overflow".into()))?;
+        cur = cur.with_room(needed)?;
+        // Room for `window + n` positions: a run at the end of the window always fits.
+        let start = cur
+            .positions
+            .alloc(n, cur.cap)
+            .ok_or_else(|| Error::Msg("kv arena: no room for the step after growing".into()))?;
+        Ok((cur, start))
     }
 
     fn check_layer(&self, layer: usize) -> Result<()> {
@@ -341,8 +387,8 @@ impl ArenaStorage {
 }
 
 /// The claim of the step in flight on an arena lineage (RAII): every step allocates its positions
-/// at the free tail, so two steps in flight would overwrite each other. Released when the step is
-/// finished, committed or dropped.
+/// from the one free list, and the owner appends at the end of its prefix, so two steps in flight
+/// would overwrite each other. Released when the step is finished, committed or dropped.
 #[derive(Debug)]
 struct Claim(Arc<AtomicBool>);
 
@@ -378,20 +424,38 @@ impl Drop for Claim {
 /// [`CachedStep::attend`] per layer (append the new rows, attend over the cache), then
 /// [`commit`](Self::commit).
 ///
-/// `Clone` shares the storage; the two clones diverge through copy-on-write on their first
-/// divergent append, so a clone is a cheap snapshot.
-#[derive(Debug, Clone)]
+/// `Clone` shares the storage and holds the cached positions once more; the two clones diverge
+/// through copy-on-write on the first append that would overwrite a position the other one still
+/// sees, so a clone is a cheap snapshot.
+#[derive(Debug)]
 pub struct KvArena {
     shape: KvShape,
     storage: Arc<ArenaStorage>,
     offset: usize,
 }
 
+impl Clone for KvArena {
+    fn clone(&self) -> Self {
+        self.storage.positions.retain(0, self.offset);
+        Self {
+            shape: self.shape,
+            storage: Arc::clone(&self.storage),
+            offset: self.offset,
+        }
+    }
+}
+
+impl Drop for KvArena {
+    fn drop(&mut self) {
+        self.storage.positions.release(0, self.offset);
+    }
+}
+
 impl KvArena {
     /// Creates an arena for `capacity` positions on `device`, zero-initialized.
     ///
-    /// It grows (copying the cached prefix once, doubling) when a step needs more room, so
-    /// `capacity` is a hint; size it for the expected prompt plus the beam tail
+    /// It grows (copying what is held once, doubling) when a step needs more room, so `capacity`
+    /// is a hint; size it for the expected prompt plus the hypotheses that are alive at once
     /// (`prompt + 192` is a good default for the Pinyin engine).
     ///
     /// # Errors
@@ -404,6 +468,21 @@ impl KvArena {
             storage: ArenaStorage::new(shape, capacity, device)?,
             offset: 0,
         })
+    }
+
+    /// One past the highest position anyone can still read: the cached prefix, the positions of
+    /// the beams that are alive and the room between them. This is the attention window of a
+    /// step (the `kv_len` of its plan): it follows the live context, not the history of the
+    /// arena.
+    #[must_use]
+    pub fn window(&self) -> usize {
+        self.storage.positions.window()
+    }
+
+    /// Number of positions somebody still holds (the cached prefix, live beams, leases).
+    #[must_use]
+    pub fn live_positions(&self) -> usize {
+        self.storage.positions.held()
     }
 
     /// The geometry of the arena.
@@ -437,24 +516,23 @@ impl KvArena {
     }
 
     /// Rewinds the cache to its first `keep` positions (speculative rollback, prefix-cache
-    /// reuse). A `keep` at or beyond `offset()` is a no-op. In place when the arena is unshared;
-    /// when handles or clones still reference positions at or beyond `keep` the arena moves to a
-    /// fresh storage holding a copy of the kept positions (see the module docs).
+    /// reuse). A `keep` at or beyond `offset()` is a no-op. Always in place and free: the
+    /// positions beyond `keep` that a handle or a clone still sees stay as they are, and the next
+    /// append moves to a fresh storage only if it would overwrite one of them (see the module
+    /// docs).
     ///
     /// # Errors
     ///
-    /// Fails when the copy-on-write storage cannot be allocated.
+    /// Never fails today; the `Result` is kept for the storages that may have to move.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn truncate(&mut self, keep: usize) -> Result<()> {
         if keep >= self.offset {
             return Ok(());
         }
         self.adopt_grown();
-        if Arc::strong_count(&self.storage) == 1 {
-            self.storage.tail.store(keep, Ordering::SeqCst);
-        } else {
-            self.storage = self.storage.fork(keep, self.storage.cap, false)?;
-        }
+        self.storage.positions.release(keep, self.offset);
         self.offset = keep;
+        self.storage.positions.set_owner_end(keep);
         Ok(())
     }
 
@@ -468,8 +546,9 @@ impl KvArena {
     }
 
     /// Starts a step that will append `new_tokens` positions at `offset()` (possibly none): makes
-    /// room (growing or copy-on-write when needed) and uploads the append offset once. Nothing is
-    /// committed until [`Self::commit`].
+    /// room (growing, or copy-on-write when a handle or a clone still sees the positions the
+    /// step would overwrite) and uploads the append offset once. Nothing is committed until
+    /// [`Self::commit`].
     ///
     /// # Errors
     ///
@@ -489,21 +568,33 @@ impl KvArena {
                     max_capacity(&self.shape),
                 )
             })?;
+        // One step at a time: claim the lineage first, so that an error leaves everything as it
+        // was.
+        let mut claim = Claim::try_new(&self.storage).ok_or_else(Claim::busy)?;
         self.adopt_grown();
-        if Arc::strong_count(&self.storage) == 1 {
-            // No handle is alive: whatever beams claimed beyond the prefix is garbage.
-            self.storage.tail.store(self.offset, Ordering::SeqCst);
-        }
-        let claimed = self.storage.tail.load(Ordering::SeqCst) != self.offset;
-        if claimed || needed > self.storage.cap {
+        if self.storage.positions.is_free(self.offset, needed) {
+            // Nobody sees the positions of the step: they are appended in place, in a larger
+            // storage of the same lineage when the arena is full.
+            if needed > self.storage.cap {
+                self.storage = self.storage.with_room(needed)?;
+            }
+        } else {
+            // A handle or a clone still sees a position the step would overwrite (a beam of the
+            // last search, the tail of a rewound prefix): the owner moves to a fresh storage
+            // holding a copy of its prefix, and the handles keep the old one.
             let cap = if needed > self.storage.cap {
                 grown_capacity(&self.shape, self.storage.cap, needed)?
             } else {
                 self.storage.cap
             };
-            self.storage = self.storage.fork(self.offset, cap, false)?;
+            let fresh = self.storage.fork(self.offset, cap, false)?;
+            fresh.positions.retain(0, self.offset);
+            fresh.positions.set_owner_end(self.offset);
+            self.storage.positions.release(0, self.offset);
+            self.storage = fresh;
+            // the fresh lineage has a flag of its own (never busy)
+            claim = Claim::try_new(&self.storage).ok_or_else(Claim::busy)?;
         }
-        let claim = Claim::try_new(&self.storage).ok_or_else(Claim::busy)?;
         let start = u32::try_from(self.offset)
             .map_err(|_| Error::Msg("kv arena: offset overflow".into()))?;
         Ok(CachedStep {
@@ -527,11 +618,14 @@ impl KvArena {
                 "kv arena: the step was not begun on this arena at its current offset".into(),
             ));
         }
-        self.offset = self
+        let end = self
             .offset
             .checked_add(step.len)
             .ok_or_else(|| Error::Msg("kv arena: the cached positions overflow".into()))?;
-        self.storage.tail.store(self.offset, Ordering::SeqCst);
+        // The step wrote positions nobody could see (`begin` checked): they are the owner's now.
+        self.storage.positions.retain(self.offset, end);
+        self.offset = end;
+        self.storage.positions.set_owner_end(end);
         Ok(())
     }
 
@@ -554,46 +648,27 @@ impl KvArena {
     /// owner never change what it sees.
     #[must_use]
     pub fn to_beam_kv(&self) -> BeamKvHandle {
-        // Decide before taking our own reference to the newest storage: it would count as alive.
-        let reclaim = !self.handles_alive();
         let store = self.storage.resolve();
-        if reclaim {
-            // No handle is alive: the positions beyond the prefix are free again.
-            store.tail.store(self.offset, Ordering::SeqCst);
-        }
+        // The handle (and every child of it) holds the prefix as long as it lives, so that a
+        // rewind or an append of the owner never changes what it sees.
+        let lease = store.positions.root_lease(self.offset);
         BeamKvHandle {
             store,
             lo: 0,
             hi: self.offset,
+            lease,
             chain: None,
         }
     }
 
     /// Moves to the storage the beams grew this one into (it holds a copy of everything below
-    /// its `tail`, so the cached prefix is intact) before the owner mutates anything: the owner
+    /// the window, so the cached prefix is intact) before the owner mutates anything: the owner
     /// must never modify a storage that has a successor, or the successor would go stale.
     fn adopt_grown(&mut self) {
         let newest = self.storage.resolve();
         if !Arc::ptr_eq(&newest, &self.storage) {
             self.storage = newest;
         }
-    }
-
-    /// Whether a handle or a clone can still see positions of this arena or of a storage it grew
-    /// into. The owner holds one reference to its storage and every storage holds one to its
-    /// successor, so one reference per storage is "nobody else".
-    fn handles_alive(&self) -> bool {
-        let mut cur = &self.storage;
-        if Arc::strong_count(cur) > 1 {
-            return true;
-        }
-        while let Some(next) = cur.grown.get() {
-            if Arc::strong_count(next) > 1 {
-                return true;
-            }
-            cur = next;
-        }
-        false
     }
 }
 
@@ -730,13 +805,32 @@ impl LayerAttend for CachedLayer<'_> {
     }
 }
 
-/// One own position of a beam in the arena (persistent singly linked list, newest first).
+/// One own position of a beam in the arena (persistent singly linked list, newest first). The
+/// node **holds** its position: it is free again when the last handle whose chain contains the
+/// node is gone, whatever else of the arena is alive.
 #[derive(Debug)]
 struct ChainNode {
     parent: Option<Arc<ChainNode>>,
     pos: u32,
     /// Number of nodes up to and including this one.
     depth: u32,
+    positions: Arc<Positions>,
+}
+
+impl Drop for ChainNode {
+    fn drop(&mut self) {
+        let pos = self.pos as usize;
+        self.positions.release(pos, pos + 1);
+        // Unlink the ancestors that nobody else holds one at a time: a chain of a million nodes
+        // must not drop recursively.
+        let mut next = self.parent.take();
+        while let Some(node) = next {
+            match Arc::try_unwrap(node) {
+                Ok(mut owned) => next = owned.parent.take(),
+                Err(_shared) => break,
+            }
+        }
+    }
 }
 
 /// The arena positions of a chain, oldest first.
@@ -765,7 +859,9 @@ pub struct BeamKvHandle {
     /// The beam sees the arena positions `lo..hi` ...
     lo: usize,
     hi: usize,
-    /// ... plus the positions of its own suffix.
+    /// ... which it keeps alive through this lease (`None` for an empty range) ...
+    lease: Option<Arc<Lease>>,
+    /// ... plus the positions of its own suffix, each held by its node.
     chain: Option<Arc<ChainNode>>,
 }
 
@@ -837,18 +933,37 @@ pub enum RowParent<'a> {
     Row(usize),
 }
 
-/// The context a row extends, resolved against the step's arena.
-#[derive(Clone)]
-struct Context {
-    lo: usize,
-    hi: usize,
-    chain: Option<Arc<ChainNode>>,
+/// Where the prefix range of a child comes from.
+#[derive(Debug, Clone)]
+enum KidLease {
+    /// The lease its parent handle holds (`None` for an empty prefix).
+    Held(Option<Arc<Lease>>),
+    /// The copy of foreign context number `n` of the step.
+    Import(usize),
 }
 
-impl Context {
-    fn seq_len(&self) -> usize {
-        (self.hi - self.lo) + chain_depth(self.chain.as_ref())
-    }
+/// The parent chain of a child.
+#[derive(Debug, Clone)]
+enum KidParent {
+    /// The chain of the parent handle.
+    Chain(Option<Arc<ChainNode>>),
+    /// The node of an earlier row of the same step.
+    Row(usize),
+}
+
+/// What the child handle of a row of a ragged step is made of; the handle itself is only built
+/// when the step keeps its children, because that is when the positions change hands.
+#[derive(Debug, Clone)]
+struct Kid {
+    /// The prefix range the row sees (before its own position).
+    lo: usize,
+    hi: usize,
+    lease: KidLease,
+    parent: KidParent,
+    /// The arena position of the row.
+    pos: u32,
+    /// Number of nodes of the row's chain, its own included.
+    depth: u32,
 }
 
 /// One forward pass over `rows` query rows that each extend a [`BeamKvHandle`] or an earlier row:
@@ -867,7 +982,11 @@ pub struct RaggedStep {
     /// `RoPE` position of every row.
     positions: Vec<usize>,
     plan: RaggedPlan,
-    children: Vec<BeamKvHandle>,
+    /// The positions held for the step (the imported contexts, then the rows): released unless
+    /// the step keeps its children.
+    reserved: Reservation,
+    imports: Vec<Import>,
+    kids: Vec<Kid>,
 }
 
 impl RaggedStep {
@@ -875,8 +994,9 @@ impl RaggedStep {
     ///
     /// All new keys and values go to consecutive free positions of the step's arena (the arena
     /// of the first handle; handles of other arenas are imported, a full arena grows; a handle of
-    /// no token has nothing to import). Nothing is claimed until [`Self::finish`] keeps the
-    /// children.
+    /// no token has nothing to import): the lowest free run, which is often a hole that the beams
+    /// of an earlier step left. The positions are held for the step and given back when it ends,
+    /// unless [`Self::finish`] keeps the children: then every child holds its own.
     ///
     /// # Errors
     ///
@@ -911,19 +1031,23 @@ impl RaggedStep {
                 "ragged step: parents live on different devices".into(),
             ));
         }
-        // Make room for the imports and the rows, then copy the foreign parents in.
-        let needed = imports
+        // Hold room for the foreign parents (copied in) and the rows: one run of consecutive
+        // positions, the arena growing when it has none.
+        let total = imports
             .iter()
-            .try_fold(primary.tail.load(Ordering::SeqCst), |n, i| {
-                n.checked_add(i.handle.seq_len())
-            })
-            .and_then(|n| n.checked_add(rows))
+            .try_fold(rows, |n, i| n.checked_add(i.handle.seq_len()))
             .ok_or_else(|| Error::Msg("ragged step: the positions overflow".into()))?;
-        let primary = primary.with_room(needed)?;
-        let start = import_foreign(&primary, &mut imports)?;
-        let (keys, positions, children) =
-            resolve_rows(parents, &imports, &row_import, &primary, start)?;
-        let plan = RaggedPlan::new(keys, start + rows, primary.shape.dtype, &primary.device)?;
+        let (primary, base) = primary.allocate(total)?;
+        let reserved = Reservation::new(&primary.positions, base, base + total);
+        let start = import_foreign(&primary, &mut imports, base)?;
+        let (keys, positions, kids) = resolve_rows(parents, &imports, &row_import, start)?;
+        // The window covers every position a row reads and the rows' own.
+        let plan = RaggedPlan::new(
+            keys,
+            primary.positions.window(),
+            primary.shape.dtype,
+            &primary.device,
+        )?;
         Ok(Self {
             _claim: claim,
             offsets: Tensor::from_vec(vec![to_word(start)?], 1, &primary.device)?,
@@ -931,7 +1055,9 @@ impl RaggedStep {
             start,
             positions,
             plan,
-            children,
+            reserved,
+            imports,
+            kids,
         })
     }
 
@@ -1046,22 +1172,64 @@ impl RaggedStep {
         )
     }
 
-    /// Ends the step. With `keep_children` the new positions are claimed and one child handle per
-    /// row is returned (`seq_len = parent.seq_len + 1`); without, nothing is claimed (the
-    /// positions are reused by the next step) and the result is empty. Dropping a step without
-    /// finishing it is harmless.
+    /// Ends the step. With `keep_children` one child handle per row is returned
+    /// (`seq_len = parent.seq_len + 1`): each holds the position of its row, which is given back
+    /// when the last handle that has it in its chain is dropped; without, the positions of the
+    /// step are given back at once (the next step reuses them) and the result is empty. Dropping
+    /// a step without finishing it is harmless.
     ///
     /// # Errors
     ///
-    /// Fails when the arena cannot be updated.
+    /// Never fails today; the `Result` is kept for the storages that may have to move.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn finish(self, keep_children: bool) -> Result<Vec<BeamKvHandle>> {
         if !keep_children {
             return Ok(Vec::new());
         }
-        self.storage
-            .tail
-            .fetch_max(self.start + self.rows(), Ordering::SeqCst);
-        Ok(self.children)
+        let Self {
+            storage,
+            mut reserved,
+            imports,
+            kids,
+            ..
+        } = self;
+        // The positions of the step now belong to the leases and chain nodes made below.
+        reserved.hand_over();
+        let positions = &storage.positions;
+        let leases: Vec<Option<Arc<Lease>>> = imports
+            .iter()
+            .map(|i| {
+                let len = i.handle.seq_len();
+                (len > 0).then(|| Lease::adopt(positions, i.dest, i.dest + len))
+            })
+            .collect();
+        let mut nodes: Vec<Arc<ChainNode>> = Vec::with_capacity(kids.len());
+        let mut children = Vec::with_capacity(kids.len());
+        for kid in kids {
+            let parent = match kid.parent {
+                KidParent::Chain(chain) => chain,
+                KidParent::Row(q) => nodes.get(q).map(Arc::clone),
+            };
+            let node = Arc::new(ChainNode {
+                parent,
+                pos: kid.pos,
+                depth: kid.depth,
+                positions: Arc::clone(positions),
+            });
+            let lease = match kid.lease {
+                KidLease::Held(lease) => lease,
+                KidLease::Import(i) => leases.get(i).and_then(Clone::clone),
+            };
+            children.push(BeamKvHandle {
+                store: Arc::clone(&storage),
+                lo: kid.lo,
+                hi: kid.hi,
+                lease,
+                chain: Some(Arc::clone(&node)),
+            });
+            nodes.push(node);
+        }
+        Ok(children)
     }
 }
 
@@ -1173,11 +1341,15 @@ fn classify_parents(
     Ok((imports, row_import))
 }
 
-/// Copies every foreign parent into `primary` at the free tail (gathering its visible positions
-/// in logical order, one gather and one append each), records where, and returns the first free
-/// position after the copies.
-fn import_foreign(primary: &Arc<ArenaStorage>, imports: &mut [Import]) -> Result<usize> {
-    let mut cursor = primary.tail.load(Ordering::SeqCst);
+/// Copies every foreign parent into `primary` at the consecutive positions that the step holds
+/// from `base` (gathering its visible positions in logical order, one gather and one append
+/// each), records where, and returns the first position after the copies: the first row.
+fn import_foreign(
+    primary: &Arc<ArenaStorage>,
+    imports: &mut [Import],
+    base: usize,
+) -> Result<usize> {
+    let mut cursor = base;
     let words = 2 * primary.shape.layers;
     for imp in imports {
         imp.dest = cursor;
@@ -1202,64 +1374,73 @@ fn import_foreign(primary: &Arc<ArenaStorage>, imports: &mut [Import]) -> Result
     Ok(cursor)
 }
 
-/// Resolves the context of every row (its keys, `RoPE` position and the child handle that
-/// extends it by the row's own position `start + r`).
+/// Resolves the context of every row: its keys, its `RoPE` position and what its child handle is
+/// made of (the row's own position is `start + r`).
 fn resolve_rows(
     parents: &[RowParent<'_>],
     imports: &[Import],
     row_import: &[Option<usize>],
-    primary: &Arc<ArenaStorage>,
     start: usize,
-) -> Result<(Vec<RowKeys>, Vec<usize>, Vec<BeamKvHandle>)> {
-    let mut contexts: Vec<Context> = Vec::with_capacity(parents.len());
-    let mut children = Vec::with_capacity(parents.len());
+) -> Result<(Vec<RowKeys>, Vec<usize>, Vec<Kid>)> {
+    let mut kids: Vec<Kid> = Vec::with_capacity(parents.len());
     let mut positions = Vec::with_capacity(parents.len());
-    let mut keys = Vec::with_capacity(parents.len());
+    let mut keys: Vec<RowKeys> = Vec::with_capacity(parents.len());
     for (r, p) in parents.iter().enumerate() {
-        let base = match p {
+        // The context the row extends: its prefix range, the hold on it, the positions and the
+        // number of the nodes of its own suffix, and where the child's chain continues.
+        let (lo, hi, lease, mut extra, depth, parent) = match p {
             RowParent::Handle(h) => match row_import[r] {
-                Some(i) => Context {
-                    lo: imports[i].dest,
-                    hi: imports[i].dest + imports[i].handle.seq_len(),
-                    chain: None,
-                },
-                None => Context {
-                    lo: h.lo,
-                    hi: h.hi,
-                    chain: h.chain.clone(),
-                },
+                Some(i) => (
+                    imports[i].dest,
+                    imports[i].dest + imports[i].handle.seq_len(),
+                    KidLease::Import(i),
+                    Vec::new(),
+                    0,
+                    KidParent::Chain(None),
+                ),
+                None => (
+                    h.lo,
+                    h.hi,
+                    KidLease::Held(h.lease.clone()),
+                    chain_positions(h.chain.as_ref()),
+                    chain_depth(h.chain.as_ref()),
+                    KidParent::Chain(h.chain.clone()),
+                ),
             },
-            RowParent::Row(q) => contexts[*q].clone(),
+            RowParent::Row(q) => {
+                // `classify_parents` checked `q < r`
+                let k = &kids[*q];
+                (
+                    k.lo,
+                    k.hi,
+                    k.lease.clone(),
+                    keys[*q].extra.clone(),
+                    k.depth as usize,
+                    KidParent::Row(*q),
+                )
+            }
         };
         let own = to_word(start + r)?;
-        let mut extra = chain_positions(base.chain.as_ref());
         extra.push(own);
         keys.push(RowKeys {
-            prefix: base.lo..base.hi,
+            prefix: lo..hi,
             extra,
         });
-        positions.push(base.seq_len());
-        let node = Arc::new(ChainNode {
-            parent: base.chain.clone(),
+        positions.push((hi - lo) + depth);
+        kids.push(Kid {
+            lo,
+            hi,
+            lease,
+            parent,
             pos: own,
-            depth: to_word(chain_depth(base.chain.as_ref()) + 1)?,
-        });
-        children.push(BeamKvHandle {
-            store: Arc::clone(primary),
-            lo: base.lo,
-            hi: base.hi,
-            chain: Some(Arc::clone(&node)),
-        });
-        contexts.push(Context {
-            lo: base.lo,
-            hi: base.hi,
-            chain: Some(node),
+            depth: to_word(depth + 1)?,
         });
     }
-    Ok((keys, positions, children))
+    Ok((keys, positions, kids))
 }
 
 /// A foreign parent copied into the step's arena.
+#[derive(Debug)]
 struct Import {
     /// Identity of the foreign context (storage address, prefix range, chain address).
     key: (usize, usize, usize, Option<usize>),
@@ -1572,7 +1753,7 @@ mod tests {
                 let (max, _) = diff(&to_f32(&out).unwrap(), &want);
                 assert!(max < 0.012, "snapshot layer {l}: {max}");
             }
-            // and the owner extends in place when nothing was claimed beyond its prefix
+            // and the owner extends in place when no handle sees the positions it writes
             let mut owner = KvArena::new(shape(), 16, &device).unwrap();
             append_and_check(&mut owner, &[], &[0, 1, 2], 3, &device);
             let healed = owner.to_beam_kv();
@@ -2059,10 +2240,14 @@ mod tests {
                 &device,
             );
             drop(s);
-            // the beams grew the arena: the owner follows it, and as handles are still alive its
-            // next append copies instead of overwriting what the beams claimed
+            // the beams grew the arena: the owner follows it, and as the beams' positions are
+            // still held by their handles its next append copies instead of overwriting them
             assert!(arena.capacity() > start_cap);
             append_and_check(&mut arena, &[0, 1, 2, 3, 4, 5], &[7], 55, &device);
+            assert!(
+                !parents[0].same_arena(&arena.to_beam_kv()),
+                "the owner moved to a fresh storage"
+            );
             let s = RaggedStep::beams(&[&parents[1]]).unwrap();
             check_step(&s, &[ctxs[1].clone()], &[903], 98, &device);
         }
@@ -2086,7 +2271,7 @@ mod tests {
                     "round {round}: the arena must not grow"
                 );
             }
-            // with a handle kept alive the claimed positions are not reused, so it grows
+            // with the children kept alive their positions are held, so the arena has to grow
             let keep = arena.to_beam_kv();
             let (mut kept, mut kept_tok) = (Vec::new(), Vec::new());
             for round in 0..8usize {
@@ -2164,6 +2349,549 @@ mod tests {
             append_and_check(&mut arena, &[0, 1, 2, 3], &[9], 5, &device);
             assert_cached(&arena, &[0, 1, 2, 3, 9]);
             assert_eq!(arena.capacity(), caps[0]);
+        }
+    }
+
+    /// The handle gathers exactly the keys and values of `toks`, in this order, in every layer.
+    fn assert_gathers(handle: &BeamKvHandle, toks: &[usize], device: &Device) {
+        assert_eq!(handle.seq_len(), toks.len());
+        let same = |got: &Tensor, want: &Tensor, what: &str, l: usize| {
+            // exact: the arena stores the very values that were appended
+            let (got, want) = (to_f32(got).unwrap(), to_f32(want).unwrap());
+            let differ = got
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(
+                differ.is_none(),
+                "{what} of layer {l} of {toks:?}: first difference at {differ:?}"
+            );
+        };
+        for l in 0..LAYERS {
+            let (k, v) = handle.gather_layer(l).unwrap();
+            assert_eq!(k.dims(), &[1, N_KV, toks.len(), HD]);
+            same(&k, &block_tensor(toks, l, 0, device), "keys", l);
+            same(&v, &block_tensor(toks, l, 1, device), "values", l);
+        }
+    }
+
+    /// The positions the accounting holds are exactly those that the owners and the handles can
+    /// still read (per lineage): none leaked, none given back too early.
+    fn assert_accounted(owners: &[&KvArena], handles: &[&BeamKvHandle]) {
+        use std::collections::BTreeSet;
+        let mut lineages: Vec<(Arc<Positions>, BTreeSet<usize>)> = Vec::new();
+        let mut index = |p: &Arc<Positions>| -> usize {
+            lineages
+                .iter()
+                .position(|(q, _)| Arc::ptr_eq(p, q))
+                .unwrap_or_else(|| {
+                    lineages.push((Arc::clone(p), BTreeSet::new()));
+                    lineages.len() - 1
+                })
+        };
+        let mut wanted: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        for o in owners {
+            wanted.push((
+                index(&o.storage.positions),
+                0,
+                (0..o.offset).map(|p| p as u32).collect(),
+            ));
+        }
+        for h in handles {
+            let mut own: Vec<u32> = (h.lo..h.hi).map(|p| p as u32).collect();
+            own.extend(chain_positions(h.chain.as_ref()));
+            wanted.push((index(&h.store.positions), 0, own));
+        }
+        for (i, _, positions) in wanted {
+            lineages[i]
+                .1
+                .extend(positions.into_iter().map(|p| p as usize));
+        }
+        for (positions, want) in &lineages {
+            let got: BTreeSet<usize> = positions
+                .snapshot()
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| **r > 0)
+                .map(|(p, _)| p)
+                .collect();
+            assert_eq!(&got, want, "held positions of a lineage");
+        }
+    }
+
+    #[test]
+    fn dead_beams_give_their_positions_back_while_a_replay_cache_keeps_the_arena_alive() {
+        // The decodes of one session on one prefix: the beams of every decode are dropped, but
+        // the cache of the beam search holds handles of the last decode while the next one runs,
+        // so the arena always has live handles. The old rule (positions come back when no handle
+        // is alive) never reclaimed anything here and the window grew with every decode.
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 160, &device).unwrap();
+            let prompt: Vec<usize> = (0..5).collect();
+            append_and_check(&mut arena, &[], &prompt, 1, &device);
+            let capacity = arena.capacity();
+            let mut cache: Vec<(BeamKvHandle, Vec<usize>)> = Vec::new();
+            let mut next_tok = 100;
+            let mut widest = 0;
+            for round in 0..40u64 {
+                let root = arena.to_beam_kv();
+                let mut beams: Vec<(BeamKvHandle, Vec<usize>)> = vec![(root, prompt.clone())];
+                let mut saved: Vec<(BeamKvHandle, Vec<usize>)> = Vec::new();
+                for depth in 0..4u64 {
+                    let rows = 6;
+                    let parents: Vec<&BeamKvHandle> =
+                        (0..rows).map(|i| &beams[i % beams.len()].0).collect();
+                    let ctxs: Vec<Vec<usize>> = (0..rows)
+                        .map(|i| beams[i % beams.len()].1.clone())
+                        .collect();
+                    let new: Vec<usize> = (next_tok..next_tok + rows).collect();
+                    next_tok += rows;
+                    let step = RaggedStep::beams(&parents).unwrap();
+                    check_step(&step, &ctxs, &new, 100 * round + depth, &device);
+                    let kids = step.finish(true).unwrap();
+                    let mut next_beams = Vec::new();
+                    for (i, (kid, (mut ctx, tok))) in
+                        kids.into_iter().zip(ctxs.into_iter().zip(new)).enumerate()
+                    {
+                        ctx.push(tok);
+                        if i % 2 == 0 {
+                            next_beams.push((kid.clone(), ctx.clone()));
+                        }
+                        if i % 3 == 0 {
+                            saved.push((kid, ctx));
+                        }
+                    }
+                    beams = next_beams;
+                }
+                // the previous cache dies only now, after this decode ran with it alive
+                drop(beams);
+                cache = saved;
+                widest = widest.max(arena.window());
+                let handles: Vec<&BeamKvHandle> = cache.iter().map(|c| &c.0).collect();
+                assert_accounted(&[&arena], &handles);
+            }
+            assert_eq!(arena.capacity(), capacity, "the arena must not grow");
+            assert!(
+                widest <= 5 + positions::OWNER_RESERVE + 60,
+                "the window reached {widest} positions"
+            );
+            for (handle, ctx) in &cache {
+                assert_gathers(handle, ctx, &device);
+            }
+            drop(cache);
+            assert_eq!(
+                (arena.live_positions(), arena.window()),
+                (prompt.len(), prompt.len())
+            );
+        }
+    }
+
+    #[test]
+    fn the_owner_extends_its_prefix_in_place_while_beams_of_the_last_search_are_alive() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 200, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2], 1, &device);
+            let root = arena.to_beam_kv();
+            let step = RaggedStep::beams(&[&root, &root, &root]).unwrap();
+            check_step(&step, &vec![vec![0, 1, 2]; 3], &[10, 11, 12], 2, &device);
+            let kids = step.finish(true).unwrap();
+            let storage = Arc::as_ptr(&arena.storage);
+            // the beams hold positions above the owner's reserve: the owner appends below them
+            append_and_check(&mut arena, &[0, 1, 2], &[3, 4], 3, &device);
+            assert_eq!(Arc::as_ptr(&arena.storage), storage, "appended in place");
+            assert!(kids[0].same_arena(&arena.to_beam_kv()));
+            // the old handles still see the old prefix, the new root the longer one
+            assert_gathers(&root, &[0, 1, 2], &device);
+            assert_gathers(&kids[1], &[0, 1, 2, 11], &device);
+            assert_gathers(&arena.to_beam_kv(), &[0, 1, 2, 3, 4], &device);
+            let next = RaggedStep::beams(&[&kids[2], &arena.to_beam_kv()]).unwrap();
+            check_step(
+                &next,
+                &[vec![0, 1, 2, 12], vec![0, 1, 2, 3, 4]],
+                &[20, 21],
+                4,
+                &device,
+            );
+            let all: Vec<BeamKvHandle> = next.finish(true).unwrap();
+            let mut handles: Vec<&BeamKvHandle> = kids.iter().chain(&all).collect();
+            handles.push(&root);
+            assert_accounted(&[&arena], &handles);
+        }
+    }
+
+    #[test]
+    fn a_rewind_is_in_place_unless_a_handle_still_sees_what_it_overwrites() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 32, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4, 5], 1, &device);
+            // nobody holds the prefix: rewinding and appending stays in the same storage
+            let storage = Arc::as_ptr(&arena.storage);
+            arena.truncate(2).unwrap();
+            append_and_check(&mut arena, &[0, 1], &[50, 51], 2, &device);
+            assert_eq!(Arc::as_ptr(&arena.storage), storage);
+            assert_cached(&arena, &[0, 1, 50, 51]);
+            // a root that sees positions 2.. : the append that would overwrite them forks, the
+            // append beyond them does not
+            let root = arena.to_beam_kv();
+            arena.truncate(4).unwrap();
+            append_and_check(&mut arena, &[0, 1, 50, 51], &[60], 3, &device);
+            assert_eq!(
+                Arc::as_ptr(&arena.storage),
+                storage,
+                "positions 4.. are nobody's"
+            );
+            assert!(root.same_arena(&arena.to_beam_kv()));
+            arena.truncate(3).unwrap();
+            append_and_check(&mut arena, &[0, 1, 50], &[70, 71], 4, &device);
+            assert_ne!(
+                Arc::as_ptr(&arena.storage),
+                storage,
+                "position 3 is the root's"
+            );
+            assert!(!root.same_arena(&arena.to_beam_kv()));
+            assert_cached(&arena, &[0, 1, 50, 70, 71]);
+            assert_gathers(&root, &[0, 1, 50, 51], &device);
+            // the root is gone: the next rewind of the new storage is in place again
+            drop(root);
+            let fresh = Arc::as_ptr(&arena.storage);
+            arena.truncate(1).unwrap();
+            append_and_check(&mut arena, &[0], &[80], 5, &device);
+            assert_eq!(Arc::as_ptr(&arena.storage), fresh);
+            assert_cached(&arena, &[0, 80]);
+        }
+    }
+
+    #[test]
+    fn clones_of_the_owner_hold_their_own_prefix() {
+        for device in devices() {
+            let mut a = KvArena::new(shape(), 32, &device).unwrap();
+            append_and_check(&mut a, &[], &[0, 1, 2, 3], 1, &device);
+            let mut b = a.clone();
+            // the clone extends past the original: in place (nobody sees beyond 4), the original
+            // keeps its four positions
+            append_and_check(&mut b, &[0, 1, 2, 3], &[4], 2, &device);
+            assert_cached(&a, &[0, 1, 2, 3]);
+            assert_cached(&b, &[0, 1, 2, 3, 4]);
+            assert_accounted(&[&a, &b], &[]);
+            // the original now appends over position 4, which the clone sees: it forks
+            append_and_check(&mut a, &[0, 1, 2, 3], &[9], 3, &device);
+            assert_cached(&a, &[0, 1, 2, 3, 9]);
+            assert_cached(&b, &[0, 1, 2, 3, 4]);
+            assert_accounted(&[&a, &b], &[]);
+            // rewinding one does not touch the other
+            b.truncate(2).unwrap();
+            assert_cached(&a, &[0, 1, 2, 3, 9]);
+            assert_cached(&b, &[0, 1]);
+            drop(a);
+            assert_cached(&b, &[0, 1]);
+            drop(b);
+        }
+    }
+
+    #[test]
+    fn imported_contexts_and_every_lineage_are_released_with_their_handles() {
+        for device in devices() {
+            let mut a = KvArena::new(shape(), 24, &device).unwrap();
+            append_and_check(&mut a, &[], &[0, 1, 2], 1, &device);
+            let mut b = KvArena::new(shape(), 24, &device).unwrap();
+            append_and_check(&mut b, &[], &[40, 41], 2, &device);
+            let (ra, rb) = (a.to_beam_kv(), b.to_beam_kv());
+            let lineage_a = Arc::clone(&a.storage.positions);
+            let lineage_b = Arc::clone(&b.storage.positions);
+            // a step of arena a with the root of b: b's context is copied into a
+            let s = RaggedStep::beams(&[&ra, &rb, &rb]).unwrap();
+            check_step(
+                &s,
+                &[vec![0, 1, 2], vec![40, 41], vec![40, 41]],
+                &[10, 11, 12],
+                3,
+                &device,
+            );
+            let kids = s.finish(true).unwrap();
+            assert!(kids[0].same_arena(&kids[1]) && kids[1].same_arena(&kids[2]));
+            // a copy of b's context (2 positions) and the three rows, besides a's prefix
+            assert_eq!(lineage_a.held(), 3 + 2 + 3);
+            assert_accounted(&[&a, &b], &[&ra, &rb, &kids[0], &kids[1], &kids[2]]);
+            // the copy is shared by the two children of b: it goes with the last of them
+            let [k0, k1, k2]: [BeamKvHandle; 3] = kids.try_into().unwrap();
+            drop(k1);
+            assert_eq!(lineage_a.held(), 3 + 2 + 2);
+            drop(k2);
+            assert_eq!(lineage_a.held(), 3 + 1);
+            let grandchild = {
+                let s = RaggedStep::beams(&[&k0]).unwrap();
+                check_step(&s, &[vec![0, 1, 2, 10]], &[20], 4, &device);
+                s.finish(true).unwrap().remove(0)
+            };
+            drop(k0);
+            assert_eq!(
+                lineage_a.held(),
+                3 + 2,
+                "the parent's row lives in its child's chain"
+            );
+            assert_gathers(&grandchild, &[0, 1, 2, 10, 20], &device);
+            drop(grandchild);
+            drop((ra, rb));
+            assert_eq!(lineage_a.held(), 3, "only the owner's prefix is left");
+            drop((a, b));
+            assert_eq!((lineage_a.held(), lineage_b.held()), (0, 0));
+            assert_eq!((lineage_a.window(), lineage_b.window()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_chain_of_a_million_beams_is_dropped_without_recursion() {
+        let positions = Arc::new(Positions::default());
+        let n = 1_000_000usize;
+        positions.retain(0, n);
+        let mut chain: Option<Arc<ChainNode>> = None;
+        for i in 0..n {
+            chain = Some(Arc::new(ChainNode {
+                parent: chain,
+                pos: u32::try_from(i).unwrap(),
+                depth: u32::try_from(i + 1).unwrap(),
+                positions: Arc::clone(&positions),
+            }));
+        }
+        // a branch that shares the first half keeps it alive
+        let mut half = chain.as_ref().map(Arc::clone);
+        for _ in 0..n / 2 {
+            half = half.and_then(|c| c.parent.clone());
+        }
+        drop(chain);
+        assert_eq!(positions.held(), n / 2);
+        drop(half);
+        assert_eq!((positions.held(), positions.window()), (0, 0));
+    }
+
+    #[test]
+    fn handles_may_be_dropped_on_another_thread_while_the_owner_steps() {
+        let device = Device::Cpu;
+        let mut arena = KvArena::new(shape(), 64, &device).unwrap();
+        append_and_check(&mut arena, &[], &[0, 1, 2, 3], 1, &device);
+        let lineage = Arc::clone(&arena.storage.positions);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<BeamKvHandle>>();
+        let dropper = std::thread::spawn(move || {
+            let mut n = 0;
+            while let Ok(batch) = rx.recv() {
+                n += batch.len();
+                drop(batch);
+            }
+            n
+        });
+        let mut next_tok = 100;
+        for round in 0..60u64 {
+            let root = arena.to_beam_kv();
+            let rows = 1 + usize::try_from(round % 5).unwrap();
+            let parents: Vec<&BeamKvHandle> = vec![&root; rows];
+            let new: Vec<usize> = (next_tok..next_tok + rows).collect();
+            next_tok += rows;
+            let step = RaggedStep::beams(&parents).unwrap();
+            check_step(&step, &vec![vec![0, 1, 2, 3]; rows], &new, round, &device);
+            let kids = step.finish(true).unwrap();
+            tx.send(kids).unwrap();
+        }
+        drop(tx);
+        assert_eq!(
+            dropper.join().unwrap(),
+            (1..=5).cycle().take(60).sum::<usize>()
+        );
+        assert_eq!((lineage.held(), lineage.window()), (4, 4));
+    }
+
+    // The cases the randomized test counts (indices into its `seen`).
+    const KEPT: usize = 0;
+    const DROPPED: usize = 1;
+    const IMPORTED: usize = 2;
+    const FORKED: usize = 3;
+    const GREW: usize = 4;
+    const IN_PLACE: usize = 5;
+    const CANDIDATES: usize = 6;
+
+    #[test]
+    fn randomized_operations_never_lose_or_leak_a_position() {
+        // Beams that keep and drop children, owners that append, rewind and clone, a second arena
+        // whose handles are mixed in, handles dropped in any order: after every operation the
+        // positions that are held are exactly the positions that something can still read, and
+        // every handle still gathers the tokens of its model.
+        for device in devices() {
+            for seed in 1..=3u64 {
+                let mut rng = Lcg(0x9e37 * seed);
+                let mut next_tok = 1000usize;
+                let mut owners: Vec<(KvArena, Vec<usize>)> = Vec::new();
+                for (i, n) in [3usize, 2].into_iter().enumerate() {
+                    let mut arena = KvArena::new(shape(), 8 + 4 * i, &device).unwrap();
+                    let toks: Vec<usize> = (next_tok..next_tok + n).collect();
+                    next_tok += n;
+                    append_and_check(&mut arena, &[], &toks, seed + i as u64, &device);
+                    owners.push((arena, toks));
+                }
+                let mut pool: Vec<(BeamKvHandle, Vec<usize>)> = Vec::new();
+                let mut lineages: Vec<Arc<Positions>> = Vec::new();
+                // how often each interesting thing happened (the test must reach them all)
+                let mut seen = [0usize; 7];
+                for op in 0..160u64 {
+                    let capacities: Vec<usize> = owners.iter().map(|o| o.0.capacity()).collect();
+                    match rng.below(100) {
+                        0..=34 if !pool.is_empty() => {
+                            // a beam step over random parents of any lineage
+                            let rows = 1 + rng.below(6);
+                            let picks: Vec<usize> =
+                                (0..rows).map(|_| rng.below(pool.len())).collect();
+                            let parents: Vec<&BeamKvHandle> =
+                                picks.iter().map(|&i| &pool[i].0).collect();
+                            let ctxs: Vec<Vec<usize>> =
+                                picks.iter().map(|&i| pool[i].1.clone()).collect();
+                            let new: Vec<usize> = (next_tok..next_tok + rows).collect();
+                            next_tok += rows;
+                            let step = RaggedStep::beams(&parents).unwrap();
+                            check_step(&step, &ctxs, &new, 7 * op, &device);
+                            seen[IMPORTED] += usize::from(!step.imports.is_empty());
+                            if rng.below(4) != 0 {
+                                seen[KEPT] += 1;
+                                for ((kid, mut ctx), tok) in
+                                    step.finish(true).unwrap().into_iter().zip(ctxs).zip(new)
+                                {
+                                    ctx.push(tok);
+                                    pool.push((kid, ctx));
+                                }
+                            } else {
+                                seen[DROPPED] += 1;
+                                drop(step);
+                            }
+                        }
+                        35..=49 if !pool.is_empty() => {
+                            for _ in 0..=rng.below(3) {
+                                if !pool.is_empty() {
+                                    let victim = rng.below(pool.len());
+                                    pool.swap_remove(victim);
+                                }
+                            }
+                        }
+                        50..=61 => {
+                            // an owner (or a clone) appends 1..4 new tokens
+                            let o = rng.below(owners.len());
+                            let n = 1 + rng.below(4);
+                            let toks: Vec<usize> = (next_tok..next_tok + n).collect();
+                            next_tok += n;
+                            let (arena, cached) = &mut owners[o];
+                            let before = Arc::as_ptr(&arena.storage);
+                            append_and_check(arena, cached, &toks, 11 * op, &device);
+                            cached.extend(toks);
+                            if Arc::as_ptr(&arena.storage) == before {
+                                seen[IN_PLACE] += 1;
+                            } else {
+                                seen[FORKED] += 1;
+                            }
+                        }
+                        62..=71 => {
+                            // an owner rewinds
+                            let o = rng.below(owners.len());
+                            let (arena, cached) = &mut owners[o];
+                            let keep = rng.below(cached.len() + 1);
+                            arena.truncate(keep).unwrap();
+                            cached.truncate(keep);
+                            assert_cached(arena, cached);
+                        }
+                        72..=81 => {
+                            // a new root from an owner
+                            let o = rng.below(owners.len());
+                            let (arena, cached) = &owners[o];
+                            pool.push((arena.to_beam_kv(), cached.clone()));
+                        }
+                        82..=85 if owners.len() < 5 => {
+                            let o = rng.below(owners.len());
+                            let copy = (owners[o].0.clone(), owners[o].1.clone());
+                            owners.push(copy);
+                        }
+                        86..=89 if owners.len() > 2 => {
+                            let o = 2 + rng.below(owners.len() - 2);
+                            owners.swap_remove(o);
+                        }
+                        90..=94 if !pool.is_empty() => {
+                            // a candidate pass over one handle, never kept
+                            let (root, ctx) = &pool[rng.below(pool.len())];
+                            let steps = [1 + rng.below(3), 1 + rng.below(2)];
+                            let step = RaggedStep::candidates(root, &steps).unwrap();
+                            let toks: Vec<usize> =
+                                (next_tok..next_tok + steps[0] + steps[1]).collect();
+                            next_tok += toks.len();
+                            let mut ctxs = Vec::new();
+                            let mut at = 0;
+                            for &n in &steps {
+                                for j in 0..n {
+                                    let mut c = ctx.clone();
+                                    c.extend(&toks[at..at + j]);
+                                    ctxs.push(c);
+                                }
+                                at += n;
+                            }
+                            check_step(&step, &ctxs, &toks, 13 * op, &device);
+                            seen[CANDIDATES] += 1;
+                            assert!(step.finish(false).unwrap().is_empty());
+                        }
+                        _ => {
+                            // the contents of a few handles and of every owner
+                            for _ in 0..3 {
+                                if !pool.is_empty() {
+                                    let (handle, ctx) = &pool[rng.below(pool.len())];
+                                    assert_gathers(handle, ctx, &device);
+                                }
+                            }
+                            for (arena, cached) in &owners {
+                                assert_cached(arena, cached);
+                            }
+                        }
+                    }
+                    if pool.len() > 28 {
+                        pool.swap_remove(rng.below(pool.len()));
+                    }
+                    // an arena that got bigger without moving: the beams (or the owner) grew it
+                    if owners.len() == capacities.len() {
+                        seen[GREW] += owners
+                            .iter()
+                            .zip(&capacities)
+                            .filter(|(o, c)| o.0.capacity() > **c)
+                            .count();
+                    }
+                    let arenas: Vec<&KvArena> = owners.iter().map(|o| &o.0).collect();
+                    let handles: Vec<&BeamKvHandle> = pool.iter().map(|p| &p.0).collect();
+                    assert_accounted(&arenas, &handles);
+                    for arena in &arenas {
+                        assert!(arena.window() <= arena.capacity().max(arena.window()));
+                        if !lineages
+                            .iter()
+                            .any(|l| Arc::ptr_eq(l, &arena.storage.positions))
+                        {
+                            lineages.push(Arc::clone(&arena.storage.positions));
+                        }
+                    }
+                    for h in &handles {
+                        if !lineages.iter().any(|l| Arc::ptr_eq(l, &h.store.positions)) {
+                            lineages.push(Arc::clone(&h.store.positions));
+                        }
+                    }
+                }
+                for (handle, ctx) in &pool {
+                    assert_gathers(handle, ctx, &device);
+                }
+                eprintln!(
+                    "randomized reclamation seed {seed} on {device:?}: {seen:?} (kept, dropped, \
+                     imported, forked, grew, in place, candidates)"
+                );
+                assert!(
+                    seen.iter().all(|&n| n > 0),
+                    "seed {seed}: an interesting case was never reached: {seen:?}"
+                );
+                drop((pool, owners));
+                for (i, lineage) in lineages.iter().enumerate() {
+                    assert_eq!(
+                        (lineage.held(), lineage.window()),
+                        (0, 0),
+                        "seed {seed}: lineage {i} leaked"
+                    );
+                }
+            }
         }
     }
 

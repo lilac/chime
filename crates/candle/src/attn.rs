@@ -29,8 +29,8 @@
 //! entry with a single query, its own row of the mask); on the CPU the rows are folded into the
 //! query axis of one batch row. On Metal the fork's ragged decode kernel
 //! ([`crate::ops::ragged_sdpa`]) reads the same plan through per-row key lists instead: no dense
-//! mask is built or uploaded and the cost of a row follows its own length, not the length of the
-//! arena tail.
+//! mask is built or uploaded and the cost of a row follows its own length, not the size of the
+//! arena window.
 //!
 //! # Layer handles and the fused paths
 //!
