@@ -18,10 +18,13 @@ pub struct CandleBackend;
 impl Backend for CandleBackend {
     const KIND: BackendKind = BackendKind::Candle;
 
-    /// Nothing to register for candle: Metal kernels are compiled at run time from source embedded
-    /// in the binary, so no `.metallib` has to be located. Reserved for the pipeline-cache location
-    /// of the cold-start work.
-    fn configure(_model_dir: &Path) {}
+    /// Nothing to locate for candle (the Metal kernels are in the binary, as metallib data when the
+    /// build had the Metal compiler and as source otherwise); this keeps the compiled GPU code of
+    /// the kernels in the user's caches directory for the next run, see
+    /// [`device::enable_pipeline_cache`]. Idempotent and cheap: the engines call it on every load.
+    fn configure(_model_dir: &Path) {
+        device::enable_pipeline_cache();
+    }
 
     /// Caps the idle-buffer cache of the Metal allocator (`bytes`, `0` disables caching); applied
     /// when the GPU is created if it does not exist yet. A no-op without a GPU.
