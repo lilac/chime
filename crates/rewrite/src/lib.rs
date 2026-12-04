@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+#[cfg(feature = "candle")]
+mod candle;
 pub mod error;
 pub mod intent;
 mod mlx_impl;

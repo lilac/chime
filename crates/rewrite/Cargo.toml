@@ -9,7 +9,12 @@ description = "100% offline MLX Metal Qwen3 Instruct selected-text voice rewrite
 [lints]
 workspace = true
 
+[features]
+# Portable candle backend: CPU everywhere, Metal + Accelerate on Apple targets.
+candle = ["dep:chime-candle"]
+
 [dependencies]
+chime-candle = { workspace = true, optional = true }
 chime-mlx = { workspace = true }
 chime-nn = { workspace = true }
 mlx-rs = { workspace = true }
