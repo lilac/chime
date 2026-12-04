@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Dependency-graph guard for the backend feature plan (design: candle port, FINAL 2.5 rule F8).
+# Dependency-graph guard for the backend feature plan (MLX is Apple-only and opt-in, candle is portable).
 #
 #   usage: tools/ci/graph-guard.sh [WORKSPACE_ROOT]        (default: the repository this script lives in)
 #          make graph-guard

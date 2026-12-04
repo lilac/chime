@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
     --beam-width) BEAM=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --backends) BACKENDS=$2; shift 2 ;;
-    -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "ab-neural: unknown option $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -45,11 +45,14 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-case " $BACKENDS " in
-  *" mlx "*" candle "* | *" candle "*" mlx "*) FEATURES=(--features candle) ;;                    # both engines
-  *" candle "*) FEATURES=(--no-default-features --features candle) ;;                             # candle only
-  *) FEATURES=() ;;                                                                                # mlx only
-esac
+wants() { case " $BACKENDS " in *" $1 "*) return 0 ;; esac; return 1; }
+if wants mlx && wants candle; then
+  FEATURES=(--features candle) # both engines: the default MLX build plus candle
+elif wants candle; then
+  FEATURES=(--no-default-features --features candle) # candle only
+else
+  FEATURES=() # MLX only
+fi
 echo "### building chime ($BACKENDS) and chime-parity"
 cargo build --release -p chime-cli ${FEATURES[@]+"${FEATURES[@]}"} || exit 1
 cargo build --release -p chime-golden --bin chime-parity || exit 1

@@ -1,6 +1,6 @@
 name: Portable backends (manual)
 
-# The jobs of the candle port (design: FINAL 5.6). DISABLED BY DEFAULT: this workflow only runs when
+# The CI jobs of the candle port. DISABLED BY DEFAULT: this workflow only runs when
 # started by hand (Actions > "Portable backends (manual)" > Run workflow, choose the jobs). To run it on
 # every pull request that can change the dependency graph, uncomment the `pull_request` trigger below.
 #

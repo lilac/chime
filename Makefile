@@ -50,7 +50,7 @@ fi
 endef
 
 # ---------------------------------------------------------------------------------------------------
-# Compute backend of the Rust neural engines (design/FINAL.md 2.4-2.6): `make BACKEND=candle <target>`.
+# Compute backend of the Rust neural engines: `make BACKEND=candle <target>`.
 #   mlx     (default) today's engine, MLX Metal. Needs the Xcode Metal toolchain at build time and ships
 #           mlx.metallib inside Chime.app (the macOS 14.0 AIR checks below apply).
 #   candle  portable engine: CPU everywhere, Metal + Accelerate on Apple Silicon. No MLX, no metallib,
@@ -528,10 +528,10 @@ homebrew-cask:
 	@python3 tools/generate_homebrew_cask.py
 	@echo "Generated packaging/homebrew/Casks/chime.rb"
 
-# T1 + candle-only unit suites (design/FINAL.md 2.8): need neither MLX nor Xcode and run on any host
-# (macOS, Linux x86_64 and arm64). First the shared logic with no backend at all (RefBackend and mock
-# devices), then everything with the candle engines selected. Fixture-based suites (goldens, real
-# packs) skip cleanly without their CHIME_* variables; `candle-gates` is the full numerics board.
+# Portable unit suites, which need neither MLX nor Xcode and run on any host (macOS, Linux x86_64 and
+# arm64). First the shared logic with no backend at all (RefBackend and mock devices), then everything
+# with the candle engines selected. Suites that need golden fixtures or real model packs skip cleanly
+# unless their CHIME_* variables point at them (CHIME_GOLDEN_DIR, CHIME_MODELS, CHIME_REAL_MODEL_DIR, ...).
 test-portable:
 	@cargo test -p chime-nn -p chime-neural -p chime-voice -p chime-rewrite --no-default-features --lib
 	@cargo test --no-fail-fast $(CANDLE_WORKSPACE) --features $(CANDLE_ENGINE_FEATURES) --lib
