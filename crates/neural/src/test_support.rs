@@ -10,6 +10,7 @@
 //! | [`backend_tests!`](crate::backend_tests) | generic `Reranker`, `LoRA`, Route-A beam search | `lib.rs` (next to the bodies) | `candle/tests.rs` |
 //! | [`conformance!`](crate::conformance) | tiny fixtures against the Python MLX oracle (`CHIME_SEAM_GOLDEN`) | `conformance.rs` | `candle/tests.rs` |
 //! | [`real_golden!`](crate::real_golden) | the real-model goldens, 145 checks (`CHIME_REAL_*`) | `golden.rs` | `candle/tests.rs` |
+//! | [`judge_roundtrip!`](crate::judge_roundtrip) | synthetic Tier-2 judge bundle against `RefBackend` | `conformance.rs` | `candle/tests.rs` |
 //!
 //! Every macro takes attributes in front of each test, e.g. `#[ignore = "candle engine not
 //! landed"]`: the candle arms start ignored and their owner deletes one attribute per gate that
@@ -146,6 +147,26 @@ macro_rules! real_golden {
             };
             eprintln!("{}\n{}", stringify!($name), rep.summary());
             assert!(rep.all_passed(), "{}", rep.summary());
+        }
+    )+};
+}
+
+/// Instantiates [`run_judge_roundtrip`](crate::conformance::run_judge_roundtrip) for every case of
+/// [`JUDGE_CASES`](crate::conformance::JUDGE_CASES) (`F32` and `F16` bundles) in a fresh temporary
+/// directory: `judge_roundtrip!(#[attrs] test_name: Backend, ...)`.
+#[macro_export]
+macro_rules! judge_roundtrip {
+    ($($(#[$meta:meta])* $name:ident : $backend:ty),+ $(,)?) => {$(
+        $(#[$meta])*
+        #[test]
+        fn $name() {
+            for (dtype, tol) in $crate::conformance::JUDGE_CASES {
+                let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+                match $crate::conformance::run_judge_roundtrip::<$backend>(dir.path(), dtype, tol) {
+                    Ok(rep) => eprintln!("{} {dtype:?}: {rep:?}", stringify!($name)),
+                    Err(msg) => panic!("{} {dtype:?}: {msg}", stringify!($name)),
+                }
+            }
         }
     )+};
 }

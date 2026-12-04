@@ -42,3 +42,10 @@ crate::real_golden!(
     #[ignore = "candle engine not landed"]
     candle_reproduces_the_shared_real_goldens: chime_candle::CandleBackend
 );
+
+// E.3: a synthetic Tier-2 judge bundle (F32 and F16) loads, scores markers like the dense-f32
+// reference and reranks through `Tier2Reranker`. Needs no fixtures.
+crate::judge_roundtrip!(
+    #[ignore = "candle engine not landed"]
+    candle_judge_matches_the_reference_on_a_synthetic_bundle: chime_candle::CandleBackend
+);

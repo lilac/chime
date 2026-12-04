@@ -26,8 +26,8 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use chime_nn::{Backend, BackendKind, ComputeDevice, NnError};
 
 use crate::{
-    CausalLm, GhostDrafter, ListwiseJudge, LoraAdapterInfo, LoraMountSpec, LoraRouting,
-    ModelConfig, NeuralBackend, NeuralError, PrefixCache, SmartPunct,
+    AttentionMask, CausalLm, GhostDrafter, ListwiseJudge, LoraAdapterInfo, LoraMountSpec,
+    LoraRouting, ModelConfig, NeuralBackend, NeuralError, PrefixCache, SmartPunct,
 };
 
 /// Zero-sized marker of the reference backend.
@@ -52,7 +52,7 @@ impl NeuralBackend for RefBackend {
     type Lm = RefLm;
     type SmartPunct = NoHead;
     type Eagle = NoHead;
-    type Judge = NoHead;
+    type Judge = RefJudge;
 }
 
 /// Placeholder for optional components the reference backend does not implement.
@@ -86,16 +86,6 @@ impl GhostDrafter<RefLm> for NoHead {
         _vocab_tokens: &[String],
     ) -> Result<Option<String>, NeuralError> {
         Err(unsupported("EAGLE ghost"))
-    }
-}
-
-impl ListwiseJudge for NoHead {
-    fn try_load(_model_dir: &Path, _cfg: &ModelConfig) -> Result<Option<Self>, NeuralError> {
-        Ok(None)
-    }
-
-    fn score_markers(&self, _ids: &[u32], _markers: &[usize]) -> Result<Vec<f32>, NeuralError> {
-        Err(unsupported("listwise judge"))
     }
 }
 
@@ -379,6 +369,18 @@ impl RefLm {
         past: Option<&RefKv>,
         lora_scales: &[f32],
     ) -> (Vec<f32>, RefKv) {
+        self.forward_masked(tokens, past, lora_scales, AttentionMask::Causal)
+    }
+
+    /// [`Self::forward`] under either attention mask: `Bidirectional` lets every position attend to
+    /// every position (the Tier-2 judge's unmasked cross-encoder pass).
+    fn forward_masked(
+        &self,
+        tokens: &[u32],
+        past: Option<&RefKv>,
+        lora_scales: &[f32],
+        mask: AttentionMask,
+    ) -> (Vec<f32>, RefKv) {
         let c = &self.cfg;
         let (d, nh, nkv, hd) = (
             c.hidden_size,
@@ -453,7 +455,10 @@ impl RefLm {
                 for hh in 0..nh {
                     let kvh = hh / group;
                     let qv = &q[(t * nh + hh) * hd..(t * nh + hh + 1) * hd];
-                    let upto = p0 + t + 1;
+                    let upto = match mask {
+                        AttentionMask::Causal => p0 + t + 1,
+                        AttentionMask::Bidirectional => total,
+                    };
                     let mut scores: Vec<f32> = (0..upto)
                         .map(|j| {
                             let kj =
@@ -498,6 +503,90 @@ impl RefLm {
         let last = &h[h.len() - d..];
         let normed = rms_norm(last, &self.final_norm, self.cfg.rms_norm_eps, d);
         self.lm_head.forward(&normed)
+    }
+}
+
+/// Dense-f32 reference of the Tier-2 bidirectional listwise judge: the Qwen3 backbone under the
+/// unmasked attention pass, then `silu(h W0^T + b0) W2^T + b2` on the marker rows
+/// (`score_head.{0,2}.{weight,bias}`), exactly the structure `MlxJudge` implements.
+///
+/// Reads `judge_fp16.safetensors` or `model.safetensors`; `F32`, `F16` and `BF16` dense tensors are
+/// widened to `f32` (a quantized judge bundle is rejected).
+#[derive(Debug)]
+pub struct RefJudge {
+    lm: RefLm,
+    head0: Mat,
+    head0_b: Vec<f32>,
+    head2: Mat,
+    head2_b: Vec<f32>,
+}
+
+impl ListwiseJudge for RefJudge {
+    fn try_load(model_dir: &Path, cfg: &ModelConfig) -> Result<Option<Self>, NeuralError> {
+        let Some(path) = ["judge_fp16.safetensors", "model.safetensors"]
+            .iter()
+            .map(|f| model_dir.join(f))
+            .find(|p| p.is_file())
+        else {
+            return Ok(None);
+        };
+        if !chime_nn::st_header::has_tensor(&path, "score_head.0.weight")? {
+            return Ok(None);
+        }
+        let mut raw = chime_nn::st_header::read_all_f32(&path)?;
+        if raw.keys().any(|k| k.ends_with(".scales")) {
+            return Err(unsupported("a quantized judge bundle"));
+        }
+        let head0 = take_mat(&mut raw, "score_head.0")?;
+        let head0_b = load_f32(&mut raw, "score_head.0.bias")?.1;
+        let head2 = take_mat(&mut raw, "score_head.2")?;
+        let head2_b = load_f32(&mut raw, "score_head.2.bias")?.1;
+        if head0.cols != cfg.hidden_size || head2.cols != head0.rows || head2.rows != 1 {
+            return Err(NeuralError::Safetensors(format!(
+                "judge head shapes [{}, {}] and [{}, {}] do not fit hidden size {}",
+                head0.rows, head0.cols, head2.rows, head2.cols, cfg.hidden_size
+            )));
+        }
+        let lm = RefLm::load_tensors(cfg, raw)?;
+        Ok(Some(Self {
+            lm,
+            head0,
+            head0_b,
+            head2,
+            head2_b,
+        }))
+    }
+
+    fn score_markers(&self, ids: &[u32], markers: &[usize]) -> Result<Vec<f32>, NeuralError> {
+        if ids.is_empty() {
+            return Err(NeuralError::Safetensors(
+                "judge forward requires non-empty tokens".into(),
+            ));
+        }
+        let d = self.lm.cfg.hidden_size;
+        let (h, _) = self
+            .lm
+            .forward_masked(ids, None, &[], AttentionMask::Bidirectional);
+        let normed = rms_norm(&h, &self.lm.final_norm, self.lm.cfg.rms_norm_eps, d);
+        markers
+            .iter()
+            .map(|&m| {
+                let row = normed.get(m * d..(m + 1) * d).ok_or_else(|| {
+                    NeuralError::Safetensors(format!(
+                        "marker {m} is outside the {}-token sequence",
+                        ids.len()
+                    ))
+                })?;
+                let hidden: Vec<f32> = self
+                    .head0
+                    .forward(row)
+                    .iter()
+                    .zip(&self.head0_b)
+                    .map(|(v, b)| silu(v + b))
+                    .collect();
+                Ok(self.head2.forward(&hidden)[0] + self.head2_b[0])
+            })
+            .collect()
     }
 }
 
