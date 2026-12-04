@@ -9,7 +9,7 @@ name: Portable backends (manual)
 # `kv_append_rows`, which are not in the crates.io release (0.11.1). Until the fork is vendored under
 # `vendor/candle` with a root `[patch.crates-io]` (or referenced as a git dependency and allowed in
 # deny.toml), only `graph-guard` can succeed on a clean checkout; the other jobs fail at compilation.
-# That decision (open question Q1 of the design) belongs to the maintainer.
+# How the fork is consumed is the maintainer's decision.
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation).
@@ -18,8 +18,10 @@ name: Portable backends (manual)
 #                   Apple SDK: candle runs on its CPU kernels there.
 #   * macos / ab-neural: macos-15 on Apple Silicon with Xcode selected per command through DEVELOPER_DIR
 #                   (never `xcode-select -s`). The MLX leg needs the Xcode Metal toolchain; the candle leg
-#                   needs neither. Hosted macOS runners have no usable GPU: candle falls back to its CPU
-#                   device when no Metal device exists, and the MLX tests that need a GPU are not run here.
+#                   needs neither. Whether a hosted runner exposes a Metal GPU was not verified: candle
+#                   falls back to its CPU device when there is none, while the MLX tests that run Metal
+#                   kernels need one (release.yml already runs `cargo test --workspace --all-features`
+#                   on macos-15).
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a

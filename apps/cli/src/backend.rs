@@ -16,16 +16,18 @@ Compute backends (commands `decode`, `eval` and `bench` take `--backend <KIND>`)
   mlx        Apple Silicon Metal through MLX; the default build (`cargo build -p chime-cli`)
   candle     portable engine, CPU everywhere and Metal on Apple Silicon: no MLX, no Xcode, no
              mlx.metallib (`cargo build -p chime-cli --no-default-features --features candle`)
-  reference  dense f32 test oracle, very slow (`--features reference`)
+  reference  dense f32 test oracle for unquantized bundles such as `chime model-init-demo`; it
+             cannot load the shipped packs (`--features reference`)
 Add `--features candle` to the default build to carry both engines in one binary and A/B them with
 `--backend`. `make BACKEND=candle <target>` selects the candle engine for the Makefile targets.";
 
 /// The `--backend` option of the commands that load a neural reranker.
 #[derive(Debug, Clone, Copy, clap::Args)]
 pub struct BackendOpt {
-    /// Compute backend of the neural engine: `mlx`, `candle` or `reference` (dense f32 test
-    /// oracle). Defaults to the backend this binary was built with. A backend that is not
-    /// compiled in (cargo features `mlx`, `candle`, `reference`) is rejected, never substituted.
+    /// Compute backend of the neural engine: `mlx`, `candle` or `reference` (dense f32 test oracle
+    /// for unquantized bundles such as `model-init-demo`). Defaults to the backend this binary was
+    /// built with. A backend that is not compiled in (cargo features `mlx`, `candle`, `reference`)
+    /// is rejected, never substituted.
     #[arg(long, value_name = "KIND", value_parser = parse_backend)]
     backend: Option<BackendKind>,
 }
