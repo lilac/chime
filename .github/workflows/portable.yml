@@ -126,9 +126,13 @@ jobs:
       - name: Clippy (AGENTS.md form)
         run: cargo clippy --workspace --lib --bins -- -D warnings
 
-      # No-backend shared-logic suites, then every crate with the candle engines selected (CPU kernels).
-      # Fixture-based suites skip cleanly without their CHIME_* variables. `cargo test --workspace` (with
-      # the integration tests) joins once the fixture-free candle gates are green on Linux.
+      # A flag-less workspace test run on Linux is a candle run on the CPU kernels. Suites that need golden
+      # fixtures or model packs skip cleanly without their CHIME_* variables.
+      - name: Workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+      # The no-backend shared-logic suites (RefBackend and mock devices), then the unit suites with the
+      # candle engines selected explicitly: what every host can run.
       - name: Portable test suites
         run: make test-portable
 
