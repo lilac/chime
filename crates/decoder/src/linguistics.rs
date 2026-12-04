@@ -398,55 +398,7 @@ pub(crate) fn is_dangling_final_functor(word: &str) -> bool {
 }
 
 pub(crate) fn has_feminine_or_neuter_cue(left_context: &str) -> bool {
-    const INANIMATE_CUES: &[&str] = &[
-        "模型",
-        "系统",
-        "代码",
-        "程序",
-        "软件",
-        "工具",
-        "服务",
-        "接口",
-        "应用",
-        "输入法",
-        "脚本",
-        "版本",
-        "功能",
-        "框架",
-        "引擎",
-        "数据",
-        "文件",
-        "文档",
-        "问题",
-        "方案",
-        "产品",
-        "设备",
-        "手机",
-        "电脑",
-        "键盘",
-        "词库",
-        "按钮",
-        "页面",
-        "日志",
-        "项目",
-        "仓库",
-        "任务",
-        "流程",
-        "机制",
-        "规则",
-        "策略",
-        "组件",
-        "插件",
-        "模块",
-        "卡片",
-        "弹窗",
-    ];
-    const TECH_ASCII_CUES: &[&str] = &[
-        "app", "api", "agent", "skill", "model", "code", "cli", "gpu", "cpu", "python", "rust",
-        "swift", "mac", "ios", "iphone", "xcode", "script", "log", "bug", "pr", "repo", "tool",
-        "sdk", "llm", "asr", "ime", "coreml", "mlx", "clade", "chime",
-    ];
-    if left_context.chars().any(|c| {
+    left_context.chars().any(|c| {
         matches!(
             c,
             '她' | '女'
@@ -467,38 +419,7 @@ pub(crate) fn has_feminine_or_neuter_cue(left_context: &str) -> bool {
                 | '猫'
                 | '狗'
         )
-    }) {
-        return true;
-    }
-    // Technical / inanimate object antecedents (e.g. `模型`, `系统`, `输入法`, `agent`, `python3`,
-    // `app`, `skill`) naturally take neuter `它`/`它们` — never let
-    // `apply_unmarked_pronoun_symmetry` override the neural LM by demoting `它`/`它们` back below
-    // `他`/`他们`!
-    let has_human_masc = left_context.chars().any(|c| {
-        matches!(
-            c,
-            '他' | '男'
-                | '爸'
-                | '父'
-                | '哥'
-                | '弟'
-                | '爷'
-                | '叔'
-                | '伯'
-                | '舅'
-                | '兄'
-                | '人'
-                | '谁'
-        )
-    });
-    if has_human_masc {
-        return false;
-    }
-    if INANIMATE_CUES.iter().any(|w| left_context.contains(w)) {
-        return true;
-    }
-    let lower = left_context.to_ascii_lowercase();
-    TECH_ASCII_CUES.iter().any(|w| lower.contains(w))
+    })
 }
 
 pub(crate) fn has_explicit_feminine_antecedent(left_context: &str) -> bool {

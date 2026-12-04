@@ -582,83 +582,22 @@ fn is_common_cjk_discourse_stopword(s: &str) -> bool {
     {
         return true;
     }
-    // Reject 2..=3 char pure function-word / grammatical-particle compositions (`是要`, `给它`,
-    // `用的是`, `先发`, `做得`, `想一下`) which look OOV to a static dictionary and otherwise
-    // receive maximum surprisal and poison voice RAG!
-    if (2..=3).contains(&char_count) && chars.iter().all(|&c| is_cjk_function_char(c)) {
-        return true;
-    }
     false
 }
 
-fn is_cjk_function_char(c: char) -> bool {
-    matches!(
-        c,
-        '是' | '要'
-            | '用'
-            | '的'
-            | '得'
-            | '地'
-            | '了'
-            | '着'
-            | '过'
-            | '把'
-            | '被'
-            | '给'
-            | '让'
-            | '在'
-            | '再'
-            | '就'
-            | '才'
-            | '也'
-            | '都'
-            | '还'
-            | '又'
-            | '很'
-            | '太'
-            | '真'
-            | '不'
-            | '没'
-            | '有'
-            | '会'
-            | '能'
-            | '可'
-            | '想'
-            | '看'
-            | '说'
-            | '做'
-            | '去'
-            | '来'
-            | '到'
-            | '上'
-            | '下'
-            | '里'
-            | '这'
-            | '那'
-            | '哪'
-            | '它'
-            | '他'
-            | '她'
-            | '我'
-            | '你'
-            | '们'
-            | '个'
-            | '些'
-            | '和'
-            | '与'
-            | '或'
-            | '但'
-            | '而'
-            | '只'
-            | '先'
-            | '后'
-            | '已'
-            | '正'
-            | '为'
-            | '于'
-            | '对'
-            | '一'
-    )
+/// Returns `true` when an OOV 2..=3 char CJK sequence is composed exclusively of ultra-frequent
+/// characters (e.g. `是要`, `给它`, `用的是`, `先发`, `做得`), using the lexicon's own single-char
+/// unigram probabilities rather than any hardcoded character list.
+fn is_low_surprisal_oov_composition(lexicon: &Lexicon, surface: &str) -> bool {
+    const HIGH_FREQ_CHAR_LOG_PROB: f32 = -4.35;
+    let mut min_char_lp = f32::INFINITY;
+    let mut single_buf = [0u8; 4];
+    for ch in surface.chars() {
+        let s = ch.encode_utf8(&mut single_buf);
+        let lp = lexicon_cjk_unigram_log_prob(lexicon, s).unwrap_or(-9.5);
+        min_char_lp = min_char_lp.min(lp);
+    }
+    min_char_lp >= HIGH_FREQ_CHAR_LOG_PROB
 }
 
 fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
@@ -691,15 +630,22 @@ pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bo
         return false;
     }
     if char_count == 2 {
-        // 2-char CJK term: decide purely by Shannon surprisal (`-log_prob > 4.25` or OOV).
-        return lexicon_cjk_unigram_log_prob(lexicon, trimmed)
-            .is_none_or(|lp| lp < COMMON_TWO_CHAR_LOG_PROB);
+        // 2-char CJK term: decide purely by Shannon surprisal (`-log_prob > 4.25`), and for OOV
+        // combinations require at least one non-trivial character so everyday function fragments
+        // (`是要`, `给它`, `先发`) never impersonate rare proper nouns.
+        return match lexicon_cjk_unigram_log_prob(lexicon, trimmed) {
+            Some(lp) => lp < COMMON_TWO_CHAR_LOG_PROB,
+            None => !is_low_surprisal_oov_composition(lexicon, trimmed),
+        };
     }
     if char_count == 3 {
         // 3-char CJK term: filter out common everyday phrases (`为什么`, `不知道`, `的时候`)
-        // while keeping OOV and domain entities (`瘦金体`, `上下文`, `异体字`, `输入法`).
-        return lexicon_cjk_unigram_log_prob(lexicon, trimmed)
-            .is_none_or(|lp| lp < COMMON_THREE_CHAR_LOG_PROB);
+        // and low-surprisal OOV function compositions (`用的是`, `想一下`) while keeping genuine
+        // domain entities (`瘦金体`, `上下文`, `异体字`, `输入法`).
+        return match lexicon_cjk_unigram_log_prob(lexicon, trimmed) {
+            Some(lp) => lp < COMMON_THREE_CHAR_LOG_PROB,
+            None => !is_low_surprisal_oov_composition(lexicon, trimmed),
+        };
     }
     // 4+ char CJK phrases: keep genuine entities (up to 6 chars for voice biasing); reject long
     // whole-clause fragments accidentally committed in one shot (`当下正在做哪一个字体`).

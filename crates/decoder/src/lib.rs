@@ -1129,11 +1129,10 @@ impl LatticeDecoder {
         full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_candidates.truncate(36);
 
-        // Soft 1-bit nasal-fuzzy OOV rescue (`in<->ing`, `en<->eng`, `an<->ang`): when standard
-        // Pinyin (fuzzy OFF) produces only weak/fragmented exact candidates (e.g. accidental
-        // missing/extra `g` in `yijinxiazai -> 已经下载`, `shoujingti -> 瘦金体`, `zhenwen ->
-        // 正文`), probe single-syllable nasal flips with a clean `-1.85` penalty so normal exact
-        // words pay ZERO latency and are NEVER hijacked!
+        // Soft 1-bit nasal-fuzzy noisy-channel fallback (`in<->ing`, `en<->eng`): when standard
+        // Pinyin (fuzzy OFF) yields only low per-syllable exact likelihood (`< -3.05` nats/syl),
+        // probe single-syllable nasal slips with a fixed channel penalty (`-1.85`) so normal exact
+        // words pay zero latency and are never hijacked.
         if ctx.scheme == ShuangpinScheme::Full
             && !ctx.fuzzy.in_ing
             && !ctx.fuzzy.en_eng
@@ -1145,25 +1144,19 @@ impl LatticeDecoder {
                 .iter()
                 .find(|c| c.kind == MatchKind::Exact)
                 .map_or(f32::NEG_INFINITY, |c| c.score);
-            let syl_est =
-                extract_greedy_syllables(&lower_all, ShuangpinScheme::Full).map_or(0, |v| v.len());
-            let weak_threshold = match syl_est {
-                2 => -6.4,
-                3 => -9.2,
-                4..=6 => -11.5,
-                _ => -7.5,
-            };
-            if best_exact_score < weak_threshold {
-                let mut soft_fuzzy = ctx.fuzzy;
-                soft_fuzzy.in_ing = true;
-                soft_fuzzy.en_eng = true;
-                let soft_ctx = DecodeContext {
-                    fuzzy: soft_fuzzy,
-                    ..*ctx
-                };
-                if let Some(exact_syls) =
-                    extract_greedy_syllables(&lower_all, ShuangpinScheme::Full)
-                {
+            if let Some(exact_syls) = extract_greedy_syllables(&lower_all, ShuangpinScheme::Full)
+                && (2..=6).contains(&exact_syls.len())
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let per_syl_lp = best_exact_score / (exact_syls.len() as f32);
+                if per_syl_lp < -3.05 {
+                    let mut soft_fuzzy = ctx.fuzzy;
+                    soft_fuzzy.in_ing = true;
+                    soft_fuzzy.en_eng = true;
+                    let soft_ctx = DecodeContext {
+                        fuzzy: soft_fuzzy,
+                        ..*ctx
+                    };
                     let mut rescued: Vec<Candidate> = Vec::new();
                     for (alt_syls, fz_pen) in
                         expand_fuzzy_prefix_queries(&exact_syls, &soft_ctx.fuzzy)
@@ -1171,8 +1164,6 @@ impl LatticeDecoder {
                         if alt_syls == exact_syls {
                             continue;
                         }
-                        // Try direct full lexicon phrase match (`shoujinti -> 瘦金体`, `zhengwen ->
-                        // 正文`).
                         for entry in lexicon.lookup_exact(&alt_syls) {
                             let s = entry.log_prob - 1.85 - fz_pen;
                             if !full_candidates.iter().any(|c| c.text == entry.surface)
@@ -1186,8 +1177,6 @@ impl LatticeDecoder {
                                 });
                             }
                         }
-                        // Also try 2-word split for 3–5 syllable phrases (`yijing + xiazai ->
-                        // 已经下载`).
                         if (3..=5).contains(&alt_syls.len()) {
                             for mid in 1..alt_syls.len() {
                                 let left_hits = lexicon.lookup_exact(&alt_syls[..mid]);
@@ -1216,74 +1205,6 @@ impl LatticeDecoder {
                         full_candidates.truncate(36);
                     }
                 }
-            }
-        }
-
-        // Clause-final `le` aspect particle (`了`) protection: prevent rare `乐` from outranking
-        // aspectual `了` at the end of 3+ char everyday predicates (`feichanghaole -> 非常好了`
-        // vs `非常好乐`) unless the tail is a genuine `乐` compound (`快乐`, `音乐`, `可乐`, etc.).
-        if lower_all.ends_with("le") && lower_all.len() >= 6 {
-            const VALID_LE_TAIL_WORDS: &[&str] = &[
-                "音乐",
-                "快乐",
-                "欢乐",
-                "娱乐",
-                "可乐",
-                "伯乐",
-                "极乐",
-                "安乐",
-                "民乐",
-                "声乐",
-                "器乐",
-                "配乐",
-                "奏乐",
-                "享乐",
-                "作乐",
-                "寻乐",
-                "取乐",
-                "逗乐",
-                "玩乐",
-                "游乐",
-                "康乐",
-                "长乐",
-                "永乐",
-                "喜乐",
-                "哀乐",
-                "礼乐",
-                "军乐",
-                "交响乐",
-                "管弦乐",
-            ];
-            let mut le_boosts: Vec<(String, f32)> = Vec::new();
-            for c in full_candidates.iter().take(8) {
-                if c.consumed_bytes == n
-                    && c.text.chars().count() >= 3
-                    && let Some(stem) = c.text.strip_suffix('乐')
-                    && !VALID_LE_TAIL_WORDS.iter().any(|w| c.text.ends_with(w))
-                {
-                    le_boosts.push((format!("{stem}了"), c.score + 0.65));
-                }
-            }
-            if !le_boosts.is_empty() {
-                for (target, min_score) in le_boosts {
-                    if let Some(existing) = full_candidates
-                        .iter_mut()
-                        .find(|c| c.consumed_bytes == n && c.text == target)
-                    {
-                        if existing.score < min_score {
-                            existing.score = min_score;
-                        }
-                    } else {
-                        full_candidates.push(Candidate {
-                            text: target,
-                            score: min_score,
-                            kind: MatchKind::Exact,
-                            consumed_bytes: n,
-                        });
-                    }
-                }
-                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-                full_candidates.truncate(36);
             }
         }
 
@@ -1362,7 +1283,12 @@ impl LatticeDecoder {
 
         if has_explicit_feminine_antecedent(ctx.left_context) {
             promote_or_synthesize_pronoun_twin(&mut full_candidates, n, '他', '她', 0.35);
-        } else if !has_feminine_or_neuter_cue(ctx.left_context) {
+        } else if (!has_left_ctx || !has_final_reranker)
+            && !has_feminine_or_neuter_cue(ctx.left_context)
+        {
+            // Only apply unmarked pronoun symmetry when there is no context or no contextual
+            // neural LM; when a neural LM has already scored `left_context`, let it resolve
+            // `他`/`她`/`它` across all antecedents without heuristic overrides.
             apply_unmarked_pronoun_symmetry(&mut full_candidates, n);
         }
 
@@ -1811,13 +1737,9 @@ impl LatticeDecoder {
                     } else {
                         0.0
                     };
-                    let mut eng_surface = eng.surface;
-                    if lower_sub == "mac" && raw_sub == "mac" && is_dev_app {
-                        eng_surface = "Mac".to_string();
-                    }
                     edges[start].push(LatticeEdge {
                         end,
-                        surface: eng_surface,
+                        surface: eng.surface,
                         score: base_eng_lp + dev_bonus + phonotactic_bonus,
                         kind: MatchKind::CodeSwitch,
                         is_english: true,
