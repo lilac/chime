@@ -18,7 +18,7 @@ use candle_nn::attention::{RaggedKeys, qk_norm_rope_sdpa_ragged};
 use crate::{
     attn::RawQkv,
     device::{Result, Tensor},
-    ops::qk_rope_append,
+    ops::{qk_rope_append, ragged_sdpa},
 };
 
 const UNSET: u8 = 0;
@@ -70,6 +70,10 @@ pub(crate) fn apply(
     scale: f32,
 ) -> Result<Option<Tensor>> {
     if !enabled() || !qk_rope_append::enabled() || !qk_rope_append::supported(raw) {
+        return Ok(None);
+    }
+    // one long row: the vector kernels of the composed attention split it over more threadgroups
+    if raw.q.dim(0)? == 1 && keys.max_keys() >= ragged_sdpa::SINGLE_ROW_COMPOSED_FROM {
         return Ok(None);
     }
     qk_rope_append::check_positions(raw)?;

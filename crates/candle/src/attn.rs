@@ -611,7 +611,7 @@ pub fn sdpa_ragged(
     let k = k.narrow(2, 0, plan.kv_len())?;
     let v = v.narrow(2, 0, plan.kv_len())?;
     if let Some(keys) = plan.keys()
-        && ragged_sdpa::supported(q, &k)
+        && ragged_sdpa::supported(q, &k, keys)
     {
         return ragged_sdpa::apply(q, &k, &v, keys, scale);
     }
@@ -1056,6 +1056,7 @@ mod tests {
                 (8, 24, 40),
                 (12, 17, 60),
                 (18, 25, 90),
+                (1, 280, 20), // one long row: the composed attention, the dense mask built lazily
             ] {
                 let kv_len = prefix + extra_room + rows;
                 let cap = kv_len + 7; // the arena is longer than the plan

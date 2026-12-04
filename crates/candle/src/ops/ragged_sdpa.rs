@@ -68,13 +68,21 @@ pub(crate) fn keys_for(rows: &[RowKeys], device: &Device) -> Result<RaggedKeys> 
     RaggedKeys::new(&rows, device)
 }
 
+/// A single row of at least this many keys runs the composed attention: the vector kernels split
+/// a long row over more threadgroups (and, from 1024 keys, over blocks) than the one threadgroup
+/// per kv head of the ragged kernel (measured on an M5 Max: 1000 keys of one row take 18.6 us with
+/// the vector kernels and 23 us with the ragged one; from 4 rows on the ragged kernel is never
+/// slower).
+pub(crate) const SINGLE_ROW_COMPOSED_FROM: usize = 256;
+
 /// Whether the kernel handles this attention (Metal, a float dtype, head size 64 or 128, a GQA
-/// factor of 1, 2 or 4); anything else runs the composed code.
-pub(crate) fn supported(q: &Tensor, k: &Tensor) -> bool {
-    let (Ok((_, heads, _, d)), Ok((_, kv_heads, _, _))) = (q.dims4(), k.dims4()) else {
+/// factor of 1, 2 or 4, and not one long row); anything else runs the composed code.
+pub(crate) fn supported(q: &Tensor, k: &Tensor, keys: &RaggedKeys) -> bool {
+    let (Ok((rows, heads, _, d)), Ok((_, kv_heads, _, _))) = (q.dims4(), k.dims4()) else {
         return false;
     };
-    q.device().is_metal()
+    (rows > 1 || keys.max_keys() < SINGLE_ROW_COMPOSED_FROM)
+        && q.device().is_metal()
         && matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && [64, 128].contains(&d)
         && kv_heads > 0
