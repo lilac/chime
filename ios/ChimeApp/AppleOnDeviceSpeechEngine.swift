@@ -50,6 +50,7 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
 
     /// Starts a strictly on-device streaming recognition session fed via `appendAudioBuffer(_:)`.
     func startSession(
+        contextualStrings: [String] = [],
         onPartial: @escaping @Sendable (String) -> Void
     ) throws {
         cancel()
@@ -81,6 +82,9 @@ final class AppleOnDeviceSpeechEngine: @unchecked Sendable {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
+        if !contextualStrings.isEmpty {
+            request.contextualStrings = Array(contextualStrings.prefix(100))
+        }
 
         stateLock.withLockUnchecked { st in
             st.request = request

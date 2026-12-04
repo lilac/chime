@@ -154,6 +154,7 @@ final class CloudSyncManager {
         if mergedAnyPeer {
             ChimeDarwinNotifier.post(ChimeAppGroup.habitsSyncedNotificationName)
         }
+        bridge.refreshSharedVoiceHotwords()
 
         // Phase 3 (@MainActor export -> off main thread atomic coordinated write of ONLY our file).
         guard let localJSON = bridge.exportUserSyncData() else {

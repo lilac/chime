@@ -89,6 +89,10 @@ struct ChimeIOSApp: App {
             }
             .task {
                 CloudSyncManager.shared.syncIfEnabled()
+                if VoiceHotwordsStore.load().isEmpty {
+                    let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.ios")
+                    bridge.refreshSharedVoiceHotwords()
+                }
                 await microModelStore.autoCheckAndInstallIfNeeded()
             }
         }
@@ -124,6 +128,7 @@ struct ChimeIOSApp: App {
             let data = try Data(contentsOf: url)
             let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.sync")
             if let report = bridge.importUserSyncData(data) {
+                bridge.refreshSharedVoiceHotwords()
                 syncGeneration += 1
                 syncAlertTitle = "个人词库同步完成"
                 syncAlertMessage = "已无损合并 \(report.habitsMerged) 条常用词、\(report.bigramsMerged) 条连词习惯（当前共 \(report.totalHabits) 条），键盘已立即生效。"

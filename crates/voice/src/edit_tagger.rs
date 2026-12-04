@@ -1492,6 +1492,34 @@ fn push_punct_with_precedence<'a>(out: &mut Vec<&'a str>, punct: &'a str) {
 /// Deterministic reconstruction matching
 /// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
 /// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
+/// Returns `true` when `atoms[i]` is the opening comma of a comma-wrapped hesitation filler
+/// (`，呃，` / `，嗯，`) whose flanking commas and filler atoms were all marked `ACT_DEL` with
+/// surviving content afterwards, so reconstruction can preserve one clause comma.
+fn is_deleted_comma_wrapped_filler(atoms: &[String], actions: &[i32], i: usize) -> bool {
+    let n = atoms.len();
+    if !matches!(atoms[i].as_str(), "，" | ",") || i + 2 >= n {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < n
+        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+        && is_spoken_hesitation_atom(&atoms[j])
+    {
+        j += 1;
+    }
+    j > i + 1
+        && j < n
+        && matches!(atoms[j].as_str(), "，" | ",")
+        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+        && (j + 1..n).any(|k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) != ACT_DEL
+                && single_punct_char(&atoms[k]).is_none()
+        })
+}
+
+/// Deterministic reconstruction matching
+/// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
+/// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
 #[must_use]
 pub fn reconstruct_from_tags(
     atoms: &[String],
@@ -1507,6 +1535,12 @@ pub fn reconstruct_from_tags(
         let act = actions.get(i).copied().unwrap_or(ACT_KEEP);
         let p_id = puncts.get(i).copied().unwrap_or(0);
         if act == ACT_DEL {
+            if !out.is_empty()
+                && out.last().and_then(|s| single_punct_char(s)).is_none()
+                && is_deleted_comma_wrapped_filler(atoms, actions, i)
+            {
+                push_punct_with_precedence(&mut out, "，");
+            }
             in_active_sub = false;
             continue;
         }

@@ -382,6 +382,25 @@ public enum VoiceBackgroundStateStore {
     }
 }
 
+/// App-Group cached high-information personal entities exported from Rust `ChimeEngine`
+/// (`user_store.db` + iCloud Mac sync) for zero-latency on-device `SFSpeechRecognizer` biasing.
+public enum VoiceHotwordsStore {
+    private static let storageKey = "chime.voice.personalHotwords.v1"
+
+    public static func load() -> [String] {
+        ChimeAppGroup.sharedDefaults.stringArray(forKey: storageKey) ?? []
+    }
+
+    public static func save(_ terms: [String]) {
+        let cleaned = terms
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let defaults = ChimeAppGroup.sharedDefaults
+        defaults.set(Array(cleaned.prefix(100)), forKey: storageKey)
+        defaults.synchronize()
+    }
+}
+
 /// Lightweight wrapper around `CFNotificationCenterGetDarwinNotifyCenter` for cross-process IPC.
 public final class ChimeDarwinNotifier {
     public static func post(_ name: String) {

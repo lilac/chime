@@ -1129,6 +1129,164 @@ impl LatticeDecoder {
         full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         full_candidates.truncate(36);
 
+        // Soft 1-bit nasal-fuzzy OOV rescue (`in<->ing`, `en<->eng`, `an<->ang`): when standard
+        // Pinyin (fuzzy OFF) produces only weak/fragmented exact candidates (e.g. accidental
+        // missing/extra `g` in `yijinxiazai -> 已经下载`, `shoujingti -> 瘦金体`, `zhenwen ->
+        // 正文`), probe single-syllable nasal flips with a clean `-1.85` penalty so normal exact
+        // words pay ZERO latency and are NEVER hijacked!
+        if ctx.scheme == ShuangpinScheme::Full
+            && !ctx.fuzzy.in_ing
+            && !ctx.fuzzy.en_eng
+            && !is_single_syllable_input
+            && (5..=18).contains(&lower_all.len())
+            && lower_all.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let best_exact_score = full_candidates
+                .iter()
+                .find(|c| c.kind == MatchKind::Exact)
+                .map_or(f32::NEG_INFINITY, |c| c.score);
+            let syl_est =
+                extract_greedy_syllables(&lower_all, ShuangpinScheme::Full).map_or(0, |v| v.len());
+            let weak_threshold = match syl_est {
+                2 => -6.4,
+                3 => -9.2,
+                4..=6 => -11.5,
+                _ => -7.5,
+            };
+            if best_exact_score < weak_threshold {
+                let mut soft_fuzzy = ctx.fuzzy;
+                soft_fuzzy.in_ing = true;
+                soft_fuzzy.en_eng = true;
+                let soft_ctx = DecodeContext {
+                    fuzzy: soft_fuzzy,
+                    ..*ctx
+                };
+                if let Some(exact_syls) =
+                    extract_greedy_syllables(&lower_all, ShuangpinScheme::Full)
+                {
+                    let mut rescued: Vec<Candidate> = Vec::new();
+                    for (alt_syls, fz_pen) in
+                        expand_fuzzy_prefix_queries(&exact_syls, &soft_ctx.fuzzy)
+                    {
+                        if alt_syls == exact_syls {
+                            continue;
+                        }
+                        // Try direct full lexicon phrase match (`shoujinti -> 瘦金体`, `zhengwen ->
+                        // 正文`).
+                        for entry in lexicon.lookup_exact(&alt_syls) {
+                            let s = entry.log_prob - 1.85 - fz_pen;
+                            if !full_candidates.iter().any(|c| c.text == entry.surface)
+                                && !rescued.iter().any(|c| c.text == entry.surface)
+                            {
+                                rescued.push(Candidate {
+                                    text: entry.surface.clone(),
+                                    score: s,
+                                    kind: MatchKind::TypoCorrected,
+                                    consumed_bytes: n,
+                                });
+                            }
+                        }
+                        // Also try 2-word split for 3–5 syllable phrases (`yijing + xiazai ->
+                        // 已经下载`).
+                        if (3..=5).contains(&alt_syls.len()) {
+                            for mid in 1..alt_syls.len() {
+                                let left_hits = lexicon.lookup_exact(&alt_syls[..mid]);
+                                let right_hits = lexicon.lookup_exact(&alt_syls[mid..]);
+                                if let (Some(l), Some(r)) = (left_hits.first(), right_hits.first())
+                                {
+                                    let combined = format!("{}{}", l.surface, r.surface);
+                                    let s = l.log_prob + r.log_prob - 2.35 - fz_pen;
+                                    if !full_candidates.iter().any(|c| c.text == combined)
+                                        && !rescued.iter().any(|c| c.text == combined)
+                                    {
+                                        rescued.push(Candidate {
+                                            text: combined,
+                                            score: s,
+                                            kind: MatchKind::TypoCorrected,
+                                            consumed_bytes: n,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !rescued.is_empty() {
+                        full_candidates.extend(rescued);
+                        full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+                        full_candidates.truncate(36);
+                    }
+                }
+            }
+        }
+
+        // Clause-final `le` aspect particle (`了`) protection: prevent rare `乐` from outranking
+        // aspectual `了` at the end of 3+ char everyday predicates (`feichanghaole -> 非常好了`
+        // vs `非常好乐`) unless the tail is a genuine `乐` compound (`快乐`, `音乐`, `可乐`, etc.).
+        if lower_all.ends_with("le") && lower_all.len() >= 6 {
+            const VALID_LE_TAIL_WORDS: &[&str] = &[
+                "音乐",
+                "快乐",
+                "欢乐",
+                "娱乐",
+                "可乐",
+                "伯乐",
+                "极乐",
+                "安乐",
+                "民乐",
+                "声乐",
+                "器乐",
+                "配乐",
+                "奏乐",
+                "享乐",
+                "作乐",
+                "寻乐",
+                "取乐",
+                "逗乐",
+                "玩乐",
+                "游乐",
+                "康乐",
+                "长乐",
+                "永乐",
+                "喜乐",
+                "哀乐",
+                "礼乐",
+                "军乐",
+                "交响乐",
+                "管弦乐",
+            ];
+            let mut le_boosts: Vec<(String, f32)> = Vec::new();
+            for c in full_candidates.iter().take(8) {
+                if c.consumed_bytes == n
+                    && c.text.chars().count() >= 3
+                    && let Some(stem) = c.text.strip_suffix('乐')
+                    && !VALID_LE_TAIL_WORDS.iter().any(|w| c.text.ends_with(w))
+                {
+                    le_boosts.push((format!("{stem}了"), c.score + 0.65));
+                }
+            }
+            if !le_boosts.is_empty() {
+                for (target, min_score) in le_boosts {
+                    if let Some(existing) = full_candidates
+                        .iter_mut()
+                        .find(|c| c.consumed_bytes == n && c.text == target)
+                    {
+                        if existing.score < min_score {
+                            existing.score = min_score;
+                        }
+                    } else {
+                        full_candidates.push(Candidate {
+                            text: target,
+                            score: min_score,
+                            kind: MatchKind::Exact,
+                            consumed_bytes: n,
+                        });
+                    }
+                }
+                full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+                full_candidates.truncate(36);
+            }
+        }
+
         let has_final_reranker = self
             .reranker
             .as_ref()
@@ -1636,16 +1794,30 @@ impl LatticeDecoder {
                         } else {
                             0.0
                         };
-                    let phonotactic_bonus = if !chime_phonetics::can_segment_exact(lower_sub)
-                        && classify_code_switch(raw_sub) == CodeSwitchSignal::PhonotacticEnglish
+                    let phonotactic_bonus = if chime_phonetics::can_segment_exact(lower_sub) {
+                        0.0
+                    } else if classify_code_switch(raw_sub) == CodeSwitchSignal::PhonotacticEnglish
                     {
                         1.2
+                    } else if start == 0
+                        && end == n
+                        && (3..=8).contains(&lower_sub.len())
+                        && (eng.is_tech_term || eng.log_prob > -5.8)
+                    {
+                        // Common standalone non-Pinyin English words (`not`, `for`, `mac`, `git`,
+                        // `log`, `run`, `fix`, `app`) must beat nonsensical 3-char Jianpin
+                        // concatenations like `not -> 嗯呕吐`!
+                        2.4
                     } else {
                         0.0
                     };
+                    let mut eng_surface = eng.surface;
+                    if lower_sub == "mac" && raw_sub == "mac" && is_dev_app {
+                        eng_surface = "Mac".to_string();
+                    }
                     edges[start].push(LatticeEdge {
                         end,
-                        surface: eng.surface,
+                        surface: eng_surface,
                         score: base_eng_lp + dev_bonus + phonotactic_bonus,
                         kind: MatchKind::CodeSwitch,
                         is_english: true,

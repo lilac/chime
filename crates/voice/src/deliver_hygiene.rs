@@ -38,6 +38,7 @@ pub fn clean_deliver_residual_artifacts(text: &str) -> String {
         normalize_spoken_hyphen_identifiers,
         clean_residual_conjunction_and_filler_pairs,
         strip_asymmetric_mid_phrase_fillers,
+        strip_ascii_adjacent_fillers,
         fix_dangling_conjunction_and_leading_fillers,
         collapse_impossible_double_punctuation,
     ];
@@ -467,6 +468,44 @@ fn strip_asymmetric_mid_phrase_fillers(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Strips isolated hesitation fillers (`呃` / `嗯`) glued immediately after an ASCII letter or
+/// digit (`phase two呃还有` -> `phase two还有`, `H1呃A100` -> `H1 A100`).
+///
+/// Inserts a single ASCII space when both flanking characters are ASCII alphanumerics so adjacent
+/// tokens (`H1` and `A100`) never fuse into one identifier.
+fn strip_ascii_adjacent_fillers(text: &str) -> Cow<'_, str> {
+    if !text.contains('呃') && !text.contains('嗯') {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        let prev_is_ascii_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        let next = chars.get(i + 1).copied();
+        let should_strip = prev_is_ascii_alnum
+            && match ch {
+                '呃' => true,
+                '嗯' => next.is_some_and(|c| !matches!(c, '。' | '！' | '？' | '.' | '!' | '?')),
+                _ => false,
+            };
+        if should_strip {
+            changed = true;
+            if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn fix_dangling_conjunction_and_leading_fillers(text: &str) -> Cow<'_, str> {
     let mut cur = Cow::Borrowed(text);
     if let Some(stem) = cur.strip_suffix("但是，") {
@@ -526,4 +565,30 @@ fn collapse_impossible_double_punctuation(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ascii_adjacent_fillers_handles_bilingual_and_alnum_codes() {
+        assert_eq!(
+            clean_deliver_residual_artifacts("phase one, phase two呃还有结果"),
+            "phase one, phase two还有结果"
+        );
+        assert_eq!(
+            clean_deliver_residual_artifacts("H1呃A一百现在可用"),
+            "H1 A100现在可用"
+        );
+        assert_eq!(
+            clean_deliver_residual_artifacts("iOS嗯我想说一下"),
+            "iOS我想说一下"
+        );
+        assert_eq!(clean_deliver_residual_artifacts("OK嗯。"), "OK嗯。");
+        assert_eq!(
+            clean_deliver_residual_artifacts("发一版吧，呃，备用"),
+            "发一版吧，备用"
+        );
+    }
 }

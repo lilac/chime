@@ -496,7 +496,7 @@ struct DictationSheetView: View {
             }
             let prefixSnapshot = committedPrefix
             do {
-                try appleSpeech.startSession { partial in
+                try appleSpeech.startSession(contextualStrings: VoiceHotwordsStore.load()) { partial in
                     Task { @MainActor in
                         transcript = prefixSnapshot.isEmpty ? partial : (prefixSnapshot + partial)
                     }
@@ -544,7 +544,8 @@ struct DictationSheetView: View {
 
         if activeSessionUsesQwen3 {
             await backend.setCPUMode(false)
-            let res = await backend.flush(systemPrompt: "", outputStyle: settings.voiceOutputStyle)
+            let biasPrompt = VoiceHotwordsStore.load().prefix(10).joined(separator: ", ")
+            let res = await backend.flush(systemPrompt: biasPrompt, outputStyle: settings.voiceOutputStyle)
             let polished = VoiceTextPolisher.polish(
                 res.text,
                 style: settings.voiceOutputStyle,

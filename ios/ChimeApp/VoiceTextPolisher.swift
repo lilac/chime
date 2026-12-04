@@ -22,13 +22,32 @@ public enum VoiceTextPolisher {
             text = replacingRegex(pattern, in: text, with: "")
         }
 
-        // 2. Strip mid-sentence isolated fillers flanked by pauses/commas.
+        // 2. Strip mid-sentence isolated fillers flanked by pauses/commas (preserving one comma).
         let midFillers = [
             #"([，,。！？?!；;])\s*(?:嗯+|呃+|啊+|就是说|怎么说呢|就是那个)\s*[，,、]"#,
         ]
         for pattern in midFillers {
             text = replacingRegex(pattern, in: text, with: "$1")
         }
+
+        // 2b. Strip asymmetric mid-phrase hesitation artifacts (`，呃<正文>` / `，嗯<正文>`), keeping
+        // a clause comma before explicit coordinating conjunctions.
+        text = replacingRegex(
+            #"[，,](?:呃|嗯)(?=(?:就是|然后|但是|不过|所以|因为|如果|而且|或者|并且|同时|另外|其实|总之))"#,
+            in: text,
+            with: "，"
+        )
+        text = replacingRegex(
+            #"[，,](?:呃|嗯)(?=[^\s，。！？、；：…,.!?])"#,
+            in: text,
+            with: ""
+        )
+
+        // 2c. Strip isolated `呃` / `嗯` glued right after ASCII letters/digits (`two呃还有` ->
+        // `two还有`, `H1呃A100` -> `H1 A100`), matching Rust `deliver_hygiene.rs`.
+        text = replacingRegex(#"([A-Za-z0-9])[呃嗯]([A-Za-z0-9])"#, in: text, with: "$1 $2")
+        text = replacingRegex(#"([A-Za-z0-9])呃"#, in: text, with: "$1")
+        text = replacingRegex(#"([A-Za-z0-9])嗯(?=[^。！？.!?])"#, in: text, with: "$1")
 
         if style == "written_polish" {
             // Extra cleanup for written style: strip filler "然后" at sentence starts after period.

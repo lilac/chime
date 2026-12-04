@@ -229,29 +229,132 @@ impl PhoneticMemoryIndex {
         best_match: &mut HashMap<usize, (u8, usize)>,
     ) {
         let span_len = span_opts.len();
-        let Some(cands) = self.by_len.get(&span_len) else {
-            return;
-        };
         let span_primary: Vec<&str> = span_opts.iter().map(|v| v[0].as_str()).collect();
-        for &eidx in cands {
-            if best_match.contains_key(&eidx) {
-                continue;
+        if let Some(cands) = self.by_len.get(&span_len) {
+            for &eidx in cands {
+                if best_match.contains_key(&eidx) {
+                    continue;
+                }
+                let entry = &self.entries[eidx];
+                if entry.surface == span_str {
+                    continue;
+                }
+                if span_len >= 3 {
+                    if is_near_phonetic_match(&span_primary, &entry.fuzzy_syls) {
+                        best_match.insert(eidx, (1, entry.rank));
+                    }
+                } else if span_len == 2
+                    && is_two_char_medial_glide_match(&span_primary, &entry.fuzzy_syls)
+                {
+                    best_match.insert(eidx, (2, entry.rank));
+                }
             }
-            let entry = &self.entries[eidx];
-            if entry.surface == span_str {
-                continue;
-            }
-            if span_len >= 3 {
-                if is_near_phonetic_match(&span_primary, &entry.fuzzy_syls) {
+        }
+        // 1-dropped-syllable subsequence match for 4..=6 char personal entities: catches unstressed
+        // syllable elision in fast Mandarin speech (`地性原理` [4] -> `第一性原理` [5]).
+        if (3..=5).contains(&span_len)
+            && let Some(longer_cands) = self.by_len.get(&(span_len + 1))
+        {
+            for &eidx in longer_cands {
+                if best_match.contains_key(&eidx) {
+                    continue;
+                }
+                let entry = &self.entries[eidx];
+                if is_one_dropped_syllable_match(&span_primary, &entry.fuzzy_syls) {
                     best_match.insert(eidx, (1, entry.rank));
                 }
-            } else if span_len == 2
-                && is_two_char_medial_glide_match(&span_primary, &entry.fuzzy_syls)
-            {
-                best_match.insert(eidx, (2, entry.rank));
             }
         }
     }
+
+    /// Deterministically repairs unambiguous 1-dropped-syllable personal entity slips on 4..=6 char
+    /// CJK entities (e.g. `地性原理` -> `第一性原理`) when Pass 2 leaves them uncorrected.
+    #[must_use]
+    pub fn apply_dropped_syllable_entity_repairs(&self, text: &str) -> String {
+        if self.entries.is_empty() || text.chars().count() < 3 {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let char_opts: Vec<Vec<String>> = chars
+            .iter()
+            .map(|&c| {
+                if is_cjk_han(c) {
+                    char_fuzzy_syllables(c)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        let mut out = String::with_capacity(text.len() + 8);
+        let mut i = 0;
+        let mut changed = false;
+        while i < n {
+            let mut matched: Option<(usize, &str)> = None;
+            for span_len in (3..=5).rev() {
+                if i + span_len > n {
+                    continue;
+                }
+                if (i..i + span_len).any(|k| char_opts[k].is_empty()) {
+                    continue;
+                }
+                let Some(longer_cands) = self.by_len.get(&(span_len + 1)) else {
+                    continue;
+                };
+                let span_primary: Vec<&str> = char_opts[i..i + span_len]
+                    .iter()
+                    .map(|v| v[0].as_str())
+                    .collect();
+                let mut best: Option<(usize, &str)> = None;
+                for &eidx in longer_cands {
+                    let entry = &self.entries[eidx];
+                    if is_one_dropped_syllable_match(&span_primary, &entry.fuzzy_syls)
+                        && best.is_none_or(|(r, _)| entry.rank < r)
+                    {
+                        best = Some((entry.rank, entry.surface.as_str()));
+                    }
+                }
+                if let Some((_, surf)) = best {
+                    // Guard: skip if the longer entity is ALREADY present at this position.
+                    let existing: String = chars[i..n.min(i + span_len + 1)].iter().collect();
+                    if existing != surf {
+                        matched = Some((span_len, surf));
+                        break;
+                    }
+                }
+            }
+            if let Some((consume, replacement)) = matched {
+                out.push_str(replacement);
+                i += consume;
+                changed = true;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        if changed { out } else { text.to_string() }
+    }
+}
+
+/// Returns `true` when `short_syls` (length `k >= 3`) matches `long_syls` (length `k + 1`) as an
+/// exact ordered subsequence with identical first AND last fuzzy syllables (e.g. `di|xing|yuan|li`
+/// inside `di|yi|xing|yuan|li`).
+fn is_one_dropped_syllable_match(short_syls: &[&str], long_syls: &[String]) -> bool {
+    let k = short_syls.len();
+    if k < 3 || long_syls.len() != k + 1 {
+        return false;
+    }
+    if short_syls[0] != long_syls[0] || short_syls[k - 1] != long_syls[k] {
+        return false;
+    }
+    let mut si = 0;
+    for ls in long_syls {
+        if si < k && short_syls[si] == ls.as_str() {
+            si += 1;
+        }
+    }
+    si == k
 }
 
 fn build_bilingual_entry(surface: &str, rank: usize) -> Option<BilingualEntry> {
@@ -1670,6 +1773,18 @@ mod tests {
         assert_eq!(
             colab_idx.retrieve_for_draft("第二句我可能把ML说成L M。", 6),
             vec!["ML".to_string()]
+        );
+
+        // Flight-recorder #689: 1-dropped-syllable subsequence match & deterministic repair
+        // (`地性原理` -> `第一性原理`).
+        let principle_idx = PhoneticMemoryIndex::from_terms(["第一性原理"]);
+        assert_eq!(
+            principle_idx.retrieve_for_draft("从地性原理来重新设计", 4),
+            vec!["第一性原理".to_string()]
+        );
+        assert_eq!(
+            principle_idx.apply_dropped_syllable_entity_repairs("从地性原理来重新设计"),
+            "从第一性原理来重新设计"
         );
     }
 }

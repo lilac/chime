@@ -386,6 +386,49 @@ public final class ChimeEngineBridge {
         }
     }
 
+    /// Extracts up to `limit` clean, high-information personal entities from Rust `voiceBiasPrompt`
+    /// (`memory:` + live terms) for `SFSpeechAudioBufferRecognitionRequest.contextualStrings`.
+    public func personalVoiceHotwords(limit: Int = 96) -> [String] {
+        guard limit > 0 else { return [] }
+        let raw = voiceBiasPrompt(surroundingText: "")
+        guard !raw.isEmpty else { return [] }
+
+        var terms: [String] = []
+        var seen = Set<String>()
+        for line in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("debug_dir:") || trimmedLine.hasPrefix("pack_dicts:") {
+                continue
+            }
+            let payload: String
+            if trimmedLine.hasPrefix("memory:") {
+                payload = String(trimmedLine.dropFirst("memory:".count))
+            } else {
+                payload = trimmedLine
+            }
+            for item in payload.split(separator: ",") {
+                let term = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !term.isEmpty else { continue }
+                let key = term.lowercased()
+                if seen.insert(key).inserted {
+                    terms.append(term)
+                    if terms.count >= limit {
+                        return terms
+                    }
+                }
+            }
+        }
+        return terms
+    }
+
+    /// Refreshes the App-Group cached hotword list used by `AppleOnDeviceSpeechEngine`.
+    @discardableResult
+    public func refreshSharedVoiceHotwords(limit: Int = 96) -> [String] {
+        let terms = personalVoiceHotwords(limit: limit)
+        VoiceHotwordsStore.save(terms)
+        return terms
+    }
+
     public func clearUserHabits() {
         guard let engine else { return }
         chime_clear_user_habits(engine)

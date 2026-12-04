@@ -73,8 +73,17 @@ impl ChimeEngine {
             if !is_cjk && !is_ascii_entity {
                 continue;
             }
-            if is_cjk && ((char_cnt == 2 && weight < 1.8) || (char_cnt == 3 && weight < 1.5)) {
+            if is_cjk && ((char_cnt == 2 && weight < 3.0) || (char_cnt == 3 && weight < 2.0)) {
                 continue;
+            }
+            if is_ascii_entity {
+                let has_digit = surface.bytes().any(|b| b.is_ascii_digit());
+                let upper_cnt = surface.bytes().filter(u8::is_ascii_uppercase).count();
+                let has_internal_upper = surface.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+                let is_structural_code = has_digit || upper_cnt >= 2 || has_internal_upper;
+                if !is_structural_code && weight < 2.5 {
+                    continue;
+                }
             }
             if !is_high_information_entity(&self.lexicon, &surface) {
                 continue;
@@ -573,7 +582,83 @@ fn is_common_cjk_discourse_stopword(s: &str) -> bool {
     {
         return true;
     }
+    // Reject 2..=3 char pure function-word / grammatical-particle compositions (`是要`, `给它`,
+    // `用的是`, `先发`, `做得`, `想一下`) which look OOV to a static dictionary and otherwise
+    // receive maximum surprisal and poison voice RAG!
+    if (2..=3).contains(&char_count) && chars.iter().all(|&c| is_cjk_function_char(c)) {
+        return true;
+    }
     false
+}
+
+fn is_cjk_function_char(c: char) -> bool {
+    matches!(
+        c,
+        '是' | '要'
+            | '用'
+            | '的'
+            | '得'
+            | '地'
+            | '了'
+            | '着'
+            | '过'
+            | '把'
+            | '被'
+            | '给'
+            | '让'
+            | '在'
+            | '再'
+            | '就'
+            | '才'
+            | '也'
+            | '都'
+            | '还'
+            | '又'
+            | '很'
+            | '太'
+            | '真'
+            | '不'
+            | '没'
+            | '有'
+            | '会'
+            | '能'
+            | '可'
+            | '想'
+            | '看'
+            | '说'
+            | '做'
+            | '去'
+            | '来'
+            | '到'
+            | '上'
+            | '下'
+            | '里'
+            | '这'
+            | '那'
+            | '哪'
+            | '它'
+            | '他'
+            | '她'
+            | '我'
+            | '你'
+            | '们'
+            | '个'
+            | '些'
+            | '和'
+            | '与'
+            | '或'
+            | '但'
+            | '而'
+            | '只'
+            | '先'
+            | '后'
+            | '已'
+            | '正'
+            | '为'
+            | '于'
+            | '对'
+            | '一'
+    )
 }
 
 fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
@@ -595,6 +680,9 @@ pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bo
     }
     if trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
         if char_count == 2 && is_common_ascii_two_letter_stopword(trimmed) {
+            return false;
+        }
+        if is_ordinary_english_prose_or_typo(lexicon, trimmed) {
             return false;
         }
         return !trimmed.chars().all(|c| c.is_ascii_digit());

@@ -103,6 +103,10 @@ final class BackgroundVoiceDaemon {
 
         do {
             try startSilentAudioSession()
+            if VoiceHotwordsStore.load().isEmpty {
+                let bridge = ChimeEngineBridge(appBundleID: "app.tyrchen.chime.voice")
+                bridge.refreshSharedVoiceHotwords()
+            }
             isKeepaliveActive = true
             phase = .standby
             publishState(phase: .standby)
@@ -269,7 +273,7 @@ final class BackgroundVoiceDaemon {
                 publishState(phase: .error, errorMessage: "麦克风通道不可用，请切回 Chime 重新激活")
                 return
             }
-            try speechEngine.startSession { partial in
+            try speechEngine.startSession(contextualStrings: VoiceHotwordsStore.load()) { partial in
                 Task { @MainActor in
                     BackgroundVoiceDaemon.shared.handlePartialTranscript(partial)
                 }

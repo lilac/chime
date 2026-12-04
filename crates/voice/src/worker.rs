@@ -48,14 +48,16 @@ const STREAM_MIN_NEW_SAMPLES: usize = (SAMPLE_RATE * 18) / 100;
 /// Minimum captured audio (`0.28 s`) before firing the very first preview (guarded by
 /// `has_speech_energy` and Wave 5+ `0/10` silence-echo training).
 const FIRST_PREVIEW_MIN_SAMPLES: usize = (SAMPLE_RATE * 28) / 100;
-/// Maximum active audio window (`22 s`) before committing a low-energy prefix chunk, keeping
-/// long continuous dictations responsive during both live streaming preview and key-up flush
-/// without letting KV prefill grow unboundedly across 30+ s monologues.
-const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 22;
-/// Minimum prefix chunk length when rolling a long utterance (`12 s`).
-const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 12;
-/// Maximum split search point (`18 s`).
-const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 18;
+/// Maximum active audio window (`36 s`) before committing a low-energy prefix chunk.
+///
+/// With `Pro 1.7B S2.2` running at `RTF ~0.018` (~0.6s for 36s audio), keeping continuous
+/// dictations under 36s in one unbroken buffer eliminates mid-sentence rolling cuts, synthetic
+/// periods, and cross-segment overlap duplication while preserving global context for Pass 2.
+const MAX_ACTIVE_WINDOW_SAMPLES: usize = SAMPLE_RATE * 36;
+/// Minimum prefix chunk length when rolling a very long utterance (`26 s`).
+const ROLL_MIN_SAMPLES: usize = SAMPLE_RATE * 26;
+/// Maximum split search point (`34 s`).
+const ROLL_MAX_SAMPLES: usize = SAMPLE_RATE * 34;
 
 /// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
 /// single-pass `[REPLACE]` backwards compatibility.
@@ -1344,9 +1346,12 @@ fn repair_doubled_letter_english_typos(
 fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) -> String {
     let no_cjk_spaces = strip_cjk_inter_char_spaces(raw);
     let pack_fixed = utt.pack_rag.apply_exact_phonetic_repairs(&no_cjk_spaces);
+    let dropped_syl_fixed = utt
+        .phonetic_memory
+        .apply_dropped_syllable_entity_repairs(&pack_fixed);
     let spell_fixed = match utt.en_dict.as_deref() {
-        Some(dict) => repair_doubled_letter_english_typos(&pack_fixed, dict, rag_hits),
-        None => pack_fixed,
+        Some(dict) => repair_doubled_letter_english_typos(&dropped_syl_fixed, dict, rag_hits),
+        None => dropped_syl_fixed,
     };
     normalize_script_punctuation_and_spacing(&spell_fixed)
 }

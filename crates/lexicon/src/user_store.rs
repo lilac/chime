@@ -725,7 +725,7 @@ impl UserStore {
             for (rej, pref, count) in entries {
                 if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
                     #[allow(clippy::cast_precision_loss)]
-                    let strength = 1.45 + ((*count).min(5) as f32) * 0.95;
+                    let strength = 2.10 + ((*count).min(8) as f32) * 1.25;
                     if surface == pref {
                         delta += strength;
                     } else if surface == rej {
