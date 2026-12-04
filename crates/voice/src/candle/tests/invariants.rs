@@ -628,3 +628,113 @@ fn v2_5_streaming_ticks_equal_the_dump_pro() {
         run_streaming(Pack::Pro, &device);
     }
 }
+
+#[test]
+fn v2_3_preview_verification_equals_cold_greedy_pro() {
+    for device in devices() {
+        run_preview_verify(Pack::Pro, &device);
+    }
+}
+
+/// splitmix64 for the stress below.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A random edit of the cold ids: a mix of substitutions, insertions, deletions, truncations and a
+/// foreign prefix, the shapes a stale streaming preview takes.
+fn random_draft(ids: &[i32], rng: &mut Rng) -> Vec<i32> {
+    let mut d = ids.to_vec();
+    for _ in 0..=rng.below(4) {
+        if d.len() < 4 {
+            break;
+        }
+        let at = rng.below(d.len());
+        match rng.below(5) {
+            0 => d[at] = i32::try_from(rng.below(51_000)).unwrap(),
+            1 => d.insert(at, i32::try_from(rng.below(51_000)).unwrap()),
+            2 => {
+                d.remove(at);
+            }
+            3 => d.truncate(at.max(3)),
+            _ => {
+                let junk: Vec<i32> = (0..=rng.below(6))
+                    .map(|_| i32::try_from(rng.below(51_000)).unwrap())
+                    .collect();
+                d.splice(..0, junk);
+            }
+        }
+    }
+    d
+}
+
+/// A stress run (not part of the default suite): thousands of random stale drafts on the real
+/// packs, each verified decode compared with the cold decode (`CHIME_STRESS_DRAFTS`, default 40
+/// per clip). The contract is that a draft never changes the output; the only excused difference
+/// is a near-tie of the model itself.
+#[test]
+#[ignore = "stress: a few minutes on Metal"]
+fn stress_random_drafts_never_change_the_output() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let per_clip: usize = std::env::var("CHIME_STRESS_DRAFTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    for device in devices().into_iter().filter(|d| !d.is_cpu()) {
+        for pack in Pack::ALL {
+            if !fx.has_pack(pack) {
+                continue;
+            }
+            let dev = load_device(fx, pack, &device);
+            let asr = asr_json(fx, pack);
+            let (mut total, mut equal) = (0_usize, 0_usize);
+            let mut rng = Rng(0x00C0_FFEE ^ pack as u64);
+            for clip in speech_clips(asr) {
+                let c = &asr["clips"][clip.as_str()];
+                let prefix = ids_of(&c["prefix_ids"]);
+                let suffix = ids_of(&c["suffix_ids"]);
+                let pcm = clip_pcm(fx, &clip);
+                let (mel, _) = dev.mel_with_max(&pcm).unwrap();
+                let feats = dev.encode_audio(&mel).unwrap();
+                let cold = dev
+                    .decode_greedy(&prefix, &feats, &suffix, &[], &[], 256, None)
+                    .unwrap();
+                for _ in 0..per_clip {
+                    let draft = random_draft(&cold.ids, &mut rng);
+                    let got = dev
+                        .decode_greedy(&prefix, &feats, &suffix, &[], &draft, 256, None)
+                        .unwrap();
+                    total += 1;
+                    if got.ids == cold.ids && got.hit_loop == cold.hit_loop {
+                        equal += 1;
+                    } else {
+                        eprintln!(
+                            "MISMATCH {pack:?} {clip}: draft {draft:?}\n  cold {:?}\n  got  {:?}",
+                            cold.ids, got.ids
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "STRESS {pack:?} on {}: {equal} of {total} verified decodes equal the cold decode",
+                device_name(&device)
+            );
+            assert_eq!(equal, total, "{pack:?}");
+        }
+    }
+}
