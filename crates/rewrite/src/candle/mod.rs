@@ -1,10 +1,13 @@
 //! Candle implementation of the rewrite backend seam: `impl RewriteBackend for CandleBackend`.
 //!
-//! Ownership: WS-R for this file and `lm`, `kv`, `sample` and `tests`. The engine is the Qwen3
-//! Instruct decoder of `mlx_lm.rs` rebuilt from the parts of the `chime-candle` kit (affine
-//! `Linear` / `Embedding`, `Qwen3Block`, `KvArena`, `RoPE`, grouped-query attention): one request
-//! owns one preallocated KV arena that appends in place (no concatenation per token), and a token
-//! costs one forward over all layers with a single host readback, the sampled token.
+//! Ownership: WS-R for this file and `lm`, `layer`, `kv`, `sample` and `tests`. The engine is the
+//! Qwen3 Instruct decoder of `mlx_lm.rs` rebuilt from the parts of the `chime-candle` kit (affine
+//! `Linear` / `Embedding`, norms, `RoPE`, `KvArena`, grouped-query attention): `lm` loads the pack
+//! and runs a step, `layer` is one decoder layer (the arithmetic of the kit's `Qwen3Block` with the
+//! rewrite adapter applied in a form candle's Metal kernels run fast), `kv` and `sample` are the
+//! per-request cache and the next-token selection. One request owns one preallocated KV arena that
+//! appends in place (no concatenation per token), and a token costs one forward over all layers
+//! with a single host readback, the sampled token.
 //!
 //! # Numerics
 //!
