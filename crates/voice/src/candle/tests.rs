@@ -943,3 +943,13 @@ mod tagger {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// WS-V2: the ASR device arms (gates V2.1 - V2.6). The files live in `tests/`; the fixtures and the
+// environment variables are documented in `tests/fixtures.rs`.
+// ------------------------------------------------------------------------------------------------
+
+mod fixtures;
+mod gates;
+mod invariants;
+mod synthetic;

@@ -97,6 +97,7 @@ pub(super) fn verify_loop<D: SpeculativeDrafter<Tensor>>(
         }
 
         let base_offset = arena.offset();
+        let anchor = next_tok;
         let (preds, hidden) =
             dec.verify_batch(next_tok, &spec_draft, drafter.needs_hidden(), arena)?;
 
@@ -138,6 +139,18 @@ pub(super) fn verify_loop<D: SpeculativeDrafter<Tensor>>(
             next_tok,
             hidden.as_ref(),
         )?;
+
+        #[cfg(test)]
+        super::probe::record(|p| {
+            p.verify.push(super::probe::VerifyEvent {
+                anchor,
+                draft: spec_draft.clone(),
+                accepted,
+                matched_all,
+                next_tok,
+                out_len: out_ids.len(),
+            });
+        });
 
         if !matched_all && drafter.stop_on_mismatch() {
             return Ok(SpecVerifyOutcome::handoff(next_tok, false));

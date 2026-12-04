@@ -21,6 +21,8 @@ mod audio_tower;
 mod dec_lora;
 mod decoder;
 mod eagle;
+#[cfg(test)]
+mod probe;
 mod spec;
 mod stream;
 mod tagger;

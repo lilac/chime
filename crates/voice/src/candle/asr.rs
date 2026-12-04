@@ -149,7 +149,26 @@ impl AsrDevice for CandleAsrDevice {
         mel_max: f32,
         cache: &mut CandleAudioCache,
     ) -> Result<Tensor, VoiceError> {
-        self.tower.encode_cached(mel, mel_max, cache.windows_mut())
+        #[cfg(test)]
+        let before = cache.state();
+        let feats = self
+            .tower
+            .encode_cached(mel, mel_max, cache.windows_mut())?;
+        #[cfg(test)]
+        {
+            let after = cache.state();
+            super::probe::record(|p| {
+                p.cache.push(super::probe::CacheEvent {
+                    feat_len: mel.dim(1).unwrap_or(0),
+                    mel_max,
+                    windows_before: before.windows(),
+                    mel_max_before: before.mel_max(),
+                    windows_after: after.windows(),
+                    mel_max_after: after.mel_max(),
+                });
+            });
+        }
+        Ok(feats)
     }
 
     fn decode_greedy(
@@ -168,9 +187,12 @@ impl AsrDevice for CandleAsrDevice {
         let x = self
             .decoder
             .prompt_embeds(prefix_ids, audio_feats, suffix_ids, forced_prefix)?;
-        self.decoder
-            .decode(&x, forced_prefix, verify_draft, max_tokens, cancel)
-            .map(Into::into)
+        let out = self
+            .decoder
+            .decode(&x, forced_prefix, verify_draft, max_tokens, cancel)?;
+        #[cfg(test)]
+        record_decode(&x, forced_prefix, verify_draft, max_tokens, &out);
+        Ok(out.into())
     }
 
     fn deliver_greedy(
@@ -179,9 +201,10 @@ impl AsrDevice for CandleAsrDevice {
         max_tokens: usize,
     ) -> Result<DecodeOut, VoiceError> {
         let x = self.decoder.text_embeds(prompt_ids)?;
-        self.decoder
-            .decode(&x, &[], &[], max_tokens, None)
-            .map(Into::into)
+        let out = self.decoder.decode(&x, &[], &[], max_tokens, None)?;
+        #[cfg(test)]
+        record_decode(&x, &[], &[], max_tokens, &out);
+        Ok(out.into())
     }
 
     fn deliver_speculative(
@@ -194,7 +217,7 @@ impl AsrDevice for CandleAsrDevice {
         max_tokens: usize,
     ) -> Result<DecodeOut, VoiceError> {
         let x = self.decoder.text_embeds(prompt_ids)?;
-        spec::deliver_speculative(
+        let out = spec::deliver_speculative(
             &self.decoder,
             &x,
             prev_ids,
@@ -202,7 +225,31 @@ impl AsrDevice for CandleAsrDevice {
             append_tag,
             rewrite_tag,
             max_tokens,
-        )
-        .map(Into::into)
+        )?;
+        #[cfg(test)]
+        record_decode(&x, &[], &[], max_tokens, &out);
+        Ok(out.into())
     }
+}
+
+/// Records a decode call for the tests (the `stream_call` events of the dumps).
+#[cfg(test)]
+fn record_decode(
+    x: &Tensor,
+    forced_prefix: &[i32],
+    verify_draft: &[i32],
+    max_tokens: usize,
+    out: &Decoded,
+) {
+    super::probe::record(|p| {
+        p.decode.push(super::probe::DecodeEvent {
+            prompt_len: x.dim(1).unwrap_or(0),
+            forced_len: forced_prefix.len(),
+            verify_draft_len: verify_draft.len(),
+            max_tokens,
+            ids: out.ids.clone(),
+            hit_loop: out.hit_loop,
+            cancelled: out.cancelled,
+        });
+    });
 }
