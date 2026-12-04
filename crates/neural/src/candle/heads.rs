@@ -3,7 +3,10 @@
 
 use std::path::Path;
 
-use super::{lm::CandleLm, not_implemented};
+use super::{
+    lm::{CandleHidden, CandleLm},
+    not_implemented,
+};
 use crate::{GhostDrafter, ModelConfig, NeuralError, SmartPunct};
 
 /// Candle smart-punctuation head.
@@ -15,7 +18,7 @@ impl SmartPunct<CandleLm> for CandleSmartPunct {
         not_implemented("SmartPunct::load_safetensors")
     }
 
-    fn predict_last(&self, _h_seq: &()) -> Result<(usize, f32), NeuralError> {
+    fn predict_last(&self, _h_seq: &CandleHidden) -> Result<(usize, f32), NeuralError> {
         not_implemented("SmartPunct::predict_last")
     }
 }
@@ -33,7 +36,7 @@ impl GhostDrafter<CandleLm> for CandleEagle {
         &self,
         _backbone: &CandleLm,
         _prompt_ids: &[u32],
-        _h_seq: &(),
+        _h_seq: &CandleHidden,
         _vocab_tokens: &[String],
     ) -> Result<Option<String>, NeuralError> {
         not_implemented("GhostDrafter::draft_phrase")
