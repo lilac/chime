@@ -32,7 +32,8 @@ name: Portable backends (manual)
 #       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
 #       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
 #       cargo test --workspace --lib --no-fail-fast'
-# (about 4 minutes on 6 virtual CPUs of an Apple Silicon machine; the image already has libsqlite3-dev.)
+# (about 4 minutes on 6 virtual CPUs of an Apple Silicon machine; the image already has libsqlite3-dev;
+# the build volume grows to about 16 GB: remove it afterwards with `podman volume rm chime-linux-work`.)
 
 on:
   workflow_dispatch:
