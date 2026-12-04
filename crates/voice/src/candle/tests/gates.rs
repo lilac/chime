@@ -424,3 +424,71 @@ fn v2_load_reports_the_provenance_of_the_dumps() {
         assert!(eng.supports_deliver_mode() && eng.supports_written_style());
     }
 }
+
+/// Odd inputs of the device on the real pack: no samples, one sample, less than a frame, a mel of
+/// one frame, a zero budget: errors or valid answers, never a panic, and
+/// the device decodes normally afterwards.
+#[test]
+fn v2_edge_inputs_are_errors_or_answers_never_panics() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let pack = Pack::Base;
+    if !fx.has_pack(pack) {
+        return;
+    }
+    let asr = asr_json(fx, pack);
+    let c = &asr["clips"]["zh_short_1s"];
+    let (prefix, suffix, want) = (
+        ids_of(&c["prefix_ids"]),
+        ids_of(&c["suffix_ids"]),
+        ids_of(&c["out_ids"]),
+    );
+    for device in devices() {
+        let dev = load_device(fx, pack, &device);
+        // no samples: an empty mel (`[128, 0]`, loudness -10) that the tower refuses with an error
+        let (empty, max) = dev.mel_with_max(&[]).unwrap();
+        assert_eq!((empty.dims(), max), (&[128, 0][..], -10.0));
+        assert!(dev.encode_audio(&empty).is_err());
+        for n in [1, 100, 160, 399, 400, 5_000] {
+            let pcm: Vec<f32> = (0..n).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
+            let (mel, max) = dev.mel_with_max(&pcm).unwrap();
+            assert!(max.is_finite());
+            assert_eq!(mel.dims(), [128, (n / 160).max(1)], "{n} samples");
+            let feats = dev.encode_audio(&mel).unwrap();
+            let out = dev
+                .decode_greedy(&prefix, &feats, &suffix, &[], &[], 8, None)
+                .unwrap();
+            assert!(out.ids.len() <= 8, "{n} samples: {:?}", out.ids);
+            // the cached path on such a short mel does not cache anything
+            let mut cache = <CandleAsrDevice as AsrDevice>::AudioCache::default();
+            let again = dev.encode_audio_cached(&mel, max, &mut cache).unwrap();
+            assert_eq!(again.dims(), feats.dims());
+        }
+        // a zero budget decodes nothing, a forced prefix alone comes back as it is
+        let pcm = clip_pcm(fx, "zh_short_1s");
+        let (mel, _) = dev.mel_with_max(&pcm).unwrap();
+        let feats = dev.encode_audio(&mel).unwrap();
+        let none = dev
+            .decode_greedy(&prefix, &feats, &suffix, &[], &[], 0, None)
+            .unwrap();
+        assert_eq!(none.ids.len(), 0);
+        let forced = dev
+            .decode_greedy(&prefix, &feats, &suffix, &want[..2], &[], 0, None)
+            .unwrap();
+        assert_eq!(forced.ids, want[..2]);
+        // the device still decodes the clip exactly
+        let ok = dev
+            .decode_greedy(&prefix, &feats, &suffix, &[], &[], 256, None)
+            .unwrap();
+        assert_eq!(ok.ids, want, "{}", device_name(&device));
+        // a negative id is an error, not an out-of-bounds read
+        assert!(
+            dev.decode_greedy(&[-5], &feats, &suffix, &[], &[], 4, None)
+                .is_err()
+        );
+        assert!(dev.deliver_greedy(&[], 4).is_err());
+        assert!(dev.deliver_greedy(&[-1], 4).is_err());
+    }
+}
