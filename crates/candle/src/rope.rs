@@ -108,6 +108,12 @@ impl RopeTables {
         self.head_dim
     }
 
+    /// The F32 cosine and sine tables `[max_pos, head_dim / 2]` (for the fused kernels of
+    /// `ops`, which read them directly).
+    pub(crate) const fn tables(&self) -> (&Tensor, &Tensor) {
+        (&self.cos, &self.sin)
+    }
+
     /// Start positions of `starts.len()` batch rows, uploaded once (see [`RowPositions`]).
     ///
     /// # Errors

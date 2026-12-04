@@ -27,20 +27,50 @@
 //! may see (the shared prefix range plus the positions of its own suffix). Nothing is copied or
 //! padded. On Metal the arena is broadcast over the rows with a stride of zero (every row a batch
 //! entry with a single query, its own row of the mask); on the CPU the rows are folded into the
-//! query axis of one batch row. A fused flash-decode kernel (WS-O) can read the same plan through
-//! index lists instead of a dense mask.
+//! query axis of one batch row. On Metal the fork's ragged decode kernel
+//! ([`crate::ops::ragged_sdpa`]) reads the same plan through per-row key lists instead: no dense
+//! mask is built or uploaded and the cost of a row follows its own length, not the size of the
+//! arena window.
+//!
+//! # Layer handles and the fused paths
+//!
+//! A block hands its q, k and v to a [`LayerAttend`]: a closure `|q, k, v| ...` (rotated queries
+//! and keys, the universal form) or the layer handle of a KV owner
+//! ([`crate::kv::CachedStep::layer`], [`crate::kv::RaggedStep::layer`]), which is offered the
+//! projections *before* the q / k norms and the rotation ([`RawQkv`]) and fuses them with the
+//! cache write and, for a beam step, the attention ([`crate::ops`]).
 
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
-use candle_nn::ops;
+use candle_nn::{attention::RaggedKeys, ops};
 
-use crate::device::{DType, Device, Error, Result, Tensor, is_empty};
+use crate::{
+    device::{DType, Device, Error, Result, Tensor, is_empty},
+    ops::ragged_sdpa,
+    rope::{RopeTables, RowPositions},
+};
 
 /// Largest dense mask a [`RaggedPlan`] builds, in bytes (`rows * kv_len` elements of the
 /// activation dtype). Real plans are kilobytes to a few megabytes (tens to hundreds of rows over
 /// a few thousand positions); a request above the limit is an error, because the CPU allocator
 /// aborts the process on a request of terabytes.
 pub const MAX_MASK_BYTES: usize = 1 << 30;
+
+/// `(cells, bytes)` of the dense mask of `rows` rows over `kv_len` positions in elements of `elem`
+/// bytes, an error beyond [`MAX_MASK_BYTES`] (or when the size overflows).
+fn mask_size(rows: usize, kv_len: usize, elem: usize) -> Result<(usize, usize)> {
+    let cells = rows.checked_mul(kv_len);
+    let size = cells.and_then(|c| c.checked_mul(elem));
+    cells
+        .zip(size)
+        .filter(|&(_, size)| size <= MAX_MASK_BYTES)
+        .ok_or_else(|| {
+            Error::Msg(format!(
+                "ragged mask: {rows} rows over {kv_len} positions exceed the limit of \
+                 {MAX_MASK_BYTES} bytes"
+            ))
+        })
+}
 
 /// Which keys a query may see.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +112,78 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, mask: Mask<'_>) -> R
         Mask::Additive(m) => (Some(m), false),
     };
     ops::sdpa(q, k, v, additive, causal, scale, 1.0)
+}
+
+/// The q, k and v projections of one layer as the block computed them, **before** the per-head
+/// norms and the rotary embedding: what a KV owner needs to run the fused q / k norm + rope + KV
+/// append of [`crate::ops::qk_rope_append`] instead of the composed code.
+#[derive(Debug, Clone, Copy)]
+pub struct RawQkv<'a> {
+    /// Queries `[batch, seq, n_heads, head_dim]` (a strided view of the fused projection, with
+    /// the adapters applied).
+    pub q: &'a Tensor,
+    /// Keys `[batch, seq, n_kv_heads, head_dim]`.
+    pub k: &'a Tensor,
+    /// Values `[batch, seq, n_kv_heads, head_dim]`.
+    pub v: &'a Tensor,
+    /// The `[head_dim]` weights of the q and k norms, `None` for a layer without them.
+    pub q_norm: Option<&'a Tensor>,
+    /// See [`Self::q_norm`].
+    pub k_norm: Option<&'a Tensor>,
+    /// Epsilon of the norms.
+    pub eps: f32,
+    /// The rotary tables of the model.
+    pub rope: &'a RopeTables,
+    /// The start position of every batch row.
+    pub positions: &'a RowPositions,
+}
+
+/// What a [`crate::block::Qwen3Block`] asks of the owner of the KV cache for one layer of a step:
+/// append the new keys and values and attend.
+///
+/// The universal form is [`Self::attend`]: the block hands over the rotated queries, the rotated
+/// keys and the values (a closure `|q, k, v| ...` is a `LayerAttend`). A KV owner that can do
+/// better also implements [`Self::attend_raw`]: the block then offers the projections *before*
+/// the norms and the rotation, and the owner fuses norm, rotation, cache write (and attention)
+/// into fewer dispatches. The layer handles of [`crate::kv::CachedStep::layer`] and
+/// [`crate::kv::RaggedStep::layer`] do.
+pub trait LayerAttend {
+    /// The attention over the cache with the rotated `q` `[batch, n_heads, seq, head_dim]` and
+    /// the rotated new keys and values `[batch, n_kv_heads, seq, head_dim]` (strided views are
+    /// fine): appends `k`, `v` to the cache and returns `[batch, n_heads, seq, head_dim]`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a shape, dtype or device mismatch or when the cache cannot take the rows.
+    fn attend(self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor>;
+
+    /// The fused form of [`Self::attend`]: from the raw projections, returns the attention
+    /// output, or `None` when the owner cannot fuse this layer (nothing has been done then and
+    /// the block calls [`Self::attend`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::attend`].
+    fn attend_raw(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
+        let _ = raw;
+        Ok(None)
+    }
+
+    /// Whether [`Self::attend_raw`] may do something: lets the block skip building the raw
+    /// projections for the owners that never fuse (closures). Cheap; the answer `true` does not
+    /// promise that `attend_raw` handles the layer.
+    fn fuses(&self) -> bool {
+        false
+    }
+}
+
+impl<F> LayerAttend for F
+where
+    F: FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+{
+    fn attend(self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        self(q, k, v)
+    }
 }
 
 /// The dimensions of a validated `q`, `k`, `v` triple.
@@ -275,7 +377,8 @@ pub fn sdpa_composed(
         .to_dtype(q.dtype())
 }
 
-/// The keys one row of a ragged step may see, as positions of the shared arena.
+/// The keys one row of a ragged step may see, as positions of the shared arena (every position at
+/// most once).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowKeys {
     /// A contiguous run of arena positions (the shared prompt prefix of the row).
@@ -300,78 +403,141 @@ impl RowKeys {
 }
 
 /// The visibility of a ragged step: one [`RowKeys`] per query row over an arena of `kv_len`
-/// positions, plus the dense additive mask `[1, 1, rows, kv_len]` that the composed attention
-/// reads. Built **once per model step** (one small upload) and shared by all layers.
+/// positions, in the two forms the attention implementations read: the compact per-row key lists
+/// of the fused Metal kernel and the dense additive mask `[1, 1, rows, kv_len]` of the composed
+/// attention. Built **once per model step** (one small upload) and shared by all layers.
+///
+/// A plan carries the compact form when it was built for the fused kernel (Metal device and
+/// [`ragged_sdpa::enabled`]); the dense mask of such a plan is only built if the composed
+/// attention asks for it ([`Self::try_mask`]).
 #[derive(Debug, Clone)]
 pub struct RaggedPlan {
     rows: Vec<RowKeys>,
     kv_len: usize,
-    mask: Tensor,
+    dtype: DType,
+    device: Device,
+    /// The dense mask: built eagerly for plans without compact keys, on first use otherwise.
+    mask: OnceLock<std::result::Result<Tensor, String>>,
+    keys: Option<RaggedKeys>,
 }
 
 impl RaggedPlan {
     /// Builds the plan for `rows` query rows over the first `kv_len` arena positions, with the
-    /// mask in `dtype` (the activation dtype) on `device`.
+    /// mask in `dtype` (the activation dtype) on `device`. Uses the fused kernel's compact form
+    /// when [`ragged_sdpa::enabled`] and the device is Metal.
     ///
     /// # Errors
     ///
-    /// Fails when a row sees a position `>= kv_len`, when a row sees no key, when the mask would
-    /// exceed [`MAX_MASK_BYTES`] (or its size overflows), or on a device error.
+    /// Fails when a row sees a position `>= kv_len`, when a row sees no key, when `dtype` is not a
+    /// float type, when a dense mask would exceed [`MAX_MASK_BYTES`] (or its size overflows), or on
+    /// a device error.
     pub fn new(rows: Vec<RowKeys>, kv_len: usize, dtype: DType, device: &Device) -> Result<Self> {
-        // `-inf` of the activation dtype as little-endian bytes; visible keys are zero bytes.
-        let neg_inf: &[u8] = match dtype {
-            DType::F16 => &[0x00, 0xfc],
-            DType::BF16 => &[0x80, 0xff],
-            DType::F32 => &[0x00, 0x00, 0x80, 0xff],
-            other => {
-                return Err(Error::Msg(format!(
-                    "ragged mask: unsupported dtype {other:?}"
-                )));
-            }
-        };
-        let elem = neg_inf.len();
-        let cells = rows.len().checked_mul(kv_len);
-        let size = cells.and_then(|c| c.checked_mul(elem));
-        let Some((cells, size)) = cells.zip(size).filter(|&(_, size)| size <= MAX_MASK_BYTES)
-        else {
+        let fused = ragged_sdpa::enabled();
+        Self::with_fused(rows, kv_len, dtype, device, fused)
+    }
+
+    /// [`Self::new`] with an explicit choice of the compact form (`fused`: build the key lists of
+    /// the fused kernel instead of the dense mask; ignored off Metal).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn with_fused(
+        rows: Vec<RowKeys>,
+        kv_len: usize,
+        dtype: DType,
+        device: &Device,
+        fused: bool,
+    ) -> Result<Self> {
+        if !matches!(dtype, DType::F16 | DType::BF16 | DType::F32) {
             return Err(Error::Msg(format!(
-                "ragged mask: {} rows over {kv_len} positions exceed the limit of \
-                 {MAX_MASK_BYTES} bytes",
-                rows.len()
+                "ragged mask: unsupported dtype {dtype:?}"
             )));
-        };
-        let mut bytes = Vec::with_capacity(size);
-        for _ in 0..cells {
-            bytes.extend_from_slice(neg_inf);
         }
+        // The dense mask is not built for the fused form, but a plan is bounded all the same.
+        mask_size(rows.len(), kv_len, dtype.size_in_bytes())?;
         for (r, keys) in rows.iter().enumerate() {
             if keys.is_empty() {
                 return Err(Error::Msg(format!("ragged mask: row {r} sees no key")));
             }
-            let base = r * kv_len;
-            let mut show = |pos: usize| -> Result<()> {
-                if pos >= kv_len {
-                    return Err(Error::Msg(format!(
-                        "ragged mask: row {r} sees position {pos} of {kv_len}"
-                    )));
-                }
-                bytes[(base + pos) * elem..(base + pos + 1) * elem].fill(0);
-                Ok(())
-            };
-            for pos in keys.prefix.clone() {
-                show(pos)?;
-            }
-            for &pos in &keys.extra {
-                show(pos as usize)?;
+            let past_end = keys
+                .prefix
+                .clone()
+                .last()
+                .into_iter()
+                .chain(keys.extra.iter().map(|&p| p as usize))
+                .find(|&p| p >= kv_len);
+            if let Some(pos) = past_end {
+                return Err(Error::Msg(format!(
+                    "ragged mask: row {r} sees position {pos} of {kv_len}"
+                )));
             }
         }
-        let mask = Tensor::from_raw_buffer(&bytes, dtype, &[1, 1, rows.len(), kv_len], device)?;
-        Ok(Self { rows, kv_len, mask })
+        let keys = if fused && device.is_metal() && !rows.is_empty() {
+            Some(ragged_sdpa::keys_for(&rows, device)?)
+        } else {
+            None
+        };
+        let plan = Self {
+            rows,
+            kv_len,
+            dtype,
+            device: device.clone(),
+            mask: OnceLock::new(),
+            keys,
+        };
+        if plan.keys.is_none() {
+            plan.try_mask()?;
+        }
+        Ok(plan)
+    }
+
+    /// The dense additive mask `[1, 1, rows, kv_len]` (0 for a visible key, `-inf` otherwise),
+    /// built on first use.
+    fn build_mask(&self) -> Result<Tensor> {
+        // `-inf` of the activation dtype as little-endian bytes; visible keys are zero bytes.
+        let neg_inf: &[u8] = match self.dtype {
+            DType::F16 => &[0x00, 0xfc],
+            DType::BF16 => &[0x80, 0xff],
+            _ => &[0x00, 0x00, 0x80, 0xff],
+        };
+        let (kv_len, elem) = (self.kv_len, neg_inf.len());
+        let (cells, size) = mask_size(self.rows.len(), kv_len, elem)?;
+        let mut bytes = Vec::with_capacity(size);
+        for _ in 0..cells {
+            bytes.extend_from_slice(neg_inf);
+        }
+        for (r, keys) in self.rows.iter().enumerate() {
+            let base = r * kv_len;
+            let mut show = |pos: usize| {
+                bytes[(base + pos) * elem..(base + pos + 1) * elem].fill(0);
+            };
+            keys.prefix.clone().for_each(&mut show);
+            keys.extra.iter().for_each(|&pos| show(pos as usize));
+        }
+        Tensor::from_raw_buffer(
+            &bytes,
+            self.dtype,
+            &[1, 1, self.rows.len(), kv_len],
+            &self.device,
+        )
+    }
+
+    /// The dense additive mask `[1, 1, rows, kv_len]` (0 for a visible key, `-inf` otherwise).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the mask of a plan that was built without it cannot be uploaded.
+    pub fn try_mask(&self) -> Result<&Tensor> {
+        self.mask
+            .get_or_init(|| self.build_mask().map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("ragged mask: {e}")))
     }
 
     /// Number of query rows.
     #[must_use]
-    pub fn rows(&self) -> usize {
+    pub const fn rows(&self) -> usize {
         self.rows.len()
     }
 
@@ -387,10 +553,24 @@ impl RaggedPlan {
         &self.rows
     }
 
-    /// The dense additive mask `[1, 1, rows, kv_len]` (0 for a visible key, `-inf` otherwise).
+    /// The dense additive mask `[1, 1, rows, kv_len]` (0 for a visible key, `-inf` otherwise),
+    /// see [`Self::try_mask`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the mask of a plan that was built for the fused kernel is requested and
+    /// cannot be uploaded; use [`Self::try_mask`] to handle that error.
     #[must_use]
-    pub const fn mask(&self) -> &Tensor {
-        &self.mask
+    #[allow(clippy::expect_used)] // an upload failure is a device failure; `try_mask` is the fallible form
+    pub fn mask(&self) -> &Tensor {
+        self.try_mask()
+            .expect("the dense ragged mask cannot be uploaded")
+    }
+
+    /// The compact per-row key lists of the fused kernel, `None` for a plan built without them.
+    #[must_use]
+    pub const fn keys(&self) -> Option<&RaggedKeys> {
+        self.keys.as_ref()
     }
 }
 
@@ -430,6 +610,11 @@ pub fn sdpa_ragged(
     }
     let k = k.narrow(2, 0, plan.kv_len())?;
     let v = v.narrow(2, 0, plan.kv_len())?;
+    if let Some(keys) = plan.keys()
+        && ragged_sdpa::supported(q, &k, keys)
+    {
+        return ragged_sdpa::apply(q, &k, &v, keys, scale);
+    }
     if q.device().is_metal() {
         // The fused kernels read strides: the arena is *broadcast* over the rows (stride 0 on the
         // batch axis) and each row gets its own mask row, so a row is a batch entry with one
@@ -438,7 +623,7 @@ pub fn sdpa_ragged(
         // would launch one per head only).
         let (_, n_kv_heads, kv_len, head_dim) = k.dims4()?;
         let shape = (rows, n_kv_heads, kv_len, head_dim);
-        let mask = plan.mask().reshape((rows, 1, 1, kv_len))?;
+        let mask = plan.try_mask()?.reshape((rows, 1, 1, kv_len))?;
         return sdpa(
             q,
             &k.broadcast_as(shape)?,
@@ -454,7 +639,7 @@ pub fn sdpa_ragged(
         &k,
         &v,
         scale,
-        Mask::Additive(plan.mask()),
+        Mask::Additive(plan.try_mask()?),
     )?;
     out.transpose(0, 2)?.contiguous()
 }
@@ -871,6 +1056,7 @@ mod tests {
                 (8, 24, 40),
                 (12, 17, 60),
                 (18, 25, 90),
+                (1, 280, 20), // one long row: the composed attention, the dense mask built lazily
             ] {
                 let kv_len = prefix + extra_room + rows;
                 let cap = kv_len + 7; // the arena is longer than the plan
@@ -897,48 +1083,83 @@ mod tests {
                 )
                 .unwrap();
                 let plan_rows = ragged_rows(rows, prefix, kv_len);
-                let plan = RaggedPlan::new(plan_rows.clone(), kv_len, DType::F16, &device).unwrap();
-                assert_eq!(
-                    (plan.rows(), plan.kv_len(), plan.mask().dims()),
-                    (rows, kv_len, &[1, 1, rows, kv_len][..])
-                );
-                let got = sdpa_ragged(&q, &k, &v, &plan, 0.0884).unwrap();
-                assert_eq!(
-                    (got.dims(), got.dtype()),
-                    (&[rows, hq, 1, d][..], DType::F16)
-                );
-                // reference: row r attends exactly its visible keys
-                let (qh, kh, vh) = (
-                    to_f32(&q).unwrap(),
-                    to_f32(&k).unwrap(),
-                    to_f32(&v).unwrap(),
-                );
-                let mut want = Vec::new();
-                for (r, keys) in plan_rows.iter().enumerate() {
-                    let mut vis = vec![false; cap];
-                    for p in keys.prefix.clone() {
-                        vis[p] = true;
+                // the composed attention with the dense mask, then the fused kernel's key lists
+                for fused in [false, true] {
+                    let plan = RaggedPlan::with_fused(
+                        plan_rows.clone(),
+                        kv_len,
+                        DType::F16,
+                        &device,
+                        fused,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (plan.rows(), plan.kv_len(), plan.mask().dims()),
+                        (rows, kv_len, &[1, 1, rows, kv_len][..])
+                    );
+                    assert_eq!(plan.keys().is_some(), fused && device.is_metal());
+                    let got = sdpa_ragged(&q, &k, &v, &plan, 0.0884).unwrap();
+                    assert_eq!(
+                        (got.dims(), got.dtype()),
+                        (&[rows, hq, 1, d][..], DType::F16)
+                    );
+                    // reference: row r attends exactly its visible keys
+                    let (qh, kh, vh) = (
+                        to_f32(&q).unwrap(),
+                        to_f32(&k).unwrap(),
+                        to_f32(&v).unwrap(),
+                    );
+                    let mut want = Vec::new();
+                    for (r, keys) in plan_rows.iter().enumerate() {
+                        let mut vis = vec![false; cap];
+                        for p in keys.prefix.clone() {
+                            vis[p] = true;
+                        }
+                        for &p in &keys.extra {
+                            vis[p as usize] = true;
+                        }
+                        let qr = &qh[r * hq * d..(r + 1) * hq * d];
+                        want.extend(reference(
+                            qr,
+                            &kh,
+                            &vh,
+                            (1, hq, hkv, 1, cap),
+                            0.0884,
+                            &|_, _, j| vis[j],
+                        ));
                     }
-                    for &p in &keys.extra {
-                        vis[p as usize] = true;
-                    }
-                    let qr = &qh[r * hq * d..(r + 1) * hq * d];
-                    want.extend(reference(
-                        qr,
-                        &kh,
-                        &vh,
-                        (1, hq, hkv, 1, cap),
-                        0.0884,
-                        &|_, _, j| vis[j],
-                    ));
+                    let (max, rms) = diff(&to_f32(&got).unwrap(), &want);
+                    assert!(
+                        max < 0.01 && rms < 0.003,
+                        "{rows} rows on {} (fused {fused}): max {max} rms {rms}",
+                        crate::device::name(&device)
+                    );
                 }
-                let (max, rms) = diff(&to_f32(&got).unwrap(), &want);
-                assert!(
-                    max < 0.01 && rms < 0.003,
-                    "{rows} rows on {}: max {max} rms {rms}",
-                    crate::device::name(&device)
-                );
             }
+        }
+    }
+
+    #[test]
+    fn a_fused_plan_builds_the_dense_mask_when_the_composed_code_asks_for_it() {
+        for device in devices() {
+            let rows = vec![
+                RowKeys {
+                    prefix: 0..3,
+                    extra: vec![5],
+                },
+                RowKeys {
+                    prefix: 1..2,
+                    extra: vec![4, 6],
+                },
+            ];
+            let eager =
+                RaggedPlan::with_fused(rows.clone(), 7, DType::F16, &device, false).unwrap();
+            let lazy = RaggedPlan::with_fused(rows, 7, DType::F16, &device, true).unwrap();
+            assert_eq!(
+                to_f32(eager.try_mask().unwrap()).unwrap(),
+                to_f32(lazy.try_mask().unwrap()).unwrap()
+            );
+            assert_eq!(lazy.mask().dims(), &[1, 1, 2, 7]);
         }
     }
 
