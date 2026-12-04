@@ -29,6 +29,9 @@
 /// Near-tie rule: a per-atom argmax may differ from the golden's only when the golden's own logits
 /// are within `2 x candle_tol.max_abs` of each other at the two classes (the same shape as the
 /// `2 x tol_lp` rule of the LM goldens). The whole-decision comparisons have no such escape.
+///
+/// The ignored tests are measurements: `tagger_latency_per_tag_call` (candle against MLX, under
+/// `with-bench-lock`) and `candle_and_mlx_taggers_decide_alike_on_synthetic_drafts` (A/B).
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -565,5 +568,378 @@ mod tagger {
             );
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         });
+    }
+
+    /// Latency of one `tag` call (`TaggerNet::tag`: backbone, heads and the host readback) on the
+    /// inputs of the 12 dumped drafts and two longer ones, candle against the MLX device in ONE
+    /// process, calls interleaved round-robin so that slow drift of the machine hits every arm
+    /// alike. Timing only: run it under `with-bench-lock`, never while compiling:
+    ///
+    /// ```text
+    /// with-bench-lock env CHIME_TIMING_ITERS=200 cargo test --release -p chime-voice \
+    ///   --features candle --lib candle::tests::tagger::tagger_latency -- --ignored --nocapture
+    /// ```
+    ///
+    /// The MLX arm exists when the `mlx` feature is on (the default); `CHIME_TIMING_ARMS` selects
+    /// the arms (`metal-f32,metal-f16,metal-bf16,cpu-f32,mlx`), `CHIME_TIMING_ITERS` the calls per
+    /// input.
+    #[test]
+    #[ignore = "timing only: run under with-bench-lock (see the doc comment)"]
+    fn tagger_latency_per_tag_call() {
+        type Call<'a> = Box<dyn Fn(&[u32], &[usize], &[usize]) + 'a>;
+        let Some(voice) = voice_golden_dir() else {
+            return;
+        };
+        let Some(pack) = pack_dir() else {
+            return;
+        };
+        let iters: usize = std::env::var("CHIME_TIMING_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let dump = read_json(&voice.join("real_engine/tagger.json"));
+        let cfg = tagger_config(&pack);
+
+        // (name, ids, atom positions, entity positions)
+        let mut inputs: Vec<(String, Vec<u32>, Vec<usize>, Vec<usize>)> = dump["cases"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, case)| {
+                let pre = &case["pre"];
+                (
+                    name.clone(),
+                    ints(&pre["ids"]),
+                    ints(&pre["atom_pos"]),
+                    ints(&pre["ent_pos"]),
+                )
+            })
+            .collect();
+        inputs.sort_by_key(|i| i.1.len());
+        let longest = inputs.last().unwrap().clone();
+        for target in [128usize, 256] {
+            let mut ids = Vec::new();
+            while ids.len() < target {
+                ids.extend(&longest.1);
+            }
+            ids.truncate(target);
+            let atoms: Vec<usize> = (1..target - 8).collect();
+            inputs.push((
+                format!("synthetic{target}"),
+                ids,
+                atoms,
+                vec![target - 6, target - 3],
+            ));
+        }
+
+        // CHIME_TIMING_ARMS: comma separated subset of metal-f32, metal-f16, metal-bf16, cpu-f32,
+        // mlx (default: the GPU arms and the reference engine; the CPU arm takes 50-800 ms per
+        // call)
+        let wanted = std::env::var("CHIME_TIMING_ARMS")
+            .unwrap_or_else(|_| "metal-f32,metal-bf16,mlx".to_string());
+        let wants = |arm: &str| wanted.split(',').any(|w| w.trim() == arm);
+        let mut arms: Vec<(String, Call<'_>)> = Vec::new();
+        let mut push_candle = |label: &str, device: &Device, dtype: DType| {
+            let net = CandleTaggerNet::load_on(&pack, &cfg, device, dtype).unwrap();
+            arms.push((
+                label.to_string(),
+                Box::new(move |ids, atoms, ents| {
+                    net.tag(ids, atoms, ents).unwrap();
+                }),
+            ));
+        };
+        if let Some(gpu) = devices().into_iter().find(|d| !d.is_cpu()) {
+            if wants("metal-f32") {
+                push_candle("candle metal F32", &gpu, DType::F32);
+            }
+            if wants("metal-f16") {
+                push_candle("candle metal F16", &gpu, DType::F16);
+            }
+            if wants("metal-bf16") {
+                push_candle("candle metal BF16", &gpu, DType::BF16);
+            }
+        }
+        if wants("cpu-f32") {
+            push_candle("candle cpu F32", &Device::Cpu, DType::F32);
+        }
+        #[cfg(chime_mlx)]
+        if wants("mlx") {
+            let net = crate::edit_tagger_mlx::MlxTaggerNet::load(&pack, &cfg).unwrap();
+            arms.push((
+                "mlx (reference engine)".to_string(),
+                Box::new(move |ids, atoms, ents| {
+                    net.tag(ids, atoms, ents).unwrap();
+                }),
+            ));
+        }
+        assert!(
+            !arms.is_empty(),
+            "CHIME_TIMING_ARMS={wanted} selects no arm"
+        );
+
+        // the first call of every arm on every input, in order of growing size: kernel variants
+        // and pipeline states a shape class needs are created on first use
+        eprintln!("first call per input (milliseconds, each arm one call after loading)");
+        for (name, ids, atoms, ents) in &inputs {
+            eprint!("{name:<22}{:>5}", ids.len());
+            for (arm, call) in &arms {
+                let t0 = std::time::Instant::now();
+                call(ids, atoms, ents);
+                eprint!("  {arm}: {:>7.1}", t0.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!();
+        }
+        // warm-up: every arm on every input (kernel compiles, allocator pools, caches)
+        for (_, ids, atoms, ents) in &inputs {
+            for (_, call) in &arms {
+                for _ in 0..5 {
+                    call(ids, atoms, ents);
+                }
+            }
+        }
+        let mut pooled: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+        eprintln!("{iters} interleaved calls per input and arm; microseconds p10 / p50 / p90");
+        eprint!("{:<22}{:>5}", "input", "S");
+        for (name, _) in &arms {
+            eprint!("  {name:<24}");
+        }
+        eprintln!();
+        for (name, ids, atoms, ents) in &inputs {
+            let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); arms.len()];
+            for it in 0..iters {
+                for k in 0..arms.len() {
+                    let a = (it + k) % arms.len(); // rotate the order every iteration
+                    let t0 = std::time::Instant::now();
+                    arms[a].1(ids, atoms, ents);
+                    times[a].push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            eprint!("{name:<22}{:>5}", ids.len());
+            for (a, t) in times.iter_mut().enumerate() {
+                t.sort_by(f64::total_cmp);
+                let q = |percent: usize| t[(t.len() - 1) * percent / 100];
+                eprint!("  {:>6.0} /{:>6.0} /{:>6.0}   ", q(10), q(50), q(90));
+                pooled[a].push(q(50));
+            }
+            eprintln!();
+        }
+        eprint!("{:<22}{:>5}", "median of the p50s", "");
+        for p in &mut pooled {
+            p.sort_by(f64::total_cmp);
+            eprint!("  {:>24.0}", p[p.len() / 2]);
+        }
+        eprintln!();
+    }
+
+    /// A deterministic corpus of spoken-style drafts: the benchmark sentences with fillers
+    /// (`呃，`, `嗯，`, `就是`, ...), repeated words, stray commas and a few entity lists drawn
+    /// from a fixed pool plus the ASCII words of the sentence itself.
+    #[cfg(chime_mlx)]
+    fn synthetic_drafts(n: usize) -> Vec<(String, Vec<String>, bool)> {
+        const FILLERS: [&str; 7] = ["呃，", "嗯，", "，呃，", "那个", "就是", "然后", "啊，"];
+        const POOL: [&str; 9] = [
+            "A100",
+            "GPU",
+            "Colab",
+            "MLX",
+            "debug",
+            "Please",
+            "postmortem",
+            "ML",
+            "clade",
+        ];
+        let tsv = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/dev_suite.tsv"),
+        )
+        .unwrap();
+        let sentences: Vec<&str> = tsv
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split('\t').nth(5))
+            .filter(|s| s.chars().count() >= 4)
+            .collect();
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |bound: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            usize::try_from(x % bound as u64).unwrap()
+        };
+        (0..n)
+            .map(|_| {
+                let base = sentences[next(sentences.len())];
+                let mut chars: Vec<char> = base.chars().collect();
+                if next(10) < 6 {
+                    let at = next(chars.len() + 1);
+                    let filler: Vec<char> = FILLERS[next(FILLERS.len())].chars().collect();
+                    chars.splice(at..at, filler);
+                }
+                if next(4) == 0 && chars.len() >= 4 {
+                    let at = next(chars.len() - 2);
+                    let pair: Vec<char> = chars[at..at + 2].to_vec();
+                    chars.splice(at..at, pair);
+                }
+                if next(5) == 0 {
+                    let at = next(chars.len() + 1);
+                    chars.insert(at, '，');
+                }
+                if next(2) == 0 && !chars.last().is_some_and(|c| "。？！".contains(*c)) {
+                    chars.push('。');
+                }
+                let draft: String = chars.into_iter().collect();
+                let mut entities: Vec<String> = Vec::new();
+                for word in draft.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    if word.len() >= 2 && entities.len() < 3 {
+                        entities.push(word.to_string());
+                    }
+                }
+                for _ in 0..next(3) {
+                    let e = POOL[next(POOL.len())].to_string();
+                    if !entities.contains(&e) {
+                        entities.push(e);
+                    }
+                }
+                (draft, entities, next(7) == 0)
+            })
+            .collect()
+    }
+
+    /// The candle tagger decides like the MLX one on a corpus of synthetic spoken drafts: both
+    /// engines in ONE process (the A/B build), whole `EditTagger` decisions compared. Informational
+    /// (it asserts nothing: the gates are the dumps above): prints the rate and the drafts that
+    /// differ, which can only be near-ties. Needs the `mlx` feature; `CHIME_DIFF_DRAFTS` sets the
+    /// corpus size.
+    #[cfg(chime_mlx)]
+    #[test]
+    #[ignore = "A/B differential: needs the MLX engine, takes about a minute (see the doc comment)"]
+    fn candle_and_mlx_taggers_decide_alike_on_synthetic_drafts() {
+        let Some(pack) = pack_dir() else {
+            return;
+        };
+        let n: usize = std::env::var("CHIME_DIFF_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        let candle = EditTagger::<CandleBackend>::load_from_dir(&pack).unwrap();
+        let mlx = EditTagger::<chime_mlx::MlxBackend>::load_from_dir(&pack).unwrap();
+        let mut differ = Vec::new();
+        let (mut appended, mut aborted, mut rewritten) = (0usize, 0usize, 0usize);
+        let drafts = synthetic_drafts(n);
+        for (draft, entities, has_prev) in &drafts {
+            let a = render(&candle.edit_draft(draft, entities, *has_prev));
+            let b = render(&mlx.edit_draft(draft, entities, *has_prev));
+            match a.split(':').next().unwrap() {
+                "APPEND" => appended += 1,
+                "ABORT_NOOP" => aborted += 1,
+                _ => rewritten += 1,
+            }
+            if a != b {
+                differ.push(format!(
+                    "draft {draft:?} entities {entities:?} has_prev {has_prev}\n  candle {a}\n  \
+                     mlx    {b}"
+                ));
+            }
+        }
+        eprintln!(
+            "{} synthetic drafts: {appended} append, {aborted} abort, {rewritten} rewrite; {} \
+             differ",
+            drafts.len(),
+            differ.len()
+        );
+        for d in &differ {
+            eprintln!("{d}");
+        }
+
+        // Why they differ: the heads of both devices on the same input. The utterance logits
+        // (candle) say how close `NORMAL` / `ABORT` / `REWRITE` were, the action logits how far
+        // the two devices' logits are apart (candle runs F32, the reference BF16) and which atoms
+        // sit within 0.35 of a DEL margin threshold (0.60 filler, 1.20 discourse pair, 2.20 other).
+        let cfg = tagger_config(&pack);
+        let bpe = chime_nn::ByteLevelBpe::from_dir(&pack).unwrap();
+        let bos = bpe.raw_token_id("<|endoftext|>").unwrap();
+        let device = device::default_device();
+        let candle_net = CandleTaggerNet::load_on(&pack, &cfg, &device, DType::F32).unwrap();
+        let mlx_net = crate::edit_tagger_mlx::MlxTaggerNet::load(&pack, &cfg).unwrap();
+        for (draft, entities, _) in drafts.iter().filter(|(d, e, p)| {
+            let a = render(&candle.edit_draft(d, e, *p));
+            a != render(&mlx.edit_draft(d, e, *p))
+        }) {
+            let atoms = crate::split_edit_atoms(draft);
+            let mut ids = vec![bos];
+            let mut atom_pos = Vec::new();
+            for a in &atoms {
+                atom_pos.push(ids.len());
+                let toks = bpe.encode_u32(a);
+                if toks.is_empty() {
+                    ids.push(bos);
+                } else {
+                    ids.extend(toks);
+                }
+            }
+            let mut ent_pos = Vec::new();
+            for (i, e) in entities.iter().enumerate() {
+                ent_pos.push(ids.len());
+                ids.extend(bpe.encode_u32(&format!("|{}:", i + 1)));
+                ids.extend(bpe.encode_u32(e));
+            }
+            let (c, m) = (
+                candle_net.tag(&ids, &atom_pos, &ent_pos).unwrap(),
+                mlx_net.tag(&ids, &atom_pos, &ent_pos).unwrap(),
+            );
+            let taps = candle_net.taps(&ids, &atom_pos, &ent_pos).unwrap();
+            let utt = &taps.utt;
+            let mut sorted = utt.clone();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let act_diff = c
+                .act_logits
+                .iter()
+                .zip(&m.act_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let fragile: Vec<String> = c
+                .act_logits
+                .chunks(4)
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let margin = row[1] - row[0];
+                    [0.6f32, 1.2, 2.2]
+                        .iter()
+                        .any(|t| (margin - t).abs() < 0.35)
+                        .then(|| format!("{}:{margin:.2}", atoms[i]))
+                })
+                .collect();
+            eprintln!(
+                "INPUT {{\"draft\": {draft:?}, \"ids\": {ids:?}, \"atom_pos\": {atom_pos:?}, \
+                 \"ent_pos\": {ent_pos:?}}}"
+            );
+            for (i, atom) in atoms.iter().enumerate() {
+                let (ca, ma) = (c.act_pred[i], m.act_pred[i]);
+                let (cp, mp) = (c.punct_pred[i], m.punct_pred[i]);
+                let (cq, mq) = (
+                    c.ptr_pred.as_ref().map(|p| p[i]),
+                    m.ptr_pred.as_ref().map(|p| p[i]),
+                );
+                if (ca, cp, cq) != (ma, mp, mq) {
+                    eprintln!(
+                        "  atom {i} {atom:?}: act candle {ca} mlx {ma} (candle logits {:.2?}), \
+                         punct {cp}/{mp}, pointer {cq:?}/{mq:?}",
+                        &c.act_logits[i * 4..i * 4 + 4]
+                    );
+                }
+            }
+            eprintln!(
+                "{draft:?}\n  utt logits {utt:.2?} (margin {:.2}), classes candle {} mlx {}; \
+                 punct classes differ at {} atoms; max |act logit candle - mlx| {act_diff:.2}; \
+                 atoms near a DEL threshold {fragile:?}",
+                sorted[0] - sorted[1],
+                c.utt_pred,
+                m.utt_pred,
+                c.punct_pred
+                    .iter()
+                    .zip(&m.punct_pred)
+                    .filter(|(a, b)| a != b)
+                    .count(),
+            );
+        }
     }
 }
