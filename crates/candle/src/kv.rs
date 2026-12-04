@@ -1358,6 +1358,26 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_prefix_is_a_valid_root() {
+        // `ensure_prefix_cached([])` leaves the cache empty: a step from it sees only its own
+        // token.
+        for device in devices() {
+            let arena = KvArena::new(shape(), 8, &device).unwrap();
+            let root = arena.to_beam_kv();
+            assert_eq!(root.seq_len(), 0);
+            let step = RaggedStep::beams(&[&root, &root]).unwrap();
+            check_step(&step, &[vec![], vec![]], &[5, 6], 21, &device);
+            let kids = step.finish(true).unwrap();
+            assert_eq!(
+                kids.iter().map(BeamKvHandle::seq_len).collect::<Vec<_>>(),
+                [1, 1]
+            );
+            let next = RaggedStep::beams(&[&kids[1], &root]).unwrap();
+            check_step(&next, &[vec![6], vec![]], &[7, 8], 22, &device);
+        }
+    }
+
+    #[test]
     fn candidates_are_causal_chains_over_the_shared_prompt() {
         for device in devices() {
             let mut arena = KvArena::new(shape(), 32, &device).unwrap();

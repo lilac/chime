@@ -90,6 +90,10 @@ pub struct Qwen3Block {
     qkv: Linear,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
+    /// `[1; head_dim]` and the per-head weights of q then k, `[n_heads + n_kv_heads, 1, head_dim]`
+    /// (present when the layer has both norms): the q and k norms run as ONE unweighted norm
+    /// over all their heads followed by ONE broadcast product, and one rotation covers both.
+    qk_norm: Option<(Tensor, Tensor)>,
     o_proj: Linear,
     post_norm: Tensor,
     /// Fused `[gate | up]` projection, `hidden -> 2 * intermediate`.
@@ -127,12 +131,17 @@ impl Qwen3Block {
         let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
         let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
         let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
+        let fused_norm = match (&q_norm, &k_norm) {
+            (Some(q_w), Some(k_w)) => Some(Self::fuse_qk_norm(&cfg, q_w, k_w)?),
+            _ => None,
+        };
         let block = Self {
             cfg,
             input_norm,
             qkv: Linear::concat_outputs(&[&q, &k, &v])?,
             q_norm,
             k_norm,
+            qk_norm: fused_norm,
             o_proj,
             post_norm,
             gate_up: Linear::concat_outputs(&[&gate, &up])?,
@@ -141,6 +150,30 @@ impl Qwen3Block {
         };
         block.check_shapes(prefix)?;
         Ok(block)
+    }
+
+    /// The ones vector and the `[n_heads + n_kv_heads, 1, head_dim]` weight of the fused q/k norm.
+    fn fuse_qk_norm(
+        cfg: &BlockConfig,
+        q_norm: &Tensor,
+        k_norm: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let d = cfg.head_dim;
+        if q_norm.dims() != [d] || k_norm.dims() != [d] {
+            return Err(Error::Msg(format!(
+                "q_norm {:?} and k_norm {:?} must be [{d}]",
+                q_norm.shape(),
+                k_norm.shape()
+            )));
+        }
+        let k_norm = k_norm.to_dtype(q_norm.dtype())?;
+        let rows =
+            |w: &Tensor, n: usize| w.reshape((1, 1, d))?.broadcast_as((n, 1, d))?.contiguous();
+        let weight = Tensor::cat(
+            &[rows(q_norm, cfg.n_heads)?, rows(&k_norm, cfg.n_kv_heads)?],
+            0,
+        )?;
+        Ok((Tensor::ones(d, q_norm.dtype(), q_norm.device())?, weight))
     }
 
     /// Verifies that the loaded tensors have the shapes `cfg` promises.
@@ -206,9 +239,10 @@ impl Qwen3Block {
 
     /// Runs the layer on `x[batch, seq, hidden]`.
     ///
-    /// `attend(q, k, v)` receives the rotated queries `[batch, n_heads, seq, head_dim]`
-    /// (contiguous), the rotated new keys and the new values `[batch, n_kv_heads, seq, head_dim]`
-    /// (strided views are possible) and returns the attention output
+    /// `attend(q, k, v)` receives the rotated queries `[batch, n_heads, seq, head_dim]`, the
+    /// rotated new keys and the new values `[batch, n_kv_heads, seq, head_dim]` (all three may be
+    /// strided views with a unit last stride: the attention kernels and `kv_append_rows` read
+    /// strides) and returns the attention output
     /// `[batch, n_heads, seq, head_dim]`; it is where the KV cache is appended to and the mask is
     /// applied. Position `ctx.positions.starts()[b] + t` rotates token `t` of row `b`.
     ///
@@ -228,20 +262,15 @@ impl Qwen3Block {
 
         // Fused QKV, split into per-head views [b, t, heads, d].
         let qkv = self.qkv.forward(&normed)?;
-        let (q4, k4, v4) = self.split_qkv(&qkv, &normed, scales, (batch, seq))?;
-        // [b, t, h, d] -> [b, h, t, d]: one copy (a no-op for a single token of a single row),
-        // then the per-head norm and the rotation work on contiguous rows.
-        let mut q = q4.transpose(1, 2)?.contiguous()?;
-        let mut k = k4.transpose(1, 2)?.contiguous()?;
-        if let Some(w) = &self.q_norm {
-            q = rms_norm_heads(&q, w, c.rms_eps)?;
-        }
-        if let Some(w) = &self.k_norm {
-            k = rms_norm_heads(&k, w, c.rms_eps)?;
-        }
-        let q = rope_rows(&q, ctx.positions, ctx.rope)?;
-        let k = rope_rows(&k, ctx.positions, ctx.rope)?;
-        let v = v4.transpose(1, 2)?;
+        let adapters = [&self.loras.q, &self.loras.k, &self.loras.v]
+            .into_iter()
+            .any(|s| s.as_ref().is_some_and(|s| s.is_active(scales)));
+        let (q, k, v) = match &self.qk_norm {
+            Some((ones, weight)) if !adapters => {
+                self.qk_fused(&qkv, (ones, weight), ctx, (batch, seq))?
+            }
+            _ => self.qk_separate(&qkv, &normed, ctx, (batch, seq))?,
+        };
 
         let attn = attend(&q, &k, &v)?;
         let flat = attn
@@ -269,6 +298,63 @@ impl Qwen3Block {
             down = stack.apply(&down, &act, scales)?;
         }
         resid.add(&down)
+    }
+
+    /// q, k and v of a layer without adapters on them: q and k together, `[b, t, heads, d]` ->
+    /// `[b, heads, t, d]` in one copy (none for a single token of a single row), ONE unweighted
+    /// norm over every head, ONE product with the per-head weights (the same two roundings as
+    /// MLX's norm, which rounds before it scales), ONE rotation. q and k are views of the result.
+    fn qk_fused(
+        &self,
+        qkv: &Tensor,
+        (ones, weight): (&Tensor, &Tensor),
+        ctx: &StepCtx<'_>,
+        (batch, seq): (usize, usize),
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let c = &self.cfg;
+        let all = qkv.reshape((batch, seq, c.n_heads + 2 * c.n_kv_heads, c.head_dim))?;
+        let qk = all
+            .narrow(2, 0, c.n_heads + c.n_kv_heads)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let qk = rms_norm_heads(&qk, ones, c.rms_eps)?.broadcast_mul(weight)?;
+        let qk = rope_rows(&qk, ctx.positions, ctx.rope)?;
+        let v = all
+            .narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?
+            .transpose(1, 2)?;
+        Ok((
+            qk.narrow(1, 0, c.n_heads)?,
+            qk.narrow(1, c.n_heads, c.n_kv_heads)?,
+            v,
+        ))
+    }
+
+    /// q, k and v with their own norms and rotations: the path of layers with adapters on q, k or v
+    /// (the adapter deltas are added to the slices first) and of layers without q/k norms.
+    fn qk_separate(
+        &self,
+        qkv: &Tensor,
+        normed: &Tensor,
+        ctx: &StepCtx<'_>,
+        (batch, seq): (usize, usize),
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let c = &self.cfg;
+        let (q4, k4, v4) = self.split_qkv(qkv, normed, ctx.lora_scales, (batch, seq))?;
+        // [b, t, h, d] -> [b, h, t, d]: one copy (a no-op for a single token of a single row),
+        // then the per-head norm and the rotation work on contiguous rows.
+        let mut q = q4.transpose(1, 2)?.contiguous()?;
+        let mut k = k4.transpose(1, 2)?.contiguous()?;
+        if let Some(w) = &self.q_norm {
+            q = rms_norm_heads(&q, w, c.rms_eps)?;
+        }
+        if let Some(w) = &self.k_norm {
+            k = rms_norm_heads(&k, w, c.rms_eps)?;
+        }
+        Ok((
+            rope_rows(&q, ctx.positions, ctx.rope)?,
+            rope_rows(&k, ctx.positions, ctx.rope)?,
+            v4.transpose(1, 2)?,
+        ))
     }
 
     /// Splits the fused projection output into q, k, v of shape `[b, t, heads, head_dim]`, adding
@@ -326,6 +412,11 @@ impl Qwen3Block {
             qkv: self.qkv.to_device(device)?,
             q_norm: opt(&self.q_norm)?,
             k_norm: opt(&self.k_norm)?,
+            qk_norm: self
+                .qk_norm
+                .as_ref()
+                .map(|(o, w)| Ok::<_, Error>((o.to_device(device)?, w.to_device(device)?)))
+                .transpose()?,
             o_proj: self.o_proj.to_device(device)?,
             post_norm: self.post_norm.to_device(device)?,
             gate_up: self.gate_up.to_device(device)?,

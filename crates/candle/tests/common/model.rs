@@ -33,6 +33,9 @@ pub const CFG: BlockConfig = BlockConfig {
 
 /// The Pinyin model made of kit parts.
 pub struct Model {
+    /// Host time of the last `step_beams` until its readback was requested (planning plus the
+    /// encoding of every layer: the CPU side of the step).
+    pub last_encode: std::cell::Cell<std::time::Duration>,
     pub embed: Embedding,
     pub blocks: Vec<Qwen3Block>,
     pub final_norm: Tensor,
@@ -63,10 +66,11 @@ impl Model {
             serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config"))
                 .expect("json");
         Self {
+            last_encode: std::cell::Cell::new(std::time::Duration::ZERO),
             embed,
             blocks,
             final_norm,
-            rope: RopeTables::new(128, 1e6, 256, device).expect("rope"),
+            rope: RopeTables::new(128, 1e6, 1024, device).expect("rope"),
             log_z: config["snlm_log_z"].as_f64().expect("snlm_log_z") as f32,
             device: device.clone(),
         }
@@ -130,6 +134,7 @@ impl Model {
         allowed: &[u32],
         keep: bool,
     ) -> (Vec<f32>, Vec<BeamKvHandle>) {
+        let started = std::time::Instant::now();
         let b = parents.len();
         let step = RaggedStep::beams(parents).expect("plan");
         let pos = self.rope.positions(step.positions()).expect("positions");
@@ -156,6 +161,7 @@ impl Model {
             .expect("rows_dot")
             .to_dtype(DType::F32)
             .expect("f32");
+        self.last_encode.set(started.elapsed());
         let scores: Vec<f32> = dots
             .flatten_all()
             .expect("flat")

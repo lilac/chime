@@ -211,8 +211,9 @@ fn steps() {
         name(&device)
     );
     println!(
-        "{:<8} {:>3} {:>5} {:>9} {:>9} {:>9}   (p50 / p95 / p10 ms)",
-        "kind", "B", "KV", "p50", "p95", "p10"
+        "{:<8} {:>3} {:>5} {:>9} {:>9} {:>9} {:>11}   (ms; encode = host time until the readback \
+         is requested)",
+        "kind", "B", "KV", "p50", "p95", "p10", "p50 encode"
     );
     let model = Model::load(&pack(), &device);
     let ids = allowed(32);
@@ -233,25 +234,55 @@ fn steps() {
             let parents = parents_for(&model, &root, kind, b, &ids);
             let refs: Vec<&BeamKvHandle> = parents.iter().collect();
             let toks = prompt(refs.len());
-            let mut samples = Vec::with_capacity(300);
+            let (mut samples, mut encode) = (Vec::with_capacity(300), Vec::with_capacity(300));
             for i in 0..340 {
                 let t = Instant::now();
                 let (scores, _) = model.step_beams(&refs, &toks, &ids, false);
                 std::hint::black_box(scores);
                 if i >= 40 {
                     samples.push(ms(t.elapsed()));
+                    encode.push(ms(model.last_encode.get()));
                 }
             }
             samples.sort_by(f64::total_cmp);
+            encode.sort_by(f64::total_cmp);
             println!(
-                "{kind:<8} {b:>3} {kv:>5} {:>9.2} {:>9.2} {:>9.2}",
+                "{kind:<8} {b:>3} {kv:>5} {:>9.2} {:>9.2} {:>9.2} {:>11.2}",
                 percentile(&samples, 0.5),
                 percentile(&samples, 0.95),
-                percentile(&samples, 0.10)
+                percentile(&samples, 0.10),
+                percentile(&encode, 0.5)
             );
             drop(arena.reset());
         }
     }
+}
+
+/// `loop KIND B KV ITERS`: runs one scenario for a profiler (`xctrace`), printing nothing per step.
+fn looped(args: &[String]) {
+    let device = default_device();
+    let (kind, b, kv, iters) = (
+        args[0].as_str(),
+        args[1].parse::<usize>().expect("B"),
+        args[2].parse::<usize>().expect("KV"),
+        args[3].parse::<usize>().expect("ITERS"),
+    );
+    let model = Model::load(&pack(), &device);
+    let ids = allowed(32);
+    let arena = model.prefill(&prompt(kv)).2;
+    let root = arena.to_beam_kv();
+    let parents = parents_for(&model, &root, kind, b, &ids);
+    let refs: Vec<&BeamKvHandle> = parents.iter().collect();
+    let toks = prompt(refs.len());
+    let t = Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(model.step_beams(&refs, &toks, &ids, false));
+    }
+    println!(
+        "{iters} steps of {kind} B={b} KV={kv} in {:.1} ms ({:.3} ms/step)",
+        ms(t.elapsed()),
+        ms(t.elapsed()) / iters as f64
+    );
 }
 
 fn clone_cost() {
@@ -280,6 +311,7 @@ fn main() {
         Some("cold") => cold(),
         Some("steps") => steps(),
         Some("clone") => clone_cost(),
-        _ => eprintln!("usage: kit_bench cold|steps|clone"),
+        Some("loop") => looped(&std::env::args().skip(2).collect::<Vec<_>>()),
+        _ => eprintln!("usage: kit_bench cold|steps|clone|loop KIND B KV ITERS"),
     }
 }
