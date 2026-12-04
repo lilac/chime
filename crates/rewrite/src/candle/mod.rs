@@ -1,13 +1,20 @@
 //! Candle implementation of the rewrite backend seam: `impl RewriteBackend for CandleBackend`.
 //!
-//! Ownership: WS-R for this file and `lm`, `kv`, `sample` and `tests`. The seam landing ships a
-//! compiling skeleton whose entry points return a descriptive error, so that `--features candle`
-//! builds, and a candle-only worker fails loudly instead of silently falling back to another
-//! engine, from day one. Replace the bodies; do not change the trait signatures (`crate::backend`)
-//! without a seam-owner review.
+//! Ownership: WS-R for this file and `lm`, `kv`, `sample` and `tests`. The engine is the Qwen3
+//! Instruct decoder of `mlx_lm.rs` rebuilt from the parts of the `chime-candle` kit (affine
+//! `Linear` / `Embedding`, `Qwen3Block`, `KvArena`, `RoPE`, grouped-query attention): one request
+//! owns one preallocated KV arena that appends in place (no concatenation per token), and a token
+//! costs one forward over all layers with a single host readback, the sampled token.
 //!
-//! Every file below is declared here so that no workstream edits a file it does not own: the
-//! placeholder types live in the file of the workstream that will replace them.
+//! # Numerics
+//!
+//! The MLX engine runs the 4-bit base in `bf16` and promotes the whole network to `f32` as soon as
+//! the rewrite `LoRA` is mounted (`bf16 @ f16` promotes), so the two variants of the product are
+//! two numeric regimes. The candle engine keeps every activation in `f32` for both, with the
+//! weights, scales and biases staying packed 4-bit / `bf16` on the device: `f32` is the regime of
+//! the `LoRA` variant (the one the app ships) and, for the plain base, the more accurate of the
+//! two, so it follows the greedy path of the `bf16` engine wherever that engine is not within its
+//! own rounding noise of a tie (see `tests.rs` for the measured agreement).
 
 mod kv;
 mod lm;
@@ -15,7 +22,7 @@ mod sample;
 #[cfg(test)]
 mod tests;
 
-use chime_candle::CandleBackend;
+use chime_candle::{CandleBackend, device};
 
 use crate::{RewriteBackend, RewriteError};
 
@@ -23,10 +30,14 @@ impl RewriteBackend for CandleBackend {
     type Lm = lm::CandleChatLm;
 }
 
-/// The error every skeleton entry point returns until its owner lands the real implementation.
-fn not_implemented<T>(what: &str) -> Result<T, RewriteError> {
-    Err(RewriteError::Backend {
-        backend: "candle",
-        message: format!("{what}: the candle rewrite engine is not implemented yet"),
-    })
+/// A runtime failure of the candle device or of a kit operation.
+fn backend_error(err: device::Error) -> RewriteError {
+    device::nn_error(err).into()
+}
+
+/// A pack that cannot be loaded as the configured model: a missing tensor, a shape that disagrees
+/// with `config.json` or an unusable quantization.
+#[allow(clippy::needless_pass_by_value)] // used as `.map_err(pack_error)`
+fn pack_error(err: device::Error) -> RewriteError {
+    RewriteError::InvalidPack(err.to_string())
 }
