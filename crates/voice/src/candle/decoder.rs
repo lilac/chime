@@ -278,6 +278,17 @@ impl Decoder {
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for index in 0..text.num_hidden_layers {
             let prefix = format!("model.layers.{index}");
+            // The kit block takes the q and k norms as optional (other Qwen families have none); a
+            // Qwen3 decoder needs both, and a pack without them would run a different model
+            // without an error, so they are required here (the MLX loader requires them too).
+            for norm in ["q_norm", "k_norm"] {
+                let key = format!("{prefix}.self_attn.{norm}.weight");
+                if !raw.contains_key(&key) {
+                    return Err(VoiceError::InvalidPack(format!(
+                        "missing tensor `{key}` in model.safetensors"
+                    )));
+                }
+            }
             let mut layer =
                 Qwen3Block::load(raw, &prefix, block, layer_spec).map_err(|e| pack(&prefix, e))?;
             let found = layer_overlays(overlays, index, dims)?;

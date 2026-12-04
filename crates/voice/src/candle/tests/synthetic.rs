@@ -778,3 +778,46 @@ fn a_budget_beyond_the_reservation_grows_the_arena_instead_of_failing() {
     // the pool keeps the bigger arena and a small request still decodes the same ids
     assert_eq!(cold(&dec, &x, &[], 30).ids, b.ids[..30.min(b.ids.len())]);
 }
+
+#[test]
+fn a_pack_with_a_missing_or_misshaped_tensor_is_an_invalid_pack_error() {
+    let load = |raw: &mut RawTensors, cfg: &VoiceModelConfig| {
+        Decoder::load(raw, &mut OverlayMap::new(), cfg, &Device::Cpu)
+            .unwrap_err()
+            .to_string()
+    };
+    for key in [
+        "model.embed_tokens.weight",
+        "model.norm.weight",
+        "model.layers.1.mlp.down_proj.weight",
+        "model.layers.0.self_attn.q_norm.weight",
+        "model.layers.1.input_layernorm.weight",
+    ] {
+        let mut raw = raw_tensors(1, |_, _| {});
+        raw.remove(key);
+        let err = load(&mut raw, &config(&[NO_EOS]));
+        assert!(err.contains("invalid voice model pack"), "{key}: {err}");
+        // the error names the tensor or its layer
+        let layer_or_key = key.rsplit_once('.').unwrap().0;
+        assert!(
+            err.contains(layer_or_key)
+                || err.contains(key.rsplit_once('.').unwrap().0.rsplit_once('.').unwrap().0),
+            "{key}: {err}"
+        );
+    }
+    // a vocabulary that disagrees with the configuration
+    let mut raw = raw_tensors(1, |_, _| {});
+    let mut cfg = config(&[NO_EOS]);
+    cfg.text.vocab_size += 1;
+    let err = load(&mut raw, &cfg);
+    assert!(err.contains("model.embed_tokens"), "{err}");
+    // a degenerate configuration
+    let mut raw = raw_tensors(1, |_, _| {});
+    let mut cfg = config(&[NO_EOS]);
+    cfg.text.num_key_value_heads = 3; // 4 query heads are not a multiple of 3
+    assert!(load(&mut raw, &cfg).contains("multiple"));
+    let mut cfg = config(&[NO_EOS]);
+    cfg.text.num_hidden_layers = 0;
+    let mut raw = raw_tensors(1, |_, _| {});
+    assert!(load(&mut raw, &cfg).contains("positive"));
+}
