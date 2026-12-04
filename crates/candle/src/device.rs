@@ -71,17 +71,30 @@ pub fn force_cpu() -> bool {
 /// in, no GPU, or the device could not be created).
 fn gpu() -> Option<&'static Device> {
     GPU.get_or_init(|| {
-        let device = if cfg!(target_vendor = "apple") {
-            Device::new_metal(0).ok()
+        if cfg!(target_vendor = "apple") {
+            create_gpu(|| Device::new_metal(0))
         } else {
             None
-        };
-        if let Some(d) = &device {
-            apply_cache_limit(d);
         }
-        device
     })
     .as_ref()
+}
+
+/// Runs the GPU constructor `create`; `None` when it fails **or panics**.
+///
+/// This is the one `catch_unwind` of the kit, and it has a reason: candle's `MetalDevice::new`
+/// selects the GPU with `Device::all().swap_remove(ordinal)`, which panics (index out of bounds)
+/// instead of returning an error when the machine has no Metal device (a VM, a sandbox without GPU
+/// access, a headless CI runner), and the panic would abort the process of an IME that is
+/// perfectly able to run on the CPU. The call is guarded where the device is created and nowhere
+/// else: nothing of the kit exists yet that an unwind could leave inconsistent (the result is
+/// cached by the caller, so the failed creation is not retried).
+fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
+    let device = std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
+        .ok()?
+        .ok()?;
+    apply_cache_limit(&device);
+    Some(device)
 }
 
 /// Applies the requested allocator cache cap to `device` (a Metal device; no-op for others and
@@ -130,7 +143,9 @@ pub fn gpu_available() -> bool {
 }
 
 /// The device a model should be loaded on when the caller expresses no preference: the CPU when
-/// [`force_cpu`] is set or no GPU exists, the shared Metal device otherwise.
+/// [`force_cpu`] is set or no GPU exists, the shared Metal device otherwise. A GPU that cannot be
+/// created (candle returns an error, or panics on a machine without a Metal device) is "no GPU":
+/// the result is the CPU, never an abort.
 ///
 /// Cheap after the first call (a `Device` is a reference-counted handle); every call returns the
 /// same Metal device, so engines loaded one after the other share one allocator and one command
@@ -418,6 +433,27 @@ mod tests {
         CandleBackend::set_cache_limit(256 << 20);
         CandleBackend::clear_cache();
         CandleBackend::configure(std::path::Path::new("."));
+    }
+
+    #[test]
+    fn a_gpu_that_cannot_be_created_is_no_gpu_and_not_an_abort() {
+        // (the two `panicked at` lines this test prints are the panics it provokes and catches)
+        // an error of the constructor
+        assert!(create_gpu(|| Err(Error::Msg("no GPU".into()))).is_none());
+        // a panic of the constructor: candle indexes the list of Metal devices, which is empty on
+        // a machine without one
+        let no_devices: Vec<Device> = Vec::new();
+        assert!(create_gpu(|| Ok(no_devices[0].clone())).is_none());
+        assert!(create_gpu(|| panic!("no Metal device")).is_none());
+        // a constructor that works gives its device
+        assert!(create_gpu(|| Ok(Device::Cpu)).is_some_and(|d| d.is_cpu()));
+        // the process-wide answer is stable and consistent with the default device
+        assert_eq!(gpu_available(), gpu().is_some());
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_force_cpu(false);
+        assert_eq!(default_device().is_cpu(), !gpu_available());
     }
 
     #[test]
