@@ -2818,8 +2818,20 @@ mod tests {
                 kind: MatchKind::Exact,
                 consumed_bytes: 8,
             },
+            Candidate {
+                text: "两话".into(),
+                score: -4.5,
+                kind: MatchKind::Exact,
+                consumed_bytes: 8,
+            },
         ];
         let late_rerank = vec![
+            Candidate {
+                text: "两话".into(),
+                score: -1.5,
+                kind: MatchKind::Exact,
+                consumed_bytes: 8,
+            },
             Candidate {
                 text: "量化".into(),
                 score: -2.0,
@@ -2835,8 +2847,11 @@ mod tests {
         ];
 
         let guarded = apply_anti_jitter_freeze_window(&initial, late_rerank, 75, 60);
+        // Freeze ALL visible first-page slots (1..=5) after freeze window so pressing `2` or `3`
+        // NEVER commits a silently swapped word!
         assert_eq!(guarded[0].text, "亮化");
         assert_eq!(guarded[1].text, "量化");
+        assert_eq!(guarded[2].text, "两话");
     }
 
     #[test]

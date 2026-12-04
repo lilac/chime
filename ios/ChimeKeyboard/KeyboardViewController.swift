@@ -692,15 +692,12 @@ final class KeyboardViewController: UIInputViewController {
                 // Skip UI update if order is unchanged.
                 if reorderedPrefix == Array(0..<topK) { return }
 
-                // Anti-Jitter WYSIWYG lock: if Stage-1 candidates have already been visible for
-                // > 140 ms, the user's eye/thumb may already be moving to tap slot #1 — never swap
-                // slot #1 out from under their thumb!
-                var finalPrefix = reorderedPrefix
-                if (CACurrentMediaTime() - self.candidatesPresentedAt) > 0.14, finalPrefix.first != 0 {
-                    finalPrefix.removeAll { $0 == 0 }
-                    finalPrefix.insert(0, at: 0)
-                    if finalPrefix == Array(0..<topK) { return }
+                // Anti-Jitter WYSIWYG lock: once Stage-1 candidates have been visible for > 140 ms,
+                // freeze the ENTIRE visible bar so none of slots 1..N can jump underneath the user's thumb!
+                if (CACurrentMediaTime() - self.candidatesPresentedAt) > 0.14 {
+                    return
                 }
+                let finalPrefix = reorderedPrefix
 
                 var newCandidates: [ChimeCandidate] = []
                 newCandidates.reserveCapacity(snapshotCandidates.count)

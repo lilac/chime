@@ -891,6 +891,10 @@ pub(crate) fn extract_context_anchors(left_context: &str) -> (String, String) {
 
 /// Applies the 60ms Anti-Jitter Freeze Window when an asynchronous Stage-2 rerank arrives.
 #[must_use]
+/// Anti-jitter WYSIWYG guard (`PM-24`): once the visible first page (`slots 1..=5`) has been on
+/// screen longer than `freeze_after_ms`, freeze ALL visible first-page slots in place so late
+/// async neural rerankers NEVER swap slot #1, #2, #3, #4, or #5 underneath the user's finger or
+/// mouse click! Only off-page candidates (`index >= 5`) may be reordered.
 pub fn apply_anti_jitter_freeze_window(
     displayed: &[Candidate],
     reranked: Vec<Candidate>,
@@ -900,15 +904,13 @@ pub fn apply_anti_jitter_freeze_window(
     if elapsed_ms <= freeze_after_ms || displayed.is_empty() || reranked.is_empty() {
         return reranked;
     }
-    let frozen_top = &displayed[0];
-    if reranked[0].text == frozen_top.text {
-        return reranked;
-    }
+    let freeze_count = displayed.len().min(5);
+    let frozen_prefix = &displayed[..freeze_count];
 
-    let mut stabilized = Vec::with_capacity(reranked.len() + 1);
-    stabilized.push(frozen_top.clone());
+    let mut stabilized = Vec::with_capacity(reranked.len().max(freeze_count));
+    stabilized.extend_from_slice(frozen_prefix);
     for cand in reranked {
-        if cand.text != frozen_top.text {
+        if !frozen_prefix.iter().any(|f| f.text == cand.text) {
             stabilized.push(cand);
         }
     }

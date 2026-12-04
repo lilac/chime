@@ -1335,6 +1335,8 @@ public final class ChimeEngineBridge {
     }
 
     public func selectCandidateFromPanel(controllerKey: ObjectIdentifier, index: Int) -> ChimeResponse {
+        pollTasks[controllerKey]?.cancel()
+        pollTasks[controllerKey] = nil
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
             return .unhandled
         }

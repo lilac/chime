@@ -2110,7 +2110,10 @@ impl ChimeEngine {
         );
 
         #[cfg(feature = "neural-mlx")]
-        if let Some(worker) = &self.async_reranker {
+        if !self.sessions[idx].user_touched_candidates
+            && self.sessions[idx].partial_prefix.is_empty()
+            && let Some(worker) = &self.async_reranker
+        {
             match self.dispatch_route_a(
                 worker,
                 self.sessions[idx].id,
