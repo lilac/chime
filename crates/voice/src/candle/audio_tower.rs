@@ -224,6 +224,9 @@ enum StridedConv {
     Gather(GatherConv),
     /// Many input channels: nine shifted products over the four parity planes.
     Planes(PlaneConv),
+    /// The kit's `conv2d_nhwc`: the reference of the tests and of the A/B benchmark.
+    #[cfg(test)]
+    Kit(chime_candle::conv::Conv2dNhwc),
 }
 
 impl StridedConv {
@@ -252,6 +255,8 @@ impl StridedConv {
         match self {
             Self::Gather(conv) => conv.forward(x),
             Self::Planes(conv) => conv.forward(x),
+            #[cfg(test)]
+            Self::Kit(conv) => conv.forward(x),
         }
     }
 }
@@ -3706,6 +3711,64 @@ mod tests {
                         full - med
                     );
                 }
+            }
+        }
+    }
+
+    /// The whole tower through the kit's convolution against the tower's own convolutions, runs
+    /// interleaved in one process (the same-session before / after of `StridedConv`).
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_kit_convolution_against_strided_conv() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let n = bench_iters(20);
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue;
+                }
+                let ours = load_tower(&pack, &device);
+                let mut kit = load_tower(&pack, &device);
+                let mut raw = load_raw_tensors(&pack.join("model.safetensors"), &device).unwrap();
+                for (i, slot) in kit.conv.iter_mut().enumerate() {
+                    let weight = raw
+                        .remove(&format!("audio_tower.conv2d{}.weight", i + 1))
+                        .unwrap();
+                    let bias = raw
+                        .remove(&format!("audio_tower.conv2d{}.bias", i + 1))
+                        .unwrap();
+                    *slot = StridedConv::Kit(
+                        chime_candle::conv::Conv2dNhwc::new(&weight, Some(&bias), (2, 2), (1, 1))
+                            .unwrap(),
+                    );
+                }
+                drop(raw);
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for round in 0..n + 3 {
+                    for (tower, sink) in [(&ours, &mut a), (&kit, &mut b)] {
+                        let t0 = Instant::now();
+                        let _ = tower.encode(&mel).unwrap();
+                        device.synchronize().unwrap();
+                        if round >= 3 {
+                            sink.push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+                summary(
+                    &format!("{tag} on {}: tower with StridedConv", device_name(&device)),
+                    a,
+                );
+                summary(
+                    &format!(
+                        "{tag} on {}: tower with the kit's conv2d_nhwc",
+                        device_name(&device)
+                    ),
+                    b,
+                );
             }
         }
     }
