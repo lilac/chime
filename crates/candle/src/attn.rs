@@ -1,5 +1,854 @@
-//! Scaled dot-product attention (ownership: WS-K). Empty in the landing skeleton.
+//! Scaled dot-product attention with grouped-query heads (the analogue of
+//! `mlx_rs::fast::scaled_dot_product_attention`), including the **ragged / shared-prefix**
+//! variant the beam search needs.
 //!
-//! Planned contents: `sdpa` with `Mask::{None, Causal, Additive}` for grouped-query attention
-//! (16 query : 8 KV heads, head dim 128), and the ragged / shared-prefix variant. The mask must be
-//! honoured when the query length is 1; a test pins that.
+//! # Layout and numerics
+//!
+//! `q` is `[batch, n_heads, q_len, head_dim]`, `k` and `v` are
+//! `[batch, n_kv_heads, kv_len, head_dim]`. Grouped-query attention is handled **inside the
+//! kernel** (query head `h` reads kv head `h / (n_heads / n_kv_heads)`): there is no `repeat_kv`
+//! copy. `k` and `v` may be arbitrary strided views with a unit last stride, in particular
+//! `narrow`ed views of a preallocated KV arena (rows after `kv_len` are never read). The softmax
+//! is computed in F32 whatever the activation dtype, and the result has the dtype of `q`.
+//!
+//! On Metal the fork's fused `candle_nn::ops::sdpa` runs (vector kernels for up to 8 query rows,
+//! a tiled kernel above; both honour an additive mask, **also for `q_len == 1`**, which upstream
+//! candle gets wrong: the kit carries a mask-honouring test). On the CPU, and for head sizes
+//! the Metal kernels do not support, a composed implementation ([`sdpa_composed`], also the
+//! correctness reference of any fused kernel) computes the same function.
+//!
+//! # Ragged beams with a shared prefix
+//!
+//! The rows of a beam step have different lengths, and all of them extend the same prompt, so
+//! giving each row its own padded copy of the keys would cost a copy per step (what the real
+//! engine's `concatenate_gpu` spends 28% of a step on). The ragged variant instead attends one
+//! shared KV arena: `q [rows, n_heads, 1, head_dim]` against the arena
+//! `[1, n_kv_heads, kv_len, head_dim]`, and a [`RaggedPlan`] says which arena positions each row
+//! may see (the shared prefix range plus the positions of its own suffix). Nothing is copied or
+//! padded. On Metal the arena is broadcast over the rows with a stride of zero (every row a batch
+//! entry with a single query, its own row of the mask); on the CPU the rows are folded into the
+//! query axis of one batch row. A fused flash-decode kernel (WS-O) can read the same plan through
+//! index lists instead of a dense mask.
+
+use std::ops::Range;
+
+use candle_nn::ops;
+
+use crate::device::{DType, Device, Error, Result, Tensor};
+
+/// Which keys a query may see.
+#[derive(Debug, Clone, Copy)]
+pub enum Mask<'a> {
+    /// Every query sees every key (bidirectional encoders, single-query decode steps).
+    None,
+    /// Lower-right-aligned causal mask: with `q_len` queries over `kv_len >= q_len` keys, query
+    /// `i` sees keys `0..=kv_len - q_len + i`, so the last query sees all keys (a prefill with a
+    /// cached past of `kv_len - q_len` keys).
+    Causal,
+    /// An additive mask broadcastable to `[batch, n_heads, q_len, kv_len]` (typically
+    /// `[batch, 1, q_len, kv_len]` or `[batch, 1, 1, kv_len]`): added to the scaled scores, `-inf`
+    /// removes a key. Any float dtype (converted to the dtype of `q`). A query that sees no key
+    /// gets a zero output.
+    Additive(&'a Tensor),
+}
+
+/// `softmax(scale * q k^T + mask) v` with grouped-query heads; see the [module docs](self) for
+/// shapes and numerics.
+///
+/// # Errors
+///
+/// Fails when the shapes are inconsistent (`n_heads` not a multiple of `n_kv_heads`, different
+/// head sizes, a mask that does not broadcast), on a dtype or device mismatch, or when an
+/// additive mask or a causal mask is requested with `q_len > kv_len`.
+pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, mask: Mask<'_>) -> Result<Tensor> {
+    let dims = check_shapes(q, k, v)?;
+    if !fused_supported(q, &dims, &mask) {
+        return sdpa_composed(q, k, v, scale, mask);
+    }
+    let (additive, causal) = match mask {
+        Mask::None => (None, false),
+        // A single query sees every key anyway: skip the mask logic of the kernel.
+        Mask::Causal => (None, dims.q_len > 1),
+        Mask::Additive(m) => (Some(m), false),
+    };
+    ops::sdpa(q, k, v, additive, causal, scale, 1.0)
+}
+
+/// The dimensions of a validated `q`, `k`, `v` triple.
+#[derive(Debug, Clone, Copy)]
+struct Dims {
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    q_len: usize,
+    kv_len: usize,
+    head_dim: usize,
+}
+
+/// Checks that `q`, `k`, `v` are a consistent attention problem.
+fn check_shapes(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Dims> {
+    let (batch, n_heads, q_len, head_dim) = q.dims4()?;
+    let (kb, n_kv_heads, kv_len, kd) = k.dims4()?;
+    let (vb, vh, vl, vd) = v.dims4()?;
+    if kb != batch
+        || vb != batch
+        || vh != n_kv_heads
+        || vl != kv_len
+        || kd != head_dim
+        || vd != head_dim
+    {
+        return Err(Error::Msg(format!(
+            "attention: inconsistent shapes q {:?}, k {:?}, v {:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        )));
+    }
+    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
+        return Err(Error::Msg(format!(
+            "attention: {n_heads} query heads is not a multiple of {n_kv_heads} key/value heads"
+        )));
+    }
+    if q.dtype() != k.dtype() || q.dtype() != v.dtype() {
+        return Err(Error::Msg(format!(
+            "attention: dtype mismatch q {:?} k {:?} v {:?}",
+            q.dtype(),
+            k.dtype(),
+            v.dtype()
+        )));
+    }
+    Ok(Dims {
+        batch,
+        n_heads,
+        n_kv_heads,
+        q_len,
+        kv_len,
+        head_dim,
+    })
+}
+
+/// Head sizes the Metal attention kernels support.
+const FUSED_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
+
+/// Whether the fork's fused attention can run this problem (otherwise the composed code does).
+fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
+    if !q.device().is_metal()
+        || !FUSED_HEAD_DIMS.contains(&d.head_dim)
+        || d.q_len == 0
+        || d.kv_len == 0
+        || !matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
+    {
+        return false;
+    }
+    // The f32 tiles of head sizes 256 and 512 do not fit the threadgroup memory: vector kernels
+    // only (up to 8 queries).
+    if q.dtype() == DType::F32 && d.head_dim >= 256 && (d.q_len > 8 || d.q_len > d.kv_len) {
+        return false;
+    }
+    match mask {
+        Mask::None => true,
+        Mask::Causal => d.q_len <= d.kv_len,
+        Mask::Additive(m) => {
+            let md = m.dims();
+            d.q_len <= d.kv_len
+                && md.len() == 4
+                && (md[0] == 1 || md[0] == d.batch)
+                && (md[1] == 1 || md[1] == d.n_heads)
+                && (md[2] == 1 || md[2] == d.q_len)
+                && md[3] == d.kv_len
+                && (md[3] == 1 || m.stride()[3] == 1)
+                && m.device().same_device(q.device())
+        }
+    }
+}
+
+/// The composed (matmul + softmax) implementation of [`sdpa`]: runs on every device and is the
+/// reference the fused kernels are tested against. Same contract as [`sdpa`]; slower on Metal.
+///
+/// # Errors
+///
+/// As [`sdpa`].
+#[allow(clippy::many_single_char_names)] // the conventional names of attention dimensions
+pub fn sdpa_composed(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    mask: Mask<'_>,
+) -> Result<Tensor> {
+    let d = check_shapes(q, k, v)?;
+    let (b, hkv, g) = (d.batch, d.n_kv_heads, d.n_heads / d.n_kv_heads);
+    let (tq, tk) = (d.q_len, d.kv_len);
+    // Heads that share a key/value head are stacked along the query axis: [b, hkv, g * tq, hd].
+    let qf = q
+        .to_dtype(DType::F32)?
+        .contiguous()?
+        .reshape((b, hkv, g * tq, d.head_dim))?;
+    let kf = k.to_dtype(DType::F32)?.contiguous()?;
+    let vf = v.to_dtype(DType::F32)?.contiguous()?;
+    let scores = qf
+        .matmul(&kf.transpose(2, 3)?)?
+        .affine(f64::from(scale), 0.0)?
+        .reshape((b, hkv, g, tq, tk))?;
+    let (scores, may_be_empty) = match mask {
+        Mask::None => (scores, false),
+        Mask::Causal => {
+            if tq > tk {
+                return Err(Error::Msg(format!(
+                    "attention: a causal mask needs at most as many queries ({tq}) as keys ({tk})"
+                )));
+            }
+            let mut m = vec![0f32; tq * tk];
+            for i in 0..tq {
+                for j in (i + tk - tq + 1)..tk {
+                    m[i * tk + j] = f32::NEG_INFINITY;
+                }
+            }
+            let m = Tensor::from_vec(m, (1, 1, 1, tq, tk), q.device())?;
+            (scores.broadcast_add(&m)?, false)
+        }
+        Mask::Additive(m) => {
+            let md = m.dims();
+            if md.len() != 4 || md[3] != tk || ![1, tq].contains(&md[2]) || ![1, b].contains(&md[0])
+            {
+                return Err(Error::Msg(format!(
+                    "attention: mask {md:?} does not broadcast to [{b}, {}, {tq}, {tk}]",
+                    d.n_heads
+                )));
+            }
+            let m = m.to_dtype(DType::F32)?;
+            let m = if md[1] == 1 {
+                m.reshape((md[0], 1, 1, md[2], tk))?
+            } else if md[1] == d.n_heads {
+                m.reshape((md[0], hkv, g, md[2], tk))?
+            } else {
+                return Err(Error::Msg(format!(
+                    "attention: mask {md:?} does not broadcast to [{b}, {}, {tq}, {tk}]",
+                    d.n_heads
+                )));
+            };
+            (scores.broadcast_add(&m)?, true)
+        }
+    };
+    let mut probs = ops::softmax_last_dim(&scores.contiguous()?)?;
+    if may_be_empty {
+        // A query that sees no key softmaxes over only -inf (NaN): its output is zero.
+        let finite = probs.eq(&probs)?;
+        probs = finite.where_cond(&probs, &probs.zeros_like()?)?;
+    }
+    probs
+        .reshape((b, hkv, g * tq, tk))?
+        .matmul(&vf)?
+        .reshape((b, d.n_heads, tq, d.head_dim))?
+        .to_dtype(q.dtype())
+}
+
+/// The keys one row of a ragged step may see, as positions of the shared arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowKeys {
+    /// A contiguous run of arena positions (the shared prompt prefix of the row).
+    pub prefix: Range<usize>,
+    /// Further arena positions (the row's own suffix, including the token it is computing).
+    pub extra: Vec<u32>,
+}
+
+impl RowKeys {
+    /// Number of keys the row sees (its logical sequence length).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.prefix.len() + self.extra.len()
+    }
+
+    /// Whether the row sees no key at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The visibility of a ragged step: one [`RowKeys`] per query row over an arena of `kv_len`
+/// positions, plus the dense additive mask `[1, 1, rows, kv_len]` that the composed attention
+/// reads. Built **once per model step** (one small upload) and shared by all layers.
+#[derive(Debug, Clone)]
+pub struct RaggedPlan {
+    rows: Vec<RowKeys>,
+    kv_len: usize,
+    mask: Tensor,
+}
+
+impl RaggedPlan {
+    /// Builds the plan for `rows` query rows over the first `kv_len` arena positions, with the
+    /// mask in `dtype` (the activation dtype) on `device`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a row sees a position `>= kv_len`, when a row sees no key, or on a device error.
+    pub fn new(rows: Vec<RowKeys>, kv_len: usize, dtype: DType, device: &Device) -> Result<Self> {
+        // `-inf` of the activation dtype as little-endian bytes; visible keys are zero bytes.
+        let neg_inf: &[u8] = match dtype {
+            DType::F16 => &[0x00, 0xfc],
+            DType::BF16 => &[0x80, 0xff],
+            DType::F32 => &[0x00, 0x00, 0x80, 0xff],
+            other => {
+                return Err(Error::Msg(format!(
+                    "ragged mask: unsupported dtype {other:?}"
+                )));
+            }
+        };
+        let elem = neg_inf.len();
+        let mut bytes = Vec::with_capacity(rows.len() * kv_len * elem);
+        for _ in 0..rows.len() * kv_len {
+            bytes.extend_from_slice(neg_inf);
+        }
+        for (r, keys) in rows.iter().enumerate() {
+            if keys.is_empty() {
+                return Err(Error::Msg(format!("ragged mask: row {r} sees no key")));
+            }
+            let base = r * kv_len;
+            let mut show = |pos: usize| -> Result<()> {
+                if pos >= kv_len {
+                    return Err(Error::Msg(format!(
+                        "ragged mask: row {r} sees position {pos} of {kv_len}"
+                    )));
+                }
+                bytes[(base + pos) * elem..(base + pos + 1) * elem].fill(0);
+                Ok(())
+            };
+            for pos in keys.prefix.clone() {
+                show(pos)?;
+            }
+            for &pos in &keys.extra {
+                show(pos as usize)?;
+            }
+        }
+        let mask = Tensor::from_raw_buffer(&bytes, dtype, &[1, 1, rows.len(), kv_len], device)?;
+        Ok(Self { rows, kv_len, mask })
+    }
+
+    /// Number of query rows.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Number of arena positions the plan covers (the `kv_len` handed to the kernel).
+    #[must_use]
+    pub const fn kv_len(&self) -> usize {
+        self.kv_len
+    }
+
+    /// The keys of every row.
+    #[must_use]
+    pub fn row_keys(&self) -> &[RowKeys] {
+        &self.rows
+    }
+
+    /// The dense additive mask `[1, 1, rows, kv_len]` (0 for a visible key, `-inf` otherwise).
+    #[must_use]
+    pub const fn mask(&self) -> &Tensor {
+        &self.mask
+    }
+}
+
+/// Attention of `q[rows, n_heads, 1, head_dim]` (one new token per row) over the shared arena
+/// `k`, `v` `[1, n_kv_heads, >= plan.kv_len(), head_dim]`, each row restricted to the keys of its
+/// [`RowKeys`]. Returns `[rows, n_heads, 1, head_dim]`.
+///
+/// Equal, up to rounding, to running [`sdpa`] once per row over that row's keys gathered into a
+/// contiguous cache; but no key is copied.
+///
+/// # Errors
+///
+/// Fails when the shapes are inconsistent, when `plan` has not `q.dim(0)` rows or covers more
+/// positions than `k` has, or on a dtype or device mismatch.
+pub fn sdpa_ragged(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    plan: &RaggedPlan,
+    scale: f32,
+) -> Result<Tensor> {
+    let (rows, _heads, one, _hd) = q.dims4()?;
+    let (kb, _, cap, _) = k.dims4()?;
+    if one != 1 || rows != plan.rows() || kb != 1 || cap < plan.kv_len() {
+        return Err(Error::Msg(format!(
+            "ragged attention: q {:?} and k {:?} do not fit a plan of {} rows over {} positions",
+            q.shape(),
+            k.shape(),
+            plan.rows(),
+            plan.kv_len()
+        )));
+    }
+    let k = k.narrow(2, 0, plan.kv_len())?;
+    let v = v.narrow(2, 0, plan.kv_len())?;
+    if q.device().is_metal() {
+        // The fused kernels read strides: the arena is *broadcast* over the rows (stride 0 on the
+        // batch axis) and each row gets its own mask row, so a row is a batch entry with one
+        // query. The result is already `[rows, n_heads, 1, head_dim]`: no folding, no re-layout
+        // copy, and every row is an independent threadgroup (the tiled kernel of the folded form
+        // would launch one per head only).
+        let (_, n_kv_heads, kv_len, head_dim) = k.dims4()?;
+        let shape = (rows, n_kv_heads, kv_len, head_dim);
+        let mask = plan.mask().reshape((rows, 1, 1, kv_len))?;
+        return sdpa(
+            q,
+            &k.broadcast_as(shape)?,
+            &v.broadcast_as(shape)?,
+            scale,
+            Mask::Additive(&mask),
+        );
+    }
+    // Elsewhere (the composed implementation copies its operands) fold the rows into the query
+    // axis of the single batch row instead: [rows, h, 1, d] -> [1, h, rows, d].
+    let out = sdpa(
+        &q.transpose(0, 2)?,
+        &k,
+        &v,
+        scale,
+        Mask::Additive(plan.mask()),
+    )?;
+    out.transpose(0, 2)?.contiguous()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+mod tests {
+    use super::*;
+    use crate::device::testing::{
+        attention_reference as reference, devices, diff, noise, tensor, to_f32,
+    };
+
+    struct Case {
+        b: usize,
+        hq: usize,
+        hkv: usize,
+        tq: usize,
+        tk: usize,
+        d: usize,
+    }
+
+    fn make(c: &Case, seed: u64, dtype: DType, device: &Device) -> (Tensor, Tensor, Tensor) {
+        let q = tensor(
+            &noise(c.b * c.hq * c.tq * c.d, seed, 1.5),
+            &[c.b, c.hq, c.tq, c.d],
+            dtype,
+            device,
+        )
+        .unwrap();
+        let k = tensor(
+            &noise(c.b * c.hkv * c.tk * c.d, seed + 1, 1.5),
+            &[c.b, c.hkv, c.tk, c.d],
+            dtype,
+            device,
+        )
+        .unwrap();
+        let v = tensor(
+            &noise(c.b * c.hkv * c.tk * c.d, seed + 2, 1.5),
+            &[c.b, c.hkv, c.tk, c.d],
+            dtype,
+            device,
+        )
+        .unwrap();
+        (q, k, v)
+    }
+
+    #[test]
+    fn plain_attention_matches_the_reference_for_every_mask_kind() {
+        let cases = [
+            Case {
+                b: 1,
+                hq: 16,
+                hkv: 8,
+                tq: 3,
+                tk: 10,
+                d: 128,
+            }, // causal lower-right (ops_unit)
+            Case {
+                b: 1,
+                hq: 16,
+                hkv: 8,
+                tq: 1,
+                tk: 12,
+                d: 128,
+            }, // decode
+            Case {
+                b: 1,
+                hq: 16,
+                hkv: 8,
+                tq: 4,
+                tk: 4,
+                d: 128,
+            }, // bidirectional
+            Case {
+                b: 2,
+                hq: 14,
+                hkv: 14,
+                tq: 9,
+                tk: 9,
+                d: 64,
+            }, // MHA, audio-style, tiled kernel
+            Case {
+                b: 1,
+                hq: 16,
+                hkv: 8,
+                tq: 37,
+                tk: 61,
+                d: 128,
+            }, // prefill with a past
+        ];
+        for device in devices() {
+            for (ci, c) in cases.iter().enumerate() {
+                let (q, k, v) = make(c, 10 + ci as u64, DType::F16, &device);
+                let (qh, kh, vh) = (
+                    to_f32(&q).unwrap(),
+                    to_f32(&k).unwrap(),
+                    to_f32(&v).unwrap(),
+                );
+                let dims = (c.b, c.hq, c.hkv, c.tq, c.tk);
+                let scale = 1.0 / (c.d as f32).sqrt();
+                let past = c.tk - c.tq;
+                for (name, mask_kind) in [("none", 0), ("causal", 1), ("additive", 2)] {
+                    if mask_kind == 1 && c.tq > c.tk {
+                        continue;
+                    }
+                    // an additive mask hiding every third key (never all keys of a query)
+                    let hide = |j: usize| j % 3 == 1 && j + 1 < c.tk;
+                    let mut mv = vec![0f32; c.b * c.tq * c.tk];
+                    for bi in 0..c.b {
+                        for i in 0..c.tq {
+                            for j in 0..c.tk {
+                                if hide(j) {
+                                    mv[(bi * c.tq + i) * c.tk + j] = f32::NEG_INFINITY;
+                                }
+                            }
+                        }
+                    }
+                    let mask_t = tensor(&mv, &[c.b, 1, c.tq, c.tk], DType::F16, &device).unwrap();
+                    let visible: Box<dyn Fn(usize, usize, usize) -> bool> = match mask_kind {
+                        0 => Box::new(|_, _, _| true),
+                        1 => Box::new(move |_, i, j| j <= i + past),
+                        _ => Box::new(move |_, _, j| !hide(j)),
+                    };
+                    let want = reference(&qh, &kh, &vh, dims, scale, &*visible);
+                    let m = match mask_kind {
+                        0 => Mask::None,
+                        1 => Mask::Causal,
+                        _ => Mask::Additive(&mask_t),
+                    };
+                    for (impl_name, got) in [
+                        ("sdpa", sdpa(&q, &k, &v, scale, m).unwrap()),
+                        ("composed", sdpa_composed(&q, &k, &v, scale, m).unwrap()),
+                    ] {
+                        assert_eq!((got.dims(), got.dtype()), (q.dims(), DType::F16));
+                        let (max, rms) = diff(&to_f32(&got).unwrap(), &want);
+                        assert!(
+                            max < 0.01 && rms < 0.003,
+                            "{impl_name} case {ci} mask {name} on {}: max {max} rms {rms}",
+                            crate::device::name(&device)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_query_honours_the_additive_mask() {
+        // Upstream candle ignores the mask when q_len == 1 (PLAN section 5 item 4).
+        for device in devices() {
+            let c = Case {
+                b: 2,
+                hq: 16,
+                hkv: 8,
+                tq: 1,
+                tk: 11,
+                d: 128,
+            };
+            let (q, k, v) = make(&c, 77, DType::F16, &device);
+            // batch row 0 loses its last 4 keys, row 1 sees everything
+            let mut mv = vec![0f32; 2 * 11];
+            for j in 7..11 {
+                mv[j] = f32::NEG_INFINITY;
+            }
+            let mask = tensor(&mv, &[2, 1, 1, 11], DType::F16, &device).unwrap();
+            let masked = to_f32(&sdpa(&q, &k, &v, 0.088, Mask::Additive(&mask)).unwrap()).unwrap();
+            let open = to_f32(&sdpa(&q, &k, &v, 0.088, Mask::None).unwrap()).unwrap();
+            let row = 16 * 128;
+            // row 1 is unaffected, row 0 differs a lot
+            let (max_same, _) = diff(&masked[row..], &open[row..]);
+            let (max_diff, _) = diff(&masked[..row], &open[..row]);
+            assert!(max_same < 1e-3, "unmasked row changed: {max_same}");
+            assert!(max_diff > 0.05, "the mask was ignored: {max_diff}");
+            // and equals attention over the first 7 keys only
+            let k7 = k.narrow(2, 0, 7).unwrap();
+            let v7 = v.narrow(2, 0, 7).unwrap();
+            let q0 = q.narrow(0, 0, 1).unwrap();
+            let want = to_f32(
+                &sdpa(
+                    &q0,
+                    &k7.narrow(0, 0, 1).unwrap(),
+                    &v7.narrow(0, 0, 1).unwrap(),
+                    0.088,
+                    Mask::None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let (max, _) = diff(&masked[..row], &want);
+            assert!(
+                max < 5e-3,
+                "masked decode != attention over the visible keys: {max}"
+            );
+        }
+    }
+
+    #[test]
+    fn strided_views_of_a_longer_cache_are_accepted() {
+        for device in devices() {
+            let c = Case {
+                b: 1,
+                hq: 16,
+                hkv: 8,
+                tq: 5,
+                tk: 40,
+                d: 128,
+            };
+            let (q, k, v) = make(&c, 5, DType::F16, &device);
+            let n = 23;
+            let (kn, vn) = (k.narrow(2, 0, n).unwrap(), v.narrow(2, 0, n).unwrap());
+            assert!(!kn.is_contiguous());
+            let got = to_f32(&sdpa(&q, &kn, &vn, 0.09, Mask::Causal).unwrap()).unwrap();
+            let want = to_f32(
+                &sdpa(
+                    &q,
+                    &kn.contiguous().unwrap(),
+                    &vn.contiguous().unwrap(),
+                    0.09,
+                    Mask::Causal,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let (max, _) = diff(&got, &want);
+            assert!(max < 1e-3, "{max}");
+        }
+    }
+
+    #[test]
+    fn fully_masked_queries_give_zeros_and_bad_shapes_are_errors() {
+        for device in devices() {
+            let c = Case {
+                b: 1,
+                hq: 4,
+                hkv: 2,
+                tq: 2,
+                tk: 6,
+                d: 64,
+            };
+            let (q, k, v) = make(&c, 3, DType::F16, &device);
+            let mut mv = vec![0f32; 2 * 6];
+            for j in 0..6 {
+                mv[j] = f32::NEG_INFINITY; // query 0 sees nothing
+            }
+            let mask = tensor(&mv, &[1, 1, 2, 6], DType::F16, &device).unwrap();
+            for out in [
+                sdpa(&q, &k, &v, 0.125, Mask::Additive(&mask)).unwrap(),
+                sdpa_composed(&q, &k, &v, 0.125, Mask::Additive(&mask)).unwrap(),
+            ] {
+                let o = to_f32(&out).unwrap();
+                for h in 0..4 {
+                    assert!(
+                        o[(h * 2) * 64..(h * 2 + 1) * 64].iter().all(|&x| x == 0.0),
+                        "head {h} query 0 is not zero"
+                    );
+                    assert!(
+                        o[(h * 2 + 1) * 64..(h * 2 + 2) * 64]
+                            .iter()
+                            .any(|&x| x != 0.0)
+                    );
+                }
+            }
+            // more queries than keys with a causal mask, GQA mismatch, dtype mismatch
+            let (q2, k2, v2) = make(
+                &Case {
+                    b: 1,
+                    hq: 4,
+                    hkv: 2,
+                    tq: 5,
+                    tk: 3,
+                    d: 64,
+                },
+                9,
+                DType::F16,
+                &device,
+            );
+            assert!(sdpa(&q2, &k2, &v2, 0.125, Mask::Causal).is_err());
+            let (q3, k3, v3) = make(
+                &Case {
+                    b: 1,
+                    hq: 5,
+                    hkv: 2,
+                    tq: 1,
+                    tk: 3,
+                    d: 64,
+                },
+                9,
+                DType::F16,
+                &device,
+            );
+            assert!(sdpa(&q3, &k3, &v3, 0.125, Mask::None).is_err());
+            let kf = k.to_dtype(DType::F32).unwrap();
+            assert!(sdpa(&q, &kf, &v, 0.125, Mask::None).is_err());
+        }
+    }
+
+    /// Visible keys of a ragged row: a shared prefix range and a few scattered positions.
+    fn ragged_rows(rows: usize, prefix: usize, kv_len: usize) -> Vec<RowKeys> {
+        (0..rows)
+            .map(|r| {
+                let own = kv_len - rows + r; // the row's own new position, last of its extras
+                let mut extra: Vec<u32> = (0..r % 5)
+                    .map(|i| (prefix + (r * 7 + i * 3) % (kv_len - rows - prefix).max(1)) as u32)
+                    .collect();
+                extra.sort_unstable();
+                extra.dedup();
+                extra.push(own as u32);
+                RowKeys {
+                    prefix: 0..prefix,
+                    extra,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ragged_attention_equals_per_row_attention_over_the_visible_keys() {
+        for device in devices() {
+            for (rows, prefix, extra_room) in [
+                (1usize, 9usize, 12usize),
+                (3, 20, 30),
+                (8, 24, 40),
+                (12, 17, 60),
+                (18, 25, 90),
+            ] {
+                let kv_len = prefix + extra_room + rows;
+                let cap = kv_len + 7; // the arena is longer than the plan
+                let (hq, hkv, d) = (16usize, 8usize, 128usize);
+                let q = tensor(
+                    &noise(rows * hq * d, 31, 1.5),
+                    &[rows, hq, 1, d],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let k = tensor(
+                    &noise(hkv * cap * d, 32, 1.5),
+                    &[1, hkv, cap, d],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let v = tensor(
+                    &noise(hkv * cap * d, 33, 1.5),
+                    &[1, hkv, cap, d],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let plan_rows = ragged_rows(rows, prefix, kv_len);
+                let plan = RaggedPlan::new(plan_rows.clone(), kv_len, DType::F16, &device).unwrap();
+                assert_eq!(
+                    (plan.rows(), plan.kv_len(), plan.mask().dims()),
+                    (rows, kv_len, &[1, 1, rows, kv_len][..])
+                );
+                let got = sdpa_ragged(&q, &k, &v, &plan, 0.0884).unwrap();
+                assert_eq!(
+                    (got.dims(), got.dtype()),
+                    (&[rows, hq, 1, d][..], DType::F16)
+                );
+                // reference: row r attends exactly its visible keys
+                let (qh, kh, vh) = (
+                    to_f32(&q).unwrap(),
+                    to_f32(&k).unwrap(),
+                    to_f32(&v).unwrap(),
+                );
+                let mut want = Vec::new();
+                for (r, keys) in plan_rows.iter().enumerate() {
+                    let mut vis = vec![false; cap];
+                    for p in keys.prefix.clone() {
+                        vis[p] = true;
+                    }
+                    for &p in &keys.extra {
+                        vis[p as usize] = true;
+                    }
+                    let qr = &qh[r * hq * d..(r + 1) * hq * d];
+                    want.extend(reference(
+                        qr,
+                        &kh,
+                        &vh,
+                        (1, hq, hkv, 1, cap),
+                        0.0884,
+                        &|_, _, j| vis[j],
+                    ));
+                }
+                let (max, rms) = diff(&to_f32(&got).unwrap(), &want);
+                assert!(
+                    max < 0.01 && rms < 0.003,
+                    "{rows} rows on {}: max {max} rms {rms}",
+                    crate::device::name(&device)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ragged_plans_validate_their_rows() {
+        let dev = Device::Cpu;
+        let ok = RowKeys {
+            prefix: 0..2,
+            extra: vec![3],
+        };
+        assert_eq!(ok.len(), 3);
+        assert!(RaggedPlan::new(vec![ok.clone()], 4, DType::F16, &dev).is_ok());
+        assert!(
+            RaggedPlan::new(vec![ok.clone()], 3, DType::F16, &dev).is_err(),
+            "position 3 of 3"
+        );
+        let empty = RowKeys {
+            prefix: 0..0,
+            extra: vec![],
+        };
+        assert!(empty.is_empty());
+        assert!(RaggedPlan::new(vec![empty], 4, DType::F16, &dev).is_err());
+        assert!(RaggedPlan::new(vec![ok.clone()], 4, DType::U8, &dev).is_err());
+        for dt in [DType::F16, DType::BF16, DType::F32] {
+            let p = RaggedPlan::new(vec![ok.clone()], 5, dt, &dev).unwrap();
+            let m = to_f32(p.mask()).unwrap();
+            assert_eq!(
+                m.iter().map(|v| *v == 0.0).collect::<Vec<_>>(),
+                [true, true, false, true, false],
+                "{dt:?}"
+            );
+            assert!(m[2].is_infinite() && m[2] < 0.0);
+        }
+        // wrong number of rows or short arena
+        let plan = RaggedPlan::new(vec![ok.clone(), ok], 4, DType::F16, &dev).unwrap();
+        let q = tensor(&noise(4 * 64, 1, 1.0), &[1, 4, 1, 64], DType::F16, &dev).unwrap();
+        let k = tensor(&noise(2 * 4 * 64, 2, 1.0), &[1, 2, 4, 64], DType::F16, &dev).unwrap();
+        assert!(
+            sdpa_ragged(&q, &k, &k, &plan, 0.125).is_err(),
+            "1 query row for a 2-row plan"
+        );
+    }
+}

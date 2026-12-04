@@ -1,0 +1,185 @@
+//! Helpers shared by the integration tests of the kit: devices, golden fixtures, real model packs.
+//!
+//! Fixtures come from the environment, as for every backend (`chime-golden`):
+//! `CHIME_GOLDEN_DIR` (e.g. `$CHIME_PORT/golden/neural`) and `CHIME_MODELS` (e.g.
+//! `$CHIME_PORT/models`). A test whose fixtures are absent prints a `SKIP` line and passes, so the
+//! suite runs everywhere.
+
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss
+)]
+
+pub mod model;
+
+use std::path::{Path, PathBuf};
+
+use chime_candle::device::{DType, Device, Tensor, name, select};
+use chime_golden::{Golden, HostTensor, judge};
+use chime_nn::ComputeDevice;
+
+/// The golden builds a gate is judged on: the shipped MLX build first (`alt_mlx_0.32.2`, non-NAX,
+/// what the Rust engine links), then the primary NAX build as a cross-check.
+pub const BUILDS: [(&str, Option<&str>); 2] = [
+    ("alt_mlx_0.32.2 (shipped, non-NAX)", Some("alt_mlx_0.32.2")),
+    ("primary 0.32.5 NAX", None),
+];
+
+/// The CPU and, unless `CHIME_TEST_DEVICES=cpu`, the GPU.
+pub fn devices() -> Vec<Device> {
+    let mut v = vec![Device::Cpu];
+    if std::env::var("CHIME_TEST_DEVICES").is_ok_and(|s| s == "cpu") {
+        return v;
+    }
+    if let Ok(gpu) = select(ComputeDevice::Gpu) {
+        v.push(gpu);
+    }
+    v
+}
+
+/// Opens the golden directory in the environment with the requested build, `None` (after printing
+/// a SKIP line) when `CHIME_GOLDEN_DIR` is unset.
+pub fn golden(build: Option<&str>) -> Option<Golden> {
+    let Some(root) = std::env::var_os("CHIME_GOLDEN_DIR") else {
+        eprintln!("SKIP: CHIME_GOLDEN_DIR is not set");
+        return None;
+    };
+    Some(Golden::open(Path::new(&root), build).expect("golden directory"))
+}
+
+/// A directory of the real model packs: `$CHIME_MODELS/<rel>`, `None` (after printing a SKIP line)
+/// when the variable is unset or the path is missing.
+pub fn model_path(rel: &str) -> Option<PathBuf> {
+    let Some(root) = std::env::var_os("CHIME_MODELS") else {
+        eprintln!("SKIP: CHIME_MODELS is not set");
+        return None;
+    };
+    let p = Path::new(&root).join(rel);
+    if p.exists() {
+        Some(p)
+    } else {
+        eprintln!("SKIP: {} does not exist", p.display());
+        None
+    }
+}
+
+/// A golden tensor on `device` in `dtype` (the oracle stores float16 values widened to f32).
+pub fn to_device(t: &HostTensor, dtype: DType, device: &Device) -> Tensor {
+    Tensor::from_slice(&t.data, t.shape.as_slice(), &Device::Cpu)
+        .and_then(|t| t.to_dtype(dtype))
+        .and_then(|t| t.to_device(device))
+        .expect("golden tensor upload")
+}
+
+/// The values of a tensor on the host as f32.
+pub fn host(t: &Tensor) -> Vec<f32> {
+    t.to_device(&Device::Cpu)
+        .and_then(|t| t.to_dtype(DType::F32))
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<f32>())
+        .expect("readback")
+}
+
+/// Collects the verdicts of a golden comparison so that a failing test reports every violation.
+#[derive(Default)]
+pub struct Verdicts {
+    /// Tensors judged so far.
+    pub judged: Vec<String>,
+    /// One message per violation.
+    pub failures: Vec<String>,
+    /// Worst `max|C-G| / max_abs` and `rms / rms_tol` ratios seen.
+    pub worst: (f64, f64),
+    /// The tensors that produced them.
+    pub worst_names: (String, String),
+}
+
+impl Verdicts {
+    /// Judges `got` against golden tensor `<group>/<tensor>` with its calibrated tolerance.
+    pub fn judge(
+        &mut self,
+        golden: &Golden,
+        group: &str,
+        tensor: &str,
+        want: &HostTensor,
+        got: &[f32],
+        device: &Device,
+    ) {
+        let tol = golden
+            .tolerances()
+            .get(group, tensor)
+            .unwrap_or_else(|| panic!("{group}/{tensor} has no tolerance"));
+        self.judged.push(format!("{group}/{tensor}"));
+        let (mut max, mut sq) = (0f64, 0f64);
+        for (c, g) in got.iter().zip(&want.data) {
+            let d = (f64::from(*c) - f64::from(*g)).abs();
+            max = max.max(d);
+            sq += d * d;
+        }
+        let rms = (sq / got.len().max(1) as f64).sqrt();
+        if max / tol.max_abs > self.worst.0 {
+            self.worst.0 = max / tol.max_abs;
+            self.worst_names.0 = format!("{group}/{tensor}");
+        }
+        if rms / tol.rms > self.worst.1 {
+            self.worst.1 = rms / tol.rms;
+            self.worst_names.1 = format!("{group}/{tensor}");
+        }
+        if let Err(e) = judge(
+            &format!("{group}/{tensor} on {}", name(device)),
+            got,
+            &want.data,
+            tol,
+        ) {
+            self.failures.push(e);
+        }
+    }
+
+    /// Asserts that nothing failed and that exactly the tolerance-carrying tensors of `group` were
+    /// judged.
+    pub fn finish(
+        &self,
+        golden: &Golden,
+        group: &str,
+        label: &str,
+        device: &Device,
+        expected: usize,
+    ) {
+        eprintln!(
+            "{group} on {} vs {label}: {} tensors judged, worst max_abs ratio {:.3} ({}), worst \
+             rms ratio {:.3} ({})",
+            name(device),
+            self.judged.len(),
+            self.worst.0,
+            self.worst_names.0,
+            self.worst.1,
+            self.worst_names.1
+        );
+        assert!(
+            self.failures.is_empty(),
+            "{} violations:\n{}",
+            self.failures.len(),
+            self.failures.join("\n")
+        );
+        assert_eq!(
+            self.judged.len(),
+            expected,
+            "{group}: number of judged output tensors"
+        );
+        let g = golden.group(group).expect("group");
+        let with_tol: Vec<String> = g
+            .tensors
+            .keys()
+            .filter(|t| golden.tolerances().get(group, t).is_some())
+            .map(|t| format!("{group}/{t}"))
+            .collect();
+        let mut judged = self.judged.clone();
+        judged.sort();
+        assert_eq!(
+            judged, with_tol,
+            "every tolerance-carrying tensor of {group} must be judged"
+        );
+    }
+}

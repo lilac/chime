@@ -1,5 +1,396 @@
-//! Device selection (ownership: WS-K). Empty in the landing skeleton.
+//! Device selection and the process-wide device policy of the candle kit.
 //!
-//! Planned contents: `default_device`, `select` and `set_force_cpu`. Metal is the default device on
-//! Apple targets, CPU everywhere else; `ComputeDevice::Cpu` or `set_force_cpu` (the FFI
-//! `set_cpu_mode` path) forces CPU.
+//! Replaces `chime_mlx::configure_metallib` / `eval_batch` / `Device::set_default` for the candle
+//! backend. The policy is deliberately tiny:
+//!
+//! * the default device is **Metal on Apple targets** (when a GPU can be created) and the **CPU
+//!   everywhere else**;
+//! * [`ComputeDevice::Cpu`] (see [`select`]) and [`set_force_cpu`] force the CPU for every device
+//!   resolved *afterwards*: this is the path of the ffi `set_cpu_mode` switch (iOS background audio
+//!   mode must not touch the GPU). A tensor is bound to the device it was created on, so engines
+//!   that were already loaded keep their device until they move themselves with the `to_device`
+//!   methods of the kit types.
+//!
+//! The module also re-exports the candle types that appear in the signatures of the whole kit, so
+//! that the engine crates, which depend on `chime-candle` only, name them through the kit and
+//! always get exactly the candle build (the Chime fork) the kit was compiled against.
+
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+pub use candle_core::{D, DType, Device, Error, Result, Tensor};
+use chime_nn::{ComputeDevice, NnError};
+
+/// Set by [`set_force_cpu`]; read by [`default_device`] and [`select`].
+static FORCE_CPU: AtomicBool = AtomicBool::new(false);
+
+/// The lazily created GPU of this process (one per process: candle compiles its Metal kernels per
+/// device, and all engines must share one command queue and one allocator).
+static GPU: OnceLock<Option<Device>> = OnceLock::new();
+
+/// The requested cap (bytes) of the GPU allocator cache; `usize::MAX` = not requested (candle's
+/// default of 1/8 of the recommended working set, or `CANDLE_METAL_CACHE_LIMIT_MB`, applies).
+static CACHE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Forces (`true`) or releases (`false`) the CPU for every device resolved afterwards by
+/// [`default_device`] and [`select`].
+///
+/// Mirrors `mlx_rs::Device::set_default(cpu)` as used by the ffi `set_cpu_mode` switch. Already
+/// created tensors and engines are unaffected.
+pub fn set_force_cpu(force: bool) {
+    FORCE_CPU.store(force, Ordering::SeqCst);
+}
+
+/// Whether [`set_force_cpu`] currently forces the CPU.
+#[must_use]
+pub fn force_cpu() -> bool {
+    FORCE_CPU.load(Ordering::SeqCst)
+}
+
+/// The GPU of this process, created on first use, `None` when there is none (no Metal compiled
+/// in, no GPU, or the device could not be created).
+fn gpu() -> Option<&'static Device> {
+    GPU.get_or_init(|| {
+        let device = if cfg!(target_vendor = "apple") {
+            Device::new_metal(0).ok()
+        } else {
+            None
+        };
+        if let Some(d) = &device {
+            apply_cache_limit(d);
+        }
+        device
+    })
+    .as_ref()
+}
+
+/// Applies the requested allocator cache cap to `device` (a Metal device; no-op for others and
+/// when no cap was requested).
+#[cfg(target_vendor = "apple")]
+fn apply_cache_limit(device: &Device) {
+    let limit = CACHE_LIMIT.load(Ordering::SeqCst);
+    if limit != usize::MAX
+        && let Ok(metal) = device.as_metal_device()
+    {
+        metal.set_cache_limit(limit);
+    }
+}
+
+/// Non-Apple builds have no GPU device.
+#[cfg(not(target_vendor = "apple"))]
+fn apply_cache_limit(_device: &Device) {}
+
+/// Caps the idle-buffer cache of the GPU allocator at `bytes` (best effort, `0` disables caching).
+/// Remembered when the GPU does not exist yet and applied when it is created; applied at once
+/// when it does. A no-op on builds without a GPU.
+pub(crate) fn set_gpu_cache_limit(bytes: usize) {
+    CACHE_LIMIT.store(bytes, Ordering::SeqCst);
+    if let Some(Some(device)) = GPU.get() {
+        apply_cache_limit(device);
+    }
+}
+
+/// Returns the idle buffers of the GPU allocator to the system (waits for queued work first).
+/// A no-op when no GPU was created.
+pub(crate) fn clear_gpu_cache() {
+    #[cfg(target_vendor = "apple")]
+    if let Some(Some(device)) = GPU.get()
+        && let Ok(metal) = device.as_metal_device()
+    {
+        metal.clear_cache();
+    }
+}
+
+/// `true` when a GPU (Metal) can be used by this process, whatever [`force_cpu`] says.
+///
+/// Creates the GPU device on first call (tens of milliseconds); later calls are free.
+#[must_use]
+pub fn gpu_available() -> bool {
+    gpu().is_some()
+}
+
+/// The device a model should be loaded on when the caller expresses no preference: the CPU when
+/// [`force_cpu`] is set or no GPU exists, the shared Metal device otherwise.
+///
+/// Cheap after the first call (a `Device` is a reference-counted handle); every call returns the
+/// same Metal device, so engines loaded one after the other share one allocator and one command
+/// queue.
+#[must_use]
+pub fn default_device() -> Device {
+    if force_cpu() {
+        return Device::Cpu;
+    }
+    gpu().cloned().unwrap_or(Device::Cpu)
+}
+
+/// Resolves a [`ComputeDevice`] request.
+///
+/// * `Cpu` returns the CPU;
+/// * `Gpu` returns the shared Metal device and fails when there is none, **also when [`force_cpu`]
+///   is set**: an explicit GPU request is never silently downgraded (the caller decides what to do
+///   with the error).
+///
+/// # Errors
+///
+/// Returns an error for [`ComputeDevice::Gpu`] when no GPU can be created.
+pub fn select(device: ComputeDevice) -> Result<Device> {
+    match device {
+        ComputeDevice::Cpu => Ok(Device::Cpu),
+        ComputeDevice::Gpu => gpu().cloned().ok_or_else(|| {
+            Error::Msg(
+                "no GPU device is available (Metal is not compiled in or not present)".into(),
+            )
+        }),
+    }
+}
+
+/// Short stable name of the device kind for logs and flight-recorder provenance: `"cpu"`,
+/// `"metal"` or `"cuda"`.
+#[must_use]
+pub fn name(device: &Device) -> &'static str {
+    match device {
+        Device::Cpu => "cpu",
+        Device::Metal(_) => "metal",
+        Device::Cuda(_) => "cuda",
+    }
+}
+
+/// `true` for every device except the CPU.
+#[must_use]
+pub fn is_gpu(device: &Device) -> bool {
+    !device.is_cpu()
+}
+
+/// Waits until everything queued on `device` has completed (a no-op on the CPU).
+///
+/// The kit never calls this inside a model step: a step synchronizes exactly once, when the
+/// engine reads its result back to the host. Use it for timing and for tests.
+///
+/// # Errors
+///
+/// Returns the device error if the wait fails.
+pub fn synchronize(device: &Device) -> Result<()> {
+    device.synchronize()
+}
+
+/// Converts a candle error into the backend-neutral [`NnError`] the seam uses
+/// (`NnError::Backend { backend: "candle", .. }`), keeping the whole error chain in the message.
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // used as `.map_err(nn_error)`
+pub fn nn_error(err: Error) -> NnError {
+    NnError::Backend {
+        backend: "candle",
+        message: format!("{err}"),
+    }
+}
+
+/// Test helpers shared by the unit tests of every module (not part of the public API).
+#[cfg(test)]
+#[allow(
+    dead_code,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)] // each unit-test module uses a subset
+pub(crate) mod testing {
+    use super::{ComputeDevice, DType, Device, Result, Tensor, select};
+
+    /// The devices to test on: the CPU and, when there is one, the GPU. Setting
+    /// `CHIME_TEST_DEVICES=cpu` restricts the list to the CPU.
+    pub fn devices() -> Vec<Device> {
+        let mut v = vec![Device::Cpu];
+        if std::env::var("CHIME_TEST_DEVICES").is_ok_and(|s| s == "cpu") {
+            return v;
+        }
+        if let Ok(gpu) = select(ComputeDevice::Gpu) {
+            v.push(gpu);
+        }
+        v
+    }
+
+    /// `data` as a tensor of `dtype` and `shape` on `device` (converted from f32 on the CPU).
+    pub fn tensor(data: &[f32], shape: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {
+        Tensor::from_slice(data, shape, &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(device)
+    }
+
+    /// The values of `t` on the host as f32, in row-major order.
+    pub fn to_f32(t: &Tensor) -> Result<Vec<f32>> {
+        t.to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+    }
+
+    /// Deterministic pseudo-random values in `[-scale, scale]` (xorshift).
+    pub fn noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let u = (x >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
+                (2.0 * u - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// f64 reference attention over host f32 data: dims `(batch, n_heads, n_kv_heads, q_len,
+    /// kv_len)`; `visible(b, i, j)` says whether query `i` of batch row `b` sees key `j`; a query
+    /// that sees nothing outputs zeros.
+    #[allow(clippy::many_single_char_names, clippy::type_complexity)]
+    pub fn attention_reference(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        dims: (usize, usize, usize, usize, usize),
+        scale: f32,
+        visible: &dyn Fn(usize, usize, usize) -> bool,
+    ) -> Vec<f32> {
+        let (b, hq, hkv, tq, tk) = dims;
+        let d = q.len() / (b * hq * tq);
+        let g = hq / hkv;
+        let mut out = vec![0f32; b * hq * tq * d];
+        for bi in 0..b {
+            for h in 0..hq {
+                let kvh = h / g;
+                for i in 0..tq {
+                    let qrow = &q[((bi * hq + h) * tq + i) * d..][..d];
+                    let keys: Vec<usize> = (0..tk).filter(|&j| visible(bi, i, j)).collect();
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let scores: Vec<f64> = keys
+                        .iter()
+                        .map(|&j| {
+                            let krow = &k[((bi * hkv + kvh) * tk + j) * d..][..d];
+                            f64::from(scale)
+                                * qrow
+                                    .iter()
+                                    .zip(krow)
+                                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                                    .sum::<f64>()
+                        })
+                        .collect();
+                    let mx = scores.iter().copied().fold(f64::MIN, f64::max);
+                    let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let total: f64 = exps.iter().sum();
+                    let orow = &mut out[((bi * hq + h) * tq + i) * d..][..d];
+                    for (e, &j) in exps.iter().zip(&keys) {
+                        let vrow = &v[((bi * hkv + kvh) * tk + j) * d..][..d];
+                        for (o, x) in orow.iter_mut().zip(vrow) {
+                            *o += (e / total * f64::from(*x)) as f32;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `max |a - b|` and `rms(a - b)` of two equally long slices.
+    pub fn diff(a: &[f32], b: &[f32]) -> (f32, f32) {
+        assert_eq!(a.len(), b.len(), "length mismatch");
+        let mut max = 0f32;
+        let mut sq = 0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let d = (x - y).abs();
+            assert!(!d.is_nan(), "NaN in comparison ({x} vs {y})");
+            max = max.max(d);
+            sq += f64::from(d) * f64::from(d);
+        }
+        (max, (sq / a.len().max(1) as f64).sqrt() as f32)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Tests that flip the process-wide CPU switch must not run concurrently.
+    static SWITCH: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cpu_request_is_always_the_cpu() {
+        assert!(matches!(select(ComputeDevice::Cpu), Ok(Device::Cpu)));
+        assert_eq!(name(&Device::Cpu), "cpu");
+        assert!(!is_gpu(&Device::Cpu));
+    }
+
+    #[test]
+    fn force_cpu_switch_changes_the_default_device() {
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_force_cpu(true);
+        assert!(force_cpu());
+        assert!(default_device().is_cpu());
+        // An explicit GPU request is not downgraded by the switch.
+        assert_eq!(select(ComputeDevice::Gpu).is_ok(), gpu_available());
+        set_force_cpu(false);
+        assert!(!force_cpu());
+        assert_eq!(default_device().is_cpu(), !gpu_available());
+        if gpu_available() {
+            assert_eq!(name(&default_device()), "metal");
+            assert!(is_gpu(&default_device()));
+            // One shared device for the whole process.
+            assert!(default_device().same_device(&default_device()));
+        }
+    }
+
+    #[test]
+    fn backend_controls_follow_the_policy() {
+        use chime_nn::Backend as _;
+
+        use crate::CandleBackend;
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CandleBackend::set_compute_device(ComputeDevice::Cpu).unwrap();
+        assert!(force_cpu());
+        let gpu = CandleBackend::set_compute_device(ComputeDevice::Gpu);
+        assert_eq!(gpu.is_ok(), gpu_available());
+        // With a GPU the request released the switch, without one it stays forced.
+        assert_eq!(force_cpu(), !gpu_available());
+        set_force_cpu(false);
+        // The cache controls never fail, with or without a GPU.
+        CandleBackend::set_cache_limit(256 << 20);
+        CandleBackend::clear_cache();
+        CandleBackend::configure(std::path::Path::new("."));
+    }
+
+    #[test]
+    fn lists_the_test_devices() {
+        // Visible with `--nocapture`: whether the Metal arms of the kit's tests really run.
+        let names: Vec<_> = testing::devices().iter().map(name).collect();
+        eprintln!(
+            "test devices: {names:?} (gpu_available = {})",
+            gpu_available()
+        );
+        assert_eq!(names[0], "cpu");
+    }
+
+    #[test]
+    fn nn_error_carries_the_message() {
+        let e = nn_error(Error::Msg("boom".into()));
+        assert!(e.to_string().contains("boom"), "{e}");
+        assert!(e.to_string().contains("candle"), "{e}");
+    }
+}
