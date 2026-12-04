@@ -1,5 +1,2197 @@
-//! Candle audio tower (ownership: WS-V1). Empty in the landing skeleton.
+//! Candle audio tower, the `AuT` encoder of `Qwen3-ASR` (ownership: WS-V1).
 //!
-//! To come: the three stride-2 `conv2d` stages over the NHWC `f16` mel, `conv_out`, the sinusoidal
-//! positional table, the 8-second window block-attention encoder (`d_model` 896 / 1024) and the
-//! projector, validated stage by stage against the `conv.*`, `enc.*` and `audio.*` goldens.
+//! The candle twin of `MlxAsrDevice::{encode_audio, encode_audio_cached_impl,
+//! run_audio_encoder_block}` (`model.rs`): it turns the log-mel `[128, T]` of an utterance into
+//! the audio features `[S, d_text]` that the decoder prompt splices between its two token runs.
+//! The structure is specified in `golden/voice/ARCHITECTURE.md` section 4 and pinned by the dumps
+//! `golden/voice/real_engine/{unit_cases,asr_*}`.
+//!
+//! # Pipeline
+//!
+//! 1. **Chunks.** The mel is cut into 100-frame chunks (1 s); the last short chunk is zero-padded
+//!    to 100 frames when there is more than one chunk. The chunks are stacked into the `NHWC` batch
+//!    `[n, 128, 100, 1]` (height = mel bins) and rounded to `f16`.
+//! 2. **Three stride-2 convolutions**, `3x3`, padding 1, 480 channels, each followed by a bias and
+//!    the exact (erf) GELU: `[n, 128, 100, 1] -> [n, 64, 50, 480] -> [n, 32, 25, 480] -> [n, 16,
+//!    13, 480]`.
+//! 3. **`conv_out`**, a bias-free quantized projection of the channel-major flatten `[n, 13, 480 *
+//!    16]` (index `c * 16 + f`) to `[n, 13, d_model]`, plus the sinusoidal position table `[..13]`,
+//!    which restarts at 0 in every chunk.
+//! 4. **Valid frames.** Chunk `j` keeps `feat_out_len(len_j)` of its 13 rows (the padded tail of a
+//!    short last chunk is dropped) and the chunks are concatenated into `hidden [S, d_model]`; this
+//!    is `audio.hidden_in` of the goldens.
+//! 5. **Windowed encoder.** Windows of `win_cnn = max(valid) * 8` rows (104, 8 seconds) attend only
+//!    inside themselves (block-diagonal attention): one window `[1, S, d]` without a mask when `S
+//!    <= win_cnn`, otherwise `[ceil(S / win_cnn), win_cnn, d]` with the rows of the last window
+//!    zero-padded and an additive `-1e4` key mask `[n_win, 1, 1, win_cnn]` over the padding. Each
+//!    layer is pre-norm: `h += out(sdpa(q, k, v))`, `h += fc2(gelu(fc1(ln(h))))`, with `LayerNorm`
+//!    (eps 1e-5), unfused `q`, `k`, `v` projections with bias, 14 or 16 heads of 64, no `RoPE`, no
+//!    causal mask, and an exact GELU.
+//! 6. **Projector.** `ln_post`, dense `proj1` + GELU, dense `proj2`: the `[S, d_text]` features.
+//!
+//! # Numerics and devices
+//!
+//! The reference engine computes in `f16` end to end (accumulation in `f32` inside the kernels,
+//! one rounding per op). On a GPU this tower does the same: every activation is `f16`. The CPU
+//! has no half-precision matmul (the kit promotes its dense weights, convolutions and attention
+//! to `f32`), so on the CPU the activations are `f32`; the mel is still rounded to `f16` first
+//! (the input rounding is part of the reference), and positions, biases and norms are the
+//! `f16` parameters of the pack widened exactly. The features are returned in the activation
+//! dtype (`f16` on a GPU, `f32` on the CPU).
+//!
+//! A projection is the quantized (or, for the projector, dense) matmul, then the `LoRA` overlays,
+//! then the bias, in this order, like the MLX engine (`Linear::forward_with_bias_and_loras`): the
+//! kit's `Linear` is loaded without its bias and the bias is added after the overlays.
+//!
+//! # For WS-V2: wiring
+//!
+//! * `AudioTower::load(raw, overlays, cfg)` consumes the `audio_tower.*` tensors of the one
+//!   `RawTensors` map that V2 loads from `model.safetensors` (the decoder takes its own keys from
+//!   the same map) and the audio overlays of `audio_lora::load_audio_overlays`.
+//! * `CandleAsrDevice::Mel` is the `f32` tensor `[128, T]` (`mel_tensor` turns a
+//!   `crate::host_mel::HostMel` into it), `AudioFeats` the `[S, d_text]` tensor of
+//!   [`AudioTower::encode`].
+//! * `encode_audio_cached` is [`AudioTower::encode_cached`] over an [`AudioWindowCache`]: V2's
+//!   `CandleAudioCache` holds one and implements `AudioCache::reset` with
+//!   [`AudioWindowCache::reset`]. The loudness rule is the 0.05 log10 one of the reference device
+//!   (`LOUDNESS_THRESHOLD`; the `0.25` of an old doc comment is stale), `cached_mel_max` is
+//!   refreshed only when windows are cached or extended, never on a hit, and the cancelled-preview
+//!   behavior stays V2's (the cache is only touched inside this call).
+//! * Everything here runs eagerly on the command queue of the device and never synchronizes: the
+//!   caller's readback is the only wait.
+
+// Remove when `CandleAsrDevice` (WS-V2) mounts the audio tower: until then only the tests use it.
+#![allow(dead_code)]
+
+use std::fmt::Display;
+
+use chime_candle::{
+    attn::{Mask, sdpa},
+    conv::{Conv2dNhwc, gelu},
+    device::{DType, Device, Result as DeviceResult, Tensor},
+    loader::RawTensors,
+    lora::{LoraOverlay, apply_loras},
+    norm::layer_norm,
+    quant::{Linear, QuantSpec},
+};
+
+use super::audio_lora::OverlayMap;
+use crate::{
+    VoiceError,
+    host_mel::HostMel,
+    model_config::{AudioTowerConfig, VoiceModelConfig},
+    spec_decode::feat_out_len,
+};
+
+/// `LayerNorm` epsilon of every norm of the tower (`fast::layer_norm(.., 1e-5)`).
+const LAYER_NORM_EPS: f32 = 1e-5;
+/// Additive key-mask value of the zero-padded rows of the last window (`f16`-exact).
+const MASK_VALUE: f32 = -1e4;
+/// The utterance peak loudness (`log10` of the largest mel energy) may move by this much before
+/// the cached windows are dropped: `|mel_max - cached_mel_max| > 0.05`.
+pub(super) const LOUDNESS_THRESHOLD: f32 = 0.05;
+/// Number of stride-2 convolution stages.
+const CONV_STAGES: usize = 3;
+
+/// A device failure as the voice engine reports it.
+pub(super) fn backend_err(context: &str, e: impl Display) -> VoiceError {
+    VoiceError::Backend {
+        backend: "candle",
+        message: format!("{context}: {e}"),
+    }
+}
+
+/// The activation dtype of a device: `f16` on a GPU (as the reference engine), `f32` on the CPU
+/// (whose matmul has no half-precision kernel).
+pub(super) fn activation_dtype(device: &Device) -> DType {
+    if device.is_cpu() {
+        DType::F32
+    } else {
+        DType::F16
+    }
+}
+
+/// The mel of the host front end as the `f32` tensor `[128, T]` the tower takes, on `device`.
+///
+/// # Errors
+///
+/// Fails when the tensor cannot be created (an empty mel included).
+pub(super) fn mel_tensor(mel: &HostMel, device: &Device) -> Result<Tensor, VoiceError> {
+    Tensor::from_slice(&mel.data, (mel.n_mels, mel.n_frames), device)
+        .map_err(|e| backend_err("mel upload", e))
+}
+
+fn missing(key: &str) -> VoiceError {
+    VoiceError::InvalidPack(format!("missing tensor `{key}` in model.safetensors"))
+}
+
+/// Removes `key` from `raw` and converts it to the activation dtype.
+fn take_param(raw: &mut RawTensors, key: &str, dtype: DType) -> Result<Tensor, VoiceError> {
+    raw.remove(key)
+        .ok_or_else(|| missing(key))?
+        .to_dtype(dtype)
+        .map_err(|e| backend_err(key, e))
+}
+
+/// A projection `y = x W^T + sum_i (x A_i^T) B_i^T (+ bias)`.
+#[derive(Debug)]
+struct AudioLinear {
+    /// The (quantized or dense) base weight, loaded without its bias.
+    base: Linear,
+    /// The bias, added after the overlays.
+    bias: Option<Tensor>,
+    /// `LoRA` overlays in mount order (scale folded into `B`).
+    loras: Vec<LoraOverlay>,
+    /// The factor of every overlay: 1 (the scale is part of the matrices).
+    ones: Vec<f32>,
+}
+
+impl AudioLinear {
+    fn load(
+        raw: &mut RawTensors,
+        overlays: &mut OverlayMap,
+        prefix: &str,
+        spec: Option<QuantSpec>,
+        dtype: DType,
+    ) -> Result<Self, VoiceError> {
+        if !raw.contains_key(&format!("{prefix}.weight")) {
+            return Err(missing(&format!("{prefix}.weight")));
+        }
+        let bias = raw
+            .remove(&format!("{prefix}.bias"))
+            .map(|b| b.to_dtype(dtype))
+            .transpose()
+            .map_err(|e| backend_err(prefix, e))?;
+        let base = Linear::load(raw, prefix, spec).map_err(|e| backend_err(prefix, e))?;
+        let loras = overlays.remove(prefix).unwrap_or_default();
+        let ones = vec![1.0; loras.len()];
+        Ok(Self {
+            base,
+            bias,
+            loras,
+            ones,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        let mut y = self.base.forward(x)?;
+        if !self.loras.is_empty() {
+            y = apply_loras(&y, x, &self.loras, &self.ones)?;
+        }
+        match &self.bias {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
+        }
+    }
+}
+
+/// One pre-norm encoder layer.
+#[derive(Debug)]
+struct EncoderLayer {
+    attn_ln_w: Tensor,
+    attn_ln_b: Tensor,
+    q: AudioLinear,
+    k: AudioLinear,
+    v: AudioLinear,
+    out: AudioLinear,
+    final_ln_w: Tensor,
+    final_ln_b: Tensor,
+    fc1: AudioLinear,
+    fc2: AudioLinear,
+}
+
+impl EncoderLayer {
+    /// Loads layer `index` (`audio_tower.layers.<index>`) out of `raw`.
+    fn load(
+        raw: &mut RawTensors,
+        overlays: &mut OverlayMap,
+        index: usize,
+        spec: Option<QuantSpec>,
+        dtype: DType,
+    ) -> Result<Self, VoiceError> {
+        let prefix = format!("audio_tower.layers.{index}");
+        let mut lin =
+            |name: &str| AudioLinear::load(raw, overlays, &format!("{prefix}.{name}"), spec, dtype);
+        let q = lin("self_attn.q_proj")?;
+        let k = lin("self_attn.k_proj")?;
+        let v = lin("self_attn.v_proj")?;
+        let out = lin("self_attn.out_proj")?;
+        let fc1 = lin("fc1")?;
+        let fc2 = lin("fc2")?;
+        let mut param = |name: &str| take_param(raw, &format!("{prefix}.{name}"), dtype);
+        Ok(Self {
+            attn_ln_w: param("self_attn_layer_norm.weight")?,
+            attn_ln_b: param("self_attn_layer_norm.bias")?,
+            q,
+            k,
+            v,
+            out,
+            final_ln_w: param("final_layer_norm.weight")?,
+            final_ln_b: param("final_layer_norm.bias")?,
+            fc1,
+            fc2,
+        })
+    }
+
+    /// `(h after the attention residual, h after the feed-forward residual)` for `x [B, S, d]`
+    /// and an optional additive key mask `[B, 1, 1, S]`.
+    fn forward(
+        &self,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+        n_heads: usize,
+    ) -> DeviceResult<(Tensor, Tensor)> {
+        let (batch, seq, dim) = x.dims3()?;
+        let head_dim = dim / n_heads;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = (head_dim as f32).powf(-0.5);
+        let hn = layer_norm(x, &self.attn_ln_w, Some(&self.attn_ln_b), LAYER_NORM_EPS)?;
+        let heads = |t: Tensor| t.reshape((batch, seq, n_heads, head_dim))?.transpose(1, 2);
+        let query = heads(self.q.forward(&hn)?)?;
+        let key = heads(self.k.forward(&hn)?)?;
+        let value = heads(self.v.forward(&hn)?)?;
+        let mask = mask.map_or(Mask::None, Mask::Additive);
+        let attn = sdpa(&query, &key, &value, scale, mask)?
+            .transpose(1, 2)?
+            .reshape((batch, seq, dim))?;
+        let h_attn = x.add(&self.out.forward(&attn)?)?;
+        let hn = layer_norm(
+            &h_attn,
+            &self.final_ln_w,
+            Some(&self.final_ln_b),
+            LAYER_NORM_EPS,
+        )?;
+        let ff = self.fc2.forward(&gelu(&self.fc1.forward(&hn)?)?)?;
+        let h_out = h_attn.add(&ff)?;
+        Ok((h_attn, h_out))
+    }
+}
+
+/// The sinusoidal position table `[length, channels]` (`build_sinusoidal_pos_emb`): `sin` in the
+/// first half of a row, `cos` in the second, frequencies `exp(-ln(10000) / (half - 1) * i)`,
+/// computed in `f64`.
+fn sinusoidal_table(length: usize, channels: usize) -> Vec<f32> {
+    let half = channels / 2;
+    #[allow(clippy::cast_precision_loss)]
+    let log_inc = 10_000.0_f64.ln() / (half.saturating_sub(1).max(1) as f64);
+    #[allow(clippy::cast_precision_loss)]
+    let inv: Vec<f64> = (0..half).map(|i| (-log_inc * i as f64).exp()).collect();
+    let mut data = vec![0.0_f32; length * channels];
+    for (pos, row) in data.chunks_mut(channels).enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let p = pos as f64;
+        for (i, &w) in inv.iter().enumerate() {
+            let angle = p * w;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                row[i] = angle.sin() as f32;
+                row[half + i] = angle.cos() as f32;
+            }
+        }
+    }
+    data
+}
+
+/// Height (mel bins) after the three stride-2, padding-1, `3x3` convolutions.
+fn conv_out_height(bins: usize) -> usize {
+    (0..CONV_STAGES).fold(bins, |h, _| h.div_ceil(2))
+}
+
+/// The additive key mask `[n_win, 1, 1, win]` of the zero-padded rows of the last window.
+fn key_mask(
+    n_win: usize,
+    win: usize,
+    pad_rows: usize,
+    dtype: DType,
+    device: &Device,
+) -> DeviceResult<Tensor> {
+    let mut data = vec![0.0_f32; n_win * win];
+    let tail = (n_win - 1) * win;
+    for c in (win - pad_rows)..win {
+        data[tail + c] = MASK_VALUE;
+    }
+    Tensor::from_vec(data, (n_win, 1, 1, win), &Device::Cpu)?
+        .to_dtype(DType::F16)?
+        .to_dtype(dtype)?
+        .to_device(device)
+}
+
+/// The convolutional front end's result: `hidden_in [S, d_model]` and the attention window size.
+#[derive(Debug)]
+pub(super) struct FrontEnd {
+    /// Valid frames of all chunks, after the position table (`audio.hidden_in`).
+    pub(super) hidden: Tensor,
+    /// Rows per attention window: `max(valid frames per chunk) * max(n_window_infer / chunk, 1)`.
+    pub(super) win_cnn: usize,
+}
+
+/// The audio tower of one voice pack.
+#[derive(Debug)]
+pub(super) struct AudioTower {
+    cfg: AudioTowerConfig,
+    device: Device,
+    dtype: DType,
+    conv: Vec<Conv2dNhwc>,
+    conv_out: AudioLinear,
+    /// `[max_source_positions, d_model]`, activation dtype.
+    pos_emb: Tensor,
+    layers: Vec<EncoderLayer>,
+    ln_post_w: Tensor,
+    ln_post_b: Tensor,
+    proj1: AudioLinear,
+    proj2: AudioLinear,
+}
+
+impl AudioTower {
+    /// Takes the `audio_tower.*` tensors out of `raw` (the map of `model.safetensors`, already on
+    /// the device the tower will run on) and the overlays of its projections out of `overlays`.
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::InvalidPack`] for a missing tensor or an inconsistent configuration,
+    /// [`VoiceError::Backend`] for a device or shape error.
+    pub(super) fn load(
+        raw: &mut RawTensors,
+        overlays: &mut OverlayMap,
+        cfg: &VoiceModelConfig,
+    ) -> Result<Self, VoiceError> {
+        let audio = &cfg.audio;
+        let to_usize = |v: i32, what: &str| {
+            usize::try_from(v)
+                .map_err(|_| VoiceError::InvalidPack(format!("voice_config: invalid {what} {v}")))
+        };
+        let group = to_usize(cfg.quantization.group_size, "group_size")?;
+        let bits = to_usize(cfg.quantization.audio_bits, "audio_bits")?;
+        if audio.encoder_attention_heads == 0
+            || !audio.d_model.is_multiple_of(audio.encoder_attention_heads)
+        {
+            return Err(VoiceError::InvalidPack(format!(
+                "voice_config: audio d_model {} is not a multiple of {} heads",
+                audio.d_model, audio.encoder_attention_heads
+            )));
+        }
+        if audio.n_window == 0 || audio.n_window_infer == 0 {
+            return Err(VoiceError::InvalidPack(
+                "voice_config: audio n_window and n_window_infer must be positive".into(),
+            ));
+        }
+        // 16 bits = not quantized (the MLX loader reads such a tensor as a dense one).
+        let spec = (bits < 16).then(|| QuantSpec::new(bits, group));
+
+        let first = raw
+            .get("audio_tower.conv2d1.weight")
+            .ok_or_else(|| missing("audio_tower.conv2d1.weight"))?;
+        let device = first.device().clone();
+        let dtype = activation_dtype(&device);
+
+        let mut conv = Vec::with_capacity(CONV_STAGES);
+        for stage in 1..=CONV_STAGES {
+            let prefix = format!("audio_tower.conv2d{stage}");
+            let weight = raw
+                .remove(&format!("{prefix}.weight"))
+                .ok_or_else(|| missing(&format!("{prefix}.weight")))?;
+            let offset = raw
+                .remove(&format!("{prefix}.bias"))
+                .ok_or_else(|| missing(&format!("{prefix}.bias")))?;
+            conv.push(
+                Conv2dNhwc::new(&weight, Some(&offset), (2, 2), (1, 1))
+                    .map_err(|e| backend_err(&prefix, e))?,
+            );
+        }
+        let conv_out = AudioLinear::load(raw, overlays, "audio_tower.conv_out", spec, dtype)?;
+        let flat = audio.downsample_hidden_size * conv_out_height(audio.num_mel_bins);
+        if conv_out.base.in_features() != flat || conv_out.base.out_features() != audio.d_model {
+            return Err(VoiceError::InvalidPack(format!(
+                "audio_tower.conv_out is [{}, {}], the configuration needs [{}, {flat}]",
+                conv_out.base.out_features(),
+                conv_out.base.in_features(),
+                audio.d_model
+            )));
+        }
+
+        let layers = (0..audio.encoder_layers)
+            .map(|index| EncoderLayer::load(raw, overlays, index, spec, dtype))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let ln_post_w = take_param(raw, "audio_tower.ln_post.weight", dtype)?;
+        let ln_post_b = take_param(raw, "audio_tower.ln_post.bias", dtype)?;
+        let proj1 = AudioLinear::load(raw, overlays, "audio_tower.proj1", None, dtype)?;
+        let proj2 = AudioLinear::load(raw, overlays, "audio_tower.proj2", None, dtype)?;
+
+        // The table is rounded to f16 first, as the reference engine stores it.
+        let pos_emb = Tensor::from_vec(
+            sinusoidal_table(audio.max_source_positions, audio.d_model),
+            (audio.max_source_positions, audio.d_model),
+            &Device::Cpu,
+        )
+        .and_then(|t| t.to_dtype(DType::F16)?.to_dtype(dtype)?.to_device(&device))
+        .map_err(|e| backend_err("position table", e))?;
+
+        Ok(Self {
+            cfg: audio.clone(),
+            device,
+            dtype,
+            conv,
+            conv_out,
+            pos_emb,
+            layers,
+            ln_post_w,
+            ln_post_b,
+            proj1,
+            proj2,
+        })
+    }
+
+    /// The device the tower runs on.
+    pub(super) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// The dtype of the activations and of the returned features.
+    pub(super) fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Width of the returned features (`audio.output_dim`, the decoder's hidden size).
+    pub(super) fn output_dim(&self) -> usize {
+        self.cfg.output_dim
+    }
+
+    /// Mel frames per chunk (`n_window * 2`).
+    fn chunk_size(&self) -> usize {
+        self.cfg.n_window * 2
+    }
+
+    /// Mel frames per attention window (`n_window_infer`, 800 = 8 s).
+    pub(super) fn window_mel_frames(&self) -> usize {
+        self.cfg.n_window_infer
+    }
+
+    /// Feature rows per full attention window of a long utterance (104).
+    pub(super) fn window_rows(&self) -> usize {
+        feat_out_len(self.chunk_size()) * (self.cfg.n_window_infer / self.chunk_size()).max(1)
+    }
+
+    /// Stacks the mel `[128, T]` into the `NHWC` chunk batch `[n, 128, Lc, 1]` (activation dtype,
+    /// after the `f16` rounding of the reference) and returns the real length of every chunk.
+    fn chunk_mel(&self, mel: &Tensor) -> DeviceResult<(Tensor, Vec<usize>)> {
+        let (bins, frames) = mel.dims2()?;
+        if bins != self.cfg.num_mel_bins {
+            return Err(device_msg(format!(
+                "the mel has {bins} bins, the audio tower takes {}",
+                self.cfg.num_mel_bins
+            )));
+        }
+        if frames == 0 {
+            return Err(device_msg("empty mel spectrogram"));
+        }
+        let chunk = self.chunk_size();
+        let n = frames.div_ceil(chunk);
+        let len = if n > 1 { chunk } else { frames };
+        let mel = if n * len > frames {
+            mel.pad_with_zeros(1, 0, n * len - frames)?
+        } else {
+            mel.clone()
+        };
+        let x = mel
+            .reshape((bins, n, len))?
+            .transpose(0, 1)?
+            .contiguous()?
+            .unsqueeze(3)?
+            .to_dtype(DType::F16)?
+            .to_dtype(self.dtype)?;
+        let lens = (0..n).map(|j| chunk.min(frames - j * chunk)).collect();
+        Ok((x, lens))
+    }
+
+    /// Convolution stage `i` (0-based): `(conv + bias, gelu(conv + bias))`.
+    fn conv_stage(&self, i: usize, x: &Tensor) -> DeviceResult<(Tensor, Tensor)> {
+        let pre = self.conv[i].forward(x)?;
+        let post = gelu(&pre)?;
+        Ok((pre, post))
+    }
+
+    /// `conv_out` over the channel-major flatten of the last stage `[n, F, T, C]`, plus the
+    /// position table: `[n, T, d_model]`.
+    fn project_frames(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        let (chunks, freqs, frames, channels) = x.dims4()?;
+        if frames > self.cfg.max_source_positions {
+            return Err(device_msg(format!(
+                "{frames} frames per chunk exceed the {} source positions",
+                self.cfg.max_source_positions
+            )));
+        }
+        let flat =
+            x.permute((0, 2, 3, 1))?
+                .contiguous()?
+                .reshape((chunks, frames, channels * freqs))?;
+        let projected = self.conv_out.forward(&flat)?;
+        projected.broadcast_add(&self.pos_emb.narrow(0, 0, frames)?.unsqueeze(0)?)
+    }
+
+    /// Keeps the valid rows of every chunk of `x [n, T, d]` and concatenates them: `[S, d]`,
+    /// plus the attention window size.
+    fn valid_rows(&self, x: &Tensor, chunk_lens: &[usize]) -> DeviceResult<FrontEnd> {
+        let (n, t, d) = x.dims3()?;
+        let valid: Vec<usize> = chunk_lens.iter().map(|&l| feat_out_len(l)).collect();
+        // Every chunk but the last has the full 100 frames, hence all `t` rows.
+        let hidden = if valid.iter().all(|&v| v == t) {
+            x.reshape((n * t, d))?
+        } else {
+            let last = x.narrow(0, n - 1, 1)?.narrow(1, 0, valid[n - 1])?;
+            let last = last.reshape((valid[n - 1], d))?;
+            if n == 1 {
+                last
+            } else {
+                let head = x.narrow(0, 0, n - 1)?.reshape(((n - 1) * t, d))?;
+                Tensor::cat(&[&head, &last], 0)?
+            }
+        };
+        let max_valid = valid.iter().copied().max().unwrap_or(1);
+        let win_cnn = max_valid * (self.cfg.n_window_infer / self.chunk_size()).max(1);
+        Ok(FrontEnd { hidden, win_cnn })
+    }
+
+    /// Chunks, convolutions, `conv_out`, positions and valid rows: `hidden_in`.
+    pub(super) fn front_end(&self, mel: &Tensor) -> Result<FrontEnd, VoiceError> {
+        self.front_end_inner(mel)
+            .map_err(|e| backend_err("audio tower front end", e))
+    }
+
+    fn front_end_inner(&self, mel: &Tensor) -> DeviceResult<FrontEnd> {
+        let mel = if mel.device().same_device(&self.device) {
+            mel.clone()
+        } else {
+            mel.to_device(&self.device)?
+        };
+        let (mut x, chunk_lens) = self.chunk_mel(&mel)?;
+        for i in 0..CONV_STAGES {
+            x = self.conv_stage(i, &x)?.1;
+        }
+        let x = self.project_frames(&x)?;
+        self.valid_rows(&x, &chunk_lens)
+    }
+
+    /// The attention windows of `hidden [S, d]`: `[n_win, win, d]` (or `[1, S, d]` when `S`
+    /// fits one window) and the key mask of the padded rows of the last window, if any.
+    fn windows(&self, hidden: &Tensor, win_cnn: usize) -> DeviceResult<(Tensor, Option<Tensor>)> {
+        let (seq, d) = hidden.dims2()?;
+        if seq <= win_cnn {
+            return Ok((hidden.reshape((1, seq, d))?, None));
+        }
+        let n_win = seq.div_ceil(win_cnn);
+        let pad = n_win * win_cnn - seq;
+        if pad == 0 {
+            return Ok((hidden.reshape((n_win, win_cnn, d))?, None));
+        }
+        let batched = hidden
+            .pad_with_zeros(0, 0, pad)?
+            .reshape((n_win, win_cnn, d))?;
+        let mask = key_mask(n_win, win_cnn, pad, self.dtype, &self.device)?;
+        Ok((batched, Some(mask)))
+    }
+
+    /// `ln_post`, `proj1`, GELU, `proj2` over `h [B, S, d]`: `[B * S, output_dim]`.
+    fn head(&self, h: &Tensor) -> DeviceResult<Tensor> {
+        let (b, s, d) = h.dims3()?;
+        let flat = h.reshape((b * s, d))?;
+        let post = layer_norm(
+            &flat,
+            &self.ln_post_w,
+            Some(&self.ln_post_b),
+            LAYER_NORM_EPS,
+        )?;
+        let p1 = gelu(&self.proj1.forward(&post)?)?;
+        self.proj2.forward(&p1)
+    }
+
+    /// The windowed encoder and the projector over `hidden [S, d]`: the audio features `[S, D]`.
+    ///
+    /// `win_cnn` comes from [`Self::front_end`].
+    pub(super) fn encode_hidden(
+        &self,
+        hidden: &Tensor,
+        win_cnn: usize,
+    ) -> Result<Tensor, VoiceError> {
+        self.encode_hidden_inner(hidden, win_cnn)
+            .map_err(|e| backend_err("audio tower encoder", e))
+    }
+
+    fn encode_hidden_inner(&self, hidden: &Tensor, win_cnn: usize) -> DeviceResult<Tensor> {
+        let seq = hidden.dim(0)?;
+        let (mut h, mask) = self.windows(hidden, win_cnn)?;
+        for layer in &self.layers {
+            h = layer
+                .forward(&h, mask.as_ref(), self.cfg.encoder_attention_heads)?
+                .1;
+        }
+        let out = self.head(&h)?;
+        if out.dim(0)? == seq {
+            Ok(out)
+        } else {
+            out.narrow(0, 0, seq)
+        }
+    }
+
+    /// One encoder layer on its own (`x [B, S, d]`, optional key mask `[B, 1, 1, S]`): the
+    /// residual streams after the attention and after the feed-forward block.
+    pub(super) fn encoder_layer(
+        &self,
+        index: usize,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), VoiceError> {
+        let layer = self.layers.get(index).ok_or_else(|| {
+            VoiceError::InvalidPack(format!("the audio tower has no layer {index}"))
+        })?;
+        layer
+            .forward(x, mask, self.cfg.encoder_attention_heads)
+            .map_err(|e| backend_err(&format!("audio encoder layer {index}"), e))
+    }
+
+    /// The full audio tower over the mel `[128, T]`: the audio features `[S, output_dim]`
+    /// (`MlxAsrDevice::encode_audio`).
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::Backend`] for an empty or mis-shaped mel and for device failures.
+    pub(super) fn encode(&self, mel: &Tensor) -> Result<Tensor, VoiceError> {
+        let FrontEnd { hidden, win_cnn } = self.front_end(mel)?;
+        self.encode_hidden(&hidden, win_cnn)
+    }
+
+    /// The audio tower reusing the finalized 8-second windows of `cache`
+    /// (`MlxAsrDevice::encode_audio_cached_impl`): the result equals [`Self::encode`] of the
+    /// same mel up to the rounding of the cached rows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub(super) fn encode_cached(
+        &self,
+        mel: &Tensor,
+        mel_max: f32,
+        cache: &mut AudioWindowCache,
+    ) -> Result<Tensor, VoiceError> {
+        let context = "encode_audio_cached";
+        let feat_len = mel.dim(1).map_err(|e| backend_err(context, e))?;
+        let action = cache
+            .state
+            .step(feat_len, mel_max, self.window_mel_frames());
+        let full = match action {
+            CacheAction::Plain | CacheAction::Cold { .. } => {
+                cache.feats = None;
+                self.encode(mel)?
+            }
+            CacheAction::Hit => {
+                return cache
+                    .feats
+                    .clone()
+                    .ok_or_else(|| backend_err(context, "cache without features"));
+            }
+            CacheAction::Tail { start_mel, .. } => {
+                let cached = cache
+                    .feats
+                    .clone()
+                    .ok_or_else(|| backend_err(context, "cache without features"))?;
+                let tail = mel
+                    .narrow(1, start_mel, feat_len - start_mel)
+                    .map_err(|e| backend_err("tail mel slice", e))?;
+                let tail_feats = self.encode(&tail)?;
+                Tensor::cat(&[&cached, &tail_feats], 0)
+                    .map_err(|e| backend_err("concat cached audio features", e))?
+            }
+        };
+        if let Some(windows) = action.stored_windows()
+            && let Ok(prefix) = full.narrow(0, 0, windows * self.window_rows())
+        {
+            cache.store(windows, mel_max, prefix);
+        }
+        Ok(full)
+    }
+}
+
+/// A device-level error carrying `message`.
+fn device_msg(message: impl Into<String>) -> chime_candle::device::Error {
+    chime_candle::device::Error::Msg(message.into())
+}
+
+/// What [`CacheState::step`] decided for one `encode_audio_cached` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CacheAction {
+    /// No window of the mel is finished yet: encode the whole mel and cache nothing.
+    Plain,
+    /// Nothing reusable: encode the whole mel and cache its first `windows` windows.
+    Cold {
+        /// Number of finished windows of this mel.
+        windows: usize,
+    },
+    /// Reuse the cached windows: encode `mel[:, start_mel..]`, append it to the cached rows and,
+    /// when `extend_to` is set, cache the first `extend_to` windows of the result.
+    Tail {
+        /// First mel frame of the part that is not cached (a multiple of the window length).
+        start_mel: usize,
+        /// New number of cached windows, when more windows finished since the last call.
+        extend_to: Option<usize>,
+    },
+    /// The cached windows cover the whole mel: return the cached rows.
+    Hit,
+}
+
+impl CacheAction {
+    /// The number of windows the call (re)caches after it computed the features: `Some(n)` when
+    /// the cache is filled (`Cold`) or extended (`Tail` with finished windows), else `None`.
+    pub(super) fn stored_windows(self) -> Option<usize> {
+        match self {
+            Self::Cold { windows } => Some(windows),
+            Self::Tail { extend_to, .. } => extend_to,
+            Self::Plain | Self::Hit => None,
+        }
+    }
+}
+
+/// The decision logic of the window cache, independent of any tensor: the number of finalized
+/// windows held, and the peak loudness they were stored under.
+///
+/// `mel_max` is refreshed by [`Self::store`] only, i.e. when windows are cached or extended and
+/// never on a hit or on a reuse that adds no window (the streaming goldens bracket this:
+/// `previews[49..=58]` and the final flush keep `cached_mel_max` at 1.43862 although their own
+/// `mel_max` is 1.47338).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct CacheState {
+    full_windows: usize,
+    mel_max: f32,
+}
+
+impl CacheState {
+    /// Number of finalized windows held.
+    pub(super) fn windows(&self) -> usize {
+        self.full_windows
+    }
+
+    /// The peak loudness of the call that last stored windows.
+    pub(super) fn mel_max(&self) -> f32 {
+        self.mel_max
+    }
+
+    /// Decides what a call with a mel of `feat_len` frames and peak loudness `mel_max` does with
+    /// the cache; drops the cached windows when they cannot be reused (the caller applies
+    /// [`Self::store`] after the tensors were computed).
+    ///
+    /// A window is finished once the mel holds `window_mel + 2` frames beyond the previous ones:
+    /// `completed = (feat_len - 2) / window_mel`. The cache is dropped when it holds more windows
+    /// than that (the mel shrank) or when `|mel_max - cached_mel_max| > 0.05` (a loudness shift
+    /// changes the normalization of the finished windows).
+    pub(super) fn step(&mut self, feat_len: usize, mel_max: f32, window_mel: usize) -> CacheAction {
+        let completed = feat_len.saturating_sub(2) / window_mel;
+        if completed == 0 {
+            self.full_windows = 0;
+            return CacheAction::Plain;
+        }
+        if self.full_windows > completed
+            || (self.full_windows > 0 && (mel_max - self.mel_max).abs() > LOUDNESS_THRESHOLD)
+        {
+            self.full_windows = 0;
+        }
+        if self.full_windows == 0 {
+            return CacheAction::Cold { windows: completed };
+        }
+        let start_mel = self.full_windows * window_mel;
+        if start_mel < feat_len {
+            CacheAction::Tail {
+                start_mel,
+                extend_to: (completed > self.full_windows).then_some(completed),
+            }
+        } else {
+            CacheAction::Hit
+        }
+    }
+
+    /// Records that `windows` windows were cached under `mel_max`.
+    pub(super) fn store(&mut self, windows: usize, mel_max: f32) {
+        self.full_windows = windows;
+        self.mel_max = mel_max;
+    }
+}
+
+/// The per-utterance cache of finalized audio-tower windows: `[windows * 104, d_text]` rows and
+/// the [`CacheState`] that decides whether they can be reused.
+#[derive(Debug, Default)]
+pub(super) struct AudioWindowCache {
+    state: CacheState,
+    feats: Option<Tensor>,
+}
+
+impl AudioWindowCache {
+    /// Forgets everything (`StreamCache::reset`).
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The decision state (finalized windows, loudness).
+    pub(super) fn state(&self) -> CacheState {
+        self.state
+    }
+
+    /// The cached feature rows `[windows * 104, d_text]`, if any.
+    pub(super) fn features(&self) -> Option<&Tensor> {
+        self.feats.as_ref()
+    }
+
+    fn store(&mut self, windows: usize, mel_max: f32, feats: Tensor) {
+        self.state.store(windows, mel_max);
+        self.feats = Some(feats);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, MutexGuard, OnceLock},
+    };
+
+    use chime_candle::{device::select, loader::load_raw_tensors, quant::AffineQTensor};
+    use chime_nn::ComputeDevice;
+    use serde_json::Value;
+
+    use super::{super::audio_lora, *};
+    use crate::host_mel::host_log_mel;
+
+    // ----------------------------------------------------------------------------------------
+    // Fixture plumbing. The golden dumps and the model packs come from the environment, as for
+    // every backend (`CHIME_VOICE_GOLDEN_DIR` or `CHIME_GOLDEN_DIR`, `CHIME_MODELS`,
+    // `CHIME_AUDIO_DIR` or `CHIME_AUDIO`). A test whose fixtures are absent prints a SKIP line and
+    // passes; `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure. `CHIME_TEST_DEVICES=cpu`
+    // restricts the device list to the CPU.
+    // ----------------------------------------------------------------------------------------
+
+    fn require_fixtures() -> bool {
+        std::env::var_os("CHIME_REQUIRE_FIXTURES").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn skip<T>(what: &str) -> Option<T> {
+        assert!(
+            !require_fixtures(),
+            "CHIME_REQUIRE_FIXTURES is set but {what} is unavailable"
+        );
+        eprintln!("SKIP: {what}");
+        None
+    }
+
+    fn env_path(var: &str) -> Option<PathBuf> {
+        std::env::var_os(var).map(PathBuf::from)
+    }
+
+    /// Serializes the tests that load model packs or run the big forward passes (one GPU, one
+    /// memory budget).
+    fn serial() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The CPU and, unless `CHIME_TEST_DEVICES=cpu`, the GPU.
+    fn devices() -> Vec<Device> {
+        let mut v = vec![Device::Cpu];
+        if std::env::var("CHIME_TEST_DEVICES").is_ok_and(|s| s == "cpu") {
+            return v;
+        }
+        if let Ok(gpu) = select(ComputeDevice::Gpu) {
+            v.push(gpu);
+        }
+        v
+    }
+
+    fn device_name(device: &Device) -> &'static str {
+        chime_candle::device::name(device)
+    }
+
+    struct Fixtures {
+        /// `golden/voice`
+        voice: PathBuf,
+        /// the model packs
+        models: PathBuf,
+        /// the 14 clips
+        audio: PathBuf,
+    }
+
+    fn fixtures() -> Option<&'static Fixtures> {
+        static CELL: OnceLock<Option<Fixtures>> = OnceLock::new();
+        CELL.get_or_init(|| {
+            let golden = env_path("CHIME_GOLDEN_DIR");
+            let voice = [
+                env_path("CHIME_VOICE_GOLDEN_DIR"),
+                golden.clone(),
+                golden.map(|g| g.join("..").join("voice")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|d| d.join("real_engine/unit_cases.json").is_file())
+            .or_else(|| skip("CHIME_VOICE_GOLDEN_DIR (golden/voice) / CHIME_GOLDEN_DIR"))?;
+            let models = [
+                env_path("CHIME_MODELS"),
+                Some(voice.join("..").join("..").join("models")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|d| d.join("voice-0.6b").is_dir())
+            .or_else(|| skip("CHIME_MODELS (the voice packs)"))?;
+            let audio = [
+                env_path("CHIME_AUDIO_DIR"),
+                env_path("CHIME_AUDIO"),
+                Some(voice.join("..").join("..").join("audio")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|d| d.join("zh_short_1s.wav").is_file())
+            .or_else(|| skip("CHIME_AUDIO_DIR (the 14 wav clips)"))?;
+            Some(Fixtures {
+                voice,
+                models,
+                audio,
+            })
+        })
+        .as_ref()
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn tolerances(fx: &Fixtures) -> &'static Value {
+        static CELL: OnceLock<Value> = OnceLock::new();
+        CELL.get_or_init(|| read_json(&fx.voice.join("tolerances.json")))
+    }
+
+    /// 16 kHz mono 16-bit WAV as `f32` samples `s16 / 32768` (the `RIFF` chunks are walked).
+    fn read_wav(path: &Path) -> Vec<f32> {
+        let b = fs::read(path).unwrap();
+        assert!(b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE");
+        let mut pos = 12;
+        while pos + 8 <= b.len() {
+            let size =
+                u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+            let body = &b[pos + 8..(pos + 8 + size).min(b.len())];
+            if &b[pos..pos + 4] == b"data" {
+                return body
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
+                    .collect();
+            }
+            pos += 8 + size + (size & 1);
+        }
+        panic!("{}: no data chunk", path.display());
+    }
+
+    /// The values of a tensor on the host as `f32`.
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to_device(&Device::Cpu)
+            .and_then(|t| t.to_dtype(DType::F32))
+            .and_then(|t| t.flatten_all())
+            .and_then(|t| t.to_vec1::<f32>())
+            .unwrap()
+    }
+
+    /// The tensors of one safetensors file on `device`, cached per (file, device).
+    fn load_file(path: &Path, device: &Device) -> Arc<RawTensors> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Arc<RawTensors>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (path.to_path_buf(), device_name(device));
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return Arc::clone(hit);
+        }
+        let loaded = Arc::new(load_raw_tensors(path, device).unwrap());
+        cache.lock().unwrap().insert(key, Arc::clone(&loaded));
+        loaded
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Tolerance judges (the rules of `golden/voice/tolerances.json`)
+    // ----------------------------------------------------------------------------------------
+
+    /// What a comparison measured: the worst absolute error, the rms error and the rms of the
+    /// golden.
+    #[derive(Clone, Copy, Debug)]
+    struct Measured {
+        max: f64,
+        rms: f64,
+        ref_rms: f64,
+    }
+
+    fn measure(what: &str, got: &[f32], want: &[f32]) -> Result<Measured, String> {
+        if got.len() != want.len() {
+            return Err(format!(
+                "{what}: length {} != golden {}",
+                got.len(),
+                want.len()
+            ));
+        }
+        let (mut max, mut sq, mut refsq) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (i, (&c, &g)) in got.iter().zip(want).enumerate() {
+            let d = f64::from(c) - f64::from(g);
+            if d.is_nan() {
+                return Err(format!("{what}: NaN at [{i}] (got {c}, golden {g})"));
+            }
+            max = max.max(d.abs());
+            sq += d * d;
+            refsq += f64::from(g) * f64::from(g);
+        }
+        let n = got.len().max(1) as f64;
+        Ok(Measured {
+            max,
+            rms: (sq / n).sqrt(),
+            ref_rms: (refsq / n).sqrt(),
+        })
+    }
+
+    /// Per-tensor `candle_tol` of a unit case: `max|C-G| <= max_abs && rms(C-G) <= rms`.
+    fn unit_tol(fx: &Fixtures, name: &str) -> (f64, f64) {
+        let c = &tolerances(fx)["tensors"][format!("unit_cases/{name}")]["candle_tol"];
+        (
+            c["max_abs"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("no tolerance for {name}")),
+            c["rms"].as_f64().unwrap(),
+        )
+    }
+
+    /// Judges against a unit-case golden; the returned ratios (measured / allowed) are the margin.
+    fn judge_unit(
+        fx: &Fixtures,
+        name: &str,
+        got: &Tensor,
+        want: &Tensor,
+    ) -> Result<(f64, f64), String> {
+        let (max_abs, rms_tol) = unit_tol(fx, name);
+        let (g, w) = (host(got), host(want));
+        if got.dims() != want.dims() {
+            return Err(format!(
+                "{name}: shape {:?} != golden {:?}",
+                got.dims(),
+                want.dims()
+            ));
+        }
+        let m = measure(name, &g, &w)?;
+        if m.max > max_abs || m.rms > rms_tol {
+            return Err(format!(
+                "{name}: max|C-G| = {:.3e} (tol {max_abs:.3e}), rms = {:.3e} (tol {rms_tol:.3e})",
+                m.max, m.rms
+            ));
+        }
+        Ok((m.max / max_abs, m.rms / rms_tol))
+    }
+
+    /// Collects verdicts so that a failing gate reports every violation and the worst margins.
+    #[derive(Default)]
+    struct Board {
+        failures: Vec<String>,
+        judged: usize,
+        worst_max: (f64, String),
+        worst_rms: (f64, String),
+    }
+
+    impl Board {
+        fn record(&mut self, name: &str, verdict: Result<(f64, f64), String>) {
+            self.judged += 1;
+            match verdict {
+                Ok((rm, rr)) => {
+                    if rm > self.worst_max.0 {
+                        self.worst_max = (rm, name.to_string());
+                    }
+                    if rr > self.worst_rms.0 {
+                        self.worst_rms = (rr, name.to_string());
+                    }
+                }
+                Err(e) => self.failures.push(e),
+            }
+        }
+
+        fn finish(&self, what: &str, expected: usize) {
+            eprintln!(
+                "{what}: {} tensors judged, worst max_abs ratio {:.3} ({}), worst rms ratio {:.3} \
+                 ({})",
+                self.judged, self.worst_max.0, self.worst_max.1, self.worst_rms.0, self.worst_rms.1
+            );
+            assert!(
+                self.failures.is_empty(),
+                "{} violations:\n{}",
+                self.failures.len(),
+                self.failures.join("\n")
+            );
+            assert_eq!(self.judged, expected, "{what}: number of judged tensors");
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // The real packs
+    // ----------------------------------------------------------------------------------------
+
+    /// The models of the goldens: tag, pack directory.
+    fn packs(fx: &Fixtures) -> [(&'static str, PathBuf); 3] {
+        let m = &fx.models;
+        [
+            (
+                "0.6b",
+                m.join("voice-0.6b").join("qwen3-asr-0.6b-a4e8d4-g64"),
+            ),
+            ("pro", m.join("voice-pro-1.7b").join("pro-1.7b-a4e8d4-g64")),
+            ("pro-lora", m.join("voice-pro-1.7b+acoustic-lora")),
+        ]
+    }
+
+    /// Loads the audio tower of a pack on `device` (cached per pack and device).
+    fn tower(pack: &Path, device: &Device) -> Arc<AudioTower> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Arc<AudioTower>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (pack.to_path_buf(), device_name(device));
+        if let Some(hit) = cache.lock().unwrap().get(&key) {
+            return Arc::clone(hit);
+        }
+        let cfg: VoiceModelConfig = serde_json::from_slice(
+            &fs::read(pack.join("voice_config.json")).expect("voice_config.json"),
+        )
+        .unwrap();
+        let mut raw = load_raw_tensors(&pack.join("model.safetensors"), device).unwrap();
+        raw.retain(|k, _| k.starts_with("audio_tower."));
+        let mut loaded =
+            audio_lora::load_audio_overlays(pack, activation_dtype(device), device).unwrap();
+        let tower = AudioTower::load(&mut raw, &mut loaded.overlays, &cfg).unwrap();
+        assert!(
+            raw.is_empty(),
+            "audio tensors nobody took: {:?}",
+            raw.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            loaded.overlays.is_empty(),
+            "overlays nobody took: {:?}",
+            loaded.overlays.keys().collect::<Vec<_>>()
+        );
+        let tower = Arc::new(tower);
+        cache.lock().unwrap().insert(key, Arc::clone(&tower));
+        tower
+    }
+
+    fn to_act(t: &Tensor, tower: &AudioTower) -> Tensor {
+        t.to_dtype(tower.dtype()).unwrap()
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // V1.2: the `conv.*`, `enc.*` and `encode.*` unit cases
+    // ----------------------------------------------------------------------------------------
+
+    #[test]
+    fn conv_unit_cases_match_the_real_engine() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in devices() {
+            let unit = load_file(
+                &fx.voice.join("real_engine/unit_cases.safetensors"),
+                &device,
+            );
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue; // the golden has no separate conv set: the stages are the Pro ones
+                }
+                let tower = tower(&pack, &device);
+                let mut board = Board::default();
+                let mut x = to_act(&unit[&format!("conv.{tag}.in")], &tower);
+                for stage in 0..3 {
+                    let (pre, post) = tower.conv_stage(stage, &x).unwrap();
+                    for (suffix, got) in [("_pre", &pre), ("", &post)] {
+                        let name = format!("conv.{tag}.c{}{suffix}", stage + 1);
+                        let verdict = judge_unit(fx, &name, got, &unit[&name]);
+                        board.record(&name, verdict);
+                    }
+                    x = post;
+                }
+                board.finish(&format!("conv {tag} on {}", device_name(&device)), 6);
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_layer_unit_cases_match_the_real_engine() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let layers = [
+            ("0.6b", vec![0usize, 9, 17]),
+            ("pro", vec![0, 12, 23]),
+            ("pro-lora", vec![16, 20, 23]),
+        ];
+        for device in devices() {
+            let unit = load_file(
+                &fx.voice.join("real_engine/unit_cases.safetensors"),
+                &device,
+            );
+            for ((tag, pack), (tag2, layer_list)) in packs(fx).into_iter().zip(layers.clone()) {
+                assert_eq!(tag, tag2);
+                let tower = tower(&pack, &device);
+                let x = to_act(&unit[&format!("enc.{tag}.x")], &tower);
+                let single = to_act(&unit[&format!("enc.{tag}.x_single")], &tower);
+                let mask = to_act(&unit[&format!("enc.{tag}.mask")], &tower);
+                let mut board = Board::default();
+                for &li in &layer_list {
+                    for (kind, input, m) in [("single", &single, None), ("masked", &x, Some(&mask))]
+                    {
+                        let (attn_h, out) = tower.encoder_layer(li, input, m).unwrap();
+                        for (what, got) in [("attn_h", &attn_h), ("out", &out)] {
+                            let name = format!("enc.{tag}.l{li}.{kind}.{what}");
+                            let verdict = judge_unit(fx, &name, got, &unit[&name]);
+                            board.record(&name, verdict);
+                        }
+                    }
+                }
+                board.finish(
+                    &format!("encoder layers {tag} on {}", device_name(&device)),
+                    12,
+                );
+            }
+        }
+    }
+
+    const ENCODE_LENGTHS: [usize; 13] =
+        [1, 7, 50, 99, 100, 101, 199, 250, 799, 800, 801, 1000, 1500];
+    /// The feature rows of those mel lengths (`ARCHITECTURE.md` 4.1).
+    const ENCODE_ROWS: [usize; 13] = [1, 1, 7, 13, 13, 14, 26, 33, 104, 104, 105, 130, 195];
+
+    #[test]
+    fn whole_tower_unit_cases_match_the_real_engine() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in devices() {
+            let unit = load_file(
+                &fx.voice.join("real_engine/unit_cases.safetensors"),
+                &device,
+            );
+            for (tag, pack) in packs(fx) {
+                let tower = tower(&pack, &device);
+                let mut board = Board::default();
+                for (&t, &rows) in ENCODE_LENGTHS.iter().zip(&ENCODE_ROWS) {
+                    let mel = &unit[&format!("encode.mel_T{t}")];
+                    let got = tower.encode(mel).unwrap();
+                    assert_eq!(got.dims(), [rows, tower.output_dim()], "T = {t}");
+                    assert_eq!(got.dtype(), tower.dtype());
+                    let name = format!("encode.{tag}.T{t}");
+                    let verdict = judge_unit(fx, &name, &got, &unit[&name]);
+                    board.record(&name, verdict);
+                }
+                board.finish(
+                    &format!("whole tower {tag} on {}", device_name(&device)),
+                    ENCODE_LENGTHS.len(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_projections_and_norms_match_the_real_engine() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in devices() {
+            let unit = load_file(
+                &fx.voice.join("real_engine/unit_cases.safetensors"),
+                &device,
+            );
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue;
+                }
+                let tower = tower(&pack, &device);
+                let mut board = Board::default();
+                // The quantized matmuls with the real weights, without bias and overlays.
+                let linears: [(&str, &Linear, &[usize]); 4] = [
+                    ("audio_conv_out", &tower.conv_out.base, &[1, 7, 26]),
+                    ("audio_l0_q", &tower.layers[0].q.base, &[1, 104]),
+                    ("audio_l0_fc1", &tower.layers[0].fc1.base, &[1, 104]),
+                    ("audio_l0_fc2", &tower.layers[0].fc2.base, &[104]),
+                ];
+                for (name, lin, ms) in linears {
+                    for &m in ms {
+                        let x = to_act(&unit[&format!("qmm.{tag}.{name}.x_M{m}")], &tower);
+                        let got = lin.forward(&x).unwrap();
+                        let key = format!("qmm.{tag}.{name}.out_M{m}");
+                        let verdict = judge_unit(fx, &key, &got, &unit[&key]);
+                        board.record(&key, verdict);
+                    }
+                }
+                // ln_post
+                let x = to_act(&unit[&format!("norm.{tag}.ln_x")], &tower);
+                let got = layer_norm(&x, &tower.ln_post_w, Some(&tower.ln_post_b), LAYER_NORM_EPS)
+                    .unwrap();
+                let key = format!("norm.{tag}.ln_out");
+                let verdict = judge_unit(fx, &key, &got, &unit[&key]);
+                board.record(&key, verdict);
+                board.finish(
+                    &format!("projections {tag} on {}", device_name(&device)),
+                    3 + 2 + 2 + 1 + 1,
+                );
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // V1.3 / V1.4: the 13 real clips, `audio.hidden_in` and `audio.proj_out`
+    // ----------------------------------------------------------------------------------------
+
+    const CLIPS: [&str; 13] = [
+        "mixed_codeswitch_01",
+        "mixed_codeswitch_02",
+        "noise_only_pink",
+        "zh_daily_01",
+        "zh_daily_01_noisy_10dB",
+        "zh_daily_02",
+        "zh_fast_rate",
+        "zh_long_15s",
+        "zh_numbers_itn",
+        "zh_short_1s",
+        "zh_taiwan_voice",
+        "zh_tech_01",
+        "zh_tech_02",
+    ];
+
+    /// The `real_data` rule: `max|C-G| <= max_abs` and `rms(C-G) <= rel_rms * rms(G)`.
+    fn judge_real(
+        fx: &Fixtures,
+        tag: &str,
+        what: &str,
+        clip: &str,
+        got: &Tensor,
+        want: &Tensor,
+    ) -> Result<(f64, f64), String> {
+        let c = &tolerances(fx)["real_data"][tag]["candle_tol"][format!("audio.{what}")];
+        let (max_abs, rel_rms) = (
+            c["max_abs"].as_f64().unwrap(),
+            c["rel_rms"].as_f64().unwrap(),
+        );
+        let label = format!("{tag}/{clip}.audio.{what}");
+        if got.dims() != want.dims() {
+            return Err(format!(
+                "{label}: shape {:?} != golden {:?}",
+                got.dims(),
+                want.dims()
+            ));
+        }
+        let m = measure(&label, &host(got), &host(want))?;
+        let rms_tol = rel_rms * m.ref_rms;
+        if m.max > max_abs || m.rms > rms_tol {
+            return Err(format!(
+                "{label}: max|C-G| = {:.3e} (tol {max_abs:.3e}), rms = {:.3e} (tol {rms_tol:.3e}; \
+                 rel {:.3e} of {:.3e})",
+                m.max,
+                m.rms,
+                m.rms / m.ref_rms,
+                m.ref_rms
+            ));
+        }
+        Ok((m.max / max_abs, m.rms / rms_tol))
+    }
+
+    /// Runs the 13 clips of one model through `features(clip, mel)` and judges both tensors.
+    fn judge_clips(
+        fx: &Fixtures,
+        tag: &str,
+        device: &Device,
+        what: &str,
+        features: impl Fn(&str, &Tensor) -> (Tensor, Tensor),
+    ) {
+        let asr = load_file(
+            &fx.voice.join(format!("real_engine/asr_{tag}.safetensors")),
+            device,
+        );
+        let mels = load_file(&fx.voice.join("real_engine/mel.safetensors"), device);
+        let mut board = Board::default();
+        for clip in CLIPS {
+            let mel = &mels[&format!("{clip}.mel")];
+            let (hidden, proj) = features(clip, mel);
+            for (name, got) in [("hidden_in", &hidden), ("proj_out", &proj)] {
+                let want = &asr[&format!("{clip}.audio.{name}")];
+                let verdict = judge_real(fx, tag, name, clip, got, want);
+                board.record(&format!("{tag}/{clip}.{name}"), verdict);
+            }
+        }
+        board.finish(
+            &format!("{what} {tag} on {}", device_name(device)),
+            2 * CLIPS.len(),
+        );
+    }
+
+    #[test]
+    fn real_clips_match_the_real_engine_from_the_golden_mel() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in devices() {
+            for (tag, pack) in packs(fx) {
+                let tower = tower(&pack, &device);
+                judge_clips(fx, tag, &device, "real clips (golden mel)", |_, mel| {
+                    let FrontEnd { hidden, win_cnn } = tower.front_end(mel).unwrap();
+                    let proj = tower.encode_hidden(&hidden, win_cnn).unwrap();
+                    (hidden, proj)
+                });
+            }
+        }
+    }
+
+    /// The whole chain from the samples: wav, 200 ms of zeros, host log-mel, tower.
+    #[test]
+    fn real_clips_match_the_real_engine_from_the_samples() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in devices() {
+            for (tag, pack) in packs(fx) {
+                let tower = tower(&pack, &device);
+                judge_clips(
+                    fx,
+                    tag,
+                    &device,
+                    "real clips (host mel)",
+                    |clip, golden_mel| {
+                        let mut pcm = read_wav(&fx.audio.join(format!("{clip}.wav")));
+                        pcm.extend(std::iter::repeat_n(0.0, 3200));
+                        let mel = host_log_mel(&pcm);
+                        let t = mel_tensor(&mel, tower.device()).unwrap();
+                        assert_eq!(t.dims(), golden_mel.dims(), "{clip}: mel frames");
+                        let FrontEnd { hidden, win_cnn } = tower.front_end(&t).unwrap();
+                        let proj = tower.encode_hidden(&hidden, win_cnn).unwrap();
+                        (hidden, proj)
+                    },
+                );
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // The window cache against the streaming goldens (no tensors: the decision logic only)
+    // ----------------------------------------------------------------------------------------
+
+    /// Applies one `encode_audio_cached` call to a bare state, as `encode_cached` does.
+    fn replay_call(state: &mut CacheState, feat_len: usize, mel_max: f32) -> CacheAction {
+        let action = state.step(feat_len, mel_max, 800);
+        if let Some(windows) = action.stored_windows() {
+            state.store(windows, mel_max);
+        }
+        action
+    }
+
+    /// The `(cached_full_windows, cached_mel_max, cached_feats_rows)` of a golden cache record.
+    fn golden_cache(record: &Value) -> (usize, f32, Option<usize>) {
+        (
+            record["cached_full_windows"].as_u64().unwrap() as usize,
+            record["cached_mel_max"].as_f64().unwrap() as f32,
+            record["cached_feats_rows"].as_u64().map(|v| v as usize),
+        )
+    }
+
+    #[test]
+    fn cache_decisions_replay_the_streaming_goldens() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        for tag in ["0.6b", "pro"] {
+            let golden = read_json(
+                &fx.voice
+                    .join(format!("real_engine/streaming_{tag}_zh_long_15s.json")),
+            );
+            let previews = golden["previews"].as_array().unwrap();
+            assert_eq!(previews.len(), 59);
+            let mut state = CacheState::default();
+            let mut actions = Vec::new();
+            for (i, p) in previews.iter().enumerate() {
+                let call = &p["stream_call"];
+                let feat_len = call["mel_frames"].as_u64().unwrap() as usize;
+                let mel_max = call["mel_max"].as_f64().unwrap() as f32;
+                // The state before the call is the state after the previous one.
+                let (windows, mel_before, rows) = golden_cache(&call["cache_before"]);
+                assert_eq!(
+                    (state.windows(), state.mel_max()),
+                    (windows, mel_before),
+                    "{tag} #{i} before"
+                );
+                assert_eq!(rows, (windows > 0).then_some(windows * 104));
+                actions.push(replay_call(&mut state, feat_len, mel_max));
+                let (windows, mel_after, rows) = golden_cache(&call["cache_after"]);
+                assert_eq!(
+                    (state.windows(), state.mel_max()),
+                    (windows, mel_after),
+                    "{tag} preview #{i} (feat_len {feat_len}, mel_max {mel_max}) after"
+                );
+                assert_eq!(rows, (windows > 0).then_some(windows * 104));
+            }
+            // The first finished window appears at preview 31, the loudness shift of 0.0588 at
+            // preview 32 rebuilds the cache, the later shifts of 0.0348 keep it.
+            assert!(
+                actions[..31].iter().all(|a| *a == CacheAction::Plain),
+                "{tag}"
+            );
+            assert_eq!(actions[31], CacheAction::Cold { windows: 1 }, "{tag}");
+            assert_eq!(actions[32], CacheAction::Cold { windows: 1 }, "{tag}");
+            for (i, a) in actions.iter().enumerate().skip(33) {
+                assert_eq!(
+                    *a,
+                    CacheAction::Tail {
+                        start_mel: 800,
+                        extend_to: None
+                    },
+                    "{tag} #{i}"
+                );
+            }
+            // The final flush continues from the state of the last preview (cache hit on the
+            // first window, mel_max stays) ...
+            let fin = &golden["final"];
+            let (windows, mel_before, _) = golden_cache(&fin["cache_before_final"]);
+            assert_eq!(
+                (state.windows(), state.mel_max()),
+                (windows, mel_before),
+                "{tag}"
+            );
+            let call = &fin["stream_call"];
+            let feat_len = call["mel_frames"].as_u64().unwrap() as usize;
+            replay_call(
+                &mut state,
+                feat_len,
+                call["mel_max"].as_f64().unwrap() as f32,
+            );
+            let (windows, mel_after, _) = golden_cache(&call["cache_after"]);
+            assert_eq!(
+                (state.windows(), state.mel_max()),
+                (windows, mel_after),
+                "{tag} final"
+            );
+            // ... and a fresh cache builds the first window at the final loudness.
+            let call = &fin["fresh_cache_stream_call"];
+            let mut fresh = CacheState::default();
+            let action = replay_call(
+                &mut fresh,
+                call["mel_frames"].as_u64().unwrap() as usize,
+                call["mel_max"].as_f64().unwrap() as f32,
+            );
+            assert_eq!(action, CacheAction::Cold { windows: 1 }, "{tag}");
+            let (windows, mel_after, _) = golden_cache(&call["cache_after"]);
+            assert_eq!(
+                (fresh.windows(), fresh.mel_max()),
+                (windows, mel_after),
+                "{tag} fresh"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_rules_follow_the_reference_device() {
+        let step = |s: &mut CacheState, t, m| replay_call(s, t, m);
+        let mut s = CacheState::default();
+        // 801 frames hold no finished window, 802 hold the first.
+        assert_eq!(step(&mut s, 801, 1.0), CacheAction::Plain);
+        assert_eq!((s.windows(), s.mel_max()), (0, 0.0));
+        assert_eq!(step(&mut s, 802, 1.0), CacheAction::Cold { windows: 1 });
+        assert_eq!((s.windows(), s.mel_max()), (1, 1.0));
+        // A hit keeps the stored loudness, even when the call is a little louder.
+        assert_eq!(
+            step(&mut s, 900, 1.046_875),
+            CacheAction::Tail {
+                start_mel: 800,
+                extend_to: None
+            }
+        );
+        assert_eq!(s.mel_max(), 1.0);
+        // The shift must exceed 0.05 strictly: 0.0625 rebuilds, an exact 0.05 would not.
+        let mut edge = CacheState::default();
+        edge.store(1, 0.0);
+        assert!(matches!(
+            edge.step(900, 0.05, 800),
+            CacheAction::Tail { .. }
+        ));
+        edge.store(1, 0.0);
+        assert!(matches!(
+            edge.step(900, 0.0625, 800),
+            CacheAction::Cold { .. }
+        ));
+        // A second window extends the cache and refreshes the loudness.
+        assert_eq!(
+            step(&mut s, 1602, 1.01),
+            CacheAction::Tail {
+                start_mel: 800,
+                extend_to: Some(2)
+            }
+        );
+        assert_eq!((s.windows(), s.mel_max()), (2, 1.01));
+        // A shorter mel (a new utterance on the same cache) drops the windows it cannot reuse.
+        assert_eq!(step(&mut s, 900, 1.01), CacheAction::Cold { windows: 1 });
+        assert_eq!(s.windows(), 1);
+        // Below 802 frames nothing is cached and the windows go, the loudness stays.
+        assert_eq!(step(&mut s, 100, 0.2), CacheAction::Plain);
+        assert_eq!((s.windows(), s.mel_max()), (0, 1.01));
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // The cached tower against the real clip: structure of the reuse
+    // ----------------------------------------------------------------------------------------
+
+    #[test]
+    fn cached_encoding_reuses_finished_windows_on_the_real_clip() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let golden = read_json(&fx.voice.join("real_engine/streaming_0.6b_zh_long_15s.json"));
+        let previews = golden["previews"].as_array().unwrap();
+        let mut pcm = read_wav(&fx.audio.join("zh_long_15s.wav"));
+        let pack = &packs(fx)[0].1;
+        for device in devices() {
+            let tower = tower(pack, &device);
+            let mut cache = AudioWindowCache::default();
+            // The CPU replays the calls around every state change (a subsequence of the calls is
+            // a valid call sequence), the GPU all of them.
+            let on_cpu = [0, 30, 31, 32, 33, 34, 49, 58];
+            let mut worst = 0.0_f64;
+            for (i, p) in previews.iter().enumerate() {
+                if device.is_cpu() && !on_cpu.contains(&i) {
+                    continue;
+                }
+                let active = p["active_samples"].as_u64().unwrap() as usize;
+                let mel = host_log_mel(&pcm[..active]);
+                let t = mel_tensor(&mel, tower.device()).unwrap();
+                let golden_max = p["stream_call"]["mel_max"].as_f64().unwrap() as f32;
+                assert!((mel.log10_max - golden_max).abs() < 1e-5, "#{i}: mel_max");
+                let before = cache.state();
+                let before_rows = cache.features().cloned();
+                let got = tower.encode_cached(&t, mel.log10_max, &mut cache).unwrap();
+                let cold = tower.encode(&t).unwrap();
+                assert_eq!(got.dims(), cold.dims(), "#{i}");
+                let rows = got.dim(0).unwrap();
+                let mut probe = before;
+                let action = probe.step(mel.n_frames, mel.log10_max, 800);
+                match action {
+                    CacheAction::Plain | CacheAction::Cold { .. } => {
+                        // a plain or cold encode IS the cold encode
+                        assert_eq!(host(&got), host(&cold), "#{i} {action:?}");
+                    }
+                    CacheAction::Tail { start_mel, .. } => {
+                        // the cached windows are reused verbatim ...
+                        let kept = before.windows() * 104;
+                        let want = host(&before_rows.expect("cached rows"));
+                        assert_eq!(host(&got.narrow(0, 0, kept).unwrap()), want, "#{i}");
+                        // ... and the tail is the encoding of the tail mel
+                        let tail = t.narrow(1, start_mel, mel.n_frames - start_mel).unwrap();
+                        let want_tail = host(&tower.encode(&tail).unwrap());
+                        let got_tail = host(&got.narrow(0, kept, rows - kept).unwrap());
+                        assert_eq!(got_tail, want_tail, "#{i}");
+                    }
+                    CacheAction::Hit => unreachable!(),
+                }
+                let m = measure(&format!("#{i}"), &host(&got), &host(&cold)).unwrap();
+                let rel = m.rms / m.ref_rms;
+                // Exact up to rounding when the cached windows were stored at the loudness of
+                // this call and the tail ends on a chunk boundary: then every row is a function
+                // of the same mel frames in the same chunking.
+                let aligned = matches!(action, CacheAction::Tail { start_mel, .. }
+                    if (mel.n_frames - start_mel).is_multiple_of(100)
+                        && (mel.log10_max - before.mel_max()).abs() < 1e-5);
+                if aligned {
+                    let tol = if device.is_cpu() { 1e-5 } else { 5e-3 };
+                    assert!(rel < tol, "#{i} {action:?}: relative rms {rel:.3e}");
+                }
+                worst = worst.max(rel);
+                assert_eq!(
+                    cache.features().map(|f| f.dim(0).unwrap()),
+                    (cache.state().windows() > 0).then_some(cache.state().windows() * 104),
+                    "#{i}"
+                );
+            }
+            eprintln!(
+                "cached vs cold encode of the streaming previews on {}: worst relative rms \
+                 {worst:.3e}",
+                device_name(&device)
+            );
+            // Otherwise the reference device is only approximately cache-invariant, and so is
+            // this one: a tail shorter than one chunk is encoded unpadded (its last rows see the
+            // convolution zero padding instead of the activations of padded zeros: 4e-2 on the
+            // call that follows a rebuild at 875 frames) and cached rows keep the normalization
+            // floor of their call (a loudness shift below 0.05 is accepted by design: 3e-3).
+            assert!(worst < 8e-2, "{worst}");
+            cache.reset();
+            assert_eq!(cache.state(), CacheState::default());
+            assert!(cache.features().is_none());
+        }
+        pcm.clear();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // A tiny tower with synthetic weights: no fixtures, every device
+    // ----------------------------------------------------------------------------------------
+
+    /// Deterministic values in `[-scale, scale]` (xorshift).
+    fn noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let u = (x >> 40) as f32 / (1u64 << 24) as f32;
+                (2.0 * u - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn f16_tensor(data: &[f32], shape: &[usize], device: &Device) -> Tensor {
+        Tensor::from_slice(data, shape, &Device::Cpu)
+            .and_then(|t| t.to_dtype(DType::F16)?.to_device(device))
+            .unwrap()
+    }
+
+    /// The configuration of the tiny tower: 64-wide, 2 heads, 2 layers, 8 conv channels, 48
+    /// output features; `bits` 16 = dense weights, else affine of that width (groups of 32).
+    fn tiny_config(bits: i32) -> VoiceModelConfig {
+        serde_json::from_value(serde_json::json!({
+            "format": "chime-qwen3-asr-mlx-v1",
+            "quantization": {"mode": "affine", "group_size": 32, "audio_bits": bits,
+                             "embed_bits": 8, "decoder_bits": 4},
+            "eos_token_ids": [1],
+            "audio": {"num_mel_bins": 128, "d_model": 64, "downsample_hidden_size": 8,
+                      "encoder_attention_heads": 2, "encoder_ffn_dim": 96, "encoder_layers": 2,
+                      "max_source_positions": 1500, "n_window": 50, "n_window_infer": 800,
+                      "output_dim": 48},
+            "text": {"vocab_size": 16, "hidden_size": 48, "intermediate_size": 96,
+                     "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+                     "head_dim": 8, "rms_norm_eps": 1e-6, "rope_theta": 1e6}
+        }))
+        .unwrap()
+    }
+
+    /// Inserts `{prefix}.weight` (+ `.scales` / `.biases` when `bits < 16`) and the bias.
+    fn put_linear(
+        raw: &mut RawTensors,
+        prefix: &str,
+        (n, k): (usize, usize),
+        bits: i32,
+        bias: bool,
+        seed: u64,
+        device: &Device,
+    ) {
+        let w = Tensor::from_slice(
+            &noise(n * k, seed, 1.5 / (k as f32).sqrt()),
+            (n, k),
+            &Device::Cpu,
+        )
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+        if bits < 16 {
+            let q = AffineQTensor::quantize(&w, bits as usize, 32).unwrap();
+            raw.insert(
+                format!("{prefix}.weight"),
+                q.weight().to_device(device).unwrap(),
+            );
+            raw.insert(
+                format!("{prefix}.scales"),
+                q.scales().to_device(device).unwrap(),
+            );
+            raw.insert(
+                format!("{prefix}.biases"),
+                q.biases().to_device(device).unwrap(),
+            );
+        } else {
+            raw.insert(format!("{prefix}.weight"), w.to_device(device).unwrap());
+        }
+        if bias {
+            raw.insert(
+                format!("{prefix}.bias"),
+                f16_tensor(&noise(n, seed + 1, 0.1), &[n], device),
+            );
+        }
+    }
+
+    /// The tensors of a tiny tower (weights quantized when `bits < 16`).
+    fn tiny_raw(bits: i32, device: &Device) -> RawTensors {
+        let mut raw = RawTensors::new();
+        let mut cin = 1;
+        for stage in 1..=3 {
+            let p = format!("audio_tower.conv2d{stage}");
+            raw.insert(
+                format!("{p}.weight"),
+                f16_tensor(
+                    &noise(8 * 9 * cin, 10 + stage, 1.2 / ((9 * cin) as f32).sqrt()),
+                    &[8, 3, 3, cin],
+                    device,
+                ),
+            );
+            raw.insert(
+                format!("{p}.bias"),
+                f16_tensor(&noise(8, 20 + stage, 0.2), &[8], device),
+            );
+            cin = 8;
+        }
+        put_linear(
+            &mut raw,
+            "audio_tower.conv_out",
+            (64, 128),
+            bits,
+            false,
+            30,
+            device,
+        );
+        for l in 0..2u64 {
+            let p = format!("audio_tower.layers.{l}");
+            for (j, name) in ["q_proj", "k_proj", "v_proj", "out_proj"]
+                .iter()
+                .enumerate()
+            {
+                put_linear(
+                    &mut raw,
+                    &format!("{p}.self_attn.{name}"),
+                    (64, 64),
+                    bits,
+                    true,
+                    100 + 10 * l + j as u64,
+                    device,
+                );
+            }
+            put_linear(
+                &mut raw,
+                &format!("{p}.fc1"),
+                (96, 64),
+                bits,
+                true,
+                150 + l,
+                device,
+            );
+            put_linear(
+                &mut raw,
+                &format!("{p}.fc2"),
+                (64, 96),
+                bits,
+                true,
+                160 + l,
+                device,
+            );
+            for (j, name) in ["self_attn_layer_norm", "final_layer_norm"]
+                .iter()
+                .enumerate()
+            {
+                let w: Vec<f32> = noise(64, 200 + 2 * l + j as u64, 0.2)
+                    .iter()
+                    .map(|v| 1.0 + v)
+                    .collect();
+                raw.insert(format!("{p}.{name}.weight"), f16_tensor(&w, &[64], device));
+                raw.insert(
+                    format!("{p}.{name}.bias"),
+                    f16_tensor(&noise(64, 210 + 2 * l + j as u64, 0.1), &[64], device),
+                );
+            }
+        }
+        raw.insert(
+            "audio_tower.ln_post.weight".into(),
+            f16_tensor(&vec![1.0; 64], &[64], device),
+        );
+        raw.insert(
+            "audio_tower.ln_post.bias".into(),
+            f16_tensor(&noise(64, 230, 0.1), &[64], device),
+        );
+        put_linear(
+            &mut raw,
+            "audio_tower.proj1",
+            (64, 64),
+            16,
+            true,
+            240,
+            device,
+        );
+        put_linear(
+            &mut raw,
+            "audio_tower.proj2",
+            (48, 64),
+            16,
+            true,
+            250,
+            device,
+        );
+        raw
+    }
+
+    fn tiny_tower(bits: i32, device: &Device) -> AudioTower {
+        let mut raw = tiny_raw(bits, device);
+        AudioTower::load(&mut raw, &mut OverlayMap::new(), &tiny_config(bits)).unwrap()
+    }
+
+    /// A mel whose frame `f` does not depend on the number of frames: prefixes agree.
+    fn synth_mel(frames: usize, device: &Device) -> Tensor {
+        let data: Vec<f32> = (0..128)
+            .flat_map(|b| {
+                (0..frames).map(move |f| 0.3 + 0.4 * (0.021 * f as f32 + 0.17 * b as f32).sin())
+            })
+            .collect();
+        Tensor::from_slice(&data, (128, frames), device).unwrap()
+    }
+
+    /// Largest and relative-rms difference of two tensors.
+    fn gap(a: &Tensor, b: &Tensor) -> (f64, f64) {
+        let m = measure("gap", &host(a), &host(b)).unwrap();
+        (m.max, m.rms / m.ref_rms.max(1e-12))
+    }
+
+    /// Relative-rms bound between two computations of one tensor: tight on the CPU (`f32`),
+    /// `f16` noise on a GPU.
+    fn same_math(device: &Device) -> f64 {
+        if device.is_cpu() { 1e-5 } else { 1.5e-2 }
+    }
+
+    #[test]
+    fn tiny_tower_row_counts_follow_the_chunk_and_window_rules() {
+        let _serial = serial();
+        for device in devices() {
+            for bits in [16, 4] {
+                let tower = tiny_tower(bits, &device);
+                for (&t, &rows) in ENCODE_LENGTHS.iter().zip(&ENCODE_ROWS) {
+                    let out = tower.encode(&synth_mel(t, &device)).unwrap();
+                    assert_eq!(
+                        (out.dims(), out.dtype(), out.device().same_device(&device)),
+                        (&[rows, 48][..], tower.dtype(), true),
+                        "{bits} bits, T = {t}"
+                    );
+                    let v = host(&out);
+                    assert!(v.iter().all(|x| x.is_finite()), "{bits} bits, T = {t}");
+                    assert!(
+                        v.iter().any(|x| x.abs() > 1e-3),
+                        "{bits} bits, T = {t}: all zero"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_windows_are_independent_of_each_other_and_of_the_padding() {
+        let _serial = serial();
+        for device in devices() {
+            for bits in [16, 4] {
+                let tower = tiny_tower(bits, &device);
+                // 1000 frames: 104 + 26 rows; 1500: 104 + 91 (13 padded); 1700: 104 + 104 + 13.
+                for t in [801, 1000, 1500, 1700, 2400] {
+                    let mel = synth_mel(t, &device);
+                    let FrontEnd { hidden, win_cnn } = tower.front_end(&mel).unwrap();
+                    assert_eq!(win_cnn, 104);
+                    let rows = hidden.dim(0).unwrap();
+                    let all = tower.encode_hidden(&hidden, win_cnn).unwrap();
+                    for start in (0..rows).step_by(104) {
+                        let len = (rows - start).min(104);
+                        // a window on its own: one batch row, no padding, no mask
+                        let alone = tower
+                            .encode_hidden(&hidden.narrow(0, start, len).unwrap(), win_cnn)
+                            .unwrap();
+                        let (max, rel) = gap(&all.narrow(0, start, len).unwrap(), &alone);
+                        assert!(
+                            rel < same_math(&device),
+                            "{bits} bits, T {t}, window at {start}: max {max:.3e} rel {rel:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_short_utterance_is_one_unmasked_window() {
+        let _serial = serial();
+        for device in devices() {
+            let tower = tiny_tower(4, &device);
+            // 50 frames: one chunk, 7 rows, window size 7 * 8 = 56 >= 7.
+            let FrontEnd { hidden, win_cnn } = tower.front_end(&synth_mel(50, &device)).unwrap();
+            assert_eq!((hidden.dims(), win_cnn), (&[7, 64][..], 56));
+            // 101 frames: 13 + 1 rows over two chunks, window 104.
+            let FrontEnd { hidden, win_cnn } = tower.front_end(&synth_mel(101, &device)).unwrap();
+            assert_eq!((hidden.dims(), win_cnn), (&[14, 64][..], 104));
+        }
+    }
+
+    #[test]
+    fn tiny_tower_cached_encoding_equals_the_cold_encoding_at_constant_loudness() {
+        let _serial = serial();
+        for device in devices() {
+            let tower = tiny_tower(4, &device);
+            let mut cache = AudioWindowCache::default();
+            // Frames that are multiples of 100 beyond the last window make cached and cold
+            // chunkings coincide; the others differ only by the short-tail edge effect, which
+            // this smooth synthetic input does not trigger beyond the f16 noise.
+            for t in [
+                100, 500, 801, 802, 850, 1000, 1500, 1602, 1700, 2400, 2402, 3000, 3100,
+            ] {
+                let mel = synth_mel(t, &device);
+                let cold = tower.encode(&mel).unwrap();
+                let got = tower.encode_cached(&mel, 1.0, &mut cache).unwrap();
+                assert_eq!(got.dims(), cold.dims(), "T {t}");
+                let (max, rel) = gap(&got, &cold);
+                // the short-tail edge effect of the reference device (see the real-clip test)
+                // stays small here: 8e-2 on a rough synthetic signal
+                assert!(rel < 8e-2, "T {t}: max {max:.3e} rel {rel:.3e}");
+                let windows = t.saturating_sub(2) / 800;
+                assert_eq!(cache.state().windows(), windows, "T {t}");
+                assert_eq!(
+                    cache.features().map(|f| f.dim(0).unwrap()),
+                    (windows > 0).then_some(windows * 104),
+                    "T {t}"
+                );
+            }
+            // a louder utterance drops the windows and rebuilds them at the new loudness
+            let mel = synth_mel(2000, &device);
+            tower.encode_cached(&mel, 1.2, &mut cache).unwrap();
+            assert_eq!((cache.state().windows(), cache.state().mel_max()), (2, 1.2));
+            cache.reset();
+            assert_eq!(cache.state(), CacheState::default());
+        }
+    }
+
+    #[test]
+    fn the_tower_validates_its_input_and_its_weights() {
+        let _serial = serial();
+        let device = Device::Cpu;
+        let tower = tiny_tower(16, &device);
+        let wrong_bins = Tensor::zeros((64, 100), DType::F32, &device).unwrap();
+        let err = tower.encode(&wrong_bins).unwrap_err().to_string();
+        assert!(err.contains("64 bins"), "{err}");
+        let empty = Tensor::zeros((128, 0), DType::F32, &device).unwrap();
+        let err = tower.encode(&empty).unwrap_err().to_string();
+        assert!(err.contains("empty mel"), "{err}");
+        let not_a_matrix = Tensor::zeros((1, 128, 10), DType::F32, &device).unwrap();
+        assert!(tower.encode(&not_a_matrix).is_err());
+
+        // a missing tensor is an invalid pack, named
+        let mut raw = tiny_raw(16, &device);
+        raw.remove("audio_tower.layers.1.fc2.weight");
+        let err = AudioTower::load(&mut raw, &mut OverlayMap::new(), &tiny_config(16)).unwrap_err();
+        assert!(
+            matches!(&err, VoiceError::InvalidPack(m)
+                if m.contains("audio_tower.layers.1.fc2.weight") && m.contains("missing tensor")),
+            "{err}"
+        );
+        let mut raw = tiny_raw(16, &device);
+        raw.remove("audio_tower.conv2d2.bias");
+        assert!(matches!(
+            AudioTower::load(&mut raw, &mut OverlayMap::new(), &tiny_config(16)),
+            Err(VoiceError::InvalidPack(_))
+        ));
+        // a configuration the weights do not fit
+        let mut cfg = tiny_config(16);
+        cfg.audio.downsample_hidden_size = 6;
+        let mut raw = tiny_raw(16, &device);
+        let err = AudioTower::load(&mut raw, &mut OverlayMap::new(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("conv_out"), "{err}");
+        let mut cfg = tiny_config(16);
+        cfg.audio.encoder_attention_heads = 5;
+        let mut raw = tiny_raw(16, &device);
+        assert!(matches!(
+            AudioTower::load(&mut raw, &mut OverlayMap::new(), &cfg),
+            Err(VoiceError::InvalidPack(_))
+        ));
+        // a quantized tensor with a dense configuration is an error, not garbage
+        let mut raw = tiny_raw(4, &device);
+        assert!(AudioTower::load(&mut raw, &mut OverlayMap::new(), &tiny_config(16)).is_err());
+    }
+
+    #[test]
+    fn the_host_mel_converts_to_the_tower_input() {
+        let pcm: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mel = host_log_mel(&pcm);
+        let t = mel_tensor(&mel, &Device::Cpu).unwrap();
+        assert_eq!(t.dims(), [128, mel.n_frames]);
+        assert_eq!(t.dtype(), DType::F32);
+        assert_eq!(host(&t), mel.data);
+    }
+
+    #[test]
+    fn a_projection_is_the_base_matmul_plus_the_overlays_plus_the_bias() {
+        let _serial = serial();
+        for device in devices() {
+            let dtype = activation_dtype(&device);
+            for (bits, k) in [(16, 8), (4, 32), (8, 64)] {
+                let (n, rank, rows) = (6, 2, 5);
+                let mut raw = RawTensors::new();
+                put_linear(&mut raw, "p", (n, k), bits, true, 7, &device);
+                let w = if bits < 16 {
+                    let q = AffineQTensor::new(
+                        raw["p.weight"].clone(),
+                        raw["p.scales"].clone(),
+                        raw["p.biases"].clone(),
+                        bits as usize,
+                        32,
+                    )
+                    .unwrap();
+                    host(&q.dequantize(DType::F32).unwrap())
+                } else {
+                    host(&raw["p.weight"])
+                };
+                let bias = host(&raw["p.bias"]);
+                let a = f16_tensor(&noise(rank * k, 8, 0.5), &[rank, k], &device);
+                let b = f16_tensor(&noise(n * rank, 9, 0.5), &[n, rank], &device);
+                let mut overlays = OverlayMap::new();
+                overlays.insert(
+                    "p".into(),
+                    vec![LoraOverlay::from_raw(&a, &b, dtype).unwrap()],
+                );
+                let spec = (bits < 16).then(|| QuantSpec::new(bits as usize, 32));
+                let lin = AudioLinear::load(&mut raw, &mut overlays, "p", spec, dtype).unwrap();
+                assert!(raw.is_empty() && overlays.is_empty(), "everything is taken");
+                assert_eq!((lin.loras.len(), lin.bias.is_some()), (1, true));
+                let x_vals = noise(rows * k, 10, 1.0);
+                let x = f16_tensor(&x_vals, &[rows, k], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let got = host(&lin.forward(&x).unwrap());
+                let (x16, (a16, b16)) = (host(&x), (host(&a), host(&b)));
+                for r in 0..rows {
+                    for o in 0..n {
+                        let base: f64 = (0..k)
+                            .map(|i| f64::from(x16[r * k + i]) * f64::from(w[o * k + i]))
+                            .sum();
+                        let low: f64 = (0..rank)
+                            .map(|j| {
+                                let xa: f64 = (0..k)
+                                    .map(|i| f64::from(x16[r * k + i]) * f64::from(a16[j * k + i]))
+                                    .sum();
+                                xa * f64::from(b16[o * rank + j])
+                            })
+                            .sum();
+                        let want = base + low + f64::from(bias[o]);
+                        let have = f64::from(got[r * n + o]);
+                        assert!(
+                            (have - want).abs() <= 1.5e-2 * want.abs().max(1.0),
+                            "{bits} bits on {} ({r},{o}): {have} vs {want}",
+                            device_name(&device)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
