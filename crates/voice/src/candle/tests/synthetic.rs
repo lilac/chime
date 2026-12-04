@@ -746,3 +746,35 @@ fn the_device_argmax_of_equal_logits_is_the_lowest_index() {
         }
     }
 }
+
+#[test]
+fn a_budget_beyond_the_reservation_grows_the_arena_instead_of_failing() {
+    // the reservation is capped (a hint), the decode itself runs as long as it is allowed to
+    assert_eq!(
+        Decoder::arena_positions(10, usize::MAX),
+        10 + 1024 + crate::spec_decode::SPEC_VERIFY_LEN
+    );
+    let seed = healthy_seeds()[0];
+    let dec = decoder(seed, &[NO_EOS]);
+    let x = prompt(seed, 6);
+    let b = dec.decode(&x, &[], &[], usize::MAX, None).unwrap();
+    assert_eq!(b.ids, cold(&dec, &x, &[], 5_000).ids);
+
+    // steps beyond the 1,024 pooled positions grow the arena; the next token is the one a big
+    // arena gives, and the arena that grew goes back to the pool
+    let tokens: Vec<i32> = (0..1_100).map(|i| (i * 7 % VOCAB as i32).max(1)).collect();
+    let run = |positions: usize| {
+        let mut arena = dec.lease(positions).unwrap();
+        let mut tok = dec.prefill(&x, &mut arena).unwrap();
+        for &t in &tokens {
+            tok = dec.step_token(t, &mut arena).unwrap();
+        }
+        (tok, arena.capacity())
+    };
+    let (grown_tok, grown_cap) = run(16);
+    assert!(grown_cap > 1_100, "the arena grew to {grown_cap}");
+    let (big_tok, _) = run(4_000);
+    assert_eq!(grown_tok, big_tok);
+    // the pool keeps the bigger arena and a small request still decodes the same ids
+    assert_eq!(cold(&dec, &x, &[], 30).ids, b.ids[..30.min(b.ids.len())]);
+}

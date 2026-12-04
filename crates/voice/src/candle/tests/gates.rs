@@ -388,3 +388,39 @@ fn c_text(asr: &serde_json::Value, clip: &str) -> String {
 per_pack_and_device!(v2_4_cer_0_6b, run_v2_4, Pack::Base);
 per_pack_and_device!(v2_4_cer_pro, run_v2_4, Pack::Pro);
 per_pack_and_device!(v2_4_cer_pro_lora, run_v2_4, Pack::ProLora);
+
+/// What `AsrEngine::load_from_dir` reports for provenance: the model version stamp (the manifest
+/// plus `+lora:<stems>` of the adapters that attached something), the adapter count and the
+/// capability flags, equal to the dumps (`asr_<tag>.json`). `load_from_dir` loads on the
+/// process-default device (Metal when there is one), the way the worker does.
+#[test]
+fn v2_load_reports_the_provenance_of_the_dumps() {
+    use chime_candle::CandleBackend;
+
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    for pack in Pack::ALL {
+        if !fx.has_pack(pack) {
+            continue;
+        }
+        let eng = crate::AsrEngine::<CandleBackend>::load_from_dir(&fx.pack_dir(pack)).unwrap();
+        let asr = asr_json(fx, pack);
+        assert_eq!(
+            eng.model_version(),
+            asr["model_version"].as_str().unwrap(),
+            "{pack:?}"
+        );
+        assert_eq!(
+            eng.active_lora_count() as u64,
+            asr["active_lora_count"].as_u64().unwrap(),
+            "{pack:?}"
+        );
+        assert!(
+            !eng.has_eagle_drafter(),
+            "no shipped pack has an EAGLE head"
+        );
+        assert!(eng.supports_deliver_mode() && eng.supports_written_style());
+    }
+}

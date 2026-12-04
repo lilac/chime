@@ -88,6 +88,9 @@ const INITIAL_ROPE_POSITIONS: usize = 2048;
 /// product without growing. A larger request grows the arena (one copy, doubling).
 const POOLED_ARENA_POSITIONS: usize = 1024;
 
+/// The most generated tokens an arena reserves room for up front (`arena_positions`).
+const ARENA_BUDGET_HINT: usize = 1024;
+
 /// The outcome of a decode loop: the ids, the loop flag and the cancellation flag (the triple of
 /// `decode_greedy_from_embeds_inner`).
 #[derive(Debug, Default)]
@@ -655,9 +658,17 @@ impl Decoder {
         self.argmax_rows(&h, draft.len() + 1, want_hidden)
     }
 
-    /// Positions an arena needs for a decode of `prompt_len` prompt tokens and `budget` generated
-    /// ones: the verification batches write [`SPEC_VERIFY_LEN`] rows past the valid offset.
+    /// Positions to reserve in an arena for a decode of `prompt_len` prompt tokens and `budget`
+    /// generated ones: the verification batches write [`SPEC_VERIFY_LEN`] rows past the valid
+    /// offset. The reservation is a hint, the arena grows when a decode runs longer, so a huge
+    /// budget does not ask for a huge arena (the end of sequence, the repetition guard or the
+    /// caller's own limit end a decode long before).
     pub(super) const fn arena_positions(prompt_len: usize, budget: usize) -> usize {
+        let budget = if budget < ARENA_BUDGET_HINT {
+            budget
+        } else {
+            ARENA_BUDGET_HINT
+        };
         prompt_len
             .saturating_add(budget)
             .saturating_add(SPEC_VERIFY_LEN)
