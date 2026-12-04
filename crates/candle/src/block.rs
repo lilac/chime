@@ -1149,6 +1149,72 @@ mod tests {
     }
 
     #[test]
+    fn a_candidate_pass_through_the_layer_handle_equals_the_closure_form() {
+        // Candidate rows extend each other (RowParent::Row): the fused one-dispatch attention must
+        // not be used for them, the two-dispatch ops (or the composed code) give the same result.
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 32, &device).unwrap();
+            let (x_prompt, _) = inputs(6, 9, &device);
+            let step = arena.begin(6).unwrap();
+            let pos = rope.offset(0, 1).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &pos,
+                lora_scales: &[],
+            };
+            block
+                .forward_layer(&x_prompt, &ctx, step.layer(0, CFG.attn_scale()))
+                .unwrap();
+            arena.commit(step).unwrap();
+            let root = arena.to_beam_kv();
+            let outputs: Vec<Vec<f32>> = [false, true]
+                .into_iter()
+                .map(|handle| {
+                    // two candidates of 3 and 2 tokens
+                    let step = RaggedStep::candidates(&root, &[3, 2]).unwrap();
+                    let rows = step.rows();
+                    let x = tensor(
+                        &noise(rows * CFG.hidden, 55, 1.5),
+                        &[rows, 1, CFG.hidden],
+                        DType::F16,
+                        &device,
+                    )
+                    .unwrap();
+                    let pos = rope.positions(step.positions()).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let y = if handle {
+                        block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    } else {
+                        block.forward(&x, &ctx, |q, k, v| {
+                            step.attend(0, q, k, v, CFG.attn_scale())
+                        })
+                    }
+                    .unwrap();
+                    to_f32(&y).unwrap()
+                })
+                .collect();
+            assert_close(
+                &format!("candidate pass on {}", crate::device::name(&device)),
+                &outputs[1],
+                &outputs[0],
+            );
+        }
+    }
+
+    #[test]
     fn adapters_add_the_scaled_low_rank_updates() {
         for device in devices() {
             let mut raw = layer_raw("l", false, &device);

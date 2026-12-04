@@ -377,7 +377,8 @@ pub fn sdpa_composed(
         .to_dtype(q.dtype())
 }
 
-/// The keys one row of a ragged step may see, as positions of the shared arena.
+/// The keys one row of a ragged step may see, as positions of the shared arena (every position at
+/// most once).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowKeys {
     /// A contiguous run of arena positions (the shared prompt prefix of the row).
