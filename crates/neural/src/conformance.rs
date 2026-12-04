@@ -6,7 +6,12 @@
 //! Every backend crate calls [`run_tiny_rand`] from its own `#[test]`, so MLX, candle and the
 //! reference backend are held to the same numbers and the same tolerance.
 //!
-//! The second half of the file is the **Tier-2 judge harness**: no real judge bundle is shipped
+//! [`run_seam_laws`] holds a backend to the *contract between* its own methods (executable laws
+//! L1-L5 of the seam: prefix reuse, one step against the prefix path, batching, immutability and
+//! chaining, candidate scoring) on the same fixtures; laws prove consistency, the goldens prove
+//! absolute correctness, and a backend needs both.
+//!
+//! The last part of the file is the **Tier-2 judge harness**: no real judge bundle is shipped
 //! with the model packs, so nothing else executes the judge head with weights.
 //! [`write_synthetic_judge_bundle`] writes a tiny random bundle with the tensor names (and, on
 //! request, the `F16` dtype) of a real one, and [`run_judge_roundtrip`] loads it on any backend,
@@ -188,6 +193,248 @@ pub fn run_tiny_rand<B: NeuralBackend>(
         "score",
         max_abs_diff("score", &joint, want("score_joint")?, tol)?,
     ));
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Executable seam laws
+// ---------------------------------------------------------------------------------------------
+
+fn max_diff(name: &str, got: &[f32], want: &[f32]) -> Result<f32, String> {
+    if got.len() != want.len() {
+        return Err(format!(
+            "{name}: {} values against {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    Ok(got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(
+            0.0,
+            |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) },
+        ))
+}
+
+fn logsumexp(v: &[f32]) -> f32 {
+    let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln()
+}
+
+/// Runs the executable seam laws on the `tiny-rand` fixture in `dir` and returns the worst
+/// deviation of each law, or the first violation (tolerance `tol`).
+///
+/// The laws relate the seam's methods to each other, so they need no oracle numbers:
+///
+/// * **L1** prefix prefill plus extension equals a fresh prefill; shrinking a longer cache equals a
+///   fresh shorter prefill; repeating an identical call changes nothing.
+/// * **L2** one beam step equals the prefix path's next-token log-probs at the allowed ids (exact
+///   models only: an SNLM model differs from the exact log-softmax by design).
+/// * **L3** a `B`-beam call equals `B` solo calls, with parents of different lengths and a repeated
+///   parent; the `_no_kv` call equals the KV-producing one.
+/// * **L4** stepping never mutates a parent; children chain (a step from a child equals a step from
+///   the same history prefilled) and outlive their parents.
+/// * **L5** candidate scoring: an empty candidate is `0.0`, a single-token candidate is its
+///   first-token log-prob, a joint score is the chain of steps, the closure term is `weight *
+///   clamp(logsumexp(closure log-probs), -9.5, 0)` and lies in `[-9.5 * weight, 0]`.
+///
+/// A mutant that ignores token positions in `RoPE` can satisfy every law (all paths agree with each
+/// other): the goldens, not the laws, prove absolute correctness.
+///
+/// # Errors
+///
+/// Returns a description of the first load failure or violated law.
+#[allow(clippy::too_many_lines)]
+pub fn run_seam_laws<B: NeuralBackend>(
+    dir: &Path,
+    tol: f32,
+) -> Result<Vec<(&'static str, f32)>, String> {
+    let e = |what: &str, err: &dyn std::fmt::Display| format!("{what}: {err}");
+    let cfg: ModelConfig = serde_json::from_slice(
+        &std::fs::read(dir.join("config.json")).map_err(|x| e("config", &x))?,
+    )
+    .map_err(|x| e("config json", &x))?;
+    let cases: Cases =
+        serde_json::from_slice(&std::fs::read(dir.join("cases.json")).map_err(|x| e("cases", &x))?)
+            .map_err(|x| e("cases json", &x))?;
+    let mut lm =
+        B::Lm::load_file(&cfg, &dir.join("model.safetensors")).map_err(|x| e("load", &x))?;
+    lm.mount_lora(&LoraMountSpec {
+        id: "golden".into(),
+        path: dir.join("lora.safetensors"),
+        scale: 1.0,
+        routing: LoraRouting::Always,
+    })
+    .map_err(|x| e("mount_lora", &x))?;
+    let scales = cases.prefix.lora_scales.clone();
+    let base = cases.prefix.prefix_ids.clone();
+    let allowed = cases.step.allowed.clone();
+    let m = allowed.len();
+
+    let prefill = |ids: &[u32]| -> Result<PrefixCacheOf<B>, String> {
+        let mut c = PrefixCacheOf::<B>::default();
+        lm.ensure_prefix_cached_with_scales(ids, &scales, &mut c)
+            .map_err(|x| e("prefill", &x))?;
+        Ok(c)
+    };
+    let pick =
+        |lps: &[f32], ids: &[u32]| -> Vec<f32> { ids.iter().map(|&i| lps[i as usize]).collect() };
+    let with =
+        |ids: &[u32], more: &[u32]| -> Vec<u32> { ids.iter().chain(more).copied().collect() };
+    let mut report: Vec<(&'static str, f32)> = Vec::new();
+    let mut law = |name: &'static str, worst: f32| -> Result<(), String> {
+        if worst > tol {
+            return Err(format!("{name}: deviation {worst:e} exceeds {tol:e}"));
+        }
+        report.push((name, worst));
+        Ok(())
+    };
+
+    // L1
+    let long = with(&base, &[11, 2, 30]);
+    let mut extended = prefill(&base)?;
+    lm.ensure_prefix_cached_with_scales(&long, &scales, &mut extended)
+        .map_err(|x| e("extend", &x))?;
+    let fresh_long = prefill(&long)?;
+    let mut worst = max_diff(
+        "L1 extension",
+        extended.next_token_log_probs(),
+        fresh_long.next_token_log_probs(),
+    )?;
+    let mut shrunk = prefill(&long)?;
+    lm.ensure_prefix_cached_with_scales(&base, &scales, &mut shrunk)
+        .map_err(|x| e("shrink", &x))?;
+    worst = worst.max(max_diff(
+        "L1 shrink",
+        shrunk.next_token_log_probs(),
+        prefill(&base)?.next_token_log_probs(),
+    )?);
+    let before = extended.next_token_log_probs().to_vec();
+    lm.ensure_prefix_cached_with_scales(&long, &scales, &mut extended)
+        .map_err(|x| e("repeat", &x))?;
+    worst = worst.max(max_diff(
+        "L1 repeat",
+        extended.next_token_log_probs(),
+        &before,
+    )?);
+    law("L1 prefix reuse", worst)?;
+
+    // L2
+    if cfg.snlm_log_z.is_none() {
+        let kv = prefill(&base)?.to_beam_kv();
+        let mut worst = 0.0_f32;
+        for t in [4_u32, 11, 30] {
+            let (lps, _) = lm
+                .step_beams_gather_lps(&[&kv], &[t], &allowed, &scales)
+                .map_err(|x| e("L2 step", &x))?;
+            let want = pick(
+                prefill(&with(&base, &[t]))?.next_token_log_probs(),
+                &allowed,
+            );
+            worst = worst.max(max_diff("L2", &lps, &want)?);
+        }
+        law("L2 step == prefix path", worst)?;
+    }
+
+    // L3
+    let kvs = [3_usize, 5, 2]
+        .iter()
+        .map(|&n| prefill(&base[..n]).map(|c| c.to_beam_kv()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let parents = [&kvs[0], &kvs[1], &kvs[1], &kvs[2]]; // lengths 3, 5, 5 (repeated), 2
+    let tokens = [4_u32, 11, 6, 2];
+    let (batched, kids) = lm
+        .step_beams_gather_lps(&parents, &tokens, &allowed, &scales)
+        .map_err(|x| e("L3 batch", &x))?;
+    if kids.len() != parents.len() || batched.len() != parents.len() * m {
+        return Err(format!(
+            "L3: {} lps and {} children for {} beams of {m} ids",
+            batched.len(),
+            kids.len(),
+            parents.len()
+        ));
+    }
+    let mut worst = 0.0_f32;
+    for (i, (parent, token)) in parents.iter().zip(tokens).enumerate() {
+        let (solo, _) = lm
+            .step_beams_gather_lps(&[*parent], &[token], &allowed, &scales)
+            .map_err(|x| e("L3 solo", &x))?;
+        worst = worst.max(max_diff("L3 beam", &batched[i * m..(i + 1) * m], &solo)?);
+    }
+    let no_kv = lm
+        .step_beams_gather_lps_no_kv(&parents, &tokens, &allowed, &scales)
+        .map_err(|x| e("L3 no_kv", &x))?;
+    worst = worst.max(max_diff("L3 no_kv", &no_kv, &batched)?);
+    law("L3 batch == solo calls", worst)?;
+
+    // L4
+    let parent = prefill(&base)?.to_beam_kv();
+    let first = lm
+        .step_beams_gather_lps(&[&parent], &[4], &allowed, &scales)
+        .map_err(|x| e("L4 step", &x))?
+        .0;
+    let (_, sibling) = lm
+        .step_beams_gather_lps(&[&parent], &[11], &allowed, &scales)
+        .map_err(|x| e("L4 sibling", &x))?;
+    drop(sibling);
+    let (again, kids) = lm
+        .step_beams_gather_lps(&[&parent], &[4], &allowed, &scales)
+        .map_err(|x| e("L4 repeat", &x))?;
+    let mut worst = max_diff("L4 parent unchanged", &again, &first)?;
+    drop(parent); // a child stays valid after its parent is gone
+    let chained = lm
+        .step_beams_gather_lps_no_kv(&[&kids[0]], &[6], &allowed, &scales)
+        .map_err(|x| e("L4 chain", &x))?;
+    let direct_parent = prefill(&with(&base, &[4]))?.to_beam_kv();
+    let direct = lm
+        .step_beams_gather_lps_no_kv(&[&direct_parent], &[6], &allowed, &scales)
+        .map_err(|x| e("L4 direct", &x))?;
+    worst = worst.max(max_diff("L4 chain", &chained, &direct)?);
+    law("L4 immutable parents, chaining children", worst)?;
+
+    // L5
+    let cache = prefill(&base)?;
+    let lp0 = cache.next_token_log_probs().to_vec();
+    let score = |cands: &[Vec<u32>], closure: &[u32], w: f32| -> Result<Vec<f32>, String> {
+        lm.score_candidates_with_closure(&cache, cands, &scales, closure, w)
+            .map_err(|x| e("L5 score", &x))
+    };
+    let mut worst = score(&[vec![]], &[], 0.0)?[0].abs();
+    worst = worst.max(max_diff(
+        "L5 single",
+        &score(&[vec![8]], &[], 0.0)?,
+        &[lp0[8]],
+    )?);
+    let chain = |ids: &[u32]| -> Result<f32, String> {
+        let mut total = lp0[ids[0] as usize];
+        for k in 1..ids.len() {
+            let lps = prefill(&with(&base, &ids[..k]))?;
+            total += lps.next_token_log_probs()[ids[k] as usize];
+        }
+        Ok(total)
+    };
+    let cand = vec![3_u32, 7, 11];
+    worst = worst.max(max_diff(
+        "L5 joint",
+        &score(std::slice::from_ref(&cand), &[], 0.0)?,
+        &[chain(&cand)?],
+    )?);
+    let (closure_ids, w) = (vec![10_u32, 11], 0.8_f32);
+    let (pair, joint) = (vec![3_u32, 7], chain(&[3, 7])?);
+    let end = prefill(&with(&base, &pair))?;
+    let term = w * logsumexp(&pick(end.next_token_log_probs(), &closure_ids)).clamp(-9.5, 0.0);
+    let with_closure = score(&[pair], &closure_ids, w)?[0];
+    worst = worst.max((with_closure - (joint + term)).abs());
+    if !(-9.5 * w - tol..=tol).contains(&(with_closure - joint)) {
+        return Err(format!(
+            "L5: closure term {} outside [{}, 0]",
+            with_closure - joint,
+            -9.5 * w
+        ));
+    }
+    law("L5 candidate scoring", worst)?;
     Ok(report)
 }
 
@@ -685,6 +932,10 @@ mod tests {
     crate::conformance!(reference_backend_matches_python_mlx_oracle: crate::ref_backend::RefBackend);
     #[cfg(chime_mlx)]
     crate::conformance!(mlx_backend_matches_python_mlx_oracle: chime_mlx::MlxBackend);
+
+    crate::seam_laws!(reference_backend_obeys_the_seam_laws: crate::ref_backend::RefBackend);
+    #[cfg(chime_mlx)]
+    crate::seam_laws!(mlx_backend_obeys_the_seam_laws: chime_mlx::MlxBackend);
 
     crate::judge_roundtrip!(reference_judge_roundtrips_a_synthetic_bundle: crate::ref_backend::RefBackend);
     #[cfg(chime_mlx)]

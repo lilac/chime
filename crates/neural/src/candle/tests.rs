@@ -35,6 +35,13 @@ crate::conformance!(
     candle_backend_matches_python_mlx_oracle: chime_candle::CandleBackend
 );
 
+// N.1: the executable seam laws L1-L5 (prefix reuse, step == prefix path, batch == solo calls,
+// immutable parents and chained children, candidate scoring) on the same tiny bundles.
+crate::seam_laws!(
+    #[ignore = "candle engine not landed"]
+    candle_backend_obeys_the_seam_laws: chime_candle::CandleBackend
+);
+
 // N.1: the real Tier-1 model against the shared goldens, 145 checks within the calibrated
 // tolerances. CHIME_REAL_GOLDEN_DIR may name `golden/neural` or its `alt_mlx_0.32.2` build (the
 // MLX build Chime ships); run both.

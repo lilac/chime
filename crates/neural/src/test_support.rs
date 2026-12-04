@@ -9,6 +9,7 @@
 //! |---|---|---|---|
 //! | [`backend_tests!`](crate::backend_tests) | generic `Reranker`, `LoRA`, Route-A beam search | `lib.rs` (next to the bodies) | `candle/tests.rs` |
 //! | [`conformance!`](crate::conformance) | tiny fixtures against the Python MLX oracle (`CHIME_SEAM_GOLDEN`) | `conformance.rs` | `candle/tests.rs` |
+//! | [`seam_laws!`](crate::seam_laws) | executable laws L1-L5 between the seam's own methods (tiny fixtures) | `conformance.rs` | `candle/tests.rs` |
 //! | [`real_golden!`](crate::real_golden) | the real-model goldens, 145 checks (`CHIME_REAL_*`) | `golden.rs` | `candle/tests.rs` |
 //! | [`judge_roundtrip!`](crate::judge_roundtrip) | synthetic Tier-2 judge bundle against `RefBackend` | `conformance.rs` | `candle/tests.rs` |
 //!
@@ -120,6 +121,28 @@ macro_rules! conformance {
                 };
                 match $crate::conformance::run_tiny_rand::<$backend>(&dir, 2e-4) {
                     Ok(rep) => eprintln!("{} {variant}: worst |diff| {rep:?}", stringify!($name)),
+                    Err(msg) => panic!("{} {variant}: {msg}", stringify!($name)),
+                }
+            }
+        }
+    )+};
+}
+
+/// Instantiates [`run_seam_laws`](crate::conformance::run_seam_laws) (laws L1-L5) on the `exact` and
+/// `snlm` tiny fixtures of `CHIME_SEAM_GOLDEN` (tolerance 2e-4): `seam_laws!(#[attrs] test_name:
+/// Backend, ...)`.
+#[macro_export]
+macro_rules! seam_laws {
+    ($($(#[$meta:meta])* $name:ident : $backend:ty),+ $(,)?) => {$(
+        $(#[$meta])*
+        #[test]
+        fn $name() {
+            for variant in ["exact", "snlm"] {
+                let Some(dir) = $crate::test_support::seam_golden_dir(variant) else {
+                    return;
+                };
+                match $crate::conformance::run_seam_laws::<$backend>(&dir, 2e-4) {
+                    Ok(rep) => eprintln!("{} {variant}: worst deviations {rep:?}", stringify!($name)),
                     Err(msg) => panic!("{} {variant}: {msg}", stringify!($name)),
                 }
             }
