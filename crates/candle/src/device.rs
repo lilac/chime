@@ -186,13 +186,6 @@ pub fn nn_error(err: Error) -> NnError {
     }
 }
 
-/// The error returned by the stub bodies of the API-complete landing commit.
-pub(crate) fn not_implemented<T>(what: &str) -> Result<T> {
-    Err(Error::Msg(format!(
-        "chime-candle: `{what}` is not implemented yet"
-    )))
-}
-
 /// Test helpers shared by the unit tests of every module (not part of the public API).
 #[cfg(test)]
 #[allow(
