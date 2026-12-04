@@ -340,6 +340,58 @@ fn a_prefix_run_is_judged_on_the_matched_queries_only() {
     assert_eq!(rep.reference.n, 300);
 }
 
+/// The real engine against itself: the same queries in reverse order, and each query alone in a
+/// fresh process. Scores move by up to 0.032 nats (the prefix cache computes the shared root KV
+/// with different kernel shapes), yet this is a CORRECT run: a judge that rejects it is too tight.
+#[test]
+fn the_real_engines_own_order_noise_is_inside_the_tolerance() {
+    let tk = counter();
+    let Some(r) = reference("dev_suite") else {
+        return;
+    };
+    let Some(dir) = product_dir() else { return };
+    let rules = ParityRules {
+        require_full_coverage: false,
+        ..ParityRules::default()
+    };
+    for (file, n, max_delta, min_top5) in [
+        (
+            "noise/mlx_dev300_reverse_order_cands.jsonl",
+            300,
+            0.0320,
+            297,
+        ),
+        ("noise/mlx_dev25_fresh_process_cands.jsonl", 25, 0.0224, 24),
+    ] {
+        let Ok(noisy) = read_dump(&dir.join(file)) else {
+            skip::<()>(file);
+            continue;
+        };
+        let rep = judge_product_parity(&r, &noisy, &rules, tk.as_ref());
+        assert_eq!(rep.n_matched, n, "{file}");
+        assert!(rep.passed(), "{file}\n{rep}");
+        // it really is noisy (not a copy of the reference) and as small as D2 measured
+        assert!(
+            rep.max_abs_delta > 0.5 * max_delta,
+            "{file}: {}",
+            rep.max_abs_delta
+        );
+        assert!(
+            rep.max_abs_delta < max_delta + 1e-4,
+            "{file}: {}",
+            rep.max_abs_delta
+        );
+        assert_eq!(rep.top1_identical, n, "{file}");
+        assert!(
+            rep.top5_identical >= min_top5,
+            "{file}: {}",
+            rep.top5_identical
+        );
+        // the tolerance leaves at least a factor 15 over the engine's own noise
+        assert!(rep.worst_ratio < 1.0 / 15.0, "{file}: {}", rep.worst_ratio);
+    }
+}
+
 #[test]
 fn the_per_token_slope_is_the_worst_calibrated_one() {
     let Some(root) = golden_root() else { return };
