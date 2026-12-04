@@ -11,6 +11,11 @@
 //! chaining, candidate scoring) on the same fixtures; laws prove consistency, the goldens prove
 //! absolute correctness, and a backend needs both.
 //!
+//! **A NaN is never a small difference.** Every comparator of this file and of [`crate::golden`]
+//! takes its differences from `abs_diff`, which reports a NaN as infinite: `f32::max(x, NaN)` is
+//! `x` and `NaN > tol` is false, so a fold or a tolerance test over raw `(a - b).abs()` would let
+//! an engine with NaN outputs pass.
+//!
 //! The last part of the file is the **Tier-2 judge harness**: no real judge bundle is shipped
 //! with the model packs, so nothing else executes the judge head with weights.
 //! [`write_synthetic_judge_bundle`] writes a tiny random bundle with the tensor names (and, on
@@ -68,27 +73,46 @@ struct Cases {
     score: ScoreCase,
 }
 
-fn max_abs_diff(name: &str, got: &[f32], want: &[f32], tol: f32) -> Result<f32, String> {
+/// `|a - b|`, with a NaN difference reported as **infinite**.
+///
+/// Every comparator of the harness takes its differences from here. A NaN must never look like a
+/// small difference: `f32::max(x, NaN)` is `x`, so `fold(0.0, f32::max)` over raw `(a - b).abs()`
+/// drops a NaN output of the engine under test, and `NaN > tol` is false, so a tolerance test on
+/// a NaN passes. (`inf - inf` is a NaN difference too; no fixture holds an infinity.)
+pub(crate) fn abs_diff(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs();
+    if d.is_nan() { f32::INFINITY } else { d }
+}
+
+/// Largest [`abs_diff`] of two slices of equal length: infinite if either holds a NaN anywhere.
+fn max_diff(name: &str, got: &[f32], want: &[f32]) -> Result<f32, String> {
     if got.len() != want.len() {
         return Err(format!(
-            "{name}: length {} != expected {}",
+            "{name}: length mismatch, {} values against {}",
             got.len(),
             want.len()
         ));
     }
-    let worst = got
+    Ok(got
         .iter()
         .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    if worst > tol {
-        return Err(format!(
+        .map(|(&a, &b)| abs_diff(a, b))
+        .fold(0.0, f32::max))
+}
+
+/// [`max_diff`] held to `tol`.
+fn max_abs_diff(name: &str, got: &[f32], want: &[f32], tol: f32) -> Result<f32, String> {
+    let worst = max_diff(name, got, want)?;
+    // Written as a positive comparison: only a definite `worst <= tol` passes, so a NaN fails.
+    if worst <= tol {
+        Ok(worst)
+    } else {
+        Err(format!(
             "{name}: max |diff| {worst:e} exceeds tolerance {tol:e}; got[..6]={:?} want[..6]={:?}",
             &got[..got.len().min(6)],
             &want[..want.len().min(6)]
-        ));
+        ))
     }
-    Ok(worst)
 }
 
 /// Runs the `tiny-rand` fixture in `dir` on backend `B` and returns the worst absolute error per
@@ -200,24 +224,6 @@ pub fn run_tiny_rand<B: NeuralBackend>(
 // Executable seam laws
 // ---------------------------------------------------------------------------------------------
 
-fn max_diff(name: &str, got: &[f32], want: &[f32]) -> Result<f32, String> {
-    if got.len() != want.len() {
-        return Err(format!(
-            "{name}: {} values against {}",
-            got.len(),
-            want.len()
-        ));
-    }
-    Ok(got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(
-            0.0,
-            |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) },
-        ))
-}
-
 fn logsumexp(v: &[f32]) -> f32 {
     let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln()
@@ -285,11 +291,13 @@ pub fn run_seam_laws<B: NeuralBackend>(
         |ids: &[u32], more: &[u32]| -> Vec<u32> { ids.iter().chain(more).copied().collect() };
     let mut report: Vec<(&'static str, f32)> = Vec::new();
     let mut law = |name: &'static str, worst: f32| -> Result<(), String> {
-        if worst > tol {
-            return Err(format!("{name}: deviation {worst:e} exceeds {tol:e}"));
+        // Only a definite `worst <= tol` passes: a NaN deviation fails (`NaN > tol` is false).
+        if worst <= tol {
+            report.push((name, worst));
+            Ok(())
+        } else {
+            Err(format!("{name}: deviation {worst:e} exceeds {tol:e}"))
         }
-        report.push((name, worst));
-        Ok(())
     };
 
     // L1
@@ -401,7 +409,7 @@ pub fn run_seam_laws<B: NeuralBackend>(
         lm.score_candidates_with_closure(&cache, cands, &scales, closure, w)
             .map_err(|x| e("L5 score", &x))
     };
-    let mut worst = score(&[vec![]], &[], 0.0)?[0].abs();
+    let mut worst = max_diff("L5 empty", &score(&[vec![]], &[], 0.0)?, &[0.0])?;
     worst = worst.max(max_diff(
         "L5 single",
         &score(&[vec![8]], &[], 0.0)?,
@@ -426,7 +434,7 @@ pub fn run_seam_laws<B: NeuralBackend>(
     let end = prefill(&with(&base, &pair))?;
     let term = w * logsumexp(&pick(end.next_token_log_probs(), &closure_ids)).clamp(-9.5, 0.0);
     let with_closure = score(&[pair], &closure_ids, w)?[0];
-    worst = worst.max((with_closure - (joint + term)).abs());
+    worst = worst.max(abs_diff(with_closure, joint + term));
     if !(-9.5 * w - tol..=tol).contains(&(with_closure - joint)) {
         return Err(format!(
             "L5: closure term {} outside [{}, 0]",
@@ -746,7 +754,7 @@ fn score_cases<J: ListwiseJudge>(
 fn worst_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
-        .map(|(x, y)| (x - y).abs())
+        .map(|(&x, &y)| abs_diff(x, y))
         .fold(0.0, f32::max)
 }
 
@@ -895,7 +903,7 @@ pub fn run_judge_roundtrip<B: NeuralBackend>(
                     .map_or(0.0, |b| b.score)
         })
         .sum();
-    if shift.abs() > 1e-4 {
+    if shift.is_nan() || shift.abs() > 1e-4 {
         return Err(format!(
             "the judge deltas are not zero-centered (sum {shift:e})"
         ));
@@ -906,7 +914,7 @@ pub fn run_judge_roundtrip<B: NeuralBackend>(
             .iter()
             .find(|w| w.text == c.text)
             .ok_or_else(|| format!("tier-2 lost candidate `{}`", c.text))?;
-        tier2_worst = tier2_worst.max((c.score - w.score).abs());
+        tier2_worst = tier2_worst.max(abs_diff(c.score, w.score));
     }
     if tier2_worst > tol {
         return Err(format!(
@@ -927,7 +935,13 @@ pub fn run_judge_roundtrip<B: NeuralBackend>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use chime_nn::{Backend, BackendKind, ComputeDevice, NnError};
+
     use super::*;
+    use crate::{
+        GhostDrafter, LoraAdapterInfo, SmartPunct,
+        ref_backend::{NoHead, RefBeamKv, RefHidden, RefJudge, RefLm, RefPrefixCache},
+    };
 
     crate::conformance!(reference_backend_matches_python_mlx_oracle: crate::ref_backend::RefBackend);
     #[cfg(chime_mlx)]
@@ -1084,4 +1098,400 @@ mod tests {
         assert!(j.score_markers(&[3, 9], &[2]).is_err());
         assert!(j.score_markers(&[], &[0]).is_err());
     }
+
+    // -----------------------------------------------------------------------------------------
+    // The comparators: a NaN is never a small difference
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_nan_difference_is_infinite_never_small() {
+        assert!(abs_diff(f32::NAN, 0.0).is_infinite());
+        assert!(abs_diff(0.0, f32::NAN).is_infinite());
+        assert!(abs_diff(f32::NAN, f32::NAN).is_infinite());
+        assert!((abs_diff(1.0, 3.5) - 2.5).abs() < 1e-6);
+        assert!((abs_diff(-1.0, -3.5) - 2.5).abs() < 1e-6);
+        assert!(abs_diff(2.0, 2.0) < 1e-12);
+    }
+
+    #[test]
+    fn the_comparators_fail_a_nan_wherever_it_sits() {
+        let want = [0.5_f32, -1.0, -2.0, -3.0];
+        assert!(max_abs_diff("same", &want, &want, 1e-6).is_ok());
+        assert!(max_diff("same", &want, &want).unwrap() < 1e-12);
+        for at in 0..want.len() {
+            let mut got = want;
+            got[at] = f32::NAN;
+            let err = max_abs_diff("x", &got, &want, 1e-3).unwrap_err();
+            assert!(err.contains("exceeds"), "NaN at [{at}]: {err}");
+            assert!(max_diff("x", &got, &want).unwrap().is_infinite(), "[{at}]");
+            assert!(worst_diff(&got, &want).is_infinite(), "[{at}]");
+        }
+        // a NaN tolerance fails closed; a short output is an error, not a pass over the common part
+        assert!(max_abs_diff("tol", &want, &want, f32::NAN).is_err());
+        assert!(max_abs_diff("len", &want[..3], &want, 1.0).is_err());
+        assert!(max_diff("len", &want[..3], &want).is_err());
+        // a real deviation is returned inside the tolerance and rejected outside it
+        let mut off = want;
+        off[2] += 0.25;
+        assert!((max_abs_diff("in", &off, &want, 0.3).unwrap() - 0.25).abs() < 1e-6);
+        assert!(max_abs_diff("out", &off, &want, 0.2).is_err());
+    }
+
+    /// A judge whose every score is NaN.
+    #[derive(Debug)]
+    struct NanJudge;
+
+    impl ListwiseJudge for NanJudge {
+        fn try_load(_model_dir: &Path, _cfg: &ModelConfig) -> Result<Option<Self>, NeuralError> {
+            Ok(None)
+        }
+
+        fn score_markers(&self, _ids: &[u32], markers: &[usize]) -> Result<Vec<f32>, NeuralError> {
+            Ok(vec![f32::NAN; markers.len()])
+        }
+    }
+
+    #[test]
+    fn the_judge_harness_rejects_nan_scores() {
+        let cases = vec![(vec![1_u32, 2, 3], vec![1_usize])];
+        let err = score_cases(&NanJudge, &cases, "nan judge").unwrap_err();
+        assert!(err.contains("nan judge case 0"), "{err}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Mutation tests of the harness itself: an engine that emits NaN must fail it
+    // -----------------------------------------------------------------------------------------
+
+    /// Which output of the reference backend [`Faulty`] replaces by NaN.
+    mod fault {
+        /// No fault: the wrapper is transparent (the control).
+        pub const NONE: u8 = 0;
+        /// The next-token log-probs of every prefix cache.
+        pub const PREFIX: u8 = 1;
+        /// The log-probs of `step_beams_gather_lps` (the child KV handles stay valid).
+        pub const STEP: u8 = 2;
+        /// The log-probs of `step_beams_gather_lps_no_kv`.
+        pub const STEP_NO_KV: u8 = 3;
+        /// Every candidate score.
+        pub const SCORE: u8 = 4;
+        /// Only the score of an EMPTY candidate.
+        pub const SCORE_EMPTY: u8 = 5;
+        /// Only the scores of calls that add a closure term.
+        pub const SCORE_CLOSURE: u8 = 6;
+    }
+
+    /// The reference backend with one output class replaced by NaN (`F` is a code of [`fault`]).
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Faulty<const F: u8>;
+
+    impl<const F: u8> Backend for Faulty<F> {
+        const KIND: BackendKind = BackendKind::Reference;
+
+        fn configure(_model_dir: &Path) {}
+
+        fn set_cache_limit(_bytes: usize) {}
+
+        fn clear_cache() {}
+
+        fn set_compute_device(_device: ComputeDevice) -> Result<(), NnError> {
+            Ok(())
+        }
+    }
+
+    impl<const F: u8> NeuralBackend for Faulty<F> {
+        type Lm = FaultyLm<F>;
+        type SmartPunct = NoHead;
+        type Eagle = NoHead;
+        type Judge = RefJudge;
+    }
+
+    fn unsupported() -> NeuralError {
+        NeuralError::Safetensors("the faulty test backend has no heads".into())
+    }
+
+    impl<const F: u8> SmartPunct<FaultyLm<F>> for NoHead {
+        fn load_safetensors(_path: &Path) -> Result<Self, NeuralError> {
+            Err(unsupported())
+        }
+
+        fn predict_last(&self, _h_seq: &RefHidden) -> Result<(usize, f32), NeuralError> {
+            Err(unsupported())
+        }
+    }
+
+    impl<const F: u8> GhostDrafter<FaultyLm<F>> for NoHead {
+        fn load_dir(_model_dir: &Path, _base_cfg: &ModelConfig) -> Result<Self, NeuralError> {
+            Err(unsupported())
+        }
+
+        fn draft_phrase(
+            &self,
+            _backbone: &FaultyLm<F>,
+            _prompt_ids: &[u32],
+            _h_seq: &RefHidden,
+            _vocab_tokens: &[String],
+        ) -> Result<Option<String>, NeuralError> {
+            Err(unsupported())
+        }
+    }
+
+    /// Prefix cache of [`FaultyLm`]: the reference cache plus the (possibly corrupted) log-probs
+    /// the harness is shown.
+    #[derive(Debug, Default)]
+    struct FaultyCache<const F: u8> {
+        inner: RefPrefixCache,
+        shown: Vec<f32>,
+    }
+
+    impl<const F: u8> PrefixCache for FaultyCache<F> {
+        type BeamKv = RefBeamKv;
+
+        fn next_token_log_probs(&self) -> &[f32] {
+            &self.shown
+        }
+
+        fn to_beam_kv(&self) -> RefBeamKv {
+            self.inner.to_beam_kv()
+        }
+    }
+
+    #[derive(Debug)]
+    struct FaultyLm<const F: u8>(RefLm);
+
+    impl<const F: u8> CausalLm for FaultyLm<F> {
+        type PrefixCache = FaultyCache<F>;
+        type BeamKv = RefBeamKv;
+        type Hidden = RefHidden;
+
+        fn load_file(cfg: &ModelConfig, st_path: &Path) -> Result<Self, NeuralError> {
+            RefLm::load_file(cfg, st_path).map(Self)
+        }
+
+        fn load_dir(cfg: &ModelConfig, model_dir: &Path) -> Result<Self, NeuralError> {
+            RefLm::load_dir(cfg, model_dir).map(Self)
+        }
+
+        fn mount_lora(&mut self, spec: &LoraMountSpec) -> Result<(), NeuralError> {
+            self.0.mount_lora(spec)
+        }
+
+        fn config(&self) -> &ModelConfig {
+            self.0.config()
+        }
+
+        fn lora_adapters(&self) -> impl ExactSizeIterator<Item = LoraAdapterInfo<'_>> {
+            self.0.lora_adapters()
+        }
+
+        fn ensure_prefix_cached_with_scales(
+            &self,
+            prefix_ids: &[u32],
+            lora_scales: &[f32],
+            cache: &mut FaultyCache<F>,
+        ) -> Result<(), NeuralError> {
+            self.0
+                .ensure_prefix_cached_with_scales(prefix_ids, lora_scales, &mut cache.inner)?;
+            cache.shown = cache.inner.next_token_log_probs().to_vec();
+            if F == fault::PREFIX {
+                cache.shown.fill(f32::NAN);
+            }
+            Ok(())
+        }
+
+        fn score_candidates_with_closure(
+            &self,
+            cache: &FaultyCache<F>,
+            cands: &[Vec<u32>],
+            lora_scales: &[f32],
+            closure_token_ids: &[u32],
+            closure_weight: f32,
+        ) -> Result<Vec<f32>, NeuralError> {
+            let mut out = self.0.score_candidates_with_closure(
+                &cache.inner,
+                cands,
+                lora_scales,
+                closure_token_ids,
+                closure_weight,
+            )?;
+            for (score, cand) in out.iter_mut().zip(cands) {
+                let hit = match F {
+                    fault::SCORE => true,
+                    fault::SCORE_EMPTY => cand.is_empty(),
+                    fault::SCORE_CLOSURE => !closure_token_ids.is_empty() && closure_weight > 0.0,
+                    _ => false,
+                };
+                if hit {
+                    *score = f32::NAN;
+                }
+            }
+            Ok(out)
+        }
+
+        fn step_beams_gather_lps(
+            &self,
+            beam_parents: &[&RefBeamKv],
+            step_tokens: &[u32],
+            allowed_next_ids: &[u32],
+            lora_scales: &[f32],
+        ) -> Result<(Vec<f32>, Vec<RefBeamKv>), NeuralError> {
+            let (mut lps, kids) = self.0.step_beams_gather_lps(
+                beam_parents,
+                step_tokens,
+                allowed_next_ids,
+                lora_scales,
+            )?;
+            if F == fault::STEP {
+                lps.fill(f32::NAN);
+            }
+            Ok((lps, kids))
+        }
+
+        fn step_beams_gather_lps_no_kv(
+            &self,
+            beam_parents: &[&RefBeamKv],
+            step_tokens: &[u32],
+            allowed_next_ids: &[u32],
+            lora_scales: &[f32],
+        ) -> Result<Vec<f32>, NeuralError> {
+            let mut lps = self.0.step_beams_gather_lps_no_kv(
+                beam_parents,
+                step_tokens,
+                allowed_next_ids,
+                lora_scales,
+            )?;
+            if F == fault::STEP_NO_KV {
+                lps.fill(f32::NAN);
+            }
+            Ok(lps)
+        }
+
+        fn forward_hidden_sequence(&self, tokens: &[u32]) -> Result<RefHidden, NeuralError> {
+            self.0.forward_hidden_sequence(tokens)
+        }
+    }
+
+    fn oracle<const F: u8>(dir: &Path) -> Result<(), String> {
+        run_tiny_rand::<Faulty<F>>(dir, 2e-4).map(drop)
+    }
+
+    fn laws<const F: u8>(dir: &Path) -> Result<(), String> {
+        run_seam_laws::<Faulty<F>>(dir, 2e-4).map(drop)
+    }
+
+    /// Poisons, one output class at a time, everything that a comparator of `run_seam_laws` (and,
+    /// with `oracle_fixture`, of `run_tiny_rand`) reads, and lists every place where the harness
+    /// still passed, or failed somewhere other than in the comparator that owns that output.
+    /// `l2` says whether law L2 runs (exact models only).
+    fn nan_holes(dir: &Path, oracle_fixture: bool, l2: bool) -> Vec<String> {
+        use fault::{NONE, PREFIX, SCORE, SCORE_CLOSURE, SCORE_EMPTY, STEP, STEP_NO_KV};
+        // the control: the wrapper itself changes nothing
+        if oracle_fixture {
+            oracle::<NONE>(dir).unwrap();
+        }
+        laws::<NONE>(dir).unwrap();
+
+        let mut missed: Vec<String> = Vec::new();
+        let mut expect =
+            |runner: &str, fault: &str, got: Result<(), String>, needle: &str| match got {
+                Ok(()) => missed.push(format!("{runner} PASSED an engine whose {fault} is NaN")),
+                Err(e) if !e.contains(needle) => missed.push(format!(
+                    "{runner} failed on NaN {fault} but not in `{needle}`: {e}"
+                )),
+                Err(_) => {}
+            };
+        if oracle_fixture {
+            expect(
+                "oracle",
+                "prefix log-probs",
+                oracle::<PREFIX>(dir),
+                "prefix: max |diff|",
+            );
+            expect(
+                "oracle",
+                "step log-probs",
+                oracle::<STEP>(dir),
+                "step: max |diff|",
+            );
+            expect(
+                "oracle",
+                "no-KV step log-probs",
+                oracle::<STEP_NO_KV>(dir),
+                "step2: max |diff|",
+            );
+            expect(
+                "oracle",
+                "candidate scores",
+                oracle::<SCORE>(dir),
+                "score: max |diff|",
+            );
+            expect(
+                "oracle",
+                "closure scores",
+                oracle::<SCORE_CLOSURE>(dir),
+                "score: max |diff|",
+            );
+        }
+        expect("laws", "prefix log-probs", laws::<PREFIX>(dir), "L1");
+        expect(
+            "laws",
+            "step log-probs",
+            laws::<STEP>(dir),
+            if l2 { "L2" } else { "L3" },
+        );
+        expect(
+            "laws",
+            "no-KV step log-probs",
+            laws::<STEP_NO_KV>(dir),
+            "L3",
+        );
+        expect("laws", "candidate scores", laws::<SCORE>(dir), "L5");
+        expect("laws", "closure scores", laws::<SCORE_CLOSURE>(dir), "L5");
+        // no candidate of the oracle fixture is empty: only law L5 reads this output
+        expect(
+            "laws",
+            "empty-candidate score",
+            laws::<SCORE_EMPTY>(dir),
+            "L5",
+        );
+        missed
+    }
+
+    /// A harness whose comparators drop NaN (`f32::max(x, NaN)` is `x`, `NaN > tol` is false) lets
+    /// an engine with NaN outputs pass. Hermetic: the backbone of the synthetic judge bundle (the
+    /// shape of the `tiny-rand` fixture), a demo `LoRA` and the cases of the `tiny-rand` fixture
+    /// make a law fixture that needs no oracle numbers.
+    #[test]
+    fn a_nan_from_the_engine_fails_the_seam_laws() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = write_synthetic_judge_bundle(dir.path(), 7, JudgeDtype::F32).unwrap();
+        std::fs::rename(&bundle.weights, dir.path().join("model.safetensors")).unwrap();
+        crate::TinyModelBuilder::write_demo_lora(&dir.path().join("lora.safetensors"), 32, 64, 3)
+            .unwrap();
+        std::fs::write(dir.path().join("cases.json"), LAW_CASES).unwrap();
+        let missed = nan_holes(dir.path(), false, true);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    /// The same on the `tiny-rand` oracle fixture (`CHIME_SEAM_GOLDEN`), where the comparators of
+    /// `run_tiny_rand` read the poisoned outputs as well.
+    #[test]
+    fn a_nan_from_the_engine_fails_the_python_oracle_check() {
+        for variant in ["exact", "snlm"] {
+            let Some(dir) = crate::test_support::seam_golden_dir(variant) else {
+                return;
+            };
+            let missed = nan_holes(&dir, true, variant == "exact");
+            assert!(missed.is_empty(), "{variant}:\n{}", missed.join("\n"));
+        }
+    }
+
+    /// `cases.json` of `tiny-rand-v1/exact` (token ids below 48; the oracle numbers are not used).
+    const LAW_CASES: &str = r#"{
+        "prefix": {"prefix_ids": [0, 5, 9, 3, 7], "lora_scales": [0.6]},
+        "step": {"parents": [[0, 5, 9, 3, 7], [0, 5, 9]], "step_tokens": [4, 11],
+                 "allowed": [1, 2, 3, 4, 5, 8, 13, 21, 34, 40, 47], "lora_scales": [0.6]},
+        "step2": {"step_tokens": [6, 2], "allowed": [0, 3, 6, 9, 12, 30, 31, 32]},
+        "score": {"prefix_ids": [0, 5, 9], "cands": [[3, 7], [3, 7, 11, 2], [8], [12, 1, 1]],
+                  "closure_ids": [10, 11], "closure_weight": 0.8}
+    }"#;
 }
