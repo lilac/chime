@@ -212,9 +212,7 @@ final class BackgroundVoiceDaemon {
                     targetFormat: targetFormat,
                     gate: gate,
                     onPCM: { chunk in
-                        Task {
-                            await backend.pushPCM(chunk)
-                        }
+                        backend.pushPCMSync(chunk)
                     },
                     onLevel: { level in
                         Task { @MainActor in
@@ -271,7 +269,10 @@ final class BackgroundVoiceDaemon {
         lastActivityDate = Date()
 
         let backend = ChimeVoiceBackendFactory.shared
-        if backend.isNativeInferenceAvailable,
+        // Never cold-load MLX Metal weights while backgrounded (iOS terminates background Metal GPU
+        // submissions); only load if we happen to be in foreground.
+        if UIApplication.shared.applicationState != .background,
+           backend.isNativeInferenceAvailable,
            let packDir = ChimeAppGroup.activeVoicePackDirectory()
         {
             try? await backend.loadModel(at: packDir)

@@ -81,6 +81,7 @@ final class KeyboardViewController: UIInputViewController {
         isKeyboardVisible = false
         voiceDecodingWatchdog?.cancel()
         voiceDecodingWatchdog = nil
+        qwertyView.flushTouchCalibrationIfNeeded()
         flushMarkedPreeditIfNeeded()
     }
 
@@ -628,42 +629,11 @@ final class KeyboardViewController: UIInputViewController {
         let topK = min(CoreMLMicroReranker.maxCandidates, snapshotCandidates.count)
         let texts = snapshotCandidates.prefix(topK).map(\.text)
         let scores = snapshotCandidates.prefix(topK).map(\.score)
-        let needsGuidedBeam = resp.preeditText.count >= 8
-            || (snapshotCandidates.first?.text.contains(where: { $0 == "的" || $0 == "地" || $0 == "得" }) == true)
 
+        // Strictly asynchronous off-main-thread ANE rescore (zero synchronous `workerQueue.sync`
+        // stalls on `@MainActor` so rapid two-thumb typing stays instantaneously responsive!).
         let work = DispatchWorkItem { [weak self] in
             guard let strongSelf = self else { return }
-            if needsGuidedBeam {
-                // Wave 11c: Warm model off-main, then run Rust mid-sentence ANE beam guidance
-                // (`+88` Top-5 ceiling on long sentences) + `{的, 地, 得}` polish (`~2-3 ms` total).
-                CoreMLMicroReranker.shared.prepareWarm(generation: gen) { [weak strongSelf] warm in
-                    guard let self = strongSelf,
-                          warm,
-                          self.microRerankGen == gen,
-                          !self.isGridExpanded,
-                          !self.isSecureTextField,
-                          let bridge = self.engineBridge
-                    else { return }
-                    guard let guidedResp = bridge.rescoreGuided(generationID: resp.generationID, scorer: { left, cands in
-                        CoreMLMicroReranker.shared.scoreBatchSync(
-                            leftContext: left,
-                            candidates: cands,
-                            scale: CoreMLMicroReranker.guidedBeamScale
-                        )
-                    }),
-                          !guidedResp.candidates.isEmpty
-                    else { return }
-
-                    // Skip UI redraw if candidate order and Top-1 text are identical.
-                    if guidedResp.candidates.prefix(6).map(\.text) == snapshotCandidates.prefix(6).map(\.text) {
-                        return
-                    }
-                    self.microRerankedEngineIndices = nil
-                    self.lastResponse = guidedResp
-                    self.refreshUI()
-                }
-                return
-            }
 
             CoreMLMicroReranker.shared.rescore(
                 leftContext: leftContext,
@@ -717,7 +687,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         microRerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55), execute: work)
     }
 
     private func flushMarkedPreeditIfNeeded() {
@@ -821,34 +791,49 @@ final class KeyboardViewController: UIInputViewController {
         syncSurroundingContext()
     }
 
-    /// Standard documented iOS App Extension responder-chain URL handoff to open `chime://dictate`
+    /// Standard iOS 18+ App Extension responder-chain URL handoff to open `chime://dictate`
     /// inside host `Chime.app` without referencing unavailable `UIApplication.shared`.
     ///
-    /// Strictly targets `UIApplication` (skipping `UIScene`, whose `openURL:options:completionHandler:`
-    /// expects `UISceneOpenExternalURLOptions` rather than `NSDictionary` and throws
-    /// `NSInvalidArgumentException` if passed a dictionary!).
+    /// Passes a real ObjC completion block (`@convention(block) (Bool) -> Void`) to
+    /// `openURL:options:completionHandler:` (required on iOS 18+, where legacy `openURL:` is a no-op)
+    /// and falls back to `extensionContext?.open(url)` if the responder chain yields no `UIApplication`.
     private func openURLViaResponderChain(_ url: URL) {
         let modernSelector = NSSelectorFromString("openURL:options:completionHandler:")
-        let legacySelector = NSSelectorFromString("openURL:")
-        typealias ModernOpenIMP = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+        typealias CompletionBlock = @convention(block) (Bool) -> Void
+        typealias ModernOpenIMP = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, CompletionBlock?) -> Void
+
+        let completion: CompletionBlock = { [weak self] opened in
+            if !opened {
+                Task { @MainActor [weak self] in
+                    self?.candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
+                }
+            }
+        }
 
         var responder: UIResponder? = self
         while let current = responder {
-            if let application = current as? UIApplication {
-                if application.responds(to: modernSelector),
-                   let method = class_getInstanceMethod(type(of: application), modernSelector)
-                {
-                    let imp = method_getImplementation(method)
-                    let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
-                    fn(application, modernSelector, url as NSURL, NSDictionary(), nil)
-                    return
-                }
-                if application.responds(to: legacySelector) {
-                    _ = application.perform(legacySelector, with: url)
-                    return
-                }
+            if let application = current as? UIApplication,
+               application.responds(to: modernSelector),
+               let method = class_getInstanceMethod(type(of: application), modernSelector)
+            {
+                let imp = method_getImplementation(method)
+                let fn = unsafeBitCast(imp, to: ModernOpenIMP.self)
+                fn(application, modernSelector, url as NSURL, NSDictionary(), completion)
+                return
             }
             responder = current.next
+        }
+
+        if let extCtx = extensionContext {
+            extCtx.open(url) { [weak self] opened in
+                if !opened {
+                    Task { @MainActor [weak self] in
+                        self?.candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
+                    }
+                }
+            }
+        } else {
+            candidateBar.showTransientHint("请打开 Chime 主 App 开启离线语音")
         }
     }
 }

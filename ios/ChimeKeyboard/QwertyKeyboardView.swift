@@ -113,6 +113,7 @@ final class QwertyKeyboardView: UIView {
     private var keyCalibration: [String: KeyOffsetEMA] = [:]
     private var pendingTouchSamples: [PendingTouchSample] = []
     private var sequenceHadBackspace: Bool = false
+    private var commitsSinceCalibrationPersist: Int = 0
 
     private var currentPage: Page = .letters
     private var shiftState: ShiftState = .off
@@ -161,8 +162,8 @@ final class QwertyKeyboardView: UIView {
             if subLabel.isHidden {
                 label.frame = bounds.insetBy(dx: 2, dy: 2)
             } else {
-                subLabel.frame = CGRect(x: 2, y: 1.5, width: max(0, bounds.width - 4.5), height: 10)
-                label.frame = CGRect(x: 2, y: 8, width: max(0, bounds.width - 4), height: max(0, bounds.height - 10))
+                subLabel.frame = CGRect(x: 3, y: 2.5, width: max(0, bounds.width - 7), height: 11)
+                label.frame = CGRect(x: 2, y: 9, width: max(0, bounds.width - 4), height: max(0, bounds.height - 11))
             }
             let iconSide = min(bounds.width, bounds.height) * 0.48
             iconView.frame = CGRect(
@@ -556,6 +557,17 @@ final class QwertyKeyboardView: UIView {
             cur.muY = min(Self.maxCalibratedNormOffsetY, max(-Self.maxCalibratedNormOffsetY, nextY))
             keyCalibration[sample.key] = cur
         }
+        commitsSinceCalibrationPersist += 1
+        if commitsSinceCalibrationPersist >= 10 {
+            commitsSinceCalibrationPersist = 0
+            persistTouchCalibration()
+        }
+    }
+
+    /// Flushes any dirty per-key calibration offsets when the keyboard disappears.
+    func flushTouchCalibrationIfNeeded() {
+        guard commitsSinceCalibrationPersist > 0 else { return }
+        commitsSinceCalibrationPersist = 0
         persistTouchCalibration()
     }
 
@@ -649,14 +661,24 @@ final class QwertyKeyboardView: UIView {
         let pdy = (touchPoint.y - primaryCenter.y) / keyPitchY
         let primaryDistSq = pdx * pdx + pdy * pdy
 
-        // Center taps (< 0.28 key pitch from calibrated center) are unambiguous — emit zero neighbor overhead!
-        if primaryDistSq < 0.078 {
+        // Center taps (< 0.37 key pitch from calibrated center) are unambiguous — emit zero neighbor overhead!
+        if primaryDistSq < 0.14 {
             return []
         }
 
-        // Gaussian sigma = 0.58 key pitches (`2 * sigma^2 ≈ 0.67`).
-        let twoSigmaSq: CGFloat = 0.67
+        // Gaussian sigma = 0.52 key pitches (`2 * sigma^2 ≈ 0.54`).
+        let twoSigmaSq: CGFloat = 0.54
         var ranked: [(String, Float)] = []
+
+        // Only apply validNextKeyMask discount when the primary key itself is NOT a valid next Pinyin key
+        // (avoids discounting a cross-row neighbor like `l` when the user already tapped valid `m`).
+        let primaryIsValidNext: Bool = {
+            guard validNextKeyMask != 0,
+                  let ascii = primaryChar.utf8.first,
+                  ascii >= 97 && ascii <= 122
+            else { return true }
+            return (validNextKeyMask & (1 << UInt32(ascii - 97))) != 0
+        }()
 
         for cap in keyCaps {
             guard case .letter(let ch) = cap.spec.kind, ch != primaryChar else { continue }
@@ -669,20 +691,21 @@ final class QwertyKeyboardView: UIView {
             let dx = (touchPoint.x - neighborCenter.x) / keyPitchX
             let dy = (touchPoint.y - neighborCenter.y) / keyPitchY
             let distSq = dx * dx + dy * dy
-            // Consider immediate 2D neighborhood within ~1.45 key pitches of touch point.
-            guard distSq <= 2.10 else { continue }
-            let deltaSq = max(0.05, distSq - primaryDistSq)
+            // Restrict to immediate adjacent border keys (<= 1.16 key pitches; never jumps rows like `m -> l`).
+            guard distSq <= 1.35 else { continue }
+            let deltaSq = max(0.08, distSq - primaryDistSq)
             var cost = Float(deltaSq / twoSigmaSq)
-            if validNextKeyMask != 0,
+            if !primaryIsValidNext,
+               validNextKeyMask != 0,
                let ascii = ch.utf8.first,
                ascii >= 97 && ascii <= 122
             {
                 let bit: UInt32 = 1 << UInt32(ascii - 97)
                 if (validNextKeyMask & bit) != 0 {
-                    cost = max(0.05, cost - 0.25)
+                    cost = max(0.08, cost - 0.20)
                 }
             }
-            if cost <= 1.85 {
+            if cost <= 1.65 {
                 ranked.append((ch, (cost * 100).rounded() / 100))
             }
         }

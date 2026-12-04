@@ -35,9 +35,13 @@ final class AudioCaptureManager {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // Use `.default` mode (not `.measurement`) so iOS enables natural microphone gain
-            // for speech capture & vivid real-time waveform metering.
-            try session.setCategory(.record, mode: .default, options: [.duckOthers])
+            // Match `BackgroundVoiceDaemon`'s `.playAndRecord` category so foreground capture and
+            // background keepalive never thrash `AVAudioSession` categories!
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP]
+            )
             try session.setPreferredSampleRate(16_000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
@@ -93,14 +97,16 @@ final class AudioCaptureManager {
         }
     }
 
-    func stopRecording() {
+    func stopRecording(deactivateSession: Bool = true) {
         elapsedTimer?.invalidate()
         elapsedTimer = nil
         if engine.isRunning {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         isRecording = false
         currentLevel = 0
         smoothedLevel = 0

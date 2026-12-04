@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if canImport(ChimeVoice)
 import ChimeVoice
 #endif
@@ -22,7 +23,8 @@ public protocol ChimeVoiceBackend: Sendable {
 
     func loadModel(at directory: URL) async throws
     func setCPUMode(_ useCPU: Bool) async
-    func pushPCM(_ samples: [Float]) async
+    /// Thread-safe, strictly ordered synchronous PCM append safe to call directly from CoreAudio taps.
+    nonisolated func pushPCMSync(_ samples: [Float])
     func resetAudio() async
     func flush(systemPrompt: String, outputStyle: String) async -> VoiceTranscriptionResult
     func unload() async
@@ -52,7 +54,13 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
     public nonisolated let isNativeInferenceAvailable = true
     public nonisolated let diagnosticStatus = "就绪（进程内 Metal GPU 推理，零子进程）"
 
-    private nonisolated(unsafe) var handle: OpaquePointer?
+    private struct SendableHandle: @unchecked Sendable {
+        let ptr: OpaquePointer
+    }
+    private final class HandleBox: @unchecked Sendable {
+        var handle: SendableHandle?
+    }
+    private let handleLock = OSAllocatedUnfairLock(initialState: HandleBox())
     private var loadedDir: URL?
 
     private struct FFIResult: Decodable {
@@ -65,13 +73,19 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
     public init() {}
 
     deinit {
-        if let handle {
-            chime_voice_inprocess_destroy(handle)
+        let existing = handleLock.withLock { box -> SendableHandle? in
+            let h = box.handle
+            box.handle = nil
+            return h
+        }
+        if let existing {
+            chime_voice_inprocess_destroy(existing.ptr)
         }
     }
 
     public func loadModel(at directory: URL) async throws {
-        if loadedDir == directory, handle != nil {
+        let isLoaded = handleLock.withLock { $0.handle != nil }
+        if loadedDir == directory, isLoaded {
             return
         }
         for file in ["model.safetensors", "voice_config.json", "vocab.json", "merges.txt"] {
@@ -79,18 +93,31 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
                 throw ChimeVoiceBackendError.missingModelFiles(file)
             }
         }
-        if let existing = handle {
-            chime_voice_inprocess_destroy(existing)
-            handle = nil
+        let oldHandle = handleLock.withLock { box -> SendableHandle? in
+            let h = box.handle
+            box.handle = nil
+            return h
+        }
+        if let oldHandle {
+            chime_voice_inprocess_destroy(oldHandle.ptr)
             loadedDir = nil
         }
         let created: OpaquePointer? = directory.path.withCString { ptr in
             chime_voice_inprocess_create(ptr)
         }
         guard let created else {
-            throw ChimeVoiceBackendError.modelLoadFailed(directory.lastPathComponent)
+            var detail = directory.lastPathComponent
+            if let errPtr = chime_voice_inprocess_last_error() {
+                defer { chime_string_free(errPtr) }
+                let msg = String(cString: errPtr)
+                if !msg.isEmpty {
+                    detail = msg
+                }
+            }
+            throw ChimeVoiceBackendError.modelLoadFailed(detail)
         }
-        self.handle = created
+        let wrapped = SendableHandle(ptr: created)
+        handleLock.withLock { $0.handle = wrapped }
         self.loadedDir = directory
     }
 
@@ -98,21 +125,27 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
         _ = chime_voice_inprocess_set_cpu_mode(useCPU)
     }
 
-    public func pushPCM(_ samples: [Float]) async {
-        guard let handle, !samples.isEmpty else { return }
-        samples.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            chime_voice_inprocess_push_pcm(handle, base, buf.count)
+    public nonisolated func pushPCMSync(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        handleLock.withLock { box in
+            guard let handle = box.handle else { return }
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                chime_voice_inprocess_push_pcm(handle.ptr, base, buf.count)
+            }
         }
     }
 
     public func resetAudio() async {
-        guard let handle else { return }
-        chime_voice_inprocess_reset(handle)
+        handleLock.withLock { box in
+            if let handle = box.handle {
+                chime_voice_inprocess_reset(handle.ptr)
+            }
+        }
     }
 
     public func flush(systemPrompt: String, outputStyle: String) async -> VoiceTranscriptionResult {
-        guard let handle else {
+        guard let handle = handleLock.withLock({ $0.handle }) else {
             return VoiceTranscriptionResult(
                 text: "",
                 elapsedMs: 0,
@@ -122,7 +155,7 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
         }
         let rawPtr: UnsafeMutablePointer<CChar>? = systemPrompt.withCString { promptPtr in
             outputStyle.withCString { stylePtr in
-                chime_voice_inprocess_flush(handle, promptPtr, stylePtr)
+                chime_voice_inprocess_flush(handle.ptr, promptPtr, stylePtr)
             }
         }
         guard let rawPtr else {
@@ -153,9 +186,13 @@ public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
     }
 
     public func unload() async {
-        if let handle {
-            chime_voice_inprocess_destroy(handle)
-            self.handle = nil
+        let oldHandle = handleLock.withLock { box -> SendableHandle? in
+            let h = box.handle
+            box.handle = nil
+            return h
+        }
+        if let oldHandle {
+            chime_voice_inprocess_destroy(oldHandle.ptr)
             self.loadedDir = nil
         }
     }
@@ -170,7 +207,7 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
     public nonisolated let isNativeInferenceAvailable = false
     public nonisolated let diagnosticStatus: String
 
-    private var bufferedSampleCount: Int = 0
+    private let sampleCountLock = OSAllocatedUnfairLock(initialState: 0)
 
     public init() {
         #if targetEnvironment(simulator)
@@ -191,17 +228,21 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
         _ = useCPU
     }
 
-    public func pushPCM(_ samples: [Float]) async {
-        bufferedSampleCount += samples.count
+    public nonisolated func pushPCMSync(_ samples: [Float]) {
+        sampleCountLock.withLock { $0 += samples.count }
     }
 
     public func resetAudio() async {
-        bufferedSampleCount = 0
+        sampleCountLock.withLock { $0 = 0 }
     }
 
     public func flush(systemPrompt: String, outputStyle: String) async -> VoiceTranscriptionResult {
-        let audioMs = UInt64(bufferedSampleCount) * 1000 / 16_000
-        bufferedSampleCount = 0
+        let count = sampleCountLock.withLock { c -> Int in
+            let prev = c
+            c = 0
+            return prev
+        }
+        let audioMs = UInt64(count) * 1000 / 16_000
         return VoiceTranscriptionResult(
             text: "",
             elapsedMs: 0,
@@ -211,7 +252,7 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
     }
 
     public func unload() async {
-        bufferedSampleCount = 0
+        sampleCountLock.withLock { $0 = 0 }
     }
 }
 

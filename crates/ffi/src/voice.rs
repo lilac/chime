@@ -248,8 +248,30 @@ struct InProcessVoiceResult {
     error: Option<String>,
 }
 
+static LAST_INPROCESS_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_inprocess_error(msg: Option<String>) {
+    let mut guard = LAST_INPROCESS_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = msg;
+}
+
+/// Returns the most recent error message from [`chime_voice_inprocess_create`] as a newly
+/// allocated UTF-8 C string (free with [`crate::chime_string_free`]), or null if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn chime_voice_inprocess_last_error() -> *mut c_char {
+    let guard = LAST_INPROCESS_ERROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match guard.as_deref() {
+        Some(msg) if !msg.is_empty() => to_c_string(msg),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// Loads `Qwen3-ASR-0.6B` in-process from `model_dir` (no `fork/exec`). Returns null if loading
-/// fails.
+/// fails (call [`chime_voice_inprocess_last_error`] for the exact diagnostic string).
 ///
 /// # Safety
 ///
@@ -260,17 +282,24 @@ pub unsafe extern "C" fn chime_voice_inprocess_create(
 ) -> *mut ChimeInProcessVoiceHandle {
     // SAFETY: Caller contract.
     let Some(dir) = (unsafe { opt_str(model_dir) }) else {
+        set_last_inprocess_error(Some("model_dir is null or invalid UTF-8".into()));
         return std::ptr::null_mut();
     };
     match Qwen3AsrEngine::load_from_dir(PathBuf::from(dir).as_path()) {
         Ok(engine) => {
-            engine.warmup();
+            if !INPROCESS_CPU_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+                engine.warmup();
+            }
+            set_last_inprocess_error(None);
             Box::into_raw(Box::new(ChimeInProcessVoiceHandle {
                 engine: Mutex::new(engine),
                 pcm_buffer: Mutex::new(Vec::with_capacity(SAMPLE_RATE * 10)),
             }))
         }
-        Err(_) => std::ptr::null_mut(),
+        Err(e) => {
+            set_last_inprocess_error(Some(e.to_string()));
+            std::ptr::null_mut()
+        }
     }
 }
 

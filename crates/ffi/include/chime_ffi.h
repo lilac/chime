@@ -134,6 +134,7 @@ void chime_voice_shutdown_worker(ChimeVoiceHandle *voice);
 char *chime_voice_snapshot(ChimeVoiceHandle *voice);
 
 ChimeInProcessVoiceHandle *chime_voice_inprocess_create(const char *model_dir);
+char *chime_voice_inprocess_last_error(void);
 void chime_voice_inprocess_push_pcm(
     ChimeInProcessVoiceHandle *handle,
     const float *samples,

@@ -270,7 +270,8 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             return nil
         }
         let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
-        let totalCells = Self.aneBatchSize * Self.maxSequenceLength
+        let inRowStride = inputIDs.strides.count >= 2 ? inputIDs.strides[0].intValue : Self.maxSequenceLength
+        let inColStride = inputIDs.strides.count >= 2 ? inputIDs.strides[1].intValue : 1
         let maxCandLen = Self.maxSequenceLength - prefixLen
         let outCols = Self.maxSequenceLength - 1
 
@@ -282,21 +283,24 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
                 return nil
             }
             let chunkEnd = min(chunkStart + Self.aneBatchSize, candidates.count)
-            for i in 0..<totalCells {
-                idPtr[i] = loadedVocab.bosTokenID
+            for r in 0..<Self.aneBatchSize {
+                let rowBase = r * inRowStride
+                for c in 0..<Self.maxSequenceLength {
+                    idPtr[rowBase + c * inColStride] = loadedVocab.bosTokenID
+                }
             }
             var spans: [(start: Int, end: Int)] = []
             spans.reserveCapacity(chunkEnd - chunkStart)
             for idx in chunkStart..<chunkEnd {
                 let row = idx - chunkStart
-                let rowBase = row * Self.maxSequenceLength
+                let rowBase = row * inRowStride
                 for i in 0..<prefixLen {
-                    idPtr[rowBase + i] = prefixTokens[i]
+                    idPtr[rowBase + i * inColStride] = prefixTokens[i]
                 }
                 let cIDs = loadedVocab.encode(candidates[idx])
                 let useLen = min(cIDs.count, maxCandLen)
                 for j in 0..<useLen {
-                    idPtr[rowBase + prefixLen + j] = cIDs[j]
+                    idPtr[rowBase + (prefixLen + j) * inColStride] = cIDs[j]
                 }
                 spans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
             }
@@ -375,7 +379,8 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             return nil
         }
         let idPtr = inputIDs.dataPointer.assumingMemoryBound(to: Int32.self)
-        let totalCells = Self.aneBatchSize * Self.maxSequenceLength
+        let inRowStride = inputIDs.strides.count >= 2 ? inputIDs.strides[0].intValue : Self.maxSequenceLength
+        let inColStride = inputIDs.strides.count >= 2 ? inputIDs.strides[1].intValue : 1
         let maxCandLen = Self.maxSequenceLength - prefixLen
         let outCols = Self.maxSequenceLength - 1
 
@@ -394,8 +399,11 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             }
 
             let chunkEnd = min(chunkStart + Self.aneBatchSize, topKCount)
-            for i in 0..<totalCells {
-                idPtr[i] = loadedVocab.bosTokenID
+            for r in 0..<Self.aneBatchSize {
+                let rowBase = r * inRowStride
+                for c in 0..<Self.maxSequenceLength {
+                    idPtr[rowBase + c * inColStride] = loadedVocab.bosTokenID
+                }
             }
 
             var candSpans: [(start: Int, end: Int)] = []
@@ -403,14 +411,14 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
 
             for idx in chunkStart..<chunkEnd {
                 let row = idx - chunkStart
-                let rowBase = row * Self.maxSequenceLength
+                let rowBase = row * inRowStride
                 for i in 0..<prefixLen {
-                    idPtr[rowBase + i] = prefixTokens[i]
+                    idPtr[rowBase + i * inColStride] = prefixTokens[i]
                 }
                 let cIDs = loadedVocab.encode(topCandidates[idx])
                 let useLen = min(cIDs.count, maxCandLen)
                 for j in 0..<useLen {
-                    idPtr[rowBase + prefixLen + j] = cIDs[j]
+                    idPtr[rowBase + (prefixLen + j) * inColStride] = cIDs[j]
                 }
                 // Output index `t` scores token at `input_ids[t + 1]`.
                 candSpans.append((start: prefixLen - 1, end: prefixLen + useLen - 1))
@@ -528,31 +536,37 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         startCol: Int,
         endCol: Int
     ) -> Float {
-        let base = row * cols
-        guard base >= 0, base + endCol <= array.count else {
+        let shapeRows = array.shape.count >= 2 ? array.shape[0].intValue : 0
+        let shapeCols = array.shape.count >= 2 ? array.shape[1].intValue : cols
+        guard row >= 0, row < shapeRows, startCol >= 0, endCol > startCol, endCol <= shapeCols else {
             return -1e9
         }
+        // CRITICAL: Apple Neural Engine (ANE) aligns row strides (e.g. shape `[6, 47]` fp16 has
+        // `strides = [64, 1]`, NOT `[47, 1]`!). Always index via `array.strides`, never `row * cols`.
+        let rowStride = array.strides.count >= 2 ? array.strides[0].intValue : shapeCols
+        let colStride = array.strides.count >= 2 ? array.strides[1].intValue : 1
+        let base = row * rowStride
         var sum: Float = 0.0
         switch array.dataType {
         case .float16:
             #if arch(arm64)
             let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
             for c in startCol..<endCol {
-                sum += Float(ptr[base + c])
+                sum += Float(ptr[base + c * colStride])
             }
             #else
             for c in startCol..<endCol {
-                sum += array[base + c].floatValue
+                sum += array[base + c * colStride].floatValue
             }
             #endif
         case .float32:
             let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
             for c in startCol..<endCol {
-                sum += ptr[base + c]
+                sum += ptr[base + c * colStride]
             }
         default:
             for c in startCol..<endCol {
-                sum += array[base + c].floatValue
+                sum += array[base + c * colStride].floatValue
             }
         }
         return sum
@@ -640,9 +654,9 @@ private struct MicroVocab: Sendable {
             }
             return MicroVocab(
                 vocabSize: max(16384, array.count),
-                bosTokenID: map["<bos>"] ?? 1,
-                eosTokenID: map["<eos>"] ?? 2,
-                unkTokenID: map["<unk>"] ?? 3,
+                bosTokenID: map["<|endoftext|>"] ?? map["<bos>"] ?? 0,
+                eosTokenID: map["<eos>"] ?? map["<|endoftext|>"] ?? 0,
+                unkTokenID: map["<unk>"] ?? 1,
                 tokenToID: map,
                 maxPieceLength: min(16, maxLen)
             )
@@ -651,9 +665,9 @@ private struct MicroVocab: Sendable {
             let maxLen = min(16, structured.tokens.keys.reduce(1) { max($0, $1.count) })
             return MicroVocab(
                 vocabSize: structured.vocabSize ?? max(16384, structured.tokens.count),
-                bosTokenID: structured.bosTokenID ?? 1,
-                eosTokenID: structured.eosTokenID ?? 2,
-                unkTokenID: structured.unkTokenID ?? 3,
+                bosTokenID: structured.bosTokenID ?? structured.tokens["<|endoftext|>"] ?? structured.tokens["<bos>"] ?? 0,
+                eosTokenID: structured.eosTokenID ?? structured.tokens["<eos>"] ?? structured.tokens["<|endoftext|>"] ?? 0,
+                unkTokenID: structured.unkTokenID ?? structured.tokens["<unk>"] ?? 1,
                 tokenToID: structured.tokens,
                 maxPieceLength: maxLen
             )
@@ -662,9 +676,9 @@ private struct MicroVocab: Sendable {
             let maxLen = min(16, flat.keys.reduce(1) { max($0, $1.count) })
             return MicroVocab(
                 vocabSize: max(16384, flat.count),
-                bosTokenID: flat["<bos>"] ?? 1,
-                eosTokenID: flat["<eos>"] ?? 2,
-                unkTokenID: flat["<unk>"] ?? 3,
+                bosTokenID: flat["<|endoftext|>"] ?? flat["<bos>"] ?? 0,
+                eosTokenID: flat["<eos>"] ?? flat["<|endoftext|>"] ?? 0,
+                unkTokenID: flat["<unk>"] ?? 1,
                 tokenToID: flat,
                 maxPieceLength: maxLen
             )

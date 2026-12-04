@@ -1930,7 +1930,11 @@ impl LatticeDecoder {
                     }
                 }
                 if has_touch_hints && len <= 6 {
-                    let touch_base_pen = if is_exact_syl.is_some() { 0.55 } else { 0.35 };
+                    // When the user already typed an exact Mandarin syllable (e.g. `mang` in
+                    // `taimang`), require a strong penalty (`1.85`) so a nearby border key (`l`)
+                    // never hijacks exact Pinyin (`太忙` -> `太郎`), while keeping `0.35` for
+                    // genuinely invalid/non-exact near-miss typos (e.g. `no` -> `ni`).
+                    let touch_base_pen = if is_exact_syl.is_some() { 1.85 } else { 0.35 };
                     for (tid, tcost) in
                         generate_touch_typo_variants(sub, &ctx.touch_hints[i..i + len])
                     {
@@ -2980,6 +2984,37 @@ mod tests {
         assert!(
             cands.iter().take(3).any(|c| c.text == "我的"),
             "2D touch hints should surface 我的 near top for near-miss woda: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn test_should_not_let_touch_neighbor_hijack_exact_pinyin_word() {
+        let mut lex = Lexicon::with_builtin_seed();
+        lex.insert_pinyin_word("太忙", "tai mang", -5.64, false);
+        lex.insert_pinyin_word("太郎", "tai lang", -4.87, false);
+        lex.insert_pinyin_word("太芒", "tai mang", -7.20, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+
+        // User typed exact `taimang`, with a mild neighbor hint `m -> l` (e.g. from right-edge thumb drift).
+        // Because `mang` is already an exact valid syllable, `l` must NOT outrank `太忙`!
+        let mut hints = vec![TouchKeyHint::default(); 7];
+        hints[3] = TouchKeyHint {
+            neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {
+                key: b'l',
+                cost: 0.15,
+            }]),
+        };
+        let ctx = DecodeContext {
+            touch_hints: &hints,
+            ..DecodeContext::default()
+        };
+        let cands = dec.decode("taimang", &lex, &store, &ctx);
+        assert_eq!(
+            cands.first().map(|c| c.text.as_str()),
+            Some("太忙"),
+            "exact pinyin 太忙 must outrank touch-neighbor 太郎: {cands:?}"
         );
     }
 

@@ -390,6 +390,7 @@ struct DictationSheetView: View {
     private func prepareAndAutoStartIfNeeded() async {
         guard !hasAutoStarted else { return }
         hasAutoStarted = true
+        modelStore.refreshInstalledState()
 
         if backend.isNativeInferenceAvailable,
            let packDir = ChimeAppGroup.activeVoicePackDirectory(),
@@ -405,12 +406,10 @@ struct DictationSheetView: View {
             isLoadingModel = false
         }
 
-        if keepaliveHintVisible && errorNotice == nil {
-            _ = await BackgroundVoiceDaemon.shared.activateKeepalive(modelStore: modelStore)
-        }
-
         if autoStart && errorNotice == nil {
             await toggleRecording()
+        } else if keepaliveHintVisible && errorNotice == nil {
+            _ = await BackgroundVoiceDaemon.shared.activateKeepalive(modelStore: modelStore)
         }
     }
 
@@ -425,7 +424,8 @@ struct DictationSheetView: View {
     private func toggleRecording() async {
         if audioManager.isRecording {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            audioManager.stopRecording()
+            let keepSessionWarm = keepaliveHintVisible || BackgroundVoiceDaemon.shared.isKeepaliveActive
+            audioManager.stopRecording(deactivateSession: !keepSessionWarm)
             await finalizeTranscription()
             return
         }
@@ -436,6 +436,7 @@ struct DictationSheetView: View {
             handoffSaved = false
         }
         metricsLabel = ""
+        modelStore.refreshInstalledState()
 
         if backend.isNativeInferenceAvailable {
             guard let packDir = ChimeAppGroup.activeVoicePackDirectory(), modelStore.isModelReady else {
@@ -458,9 +459,9 @@ struct DictationSheetView: View {
         BackgroundVoiceDaemon.shared.suspendForForegroundRecorder()
         let activeBackend = backend
         let started = await audioManager.startRecording { chunk in
-            Task {
-                await activeBackend.pushPCM(chunk)
-            }
+            // Strictly ordered synchronous O(1) push directly into Mutex-protected Rust PCM buffer
+            // (eliminates unordered `Task {}` frames & tail truncation on Stop!).
+            activeBackend.pushPCMSync(chunk)
         }
         if started {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()

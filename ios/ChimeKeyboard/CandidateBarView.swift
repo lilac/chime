@@ -376,17 +376,18 @@ final class CandidateBarView: UIView {
                 lastSchemeName = schemeName
                 schemeBadge.text = schemeName
             }
-            // Show mic in non-password fields when voice is enabled OR when Full Access is off
-            // (so tapping it clearly guides the user to enable Allow Full Access instead of vanishing).
-            let hideMic = isSecureEntry || (hasFullAccess && !settings.voiceEnabled)
+            // Always show mic in non-password fields so offline voice is always 1-tap discoverable
+            // (blue when enabled + Full Access; muted when Full Access or voice setup is needed).
+            let hideMic = isSecureEntry
             if micButton.isHidden != hideMic {
                 micButton.isHidden = hideMic
             }
             if postCommitMicButton.isHidden != hideMic {
                 postCommitMicButton.isHidden = hideMic
             }
-            micButton.tintColor = hasFullAccess ? .systemBlue : .secondaryLabel
-            postCommitMicButton.tintColor = hasFullAccess ? .systemBlue : .secondaryLabel
+            let voiceReady = hasFullAccess && settings.voiceEnabled
+            micButton.tintColor = voiceReady ? .systemBlue : .secondaryLabel
+            postCommitMicButton.tintColor = voiceReady ? .systemBlue : .secondaryLabel
             if lastGhostText != effectiveGhost {
                 lastGhostText = effectiveGhost
                 if !effectiveGhost.isEmpty {

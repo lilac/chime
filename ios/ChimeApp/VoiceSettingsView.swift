@@ -78,6 +78,12 @@ struct VoiceSettingsView: View {
                     await modelStore.fetchManifest()
                 }
             }
+            .onChange(of: modelStore.isModelReady) { wasReady, isNowReady in
+                if !wasReady && isNowReady && !settings.voiceEnabled {
+                    settings.voiceEnabled = true
+                    settings.save()
+                }
+            }
             .confirmationDialog(
                 "确认彻底删除全部离线语音权重？",
                 isPresented: $showPurgeConfirm,
