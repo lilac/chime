@@ -21,113 +21,17 @@
 mod common;
 
 use chime_candle::{
-    block::{BlockConfig, Qwen3Block, StepCtx},
-    device::{DType, Device, Tensor},
-    embedding::Embedding,
-    kv::{BeamKvHandle, KvArena, KvShape, RaggedStep},
-    loader::{RawTensors, load_raw_tensors, take},
+    block::StepCtx,
+    device::{DType, Tensor},
+    kv::{BeamKvHandle, KvArena, RaggedStep},
     norm::rms_norm,
-    quant::QuantSpec,
-    rope::RopeTables,
 };
 use chime_golden::{Golden, Group, judge_top1, judge_topk};
-use common::{BUILDS, Verdicts, devices, golden, host, model_path, to_device};
-
-const LAYERS: usize = 12;
-const CFG: BlockConfig = BlockConfig {
-    hidden: 1024,
-    n_heads: 16,
-    n_kv_heads: 8,
-    head_dim: 128,
-    intermediate: 3072,
-    rms_eps: 1e-6,
+use common::{
+    BUILDS, Verdicts, devices, golden, host,
+    model::{CFG, LAYERS, Model},
+    model_path, to_device,
 };
-
-/// The Pinyin model made of kit parts.
-struct Model {
-    embed: Embedding,
-    blocks: Vec<Qwen3Block>,
-    final_norm: Tensor,
-    rope: RopeTables,
-    log_z: f32,
-    device: Device,
-}
-
-impl Model {
-    fn load(dir: &std::path::Path, device: &Device) -> Self {
-        let mut raw: RawTensors =
-            load_raw_tensors(&dir.join("model.safetensors"), device).expect("model");
-        let embed = Embedding::load(&mut raw, "model.embed_tokens", Some(QuantSpec::new(8, 64)))
-            .expect("embed");
-        let final_norm = take(&mut raw, "model.norm.weight").expect("norm");
-        let blocks = (0..LAYERS)
-            .map(|i| {
-                Qwen3Block::load(
-                    &mut raw,
-                    &format!("model.layers.{i}"),
-                    CFG,
-                    Some(QuantSpec::new(4, 64)),
-                )
-                .expect("block")
-            })
-            .collect();
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config"))
-                .expect("json");
-        Self {
-            embed,
-            blocks,
-            final_norm,
-            rope: RopeTables::new(128, 1e6, 256, device).expect("rope"),
-            log_z: config["snlm_log_z"].as_f64().expect("snlm_log_z") as f32,
-            device: device.clone(),
-        }
-    }
-
-    fn shape() -> KvShape {
-        KvShape {
-            layers: LAYERS,
-            n_kv: 8,
-            head_dim: 128,
-            dtype: DType::F16,
-        }
-    }
-
-    /// Prefills `tokens` in one chunk; returns the embeddings, the residual stream after every
-    /// layer and the arena (the prefix cache).
-    fn prefill(&self, tokens: &[u32]) -> (Tensor, Vec<Tensor>, KvArena) {
-        let mut arena =
-            KvArena::new(Self::shape(), tokens.len() + 192, &self.device).expect("arena");
-        let step = arena.begin(tokens.len()).expect("begin");
-        let pos = self.rope.offset(0, 1).expect("pos");
-        let ctx = StepCtx {
-            rope: &self.rope,
-            positions: &pos,
-            lora_scales: &[],
-        };
-        let emb = self
-            .embed
-            .lookup_batch(tokens, 1, tokens.len())
-            .expect("embed");
-        let mut h = emb.clone();
-        let mut residuals = Vec::new();
-        for (l, block) in self.blocks.iter().enumerate() {
-            h = block
-                .forward(&h, &ctx, |q, k, v| {
-                    step.attend(l, q, k, v, CFG.attn_scale())
-                })
-                .expect("block");
-            residuals.push(h.clone());
-        }
-        arena.commit(step).expect("commit");
-        (emb, residuals, arena)
-    }
-
-    /// Exact log-probabilities after a final-normed hidden row `[rows, d]`: `[rows, vocab]` f32.
-    fn exact(&self, normed: &Tensor) -> Vec<f32> {
-        host(&self.embed.log_probs(normed).expect("log_probs"))
-    }
-}
 
 /// `forward_seqs`: embeddings, residuals, final hidden, top-32 log-probs (+ full for two).
 fn forward_seqs(model: &Model, gold: &Golden, label: &str, v: &mut Verdicts) {

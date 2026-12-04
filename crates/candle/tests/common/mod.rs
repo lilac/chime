@@ -13,6 +13,8 @@
     clippy::cast_precision_loss
 )]
 
+pub mod model;
+
 use std::path::{Path, PathBuf};
 
 use chime_candle::device::{DType, Device, Tensor, name, select};
