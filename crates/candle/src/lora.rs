@@ -20,7 +20,7 @@
 use std::sync::Mutex;
 
 use crate::{
-    device::{DType, Error, Result, Tensor},
+    device::{DType, Device, Error, Result, Tensor},
     loader::RawTensors,
     quant::dense_matmul,
 };
@@ -194,6 +194,20 @@ impl LoraStack {
         })
     }
 
+    /// Moves the stack to `device` (a fresh stack: the folded-scale cache starts empty).
+    ///
+    /// # Errors
+    ///
+    /// Fails when a tensor cannot be moved.
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            slices: self.slices.clone(),
+            a_cat_t: self.a_cat_t.to_device(device)?,
+            b_cat_t: self.b_cat_t.to_device(device)?,
+            scaled: Mutex::new(Vec::new()),
+        })
+    }
+
     /// Total rank `R` of the stack.
     #[must_use]
     pub fn total_rank(&self) -> usize {
@@ -363,6 +377,24 @@ impl BlockLoras {
             gate: build(|a| a.gate.as_ref())?,
             up: build(|a| a.up.as_ref())?,
             down: build(|a| a.down.as_ref())?,
+        })
+    }
+
+    /// Moves every stack to `device`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a tensor cannot be moved.
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
+        let mv = |s: &Option<LoraStack>| s.as_ref().map(|s| s.to_device(device)).transpose();
+        Ok(Self {
+            q: mv(&self.q)?,
+            k: mv(&self.k)?,
+            v: mv(&self.v)?,
+            o: mv(&self.o)?,
+            gate: mv(&self.gate)?,
+            up: mv(&self.up)?,
+            down: mv(&self.down)?,
         })
     }
 

@@ -23,11 +23,12 @@
 //! (`norm`, `rope`, `kv`, `attn`) so that the fused kernels of WS-O replace them one by one.
 
 use crate::{
-    device::{Device, Result, Tensor, not_implemented},
-    loader::RawTensors,
-    lora::BlockLoras,
-    quant::QuantSpec,
-    rope::{RopeTables, RowPositions},
+    device::{Device, Error, Result, Tensor},
+    loader::{RawTensors, take},
+    lora::{BlockLoras, LoraStack},
+    norm::{add_rms_norm, rms_norm, rms_norm_heads},
+    quant::{Linear, QuantSpec},
+    rope::{RopeTables, RowPositions, rope_rows},
 };
 
 /// Hyperparameters of one decoder layer.
@@ -84,6 +85,16 @@ pub struct StepCtx<'a> {
 #[derive(Debug)]
 pub struct Qwen3Block {
     cfg: BlockConfig,
+    input_norm: Tensor,
+    /// Fused `[q | k | v]` projection, `hidden -> q_dim + 2 * kv_dim`.
+    qkv: Linear,
+    q_norm: Option<Tensor>,
+    k_norm: Option<Tensor>,
+    o_proj: Linear,
+    post_norm: Tensor,
+    /// Fused `[gate | up]` projection, `hidden -> 2 * intermediate`.
+    gate_up: Linear,
+    down: Linear,
     loras: BlockLoras,
 }
 
@@ -104,8 +115,82 @@ impl Qwen3Block {
         cfg: BlockConfig,
         quant: Option<QuantSpec>,
     ) -> Result<Self> {
-        let _ = (raw, prefix, cfg, quant);
-        not_implemented("block::Qwen3Block::load")
+        let name = |s: &str| format!("{prefix}.{s}");
+        let input_norm = take(raw, &name("input_layernorm.weight"))?;
+        let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
+        let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
+        let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+        let q_norm = raw.remove(&name("self_attn.q_norm.weight"));
+        let k_norm = raw.remove(&name("self_attn.k_norm.weight"));
+        let o_proj = Linear::load(raw, &name("self_attn.o_proj"), quant)?;
+        let post_norm = take(raw, &name("post_attention_layernorm.weight"))?;
+        let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
+        let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+        let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
+        let block = Self {
+            cfg,
+            input_norm,
+            qkv: Linear::concat_outputs(&[&q, &k, &v])?,
+            q_norm,
+            k_norm,
+            o_proj,
+            post_norm,
+            gate_up: Linear::concat_outputs(&[&gate, &up])?,
+            down,
+            loras: BlockLoras::default(),
+        };
+        block.check_shapes(prefix)?;
+        Ok(block)
+    }
+
+    /// Verifies that the loaded tensors have the shapes `cfg` promises.
+    fn check_shapes(&self, prefix: &str) -> Result<()> {
+        let c = &self.cfg;
+        let expect = |what: &str, got: (usize, usize), want: (usize, usize)| {
+            if got == want {
+                Ok(())
+            } else {
+                Err(Error::Msg(format!(
+                    "`{prefix}`: {what} is {} -> {}, the config says {} -> {}",
+                    got.0, got.1, want.0, want.1
+                )))
+            }
+        };
+        let io = |l: &Linear| (l.in_features(), l.out_features());
+        expect(
+            "qkv projection",
+            io(&self.qkv),
+            (c.hidden, c.q_dim() + 2 * c.kv_dim()),
+        )?;
+        expect("o_proj", io(&self.o_proj), (c.q_dim(), c.hidden))?;
+        expect(
+            "gate/up projection",
+            io(&self.gate_up),
+            (c.hidden, 2 * c.intermediate),
+        )?;
+        expect("down_proj", io(&self.down), (c.intermediate, c.hidden))?;
+        for (what, t, n) in [
+            ("input_layernorm", Some(&self.input_norm), c.hidden),
+            ("post_attention_layernorm", Some(&self.post_norm), c.hidden),
+            ("q_norm", self.q_norm.as_ref(), c.head_dim),
+            ("k_norm", self.k_norm.as_ref(), c.head_dim),
+        ] {
+            if let Some(t) = t
+                && t.dims() != [n]
+            {
+                return Err(Error::Msg(format!(
+                    "`{prefix}`: {what} has shape {:?}, expected [{n}]",
+                    t.shape()
+                )));
+            }
+        }
+        if c.n_kv_heads == 0 || !c.n_heads.is_multiple_of(c.n_kv_heads) {
+            return Err(Error::Msg(format!(
+                "`{prefix}`: {} query heads is not a multiple of {} key/value heads",
+                c.n_heads, c.n_kv_heads
+            )));
+        }
+        Ok(())
     }
 
     /// The layer hyperparameters.
@@ -131,22 +216,122 @@ impl Qwen3Block {
     ///
     /// Fails on a shape, dtype or device mismatch, when the positions do not match the batch, or
     /// with the error of `attend`.
+    #[allow(clippy::many_single_char_names)] // q, k, v, x, o, c: the names of the architecture
     pub fn forward<A>(&self, x: &Tensor, ctx: &StepCtx<'_>, attend: A) -> Result<Tensor>
     where
         A: FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     {
-        let _ = (x, ctx, attend);
-        not_implemented("block::Qwen3Block::forward")
+        let (batch, seq, _) = x.dims3()?;
+        let c = &self.cfg;
+        let scales = ctx.lora_scales;
+        let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
+
+        // Fused QKV, split into per-head views [b, t, heads, d].
+        let qkv = self.qkv.forward(&normed)?;
+        let (q4, k4, v4) = self.split_qkv(&qkv, &normed, scales, (batch, seq))?;
+        // [b, t, h, d] -> [b, h, t, d]: one copy (a no-op for a single token of a single row),
+        // then the per-head norm and the rotation work on contiguous rows.
+        let mut q = q4.transpose(1, 2)?.contiguous()?;
+        let mut k = k4.transpose(1, 2)?.contiguous()?;
+        if let Some(w) = &self.q_norm {
+            q = rms_norm_heads(&q, w, c.rms_eps)?;
+        }
+        if let Some(w) = &self.k_norm {
+            k = rms_norm_heads(&k, w, c.rms_eps)?;
+        }
+        let q = rope_rows(&q, ctx.positions, ctx.rope)?;
+        let k = rope_rows(&k, ctx.positions, ctx.rope)?;
+        let v = v4.transpose(1, 2)?;
+
+        let attn = attend(&q, &k, &v)?;
+        let flat = attn
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((batch, seq, c.q_dim()))?;
+        let mut o = self.o_proj.forward(&flat)?;
+        if let Some(stack) = &self.loras.o {
+            o = stack.apply(&o, &flat, scales)?;
+        }
+
+        let (resid, post) = add_rms_norm(x, &o, &self.post_norm, c.rms_eps)?;
+        let gu = self.gate_up.forward(&post)?;
+        let mut gate = gu.narrow(2, 0, c.intermediate)?;
+        let mut up = gu.narrow(2, c.intermediate, c.intermediate)?;
+        if let Some(stack) = &self.loras.gate {
+            gate = stack.apply(&gate, &post, scales)?;
+        }
+        if let Some(stack) = &self.loras.up {
+            up = stack.apply(&up, &post, scales)?;
+        }
+        let act = silu_mul(&gate, &up)?;
+        let mut down = self.down.forward(&act)?;
+        if let Some(stack) = &self.loras.down {
+            down = stack.apply(&down, &act, scales)?;
+        }
+        resid.add(&down)
     }
 
-    /// Moves the layer to `device` (a cheap clone when it is already there).
+    /// Splits the fused projection output into q, k, v of shape `[b, t, heads, head_dim]`, adding
+    /// the adapters of the projections that have an active one (slices of the fused output, so
+    /// the adapter input is the normalized hidden state of the layer).
+    fn split_qkv(
+        &self,
+        qkv: &Tensor,
+        normed: &Tensor,
+        scales: &[f32],
+        (batch, seq): (usize, usize),
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let c = &self.cfg;
+        let active = |s: &Option<LoraStack>| s.as_ref().is_some_and(|s| s.is_active(scales));
+        if !(active(&self.loras.q) || active(&self.loras.k) || active(&self.loras.v)) {
+            // Views of one [b, t, heads, d] tensor: no copy.
+            let all = qkv.reshape((batch, seq, c.n_heads + 2 * c.n_kv_heads, c.head_dim))?;
+            return Ok((
+                all.narrow(2, 0, c.n_heads)?,
+                all.narrow(2, c.n_heads, c.n_kv_heads)?,
+                all.narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?,
+            ));
+        }
+        let part =
+            |start: usize, len: usize, heads: usize, stack: &Option<LoraStack>| -> Result<Tensor> {
+                let view = qkv.narrow(2, start, len)?;
+                let out = match stack {
+                    Some(s) => s.apply(&view, normed, scales)?,
+                    None => view,
+                };
+                out.reshape((batch, seq, heads, c.head_dim))
+            };
+        Ok((
+            part(0, c.q_dim(), c.n_heads, &self.loras.q)?,
+            part(c.q_dim(), c.kv_dim(), c.n_kv_heads, &self.loras.k)?,
+            part(
+                c.q_dim() + c.kv_dim(),
+                c.kv_dim(),
+                c.n_kv_heads,
+                &self.loras.v,
+            )?,
+        ))
+    }
+
+    /// Moves the layer (adapters included) to `device` (a cheap clone when it is already there).
     ///
     /// # Errors
     ///
     /// Fails when a tensor cannot be moved.
     pub fn to_device(&self, device: &Device) -> Result<Self> {
-        let _ = device;
-        not_implemented("block::Qwen3Block::to_device")
+        let opt = |t: &Option<Tensor>| t.as_ref().map(|t| t.to_device(device)).transpose();
+        Ok(Self {
+            cfg: self.cfg,
+            input_norm: self.input_norm.to_device(device)?,
+            qkv: self.qkv.to_device(device)?,
+            q_norm: opt(&self.q_norm)?,
+            k_norm: opt(&self.k_norm)?,
+            o_proj: self.o_proj.to_device(device)?,
+            post_norm: self.post_norm.to_device(device)?,
+            gate_up: self.gate_up.to_device(device)?,
+            down: self.down.to_device(device)?,
+            loras: self.loras.to_device(device)?,
+        })
     }
 }
 
@@ -156,6 +341,747 @@ impl Qwen3Block {
 ///
 /// Fails on a shape or dtype mismatch.
 pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-    let _ = (gate, up);
-    not_implemented("block::silu_mul")
+    gate.silu()?.mul(up)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::needless_range_loop,
+    clippy::similar_names,
+    clippy::type_complexity
+)]
+mod tests {
+    use super::*;
+    use crate::{
+        attn::{Mask, sdpa},
+        device::{
+            DType,
+            testing::{devices, diff, noise, tensor, to_f32},
+        },
+        kv::{KvArena, KvShape, RaggedStep},
+        lora::{LoraAdapterLayer, LoraOverlay},
+        quant::AffineQTensor,
+    };
+
+    const CFG: BlockConfig = BlockConfig {
+        hidden: 128,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        intermediate: 192,
+        rms_eps: 1e-6,
+    };
+    const THETA: f32 = 1e4;
+
+    fn quantized(raw: &mut RawTensors, name: &str, n: usize, k: usize, seed: u64, device: &Device) {
+        let w = tensor(&noise(n * k, seed, 0.4), &[n, k], DType::F16, &Device::Cpu).unwrap();
+        let q = AffineQTensor::quantize(&w, 4, 64).unwrap();
+        raw.insert(
+            format!("{name}.weight"),
+            q.weight().to_device(device).unwrap(),
+        );
+        raw.insert(
+            format!("{name}.scales"),
+            q.scales().to_device(device).unwrap(),
+        );
+        raw.insert(
+            format!("{name}.biases"),
+            q.biases().to_device(device).unwrap(),
+        );
+    }
+
+    fn vector(raw: &mut RawTensors, name: &str, n: usize, seed: u64, offset: f32, device: &Device) {
+        let v: Vec<f32> = noise(n, seed, 0.3).iter().map(|x| x + offset).collect();
+        raw.insert(
+            name.to_string(),
+            tensor(&v, &[n], DType::F16, device).unwrap(),
+        );
+    }
+
+    /// The raw tensors of one layer (`bias` adds Qwen2.5-style q/k/v biases).
+    fn layer_raw(prefix: &str, bias: bool, device: &Device) -> RawTensors {
+        let c = &CFG;
+        let mut raw = RawTensors::new();
+        vector(
+            &mut raw,
+            &format!("{prefix}.input_layernorm.weight"),
+            c.hidden,
+            1,
+            1.0,
+            device,
+        );
+        vector(
+            &mut raw,
+            &format!("{prefix}.post_attention_layernorm.weight"),
+            c.hidden,
+            2,
+            1.0,
+            device,
+        );
+        vector(
+            &mut raw,
+            &format!("{prefix}.self_attn.q_norm.weight"),
+            c.head_dim,
+            3,
+            1.0,
+            device,
+        );
+        vector(
+            &mut raw,
+            &format!("{prefix}.self_attn.k_norm.weight"),
+            c.head_dim,
+            4,
+            1.0,
+            device,
+        );
+        for (i, (name, n, k)) in [
+            ("self_attn.q_proj", c.q_dim(), c.hidden),
+            ("self_attn.k_proj", c.kv_dim(), c.hidden),
+            ("self_attn.v_proj", c.kv_dim(), c.hidden),
+            ("self_attn.o_proj", c.hidden, c.q_dim()),
+            ("mlp.gate_proj", c.intermediate, c.hidden),
+            ("mlp.up_proj", c.intermediate, c.hidden),
+            ("mlp.down_proj", c.hidden, c.intermediate),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            quantized(
+                &mut raw,
+                &format!("{prefix}.{name}"),
+                n,
+                k,
+                10 + i as u64,
+                device,
+            );
+            if bias && i < 3 {
+                vector(
+                    &mut raw,
+                    &format!("{prefix}.{name}.bias"),
+                    n,
+                    30 + i as u64,
+                    0.0,
+                    device,
+                );
+            }
+        }
+        raw
+    }
+
+    /// Host copy of the layer weights, dequantized, for the f64 reference.
+    struct Reference {
+        w: Vec<(String, Vec<f64>, usize, usize)>, // name, [out, in] row-major, out, in
+        vecs: Vec<(String, Vec<f64>)>,
+    }
+
+    impl Reference {
+        fn from_raw(prefix: &str, raw: &RawTensors) -> Self {
+            let mut w = Vec::new();
+            for name in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                let key = |s: &str| format!("{prefix}.{name}.{s}");
+                let q = AffineQTensor::new(
+                    raw[&key("weight")].clone(),
+                    raw[&key("scales")].clone(),
+                    raw[&key("biases")].clone(),
+                    4,
+                    64,
+                )
+                .unwrap();
+                let dense = to_f32(&q.dequantize(DType::F16).unwrap()).unwrap();
+                let (n, k) = q.dims();
+                w.push((
+                    name.to_string(),
+                    dense.iter().map(|&v| f64::from(v)).collect(),
+                    n,
+                    k,
+                ));
+            }
+            let vecs = raw
+                .iter()
+                .filter(|(k, _)| {
+                    k.ends_with("norm.weight")
+                        || std::path::Path::new(k.as_str())
+                            .extension()
+                            .is_some_and(|e| e == "bias")
+                })
+                .map(|(k, t)| {
+                    (
+                        k.strip_prefix(&format!("{prefix}.")).unwrap().to_string(),
+                        to_f32(t).unwrap().iter().map(|&v| f64::from(v)).collect(),
+                    )
+                })
+                .collect();
+            Self { w, vecs }
+        }
+
+        fn vec(&self, name: &str) -> Option<&Vec<f64>> {
+            self.vecs.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+        }
+
+        fn linear(&self, name: &str, x: &[f64], with_bias: bool) -> Vec<f64> {
+            let (_, w, n, k) = self.w.iter().find(|(nm, ..)| nm == name).unwrap();
+            let bias = if with_bias {
+                self.vec(&format!("{name}.bias"))
+            } else {
+                None
+            };
+            (0..*n)
+                .map(|o| {
+                    (0..*k).map(|i| w[o * k + i] * x[i]).sum::<f64>() + bias.map_or(0.0, |b| b[o])
+                })
+                .collect()
+        }
+
+        fn rms(x: &[f64], w: &[f64]) -> Vec<f64> {
+            let ms = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+            let inv = 1.0 / (ms + f64::from(CFG.rms_eps)).sqrt();
+            x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
+        }
+
+        fn rope(x: &mut [f64], pos: usize) {
+            let d = x.len();
+            for i in 0..d / 2 {
+                let a = pos as f64 * f64::from(THETA).powf(-2.0 * i as f64 / d as f64);
+                let (s, c) = a.sin_cos();
+                let (x1, x2) = (x[i], x[i + d / 2]);
+                x[i] = x1 * c - x2 * s;
+                x[i + d / 2] = x1 * s + x2 * c;
+            }
+        }
+
+        /// Runs the layer on `xs` (`[t][hidden]`, positions `pos0 + t`) causally.
+        /// `lora(name, input) -> delta` adds an adapter to the named projection when `Some`.
+        fn forward(
+            &self,
+            xs: &[Vec<f64>],
+            pos0: usize,
+            bias: bool,
+            lora: &dyn Fn(&str, &[f64]) -> Option<Vec<f64>>,
+        ) -> Vec<Vec<f64>> {
+            let c = &CFG;
+            let add = |mut y: Vec<f64>, name: &str, inp: &[f64]| {
+                if let Some(d) = lora(name, inp) {
+                    for (a, b) in y.iter_mut().zip(d) {
+                        *a += b;
+                    }
+                }
+                y
+            };
+            let mut ks: Vec<Vec<Vec<f64>>> = Vec::new(); // [t][kv_head] -> head_dim
+            let mut vs: Vec<Vec<Vec<f64>>> = Vec::new();
+            let mut outs = Vec::new();
+            for (t, x) in xs.iter().enumerate() {
+                let normed = Self::rms(x, self.vec("input_layernorm.weight").unwrap());
+                let q = add(
+                    self.linear("self_attn.q_proj", &normed, bias),
+                    "self_attn.q_proj",
+                    &normed,
+                );
+                let k = add(
+                    self.linear("self_attn.k_proj", &normed, bias),
+                    "self_attn.k_proj",
+                    &normed,
+                );
+                let v = add(
+                    self.linear("self_attn.v_proj", &normed, bias),
+                    "self_attn.v_proj",
+                    &normed,
+                );
+                let heads =
+                    |m: &[f64], n: usize, norm: Option<&str>, rotate: bool| -> Vec<Vec<f64>> {
+                        (0..n)
+                            .map(|h| {
+                                let mut hv = m[h * c.head_dim..(h + 1) * c.head_dim].to_vec();
+                                if let Some(nm) = norm {
+                                    hv = Self::rms(&hv, self.vec(nm).unwrap());
+                                }
+                                if rotate {
+                                    Self::rope(&mut hv, pos0 + t);
+                                }
+                                hv
+                            })
+                            .collect()
+                    };
+                let qh = heads(&q, c.n_heads, Some("self_attn.q_norm.weight"), true);
+                ks.push(heads(
+                    &k,
+                    c.n_kv_heads,
+                    Some("self_attn.k_norm.weight"),
+                    true,
+                ));
+                vs.push(heads(&v, c.n_kv_heads, None, false));
+                let g = c.n_heads / c.n_kv_heads;
+                let mut attn = Vec::new();
+                for h in 0..c.n_heads {
+                    let scores: Vec<f64> = (0..=t)
+                        .map(|j| {
+                            qh[h]
+                                .iter()
+                                .zip(&ks[j][h / g])
+                                .map(|(a, b)| a * b)
+                                .sum::<f64>()
+                                / (c.head_dim as f64).sqrt()
+                        })
+                        .collect();
+                    let mx = scores.iter().copied().fold(f64::MIN, f64::max);
+                    let e: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let z: f64 = e.iter().sum();
+                    for d in 0..c.head_dim {
+                        attn.push((0..=t).map(|j| e[j] / z * vs[j][h / g][d]).sum::<f64>());
+                    }
+                }
+                let o = add(
+                    self.linear("self_attn.o_proj", &attn, false),
+                    "self_attn.o_proj",
+                    &attn,
+                );
+                let h1: Vec<f64> = x.iter().zip(&o).map(|(a, b)| a + b).collect();
+                let post = Self::rms(&h1, self.vec("post_attention_layernorm.weight").unwrap());
+                let gate = add(
+                    self.linear("mlp.gate_proj", &post, false),
+                    "mlp.gate_proj",
+                    &post,
+                );
+                let up = add(
+                    self.linear("mlp.up_proj", &post, false),
+                    "mlp.up_proj",
+                    &post,
+                );
+                let act: Vec<f64> = gate
+                    .iter()
+                    .zip(&up)
+                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                    .collect();
+                let down = add(
+                    self.linear("mlp.down_proj", &act, false),
+                    "mlp.down_proj",
+                    &act,
+                );
+                outs.push(h1.iter().zip(&down).map(|(a, b)| a + b).collect());
+            }
+            outs
+        }
+    }
+
+    fn inputs(t: usize, seed: u64, device: &Device) -> (Tensor, Vec<Vec<f64>>) {
+        let x = tensor(
+            &noise(t * CFG.hidden, seed, 1.5),
+            &[1, t, CFG.hidden],
+            DType::F16,
+            device,
+        )
+        .unwrap();
+        let host = to_f32(&x).unwrap();
+        let rows = host
+            .chunks(CFG.hidden)
+            .map(|r| r.iter().map(|&v| f64::from(v)).collect())
+            .collect();
+        (x, rows)
+    }
+
+    fn flatten(rows: &[Vec<f64>]) -> Vec<f32> {
+        rows.iter().flatten().map(|&v| v as f32).collect()
+    }
+
+    fn no_lora(_: &str, _: &[f64]) -> Option<Vec<f64>> {
+        None
+    }
+
+    /// The error of an F16 layer relative to the magnitude of its output (a residual stream of
+    /// rms ~16 has F16 steps of 0.016 to 0.03): rms error below 0.6% of the output rms, largest
+    /// error below 1.5% of the largest output.
+    fn assert_close(what: &str, got: &[f32], want: &[f32]) {
+        let (max, rms) = diff(got, want);
+        let mag = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            rms < 0.006 * mag && max < 0.015 * peak,
+            "{what}: max {max} (peak {peak}) rms {rms} (output rms {mag})"
+        );
+    }
+
+    #[test]
+    fn full_sequence_forward_matches_the_reference() {
+        for device in devices() {
+            for bias in [false, true] {
+                let mut raw = layer_raw("model.layers.3", bias, &device);
+                let reference = Reference::from_raw("model.layers.3", &raw);
+                let block =
+                    Qwen3Block::load(&mut raw, "model.layers.3", CFG, Some(QuantSpec::new(4, 64)))
+                        .unwrap();
+                assert!(raw.is_empty(), "every tensor of the layer is consumed");
+                let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+                for (t, start) in [(5usize, 0usize), (1, 7), (9, 3)] {
+                    let (x, rows) = inputs(t, 40 + t as u64, &device);
+                    let pos = rope.offset(start, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let y = block
+                        .forward(&x, &ctx, |q, k, v| {
+                            sdpa(
+                                q,
+                                k,
+                                v,
+                                CFG.attn_scale(),
+                                if t > 1 { Mask::Causal } else { Mask::None },
+                            )
+                        })
+                        .unwrap();
+                    assert_eq!((y.dims(), y.dtype()), (&[1, t, CFG.hidden][..], DType::F16));
+                    let want = flatten(&reference.forward(&rows, start, bias, &no_lora));
+                    assert_close(
+                        &format!(
+                            "bias={bias} t={t} start={start} on {}",
+                            crate::device::name(&device)
+                        ),
+                        &to_f32(&y).unwrap(),
+                        &want,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_a_batch_use_their_own_positions() {
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let reference = Reference::from_raw("l", &raw);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let starts = [0usize, 5, 9];
+            let x = tensor(
+                &noise(3 * CFG.hidden, 77, 1.5),
+                &[3, 1, CFG.hidden],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let pos = rope.positions(&starts).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &pos,
+                lora_scales: &[],
+            };
+            let y = block
+                .forward(&x, &ctx, |q, k, v| {
+                    sdpa(q, k, v, CFG.attn_scale(), Mask::None)
+                })
+                .unwrap();
+            let host = to_f32(&x).unwrap();
+            let mut want = Vec::new();
+            for (r, &s) in starts.iter().enumerate() {
+                let row: Vec<f64> = host[r * CFG.hidden..(r + 1) * CFG.hidden]
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect();
+                want.extend(flatten(&reference.forward(&[row], s, false, &no_lora)));
+            }
+            assert_close("batch rows", &to_f32(&y).unwrap(), &want);
+        }
+    }
+
+    #[test]
+    fn cached_incremental_decode_equals_the_full_forward() {
+        for device in devices() {
+            let mut raw = layer_raw("l", true, &device);
+            let reference = Reference::from_raw("l", &raw);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, rows) = inputs(8, 5, &device);
+            let want = flatten(&reference.forward(&rows, 0, true, &no_lora));
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 4, &device).unwrap();
+            let mut got = Vec::new();
+            // prefill 5 tokens, extend by 1, then 2 (chunks of different lengths)
+            for (from, to) in [(0usize, 5usize), (5, 6), (6, 8)] {
+                let x = x_all.narrow(1, from, to - from).unwrap();
+                let step = arena.begin(to - from).unwrap();
+                let pos = rope.offset(from, 1).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                let y = block
+                    .forward(&x, &ctx, |q, k, v| {
+                        step.attend(0, q, k, v, CFG.attn_scale())
+                    })
+                    .unwrap();
+                arena.commit(step).unwrap();
+                got.extend(to_f32(&y).unwrap());
+            }
+            assert_close("cached decode", &got, &want);
+        }
+    }
+
+    #[test]
+    fn a_ragged_beam_step_through_the_block_equals_per_beam_forwards() {
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let reference = Reference::from_raw("l", &raw);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 32, &device).unwrap();
+            // a prompt of 6 tokens
+            let (x_prompt, prompt_rows) = inputs(6, 9, &device);
+            let step = arena.begin(6).unwrap();
+            let pos = rope.offset(0, 1).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &pos,
+                lora_scales: &[],
+            };
+            block
+                .forward(&x_prompt, &ctx, |q, k, v| {
+                    step.attend(0, q, k, v, CFG.attn_scale())
+                })
+                .unwrap();
+            arena.commit(step).unwrap();
+            let root = arena.to_beam_kv();
+            // step 1: three siblings with different tokens; step 2: ragged (children and root)
+            // Runs one step; returns the children and the full input sequence of every child.
+            let run = |parents: &[&crate::kv::BeamKvHandle],
+                       ctxs: &[Vec<Vec<f64>>],
+                       seed: u64|
+             -> (Vec<crate::kv::BeamKvHandle>, Vec<Vec<Vec<f64>>>) {
+                let rows = parents.len();
+                let x = tensor(
+                    &noise(rows * CFG.hidden, seed, 1.5),
+                    &[rows, 1, CFG.hidden],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let step = RaggedStep::beams(parents).unwrap();
+                let pos = rope.positions(step.positions()).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                let y = block
+                    .forward(&x, &ctx, |q, k, v| {
+                        step.attend(0, q, k, v, CFG.attn_scale())
+                    })
+                    .unwrap();
+                let (xh, yh) = (to_f32(&x).unwrap(), to_f32(&y).unwrap());
+                let mut seqs = Vec::new();
+                for r in 0..rows {
+                    let mut seq = ctxs[r].clone();
+                    seq.push(
+                        xh[r * CFG.hidden..(r + 1) * CFG.hidden]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect(),
+                    );
+                    let want = flatten(&reference.forward(&seq, 0, false, &no_lora));
+                    let last = &want[(seq.len() - 1) * CFG.hidden..];
+                    assert_close(
+                        &format!("beam row {r} of {rows}"),
+                        &yh[r * CFG.hidden..(r + 1) * CFG.hidden],
+                        last,
+                    );
+                    seqs.push(seq);
+                }
+                (step.finish(true).unwrap(), seqs)
+            };
+            let (kids, first) = run(
+                &[&root, &root, &root],
+                &[
+                    prompt_rows.clone(),
+                    prompt_rows.clone(),
+                    prompt_rows.clone(),
+                ],
+                100,
+            );
+            let _ = run(
+                &[&kids[1], &root, &kids[0], &kids[1]],
+                &[
+                    first[1].clone(),
+                    prompt_rows.clone(),
+                    first[0].clone(),
+                    first[1].clone(),
+                ],
+                200,
+            );
+        }
+    }
+
+    #[test]
+    fn adapters_add_the_scaled_low_rank_updates() {
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let reference = Reference::from_raw("l", &raw);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            // two adapters of rank 8 on q, v, o and down (adapter 1 also on gate)
+            let mut adapters = Vec::new();
+            let mut host: Vec<(String, usize, Vec<f64>, Vec<f64>, usize)> = Vec::new(); // name, adapter, A, B, rank
+            for a in 0..2usize {
+                let mut layer = LoraAdapterLayer::default();
+                for (name, n_in, n_out, slot) in [
+                    ("self_attn.q_proj", CFG.hidden, CFG.q_dim(), 0),
+                    ("self_attn.v_proj", CFG.hidden, CFG.kv_dim(), 1),
+                    ("self_attn.o_proj", CFG.q_dim(), CFG.hidden, 2),
+                    ("mlp.down_proj", CFG.intermediate, CFG.hidden, 3),
+                    ("mlp.gate_proj", CFG.hidden, CFG.intermediate, 4),
+                ] {
+                    if slot == 4 && a == 0 {
+                        continue;
+                    }
+                    let seed = 500 + (a * 10 + slot) as u64;
+                    let am = tensor(&noise(8 * n_in, seed, 0.2), &[8, n_in], DType::F16, &device)
+                        .unwrap();
+                    let bm = tensor(
+                        &noise(n_out * 8, seed + 1, 0.2),
+                        &[n_out, 8],
+                        DType::F16,
+                        &device,
+                    )
+                    .unwrap();
+                    host.push((
+                        name.to_string(),
+                        a,
+                        to_f32(&am).unwrap().iter().map(|&v| f64::from(v)).collect(),
+                        to_f32(&bm).unwrap().iter().map(|&v| f64::from(v)).collect(),
+                        8,
+                    ));
+                    let ov = LoraOverlay::from_raw(&am, &bm, DType::F16).unwrap();
+                    match slot {
+                        0 => layer.q = Some(ov),
+                        1 => layer.v = Some(ov),
+                        2 => layer.o = Some(ov),
+                        3 => layer.down = Some(ov),
+                        _ => layer.gate = Some(ov),
+                    }
+                }
+                adapters.push(layer);
+            }
+            block.set_loras(BlockLoras::stack(&adapters.iter().collect::<Vec<_>>()).unwrap());
+            let scales = [0.45f32, 0.3];
+            let lora = |name: &str, inp: &[f64]| -> Option<Vec<f64>> {
+                let mut total: Option<Vec<f64>> = None;
+                for (n, a, am, bm, r) in &host {
+                    if n != name {
+                        continue;
+                    }
+                    let n_in = inp.len();
+                    let n_out = bm.len() / r;
+                    let low: Vec<f64> = (0..*r)
+                        .map(|j| (0..n_in).map(|i| am[j * n_in + i] * inp[i]).sum())
+                        .collect();
+                    let out: Vec<f64> = (0..n_out)
+                        .map(|o| {
+                            f64::from(scales[*a])
+                                * (0..*r).map(|j| bm[o * r + j] * low[j]).sum::<f64>()
+                        })
+                        .collect();
+                    total = Some(match total {
+                        Some(t) => t.iter().zip(out).map(|(a, b)| a + b).collect(),
+                        None => out,
+                    });
+                }
+                total
+            };
+            let rope_pos = rope.offset(0, 1).unwrap();
+            let (x, rows) = inputs(4, 3, &device);
+            for active in [&scales[..], &[0.0, 0.0][..]] {
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &rope_pos,
+                    lora_scales: active,
+                };
+                let y = block
+                    .forward(&x, &ctx, |q, k, v| {
+                        sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                    })
+                    .unwrap();
+                let want = if active[0] == 0.0 {
+                    flatten(&reference.forward(&rows, 0, false, &no_lora))
+                } else {
+                    flatten(&reference.forward(&rows, 0, false, &lora))
+                };
+                assert_close(&format!("scales {active:?}"), &to_f32(&y).unwrap(), &want);
+            }
+            // moving the block keeps the adapters
+            let moved = block.to_device(&device).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &rope_pos,
+                lora_scales: &scales,
+            };
+            let a = block
+                .forward(&x, &ctx, |q, k, v| {
+                    sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                })
+                .unwrap();
+            let b = moved
+                .forward(&x, &ctx, |q, k, v| {
+                    sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                })
+                .unwrap();
+            assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
+        }
+    }
+
+    #[test]
+    fn wrong_shapes_are_rejected_at_load() {
+        let device = Device::Cpu;
+        let mut raw = layer_raw("l", false, &device);
+        let wrong = BlockConfig { hidden: 64, ..CFG };
+        let err = Qwen3Block::load(&mut raw, "l", wrong, Some(QuantSpec::new(4, 64)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("qkv projection"), "{err}");
+        let mut raw = layer_raw("l", false, &device);
+        raw.remove("l.post_attention_layernorm.weight");
+        assert!(Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).is_err());
+    }
+
+    #[test]
+    fn silu_mul_is_silu_of_gate_times_up() {
+        for device in devices() {
+            let g = tensor(&noise(64, 1, 4.0), &[2, 32], DType::F16, &device).unwrap();
+            let u = tensor(&noise(64, 2, 2.0), &[2, 32], DType::F16, &device).unwrap();
+            let want: Vec<f32> = to_f32(&g)
+                .unwrap()
+                .iter()
+                .zip(to_f32(&u).unwrap())
+                .map(|(&a, b)| (f64::from(a) / (1.0 + (-f64::from(a)).exp()) * f64::from(b)) as f32)
+                .collect();
+            let (max, _) = diff(&to_f32(&silu_mul(&g, &u).unwrap()).unwrap(), &want);
+            assert!(max < 0.02, "{max}");
+        }
+    }
 }
