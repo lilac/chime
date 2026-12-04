@@ -59,6 +59,26 @@ from colab_train_pro_17b_punct_enc_lora import (  # noqa: E402
 )
 
 VOICE_06B_ZIP_URL = "https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip"
+VOICE_PRO17B_ZIP_URL = "https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-pro-1.7b-a4e8d4-g64.zip"
+
+
+def concat_two_items(a: dict, b: dict, gap_s: float = 0.35, sr: int = 16000) -> dict:
+    """Concatenate two audio clips + their punctuated transcripts to train long-context multi-sentence ASR."""
+    gap = np.zeros(int(gap_s * sr), dtype=np.float32)
+    wav = np.concatenate([a["audio"], gap, b["audio"]])
+    # Keep under 24s to fit memory comfortably
+    if len(wav) > 24 * sr:
+        return a
+    t_a = a["raw_text"].strip()
+    t_b = b["raw_text"].strip()
+    sep = "" if (a["lang"] == "Chinese" and b["lang"] == "Chinese") else " "
+    merged = f"{t_a}{sep}{t_b}".strip()
+    return {
+        "audio": wav,
+        "lang": a["lang"],
+        "raw_text": merged,
+        "target_raw": f"language {a['lang']}<asr_text>{merged}",
+    }
 
 
 def run_local_smoke_test() -> None:
@@ -101,8 +121,12 @@ def main() -> None:
     ap.add_argument("--alpha", type=float, default=24.0)
     ap.add_argument("--enc-top-layers", type=int, default=10)
     ap.add_argument("--lr", type=float, default=1.4e-4)
+    ap.add_argument("--ce-weight", type=float, default=1.0)
     ap.add_argument("--teacher-kl-weight", type=float, default=0.35)
     ap.add_argument("--self-kl-weight", type=float, default=0.15)
+    ap.add_argument("--pure-pro17b-kd", action="store_true", help="Pseudo-label audio with Pro 1.7B S2.2 to eliminate ASCEND verbatim-filler / missing-punct label pollution")
+    ap.add_argument("--concat-prob", type=float, default=0.0, help="Probability of concatenating 2 clips for 12-22s multi-sentence punctuation training")
+    ap.add_argument("--out-name", default="ios_06b_punct_enc10_r24")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--seed", type=int, default=20261207)
     ap.add_argument("--smoke-test", action="store_true")
@@ -188,8 +212,24 @@ def main() -> None:
         p.requires_grad_(False)
     print(f"[Student 0.6B] Bit-exact loaded ({bc06}, hid={hid_06}, miss={miss})", flush=True)
 
-    # 3. Load Bit-Exact Chime Pro 1.7B S2.2 Teacher (same 51,648 vocab!) when available.
+    # 3. Load Bit-Exact Chime Pro 1.7B S2.2 Teacher (same 51,648 vocab!). Auto-fetch if missing.
     teacher = None
+    if not (args.pro17b_base_dir / "model.safetensors").is_file():
+        args.pro17b_base_dir.mkdir(parents=True, exist_ok=True)
+        zp17 = args.work_dir / "pro_17b.zip"
+        print(f"[Download] Fetching {VOICE_PRO17B_ZIP_URL} ...", flush=True)
+        urllib.request.urlretrieve(VOICE_PRO17B_ZIP_URL, zp17)
+        with zipfile.ZipFile(zp17, "r") as zf:
+            for m in zf.namelist():
+                bn = pathlib.Path(m).name
+                if bn in ("model.safetensors", "vocab.json", "voice_config.json", "merges.txt"):
+                    with zf.open(m) as src, open(args.pro17b_base_dir / bn, "wb") as dst:
+                        while True:
+                            chunk = src.read(4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+        zp17.unlink(missing_ok=True)
     if (args.pro17b_base_dir / "model.safetensors").is_file():
         p17 = pathlib.Path(snapshot_download("Qwen/Qwen3-ASR-1.7B"))
         teacher = Qwen3ASRForConditionalGeneration.from_pretrained(str(p17), dtype=torch.bfloat16).to(device)
@@ -236,7 +276,60 @@ def main() -> None:
     ascend_raw = _collect("CAiRE/ASCEND", None, "train", "Chinese", ("transcription", "text"), 2600)
     fzh_raw = _collect("google/fleurs", "cmn_hans_cn", "train", "Chinese", ("transcription", "raw_transcription"), 2400)
     fen_raw = _collect("google/fleurs", "en_us", "train", "English", ("transcription", "raw_transcription"), 2400)
-    ascend_punct = restore_ascend_punctuation(ascend_raw, args.punct_cache)
+
+    if args.pure_pro17b_kd:
+        assert teacher is not None, "--pure-pro17b-kd requires Pro 1.7B S2.2 teacher"
+        # Pseudo-label clean audio using Pro 1.7B S2.2 itself -> 100% Chime-native punctuation & zero ASCEND verbatim-filler pollution!
+        im_end_new = int(sp.get("<|im_end|>", eos_new))
+        new_to_old_list = [int(x) for x in keep_ids]
+
+        @torch.no_grad()
+        def pseudo_label_with_pro17b(items: List[dict], tag: str) -> List[dict]:
+            labeled: List[dict] = []
+            t_pl = time.perf_counter()
+            prompt_prefix = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n"
+            for i in range(0, len(items), 12):
+                sub = items[i : i + 12]
+                wavs = [it["audio"] for it in sub]
+                bi = proc(text=[prompt_prefix] * len(sub), audio=wavs, return_tensors="pt", padding=True)
+                oids = bi["input_ids"].to(device)
+                am = bi["attention_mask"].to(device)
+                mapped = old_to_new_gpu[oids.clamp(0, orig_vocab - 1)]
+                s_ids = torch.where(mapped >= 0, mapped, torch.full_like(mapped, eos_new))
+                feats = bi["input_features"].to(device=device, dtype=torch.bfloat16)
+                fam = bi["feature_attention_mask"].to(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    gen = teacher.thinker.generate(
+                        input_ids=s_ids,
+                        attention_mask=am,
+                        input_features=feats,
+                        feature_attention_mask=fam,
+                        max_new_tokens=160,
+                        do_sample=False,
+                        eos_token_id=[im_end_new, eos_new],
+                        pad_token_id=eos_new,
+                    )
+                in_len = s_ids.shape[1]
+                for ri, it in enumerate(sub):
+                    new_toks = [int(t) for t in gen[ri, in_len:].tolist() if int(t) not in (im_end_new, eos_new)]
+                    if len(new_toks) < 3 or len(new_toks) >= 158:
+                        continue
+                    orig_toks = [new_to_old_list[t] for t in new_toks if 0 <= t < new_vocab]
+                    dec = tok.decode(orig_toks, skip_special_tokens=False).strip()
+                    if "<asr_text>" not in dec:
+                        continue
+                    raw_t = dec.split("<asr_text>", 1)[1].strip()
+                    if len(raw_t) < 2 or "呃" in raw_t:
+                        continue
+                    labeled.append({"audio": it["audio"], "lang": it["lang"], "raw_text": raw_t, "target_raw": dec})
+            print(f"[Pure Pro17B Pseudo-Label] {tag}: {len(labeled)}/{len(items)} clean in {time.perf_counter()-t_pl:.1f}s", flush=True)
+            return labeled
+
+        ascend_punct = pseudo_label_with_pro17b(ascend_raw, "ASCEND")
+        fzh_raw = pseudo_label_with_pro17b(fzh_raw, "FLEURS-ZH")
+        fen_raw = pseudo_label_with_pro17b(fen_raw, "FLEURS-EN")
+    else:
+        ascend_punct = restore_ascend_punctuation(ascend_raw, args.punct_cache)
 
     def filter_valid(items: List[dict]) -> List[dict]:
         return [
@@ -338,10 +431,14 @@ def main() -> None:
 
         ce_acc = tkl_acc = skl_acc = 0.0
         for _ in range(args.grad_accum):
-            sub = [
-                (asc_train[rng.randrange(len(asc_train))] if rng.random() < 0.55 or not fleurs_train else fleurs_train[rng.randrange(len(fleurs_train))])
-                for _b in range(args.batch_size)
-            ]
+            sub = []
+            for _b in range(args.batch_size):
+                pool = asc_train if (rng.random() < 0.55 or not fleurs_train) else fleurs_train
+                it = pool[rng.randrange(len(pool))]
+                if args.concat_prob > 0.0 and rng.random() < args.concat_prob:
+                    it2 = pool[rng.randrange(len(pool))]
+                    it = concat_two_items(it, it2)
+                sub.append(it)
             clean_wavs = [it["audio"] for it in sub]
             aug_wavs = [augment_waveform(w, np_rng) if np_rng.random() < 0.65 else w for w in clean_wavs]
 
@@ -358,10 +455,10 @@ def main() -> None:
                 skl = topk_kl_loss(stu_sel, self_ref.detach(), k=32, temp=1.5) if stu_sel.shape == self_ref.shape else ce_loss * 0.0
                 if pro_ref is not None and stu_sel.shape == pro_ref.shape:
                     tkl = topk_kl_loss(stu_sel, pro_ref.detach(), k=32, temp=1.5)
-                    total = (ce_loss + args.teacher_kl_weight * tkl + args.self_kl_weight * skl) / float(args.grad_accum)
+                    total = (args.ce_weight * ce_loss + args.teacher_kl_weight * tkl + args.self_kl_weight * skl) / float(args.grad_accum)
                 else:
                     tkl = ce_loss * 0.0
-                    total = (ce_loss + 0.40 * skl) / float(args.grad_accum)
+                    total = (args.ce_weight * ce_loss + 0.40 * skl) / float(args.grad_accum)
             assert torch.isfinite(total).item()
             total.backward()
             ce_acc += float(ce_loss.item()) / float(args.grad_accum)
@@ -403,13 +500,13 @@ def main() -> None:
                 }
                 export_lora_subset(
                     loras,
-                    args.out_dir / "ios_06b_punct_enc10_r24.safetensors",
-                    "ios_06b_punct_enc10_r24",
+                    args.out_dir / f"{args.out_name}.safetensors",
+                    args.out_name,
                     args.rank,
                     args.alpha,
                     meta=best_meta,
                 )
-                print(f"  -> [NEW BEST] saved {args.out_dir / 'ios_06b_punct_enc10_r24.safetensors'}", flush=True)
+                print(f"  -> [NEW BEST] saved {args.out_dir / f'{args.out_name}.safetensors'}", flush=True)
 
     summary = {"best": best_meta, "steps": args.steps, "elapsed_s": round(time.perf_counter() - t0, 1)}
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
