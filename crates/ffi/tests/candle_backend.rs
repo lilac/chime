@@ -10,17 +10,20 @@
 //! In a build that carries MLX the same C functions drive MLX (`DefaultBackend` is MLX whenever it
 //! is compiled in), and that path is covered by the engine tests instead.
 #![cfg(all(feature = "voice-candle", not(feature = "voice-mlx")))]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::{
-    path::Path,
+    ffi::CString,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
 use chime_candle::device;
-use chime_ffi::chime_voice_inprocess_set_cpu_mode;
+use chime_ffi::{
+    chime_voice_inprocess_create, chime_voice_inprocess_destroy, chime_voice_inprocess_set_cpu_mode,
+};
 use chime_nn::{Backend, BackendKind};
-use chime_voice::DefaultBackend;
+use chime_voice::{DefaultBackend, Qwen3AsrEngine};
 
 #[cfg(target_vendor = "apple")]
 const MIB: usize = 1 << 20;
@@ -88,4 +91,49 @@ fn the_cache_controls_reach_the_metal_allocator() {
         assert_eq!(metal.cache_limit(), limit);
     }
     <DefaultBackend as Backend>::clear_cache();
+}
+
+/// The 0.6B voice pack: `CHIME_VOICE_PACK_DIR`, else `CHIME_MODELS/voice-0.6b/<pack>`.
+fn voice_pack() -> Option<PathBuf> {
+    let from_models = std::env::var_os("CHIME_MODELS").map(|m| {
+        PathBuf::from(m)
+            .join("voice-0.6b")
+            .join("qwen3-asr-0.6b-a4e8d4-g64")
+    });
+    [
+        std::env::var_os("CHIME_VOICE_PACK_DIR").map(PathBuf::from),
+        from_models,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|d| d.join("model.safetensors").is_file() && d.join("voice_config.json").is_file())
+}
+
+/// The candle voice decoder is still being written: until it lands the engine says so and the C ABI
+/// answers with a null handle (never a crash, never another engine). Once it loads, the C ABI has
+/// to hand out a handle too. The test therefore reports "not yet" instead of failing.
+#[test]
+fn the_voice_engine_loads_or_says_it_is_not_there_yet() {
+    let Some(pack) = voice_pack() else {
+        eprintln!(
+            "SKIP: no voice pack (set CHIME_VOICE_PACK_DIR, or CHIME_MODELS with voice-0.6b)"
+        );
+        return;
+    };
+    let c_dir = CString::new(pack.to_str().expect("utf-8 path")).expect("no NUL in the path");
+    let loaded = Qwen3AsrEngine::load_from_dir(&pack);
+    // SAFETY: `c_dir` is a valid NUL-terminated string that outlives the call.
+    let handle = unsafe { chime_voice_inprocess_create(c_dir.as_ptr()) };
+    match loaded {
+        Ok(_engine) => {
+            assert!(!handle.is_null(), "the engine loads, so the C ABI must too");
+            // SAFETY: `handle` came from `chime_voice_inprocess_create` and is freed once.
+            unsafe { chime_voice_inprocess_destroy(handle) };
+        }
+        Err(e) if e.to_string().contains("not implemented yet") => {
+            eprintln!("NOT YET: {e}");
+            assert!(handle.is_null(), "a failed load must be a null handle");
+        }
+        Err(e) => panic!("the voice pack failed to load for another reason: {e}"),
+    }
 }
