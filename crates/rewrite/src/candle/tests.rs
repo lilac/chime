@@ -54,6 +54,7 @@
 )]
 
 mod generic;
+mod golden;
 mod reference;
 mod sampling;
 
