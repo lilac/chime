@@ -11,6 +11,7 @@
 //! | [`rms_norm_linear`] | `norm::rms_norm` + `Linear::forward` | input norm + fused QKV projection |
 //! | [`rms_norm_gate_up_swiglu`] | `norm::rms_norm` + `Linear::forward` + `block::silu_mul` | post-attention norm + fused gate/up projection + `silu(gate) * up` |
 //! | [`linear_residual`] | `Linear::forward` + residual `add` | `o_proj` / `down_proj` + the residual connection |
+//! | [`linear_gelu`] | `Linear::forward` + `conv::gelu` | the first projection of a GELU feed-forward (audio tower): bias + exact GELU |
 //!
 //! [`FusionPolicy`] says which of them a [`Qwen3Block`](crate::block::Qwen3Block) uses; it
 //! defaults to all of them (the ops are exact fallbacks on the CPU, for dense weights, for sizes
@@ -25,6 +26,7 @@
 //! `tests/model_goldens.rs` run through the fused path).
 
 mod gate_up_swiglu;
+mod linear_gelu;
 mod linear_residual;
 mod rms_norm_linear;
 
@@ -67,6 +69,8 @@ pub struct FusedRows {
     pub gate_up: Rows,
     /// [`linear_residual`].
     pub residual: Rows,
+    /// [`linear_gelu`] (not part of a `Qwen3Block`: no policy, only this range).
+    pub gelu: Rows,
 }
 
 impl FusedRows {
@@ -79,6 +83,10 @@ impl FusedRows {
         },
         residual: Rows {
             min: 2,
+            max: usize::MAX,
+        },
+        gelu: Rows {
+            min: 4,
             max: usize::MAX,
         },
     };
@@ -97,6 +105,7 @@ impl FusedRows {
                 norm_linear: all,
                 gate_up: all,
                 residual: all,
+                gelu: all,
             };
         }
         for item in value.split(',') {
@@ -116,6 +125,7 @@ impl FusedRows {
                 "norm_linear" => rows.norm_linear = range,
                 "gate_up" => rows.gate_up = range,
                 "residual" => rows.residual = range,
+                "gelu" => rows.gelu = range,
                 _ => {}
             }
         }
@@ -142,6 +152,7 @@ fn rows_of(x: &crate::device::Tensor) -> usize {
 use std::sync::OnceLock;
 
 pub use gate_up_swiglu::rms_norm_gate_up_swiglu;
+pub use linear_gelu::linear_gelu;
 pub use linear_residual::linear_residual;
 pub use rms_norm_linear::rms_norm_linear;
 
@@ -347,6 +358,7 @@ mod tests {
             norm_linear: from(min),
             gate_up: from(min),
             residual: from(min),
+            gelu: from(min),
         };
         assert_eq!(FusedRows::parse("1"), all(1));
         assert_eq!(FusedRows::parse(" 7 "), all(7));
@@ -356,6 +368,7 @@ mod tests {
                 norm_linear: from(2),
                 gate_up: from(3),
                 residual: Rows { min: 5, max: 9 },
+                ..FusedRows::MEASURED
             }
         );
         assert_eq!(
