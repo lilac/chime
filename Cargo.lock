@@ -359,6 +359,7 @@ dependencies = [
 name = "chime-ffi"
 version = "0.27.0"
 dependencies = [
+ "chime-candle",
  "chime-core",
  "chime-nn",
  "chime-rewrite",
