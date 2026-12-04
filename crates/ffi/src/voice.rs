@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chime_nn::{Backend, ComputeDevice};
 use chime_voice::{
     DEFAULT_IDLE_EXIT_SECS, Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator,
     VoiceOutputStyle, has_speech_energy, run_stdio_worker,
@@ -393,12 +394,13 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_inprocess_set_cpu_mode(use_cpu: bool) -> bool {
     let dev = if use_cpu {
-        mlx_rs::Device::cpu()
+        ComputeDevice::Cpu
     } else {
-        mlx_rs::Device::gpu()
+        ComputeDevice::Gpu
     };
-    // SAFETY: Caller serializes device changes through the Swift actor.
-    unsafe { mlx_rs::Device::set_default(&dev) }.is_ok()
+    // SAFETY (contract): the Swift actor serializes device changes (see `# Safety` above); the
+    // backend's `set_compute_device` documents the same requirement.
+    <chime_voice::DefaultBackend as Backend>::set_compute_device(dev).is_ok()
 }
 
 /// Destroys an in-process voice handle and immediately reclaims resident MLX unified memory.
@@ -441,13 +443,15 @@ mod cpu_bg_tests {
         eng.warmup();
 
         // 1. GPU
-        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::gpu()) }.expect("gpu");
+        <chime_voice::DefaultBackend as Backend>::set_compute_device(ComputeDevice::Gpu)
+            .expect("gpu");
         let t0 = Instant::now();
         let gpu_txt = eng.transcribe(&pcm, "", 128).expect("gpu transcribe");
         let gpu_ms = t0.elapsed().as_millis();
 
         // 2. CPU (Accelerate AMX — background safe on iOS!)
-        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::cpu()) }.expect("cpu");
+        <chime_voice::DefaultBackend as Backend>::set_compute_device(ComputeDevice::Cpu)
+            .expect("cpu");
         let t1 = Instant::now();
         let cpu_txt = eng.transcribe(&pcm, "", 128).expect("cpu transcribe");
         let cpu_ms = t1.elapsed().as_millis();

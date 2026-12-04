@@ -1,7 +1,7 @@
 //! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK
 //! on `macOS` and pure `UIKit` keyboard extension on `iOS`).
 
-#[cfg(feature = "voice-mlx")]
+#[cfg(feature = "voice")]
 mod voice;
 
 use std::{
@@ -17,7 +17,7 @@ use chime_core::{
     TouchKeyHint,
 };
 use serde::Deserialize;
-#[cfg(feature = "voice-mlx")]
+#[cfg(feature = "voice")]
 pub use voice::*;
 
 /// Opaque handle owned by Swift's `@MainActor final class ChimeEngineBridge`.

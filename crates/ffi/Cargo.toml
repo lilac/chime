@@ -13,22 +13,27 @@ crate-type = ["lib", "staticlib"]
 workspace = true
 
 [features]
+# macOS default = MLX for all three engines (unchanged text; iOS scripts keep working).
 default = ["neural-mlx", "voice-mlx", "rewrite-mlx"]
-neural-mlx = ["chime-core/backend-mlx"]
-voice-mlx = ["dep:chime-voice", "dep:mlx-rs"]
-# `rewrite` is the backend-agnostic "engine present" gate used by the code (was `rewrite-mlx`).
+# `voice` / `rewrite` are backend-agnostic "engine present" gates used by the code.
+voice = ["dep:chime-voice", "dep:chime-nn"]
 rewrite = ["dep:chime-rewrite"]
+neural-mlx = ["chime-core/backend-mlx"]
+voice-mlx = ["voice", "chime-voice/mlx"]
 rewrite-mlx = ["rewrite", "chime-rewrite/mlx"]
+neural-candle = ["chime-core/backend-candle"]
+voice-candle = ["voice", "chime-voice/candle"]
 rewrite-candle = ["rewrite", "chime-rewrite/candle"]
 
 [dependencies]
-chime-core = { workspace = true, default-features = false }
+chime-core = { workspace = true }
+chime-nn = { workspace = true, optional = true }
 chime-voice = { workspace = true, optional = true }
 chime-rewrite = { workspace = true, optional = true }
-mlx-rs = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 # Off Apple, candle is the only backend and is always on.
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
+chime-voice = { workspace = true, optional = true, features = ["candle"] }
 chime-rewrite = { workspace = true, optional = true, features = ["candle"] }

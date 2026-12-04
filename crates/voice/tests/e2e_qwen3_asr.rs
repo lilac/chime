@@ -1,5 +1,7 @@
 //! End-to-end and protocol tests for `chime-voice`.
 
+// Needs a compute engine (`mlx` or `candle`); compiled out of backend-free builds.
+#![cfg(any(chime_mlx, feature = "candle"))]
 #![allow(
     clippy::expect_used,
     clippy::too_many_lines,

@@ -1493,6 +1493,7 @@ mod tests {
         );
     }
 
+    #[cfg(chime_mlx)]
     #[test]
     #[ignore = "requires local installed edit_tagger weights"]
     fn edit_tagger_id568_live_weights_regression() {

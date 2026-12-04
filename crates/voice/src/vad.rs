@@ -840,6 +840,7 @@ mod tests {
     /// `as_dtype(Float32)`) produced, for every one of the 65,536 bit patterns of both
     /// half-precision formats. NaN payloads are only required to stay NaN: hardware conversions
     /// quieten signalling NaNs, and weights are never NaN.
+    #[cfg(chime_mlx)]
     #[test]
     fn host_weight_loader_matches_mlx_cast_for_every_16_bit_pattern() {
         use mlx_rs::{Array, Dtype, transforms::eval};

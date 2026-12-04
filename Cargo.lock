@@ -358,9 +358,9 @@ name = "chime-ffi"
 version = "0.27.0"
 dependencies = [
  "chime-core",
+ "chime-nn",
  "chime-rewrite",
  "chime-voice",
- "mlx-rs",
  "serde",
  "serde_json",
 ]
@@ -465,6 +465,7 @@ dependencies = [
  "flume",
  "mlx-rs",
  "pinyin",
+ "safetensors",
  "serde",
  "serde_json",
  "tempfile",

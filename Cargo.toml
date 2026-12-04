@@ -56,7 +56,7 @@ chime-lexicon = { version = "0.27.0", path = "crates/lexicon" }
 chime-neural = { version = "0.27.0", path = "crates/neural", default-features = false }
 chime-decoder = { version = "0.27.0", path = "crates/decoder" }
 chime-core = { version = "0.27.0", path = "crates/core", default-features = false }
-chime-voice = { version = "0.27.0", path = "crates/voice" }
+chime-voice = { version = "0.27.0", path = "crates/voice", default-features = false }
 chime-rewrite = { version = "0.27.0", path = "crates/rewrite", default-features = false }
 
 [patch.crates-io]
