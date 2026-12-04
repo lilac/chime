@@ -60,6 +60,12 @@ endef
 # BACKEND=mlx expands every recipe below to exactly the text it had before the switch existed (compare
 # `make -n <target>`); the other backend-independent targets (fmt, gate, paper, ios-*, ...) ignore it.
 # The candle engines read the same model packs as MLX (MLX-affine safetensors): nothing else changes.
+#
+# The bench-* targets append a row to the tracked ledger benchmarks/history.jsonl. The tag says which
+# engine produced it: BENCH_TAG_SUFFIX is empty for MLX (every tag already in the ledger is an MLX tag,
+# and the MLX recipes keep their text) and `-candle` for candle, e.g. `v0.27.0-route-a-dev-candle`, so a
+# candle run is never mistaken for the MLX row of the same version. `chime bench` also ends the row of
+# any engine other than MLX with a `"backend"` field (`chime bench --help`, option --record).
 # ---------------------------------------------------------------------------------------------------
 BACKEND ?= mlx
 CANDLE_ENGINE_FEATURES := chime-neural/candle,chime-voice/candle,chime-rewrite/candle,chime-core/backend-candle,chime-cli/candle,chime-ffi/neural-candle,chime-ffi/voice-candle,chime-ffi/rewrite-candle
@@ -71,6 +77,7 @@ CARGO_WS_TEST := --workspace --all-features
 CARGO_WS_LINT := --workspace --all-targets --all-features
 CARGO_CLI := -p chime-cli
 CARGO_FFI := -p chime-ffi
+BENCH_TAG_SUFFIX :=
 else ifeq ($(BACKEND),candle)
 CARGO_MLX_ENV :=
 CARGO_WS_BUILD := $(CANDLE_WORKSPACE) --features $(CANDLE_ENGINE_FEATURES)
@@ -78,6 +85,7 @@ CARGO_WS_TEST := $(CANDLE_WORKSPACE) --features $(CANDLE_ENGINE_FEATURES),chime-
 CARGO_WS_LINT := $(CANDLE_WORKSPACE) --all-targets --features $(CANDLE_ENGINE_FEATURES),chime-neural/conformance
 CARGO_CLI := -p chime-cli --no-default-features --features candle
 CARGO_FFI := -p chime-ffi --no-default-features --features neural-candle,voice-candle,rewrite-candle
+BENCH_TAG_SUFFIX := -candle
 else
 $(error Unsupported BACKEND '$(BACKEND)': use BACKEND=mlx (default) or BACKEND=candle)
 endif
@@ -175,16 +183,16 @@ eval: build-core-dict
 	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
 
 bench-dev: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev"
+	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev$(BENCH_TAG_SUFFIX)"
 
 bench-test: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout"
+	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout$(BENCH_TAG_SUFFIX)"
 
 bench-dev-10k: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k"
+	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k$(BENCH_TAG_SUFFIX)"
 
 bench-test-10k: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k"
+	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k$(BENCH_TAG_SUFFIX)"
 
 bench: bench-dev bench-test
 
