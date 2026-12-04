@@ -50,7 +50,18 @@
 //!
 //! * `AudioTower::load(raw, overlays, cfg)` consumes the `audio_tower.*` tensors of the one
 //!   `RawTensors` map that V2 loads from `model.safetensors` (the decoder takes its own keys from
-//!   the same map) and the audio overlays of `audio_lora::load_audio_overlays`.
+//!   the same map) and the audio overlays of `audio_lora::load_audio_overlays`:
+//!
+//!   ```text
+//!   let device = chime_candle::device::default_device();
+//!   let mut raw = load_raw_tensors(&dir.join("model.safetensors"), &device)?;
+//!   let dtype = activation_dtype(&device);
+//!   let mut audio = audio_lora::load_audio_overlays(dir, dtype, &device)?;
+//!   let tower = AudioTower::load(&mut raw, &mut audio.overlays, &cfg)?;
+//!   // the rest of `raw` is the decoder's; AsrLoadInfo::lora_names is audio.names merged with
+//!   // the decoder's, in adapter order, without duplicates
+//!   ```
+//!
 //! * `CandleAsrDevice::Mel` is the `f32` tensor `[128, T]` (`mel_tensor` turns a
 //!   `crate::host_mel::HostMel` into it), `AudioFeats` the `[S, d_text]` tensor of
 //!   [`AudioTower::encode`].
