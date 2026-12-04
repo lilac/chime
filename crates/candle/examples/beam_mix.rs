@@ -117,6 +117,8 @@ type Best = (f64, Vec<Sample>);
 struct Sample {
     spec: StepSpec,
     ms: f64,
+    /// Host time of the call until the readback was requested (planning + encoding).
+    encode_ms: f64,
 }
 
 /// Replays one search; returns the samples (with the root prefill excluded) and the number of
@@ -138,7 +140,11 @@ fn replay(model: &Model, search: &Search, seed: u64) -> (Vec<Sample>, usize) {
         let (scores, children) = model.step_beams(&refs, &toks, &ids, spec.need_kv);
         let ms = ms_between(t, Instant::now());
         std::hint::black_box(scores);
-        samples.push(Sample { spec: *spec, ms });
+        samples.push(Sample {
+            spec: *spec,
+            ms,
+            encode_ms: ms_between_dur(model.last_encode.get()),
+        });
         for child in children {
             let slot = pool.entry(child.seq_len()).or_default();
             if slot.len() >= POOL_CAP {
@@ -150,6 +156,10 @@ fn replay(model: &Model, search: &Search, seed: u64) -> (Vec<Sample>, usize) {
         }
     }
     (samples, fallbacks)
+}
+
+fn ms_between_dur(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1e3
 }
 
 /// Selects the code path of a variant: `base` is the composed attention of the kit before the
@@ -275,8 +285,8 @@ fn main() {
 
     // Aggregate: the mix is the log itself, every step counts once.
     println!(
-        "\n{:<10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>14}",
-        "variant", "steps", "total ms", "mean ms", "p50 ms", "p10 ms", "vs first"
+        "\n{:<10} {:>10} {:>10} {:>9} {:>9} {:>9} {:>11} {:>14}",
+        "variant", "steps", "total ms", "mean ms", "p50 ms", "p10 ms", "encode ms", "vs first"
     );
     let first_total: f64 = best[0].iter().flatten().map(|(t, _)| *t).sum();
     for (vi, v) in variants.iter().enumerate() {
@@ -287,10 +297,16 @@ fn main() {
             .collect();
         let total: f64 = best[vi].iter().flatten().map(|(t, _)| *t).sum();
         let (p10, p50, _) = p10_50_95(&samples);
+        let encode: Vec<f64> = best[vi]
+            .iter()
+            .flatten()
+            .flat_map(|(_, s)| s.iter().map(|x| x.encode_ms))
+            .collect();
         println!(
-            "{v:<10} {:>10} {total:>10.1} {:>9.3} {p50:>9.3} {p10:>9.3} {:>13.3}x",
+            "{v:<10} {:>10} {total:>10.1} {:>9.3} {p50:>9.3} {p10:>9.3} {:>11.3} {:>13.3}x",
             samples.len(),
             total / samples.len().max(1) as f64,
+            support::mean(&encode),
             total / first_total
         );
     }
@@ -337,7 +353,7 @@ fn main() {
                         lines,
                         "{{\"variant\":\"{v}\",\"search\":{si},\"step\":{i},\"b\":{},\"m\":{},\"\
                          min_len\":{},\"max_len\":{},\"hetero\":{},\"same_parent\":{},\"need_kv\":\
-                         {},\"ms\":{:.4}}}",
+                         {},\"ms\":{:.4},\"encode_ms\":{:.4}}}",
                         s.spec.b,
                         s.spec.m,
                         s.spec.min_len,
@@ -345,7 +361,8 @@ fn main() {
                         s.spec.hetero,
                         s.spec.same_parent,
                         s.spec.need_kv,
-                        s.ms
+                        s.ms,
+                        s.encode_ms
                     );
                 }
             }
