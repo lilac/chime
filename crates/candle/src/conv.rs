@@ -29,19 +29,34 @@ impl Conv2dNhwc {
     ///
     /// # Errors
     ///
-    /// Fails when the weight is not 4-D, the bias is not `[out]`, or on a device error.
+    /// Fails when the weight is not 4-D or has no element, the bias is not `[out]`, the strides
+    /// or paddings differ between the axes, the stride is zero, the padding is wider than the
+    /// kernel (every extra row would be a window over zeros only, and a hostile width would make
+    /// the output as large as the padding), or on a device error.
     pub fn new(
         weight: &Tensor,
         bias: Option<&Tensor>,
         stride: (usize, usize),
         pad: (usize, usize),
     ) -> Result<Self> {
-        let (c_out, _, _, _) = weight.dims4()?;
+        let (c_out, _, kh, kw) = weight.dims4()?;
+        if is_empty(weight) {
+            return Err(Error::Msg(format!(
+                "conv2d: the weight {:?} has no element",
+                weight.shape()
+            )));
+        }
         if stride.0 != stride.1 || pad.0 != pad.1 || stride.0 == 0 {
             // candle takes one stride and one padding for both spatial axes.
             return Err(Error::Msg(format!(
                 "conv2d: only equal strides and paddings are supported, got stride {stride:?} pad \
                  {pad:?}"
+            )));
+        }
+        if pad.0 > kh.max(kw) {
+            return Err(Error::Msg(format!(
+                "conv2d: the padding {} is wider than the {kh}x{kw} kernel",
+                pad.0
             )));
         }
         if let Some(b) = bias
@@ -74,7 +89,8 @@ impl Conv2dNhwc {
     /// # Errors
     ///
     /// Fails when `x` is not 4-D with `in` channels, when a spatial dimension is empty or smaller
-    /// than the kernel, or on a dtype or device mismatch.
+    /// than the kernel (also for a non-empty `x`: candle's own arithmetic underflows there), or on
+    /// a dtype or device mismatch.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (batch, height, width, c_in) = x.dims4()?;
         let (c_out, w_in, kh, kw) = self.weight.dims4()?;
@@ -84,22 +100,32 @@ impl Conv2dNhwc {
                 x.shape()
             )));
         }
+        // The output extent of one axis. candle computes it with plain arithmetic that underflows
+        // (a panic, or a wrapped size in a release build) when the kernel does not fit.
+        let extent = |len: usize, kernel: usize| -> Option<usize> {
+            if len == 0 {
+                return None;
+            }
+            len.checked_add(self.pad.0.checked_mul(2)?)?
+                .checked_sub(kernel)
+                .map(|span| span / self.stride.0 + 1)
+        };
+        let (Some(ho), Some(wo)) = (extent(height, kh), extent(width, kw)) else {
+            return Err(Error::Msg(format!(
+                "conv2d: input {:?} has an empty spatial dimension or one smaller than the \
+                 {kh}x{kw} kernel",
+                x.shape()
+            )));
+        };
         if is_empty(x) {
             // A zero-length convolution panics on Metal: size the empty result by hand.
-            let out_len = |len: usize, kernel: usize| -> Option<usize> {
-                if len == 0 {
-                    return None;
-                }
-                (len + 2 * self.pad.0)
-                    .checked_sub(kernel)
-                    .map(|span| span / self.stride.0 + 1)
-            };
-            return match (batch, out_len(height, kh), out_len(width, kw)) {
-                (0, Some(ho), Some(wo)) => Tensor::zeros((0, ho, wo, c_out), x.dtype(), x.device()),
-                _ => Err(Error::Msg(format!(
-                    "conv2d: input {:?} has an empty or too small spatial dimension",
+            return if batch == 0 {
+                Tensor::zeros((0, ho, wo, c_out), x.dtype(), x.device())
+            } else {
+                Err(Error::Msg(format!(
+                    "conv2d: input {:?} has no element",
                     x.shape()
-                ))),
+                )))
             };
         }
         let compute = self.weight.dtype();

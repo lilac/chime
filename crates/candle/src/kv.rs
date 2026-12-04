@@ -84,6 +84,54 @@ use crate::{
 /// Extra positions a grown arena gets beyond what the growing step needs.
 const GROW_HEADROOM: usize = 64;
 
+/// Largest KV arena the kit allocates, in bytes (`2 * layers * n_kv * capacity * head_dim` elements
+/// of the arena dtype). Real arenas are far smaller (a 28-layer, 8-head, 128-dim F16 arena of 8192
+/// positions is 0.9 GiB); a request above the limit is an error, because the CPU allocator aborts
+/// the whole process on a request of terabytes instead of returning one.
+pub const MAX_ARENA_BYTES: u64 = 16 << 30;
+
+/// Most rows one [`RaggedStep`] may have (beam rows, or the rows of all candidates of a pass).
+pub const MAX_STEP_ROWS: usize = crate::device::MAX_ROWS;
+
+/// Bytes of one position of an arena of `shape` (keys and values of every layer); saturates.
+fn bytes_per_position(shape: &KvShape) -> u64 {
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    n(shape.layers)
+        .saturating_mul(2)
+        .saturating_mul(n(shape.n_kv))
+        .saturating_mul(n(shape.head_dim))
+        .saturating_mul(n(shape.dtype.size_in_bytes()))
+}
+
+/// The largest capacity, in positions, an arena of `shape` may have: within [`MAX_ARENA_BYTES`]
+/// and addressable by the 32-bit positions the kernels use. Zero for a geometry whose single
+/// position is already beyond the limit.
+fn max_capacity(shape: &KvShape) -> usize {
+    let by_bytes = MAX_ARENA_BYTES / bytes_per_position(shape).max(1);
+    usize::try_from(by_bytes.min(u64::from(u32::MAX))).unwrap_or(usize::MAX)
+}
+
+/// The error of a request for `needed` positions where `max` is the limit.
+fn limit_error(shape: &KvShape, needed: usize, max: usize) -> Error {
+    Error::Msg(format!(
+        "kv arena: {needed} positions of {shape:?} exceed the limit of {max} positions \
+         ({MAX_ARENA_BYTES} bytes and 32-bit positions)"
+    ))
+}
+
+/// The capacity an arena of `shape` holding room for `current` positions grows to when a step
+/// needs `needed`: double, with headroom, never above the limit.
+fn grown_capacity(shape: &KvShape, current: usize, needed: usize) -> Result<usize> {
+    let max = max_capacity(shape);
+    if needed > max {
+        return Err(limit_error(shape, needed, max));
+    }
+    Ok(current
+        .saturating_mul(2)
+        .max(needed.saturating_add(GROW_HEADROOM))
+        .min(max))
+}
+
 /// Geometry of a KV arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvShape {
@@ -144,8 +192,18 @@ impl ArenaStorage {
                 "kv arena: empty geometry {shape:?} x {cap}"
             )));
         }
+        let max = max_capacity(&shape);
+        if cap > max {
+            return Err(limit_error(&shape, cap, max));
+        }
+        // `cap <= max` bounds the whole product by `MAX_ARENA_BYTES`; the tensor count of the
+        // fused buffer is the one factor not yet checked against `usize`.
+        let tensors = shape
+            .layers
+            .checked_mul(2)
+            .ok_or_else(|| limit_error(&shape, cap, max))?;
         let data = Tensor::zeros(
-            (2 * shape.layers, shape.n_kv, cap, shape.head_dim),
+            (tensors, shape.n_kv, cap, shape.head_dim),
             shape.dtype,
             device,
         )?;
@@ -214,7 +272,7 @@ impl ArenaStorage {
         if needed <= cur.cap {
             return Ok(cur);
         }
-        let cap = (2 * cur.cap).max(needed + GROW_HEADROOM);
+        let cap = grown_capacity(&cur.shape, cur.cap, needed)?;
         let new = cur.fork(cur.tail.load(Ordering::SeqCst), cap, true)?;
         // Single-threaded owner: nobody else can have set it since `resolve`.
         let _ = cur.grown.set(Arc::clone(&new));
@@ -325,7 +383,8 @@ impl KvArena {
     ///
     /// # Errors
     ///
-    /// Fails on an empty shape or when the device cannot allocate the arena.
+    /// Fails on an empty shape, when the arena would exceed [`MAX_ARENA_BYTES`] (or the 32-bit
+    /// positions of the kernels), or when the device cannot allocate it.
     pub fn new(shape: KvShape, capacity: usize, device: &Device) -> Result<Self> {
         Ok(Self {
             shape,
@@ -401,19 +460,31 @@ impl KvArena {
     ///
     /// # Errors
     ///
-    /// Fails when the storage cannot be grown or allocated, or when another step is in flight on
-    /// this arena (commit or drop it first).
+    /// Fails when the arena would exceed its size limit (see [`MAX_ARENA_BYTES`]; this includes a
+    /// count of tokens that overflows `usize`), when the storage cannot be grown or allocated, or
+    /// when another step is in flight on this arena (commit or drop it first). An error leaves
+    /// the arena as it was.
     pub fn begin(&mut self, new_tokens: usize) -> Result<CachedStep> {
+        let needed = self
+            .offset
+            .checked_add(new_tokens)
+            .filter(|&n| n <= max_capacity(&self.shape))
+            .ok_or_else(|| {
+                limit_error(
+                    &self.shape,
+                    self.offset.saturating_add(new_tokens),
+                    max_capacity(&self.shape),
+                )
+            })?;
         self.adopt_grown();
         if Arc::strong_count(&self.storage) == 1 {
             // No handle is alive: whatever beams claimed beyond the prefix is garbage.
             self.storage.tail.store(self.offset, Ordering::SeqCst);
         }
-        let needed = self.offset + new_tokens;
         let claimed = self.storage.tail.load(Ordering::SeqCst) != self.offset;
         if claimed || needed > self.storage.cap {
             let cap = if needed > self.storage.cap {
-                (2 * self.storage.cap).max(needed + GROW_HEADROOM)
+                grown_capacity(&self.shape, self.storage.cap, needed)?
             } else {
                 self.storage.cap
             };
@@ -443,7 +514,10 @@ impl KvArena {
                 "kv arena: the step was not begun on this arena at its current offset".into(),
             ));
         }
-        self.offset += step.len;
+        self.offset = self
+            .offset
+            .checked_add(step.len)
+            .ok_or_else(|| Error::Msg("kv arena: the cached positions overflow".into()))?;
         self.storage.tail.store(self.offset, Ordering::SeqCst);
         Ok(())
     }
@@ -731,11 +805,17 @@ impl RaggedStep {
     ///
     /// # Errors
     ///
-    /// Fails on an empty list, on a `Row` that does not refer to an earlier row, when the arena
-    /// cannot be grown or the plan cannot be uploaded, or when another step is in flight on the
-    /// arena of the first handle (finish or drop it first).
+    /// Fails on an empty list, on more than [`MAX_STEP_ROWS`] rows, on a `Row` that does not refer
+    /// to an earlier row, when the arena cannot be grown (its size limit is [`MAX_ARENA_BYTES`])
+    /// or the plan cannot be uploaded, or when another step is in flight on the arena of the
+    /// first handle (finish or drop it first).
     pub fn new(parents: &[RowParent<'_>]) -> Result<Self> {
         let rows = parents.len();
+        if rows > MAX_STEP_ROWS {
+            return Err(Error::Msg(format!(
+                "ragged step: {rows} rows, at most {MAX_STEP_ROWS} are accepted"
+            )));
+        }
         let first = parents
             .iter()
             .find_map(|p| match p {
@@ -757,9 +837,14 @@ impl RaggedStep {
             ));
         }
         // Make room for the imports and the rows, then copy the foreign parents in.
-        let import_total: usize = imports.iter().map(|i| i.handle.seq_len()).sum();
-        let primary =
-            primary.with_room(primary.tail.load(Ordering::SeqCst) + import_total + rows)?;
+        let needed = imports
+            .iter()
+            .try_fold(primary.tail.load(Ordering::SeqCst), |n, i| {
+                n.checked_add(i.handle.seq_len())
+            })
+            .and_then(|n| n.checked_add(rows))
+            .ok_or_else(|| Error::Msg("ragged step: the positions overflow".into()))?;
+        let primary = primary.with_room(needed)?;
         let start = import_foreign(&primary, &mut imports)?;
         let (keys, positions, children) =
             resolve_rows(parents, &imports, &row_import, &primary, start)?;
@@ -794,7 +879,16 @@ impl RaggedStep {
     ///
     /// As [`Self::new`].
     pub fn candidates(root: &BeamKvHandle, steps: &[usize]) -> Result<Self> {
-        let mut parents = Vec::with_capacity(steps.iter().sum());
+        let total = steps
+            .iter()
+            .try_fold(0usize, |t, &n| t.checked_add(n))
+            .filter(|&t| t <= MAX_STEP_ROWS)
+            .ok_or_else(|| {
+                Error::Msg(format!(
+                    "ragged step: the candidates need more than {MAX_STEP_ROWS} rows"
+                ))
+            })?;
+        let mut parents = Vec::with_capacity(total);
         for &n in steps {
             for j in 0..n {
                 parents.push(if j == 0 {
@@ -1065,6 +1159,52 @@ mod tests {
             head_dim: HD,
             dtype: DType::F16,
         }
+    }
+
+    #[test]
+    fn the_size_limits_follow_the_geometry() {
+        let s = shape();
+        // keys and values of 2 layers, 2 heads, 64 dims, 2 bytes
+        assert_eq!(bytes_per_position(&s), 2 * 2 * 2 * 64 * 2);
+        let max = max_capacity(&s);
+        assert_eq!(max as u64, MAX_ARENA_BYTES / 1024);
+        // a one-byte-per-position geometry is limited by the 32-bit positions, not by the bytes
+        let tiny = KvShape {
+            layers: 1,
+            n_kv: 1,
+            head_dim: 1,
+            dtype: DType::U8,
+        };
+        assert_eq!(max_capacity(&tiny), u32::MAX as usize);
+        // a position beyond the limit, or a geometry whose size overflows, allows nothing
+        for fat in [
+            KvShape {
+                layers: usize::MAX,
+                ..s
+            },
+            KvShape {
+                n_kv: usize::MAX / 3,
+                head_dim: 5,
+                ..s
+            },
+            KvShape {
+                layers: 1 << 16,
+                n_kv: 1 << 12,
+                head_dim: 1 << 10,
+                dtype: DType::F32,
+            },
+        ] {
+            assert_eq!(max_capacity(&fat), 0, "{fat:?}");
+            assert!(grown_capacity(&fat, 0, 1).is_err());
+        }
+        // growth doubles with headroom and is clamped to the limit; beyond it, an error
+        assert_eq!(grown_capacity(&s, 8, 9).unwrap(), 73);
+        assert_eq!(grown_capacity(&s, 100, 101).unwrap(), 200);
+        assert_eq!(grown_capacity(&s, max / 2, max / 2 + 1).unwrap(), max);
+        assert_eq!(grown_capacity(&s, max - 3, max).unwrap(), max);
+        assert!(grown_capacity(&s, 8, max + 1).is_err());
+        assert!(grown_capacity(&s, usize::MAX, usize::MAX).is_err());
+        assert_eq!(grown_capacity(&s, usize::MAX, 9).unwrap(), max);
     }
 
     fn scale() -> f32 {

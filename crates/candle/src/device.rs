@@ -36,6 +36,11 @@ use std::sync::{
 pub use candle_core::{D, DType, Device, Error, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
 
+/// The most rows a *count argument* of the kit may ask for (rows of a step, copies of a start
+/// position, candidate rows): the real values are tens to a few thousand. A larger request is an
+/// error, so that a hostile count cannot make the kit allocate or loop without bound.
+pub(crate) const MAX_ROWS: usize = 1 << 20;
+
 /// Set by [`set_force_cpu`]; read by [`default_device`] and [`select`].
 static FORCE_CPU: AtomicBool = AtomicBool::new(false);
 

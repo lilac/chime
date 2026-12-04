@@ -51,17 +51,52 @@ pub struct BlockConfig {
     pub rms_eps: f32,
 }
 
+/// The widths a [`BlockConfig`] implies, all overflow checked.
+#[derive(Debug, Clone, Copy)]
+struct Widths {
+    /// `q_dim`.
+    q: usize,
+    /// Output width of the fused QKV projection, `q + 2 * kv`.
+    qkv: usize,
+    /// Output width of the fused gate/up projection, `2 * intermediate`.
+    gate_up: usize,
+}
+
 impl BlockConfig {
-    /// Width of the query projection (`n_heads * head_dim`).
+    /// Width of the query projection (`n_heads * head_dim`; saturates for a configuration whose
+    /// product overflows, which [`Qwen3Block::load`] rejects).
     #[must_use]
     pub const fn q_dim(&self) -> usize {
-        self.n_heads * self.head_dim
+        self.n_heads.saturating_mul(self.head_dim)
     }
 
-    /// Width of the key (and of the value) projection (`n_kv_heads * head_dim`).
+    /// Width of the key (and of the value) projection (`n_kv_heads * head_dim`; saturates like
+    /// [`Self::q_dim`]).
     #[must_use]
     pub const fn kv_dim(&self) -> usize {
-        self.n_kv_heads * self.head_dim
+        self.n_kv_heads.saturating_mul(self.head_dim)
+    }
+
+    /// The widths of the config, `None` when a dimension is zero, the query heads are not a
+    /// multiple of the key/value heads, or a product overflows.
+    fn widths(&self) -> Option<Widths> {
+        let nonzero = [
+            self.hidden,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            self.intermediate,
+        ];
+        if nonzero.contains(&0) || !self.n_heads.is_multiple_of(self.n_kv_heads) {
+            return None;
+        }
+        let q = self.n_heads.checked_mul(self.head_dim)?;
+        let kv = self.n_kv_heads.checked_mul(self.head_dim)?;
+        Some(Widths {
+            q,
+            qkv: q.checked_add(kv.checked_mul(2)?)?,
+            gate_up: self.intermediate.checked_mul(2)?,
+        })
     }
 
     /// The attention scale `1 / sqrt(head_dim)`.
@@ -114,14 +149,19 @@ impl Qwen3Block {
     ///
     /// # Errors
     ///
-    /// Fails when a required tensor is missing, when shapes disagree with `cfg`, or when a
-    /// projection fails to load or fuse.
+    /// Fails when `cfg` is degenerate (a zero dimension, query heads that are not a multiple of the
+    /// key/value heads, widths that overflow: checked before any tensor is taken), when a required
+    /// tensor is missing, when shapes disagree with `cfg`, or when a projection fails to load or
+    /// fuse.
     pub fn load(
         raw: &mut RawTensors,
         prefix: &str,
         cfg: BlockConfig,
         quant: Option<QuantSpec>,
     ) -> Result<Self> {
+        let widths = cfg
+            .widths()
+            .ok_or_else(|| Error::Msg(format!("`{prefix}`: invalid block config {cfg:?}")))?;
         let name = |s: &str| format!("{prefix}.{s}");
         let input_norm = take(raw, &name("input_layernorm.weight"))?;
         let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
@@ -134,24 +174,26 @@ impl Qwen3Block {
         let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
         let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
         let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
-        let fused_norm = match (&q_norm, &k_norm) {
-            (Some(q_w), Some(k_w)) => Some(Self::fuse_qk_norm(&cfg, q_w, k_w)?),
-            _ => None,
-        };
-        let block = Self {
+        let mut block = Self {
             cfg,
             input_norm,
             qkv: Linear::concat_outputs(&[&q, &k, &v])?,
             q_norm,
             k_norm,
-            qk_norm: fused_norm,
+            qk_norm: None,
             o_proj,
             post_norm,
             gate_up: Linear::concat_outputs(&[&gate, &up])?,
             down,
             loras: BlockLoras::default(),
         };
-        block.check_shapes(prefix)?;
+        // The shapes are verified before anything is built from `cfg`: the fused norm below
+        // broadcasts to `n_heads` rows, so a count that no weight backs must not reach it.
+        block.check_shapes(prefix, widths)?;
+        block.qk_norm = match (&block.q_norm, &block.k_norm) {
+            (Some(q_w), Some(k_w)) => Some(Self::fuse_qk_norm(&cfg, q_w, k_w)?),
+            _ => None,
+        };
         Ok(block)
     }
 
@@ -179,8 +221,8 @@ impl Qwen3Block {
         Ok((Tensor::ones(d, q_norm.dtype(), q_norm.device())?, weight))
     }
 
-    /// Verifies that the loaded tensors have the shapes `cfg` promises.
-    fn check_shapes(&self, prefix: &str) -> Result<()> {
+    /// Verifies that the loaded tensors have the shapes `cfg` promises (`w` are its widths).
+    fn check_shapes(&self, prefix: &str, w: Widths) -> Result<()> {
         let c = &self.cfg;
         let expect = |what: &str, got: (usize, usize), want: (usize, usize)| {
             if got == want {
@@ -193,16 +235,12 @@ impl Qwen3Block {
             }
         };
         let io = |l: &Linear| (l.in_features(), l.out_features());
-        expect(
-            "qkv projection",
-            io(&self.qkv),
-            (c.hidden, c.q_dim() + 2 * c.kv_dim()),
-        )?;
-        expect("o_proj", io(&self.o_proj), (c.q_dim(), c.hidden))?;
+        expect("qkv projection", io(&self.qkv), (c.hidden, w.qkv))?;
+        expect("o_proj", io(&self.o_proj), (w.q, c.hidden))?;
         expect(
             "gate/up projection",
             io(&self.gate_up),
-            (c.hidden, 2 * c.intermediate),
+            (c.hidden, w.gate_up),
         )?;
         expect("down_proj", io(&self.down), (c.intermediate, c.hidden))?;
         for (what, t, n) in [
@@ -219,12 +257,6 @@ impl Qwen3Block {
                     t.shape()
                 )));
             }
-        }
-        if c.n_kv_heads == 0 || !c.n_heads.is_multiple_of(c.n_kv_heads) {
-            return Err(Error::Msg(format!(
-                "`{prefix}`: {} query heads is not a multiple of {} key/value heads",
-                c.n_heads, c.n_kv_heads
-            )));
         }
         Ok(())
     }
@@ -1177,6 +1209,78 @@ mod tests {
         let mut raw = layer_raw("l", false, &device);
         raw.remove("l.post_attention_layernorm.weight");
         assert!(Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).is_err());
+    }
+
+    /// A configuration that is degenerate or whose widths overflow is an error before any tensor
+    /// is taken; one that is consistent but that no weight backs is an error before anything is
+    /// built from it (the fused q/k norm used to be broadcast to `n_heads` rows first, which with
+    /// `n_heads = 2^40` is a request of terabytes).
+    #[test]
+    fn a_hostile_config_is_an_error_and_not_an_overflow_or_an_allocation() {
+        let with = |f: &dyn Fn(&mut BlockConfig)| {
+            let mut c = CFG;
+            f(&mut c);
+            c
+        };
+        let degenerate = [
+            with(&|c| c.hidden = 0),
+            with(&|c| c.n_heads = 0),
+            with(&|c| c.n_kv_heads = 0),
+            with(&|c| c.head_dim = 0),
+            with(&|c| c.intermediate = 0),
+            with(&|c| c.n_kv_heads = 3),
+            with(&|c| c.n_heads = usize::MAX),
+            with(&|c| c.head_dim = usize::MAX),
+            with(&|c| c.intermediate = usize::MAX),
+            with(&|c| c.intermediate = usize::MAX / 2 + 1),
+            with(&|c| {
+                c.n_heads = usize::MAX / 2 + 1;
+                c.n_kv_heads = 1;
+            }),
+            with(&|c| {
+                c.n_heads = usize::MAX - 1;
+                c.n_kv_heads = usize::MAX - 1;
+                c.head_dim = 2;
+            }),
+        ];
+        // consistent arithmetic that no weight backs
+        let unbacked = [
+            with(&|c| {
+                c.n_heads = 1 << 40;
+                c.n_kv_heads = 2;
+            }),
+            with(&|c| {
+                c.n_heads = 4;
+                c.n_kv_heads = 1 << 20;
+            }),
+            with(&|c| c.hidden = 1 << 40),
+            with(&|c| c.intermediate = 1 << 40),
+            with(&|c| c.head_dim = 1 << 20),
+        ];
+        for device in devices() {
+            let quant = Some(QuantSpec::new(4, 64));
+            for cfg in degenerate {
+                let mut raw = layer_raw("l", false, &device);
+                let before = raw.len();
+                assert!(
+                    Qwen3Block::load(&mut raw, "l", cfg, quant).is_err(),
+                    "{cfg:?}"
+                );
+                assert_eq!(raw.len(), before, "{cfg:?} consumed tensors");
+                // the widths of a degenerate config do not panic either
+                let _ = (cfg.q_dim(), cfg.kv_dim());
+            }
+            for cfg in unbacked {
+                let mut raw = layer_raw("l", false, &device);
+                assert!(
+                    Qwen3Block::load(&mut raw, "l", cfg, quant).is_err(),
+                    "{cfg:?}"
+                );
+            }
+            // and the real configuration still loads
+            let mut raw = layer_raw("l", false, &device);
+            assert!(Qwen3Block::load(&mut raw, "l", CFG, quant).is_ok());
+        }
     }
 
     /// An input of no token or no row is returned as it is and `attend` is not called (every

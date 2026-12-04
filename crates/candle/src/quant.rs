@@ -288,17 +288,29 @@ pub(crate) fn affine_from_tensors(
 ) -> Result<AffineQTensor> {
     let (_, packed) = weight.dims2()?;
     let (_, groups) = scales.dims2()?;
-    let k = groups * spec.group_size;
-    let implied = (packed * 32).checked_div(k).unwrap_or(0);
-    if implied != spec.bits || packed * 32 != spec.bits * k {
-        return Err(Error::Msg(format!(
+    // The spec is caller input: every product is overflow checked (a spec that overflows cannot
+    // match any tensor).
+    let mismatch = |implied: Option<usize>, k: Option<usize>| {
+        Error::Msg(format!(
             "`{prefix}`: weight {:?} with scales {:?} is not {}-bit with groups of {} (the shapes \
-             imply {implied} bits over k = {k})",
+             imply {} bits over k = {})",
             weight.shape(),
             scales.shape(),
             spec.bits,
-            spec.group_size
-        )));
+            spec.group_size,
+            implied.map_or_else(|| "?".to_string(), |v| v.to_string()),
+            k.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        ))
+    };
+    let k = groups
+        .checked_mul(spec.group_size)
+        .ok_or_else(|| mismatch(None, None))?;
+    let bits_of_weight = packed
+        .checked_mul(32)
+        .ok_or_else(|| mismatch(None, Some(k)))?;
+    let implied = bits_of_weight.checked_div(k).unwrap_or(0);
+    if implied != spec.bits || Some(bits_of_weight) != spec.bits.checked_mul(k) {
+        return Err(mismatch(Some(implied), Some(k)));
     }
     AffineQTensor::new(weight, scales, biases, spec.bits, spec.group_size)
         .map_err(|e| Error::Msg(format!("`{prefix}`: {e}")))

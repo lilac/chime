@@ -148,7 +148,7 @@ impl Embedding {
         batch_size: usize,
         step_len: usize,
     ) -> Result<Tensor> {
-        if tokens.len() != batch_size * step_len {
+        if batch_size.checked_mul(step_len) != Some(tokens.len()) {
             return Err(Error::Msg(format!(
                 "lookup_batch: {} tokens for a [{batch_size}, {step_len}] batch",
                 tokens.len()

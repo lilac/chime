@@ -36,6 +36,12 @@ use candle_nn::ops;
 
 use crate::device::{DType, Device, Error, Result, Tensor, is_empty};
 
+/// Largest dense mask a [`RaggedPlan`] builds, in bytes (`rows * kv_len` elements of the
+/// activation dtype). Real plans are kilobytes to a few megabytes (tens to hundreds of rows over
+/// a few thousand positions); a request above the limit is an error, because the CPU allocator
+/// aborts the process on a request of terabytes.
+pub const MAX_MASK_BYTES: usize = 1 << 30;
+
 /// Which keys a query may see.
 #[derive(Debug, Clone, Copy)]
 pub enum Mask<'a> {
@@ -275,10 +281,11 @@ pub struct RowKeys {
 }
 
 impl RowKeys {
-    /// Number of keys the row sees (its logical sequence length).
+    /// Number of keys the row sees (its logical sequence length; saturates at `usize::MAX` for a
+    /// range that long).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.prefix.len() + self.extra.len()
+        self.prefix.len().saturating_add(self.extra.len())
     }
 
     /// Whether the row sees no key at all.
@@ -304,7 +311,8 @@ impl RaggedPlan {
     ///
     /// # Errors
     ///
-    /// Fails when a row sees a position `>= kv_len`, when a row sees no key, or on a device error.
+    /// Fails when a row sees a position `>= kv_len`, when a row sees no key, when the mask would
+    /// exceed [`MAX_MASK_BYTES`] (or its size overflows), or on a device error.
     pub fn new(rows: Vec<RowKeys>, kv_len: usize, dtype: DType, device: &Device) -> Result<Self> {
         // `-inf` of the activation dtype as little-endian bytes; visible keys are zero bytes.
         let neg_inf: &[u8] = match dtype {
@@ -318,8 +326,18 @@ impl RaggedPlan {
             }
         };
         let elem = neg_inf.len();
-        let mut bytes = Vec::with_capacity(rows.len() * kv_len * elem);
-        for _ in 0..rows.len() * kv_len {
+        let cells = rows.len().checked_mul(kv_len);
+        let size = cells.and_then(|c| c.checked_mul(elem));
+        let Some((cells, size)) = cells.zip(size).filter(|&(_, size)| size <= MAX_MASK_BYTES)
+        else {
+            return Err(Error::Msg(format!(
+                "ragged mask: {} rows over {kv_len} positions exceed the limit of \
+                 {MAX_MASK_BYTES} bytes",
+                rows.len()
+            )));
+        };
+        let mut bytes = Vec::with_capacity(size);
+        for _ in 0..cells {
             bytes.extend_from_slice(neg_inf);
         }
         for (r, keys) in rows.iter().enumerate() {
