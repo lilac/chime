@@ -530,7 +530,15 @@ fn dft8(x: [Cx; 8]) -> [Cx; 8] {
     clippy::too_many_lines
 )]
 mod tests {
-    use std::time::Instant;
+    use std::{
+        collections::HashMap,
+        fs,
+        path::{Path, PathBuf},
+        time::Instant,
+    };
+
+    use safetensors::{Dtype, SafeTensors};
+    use serde_json::Value;
 
     use super::*;
 
@@ -812,5 +820,358 @@ mod tests {
                 times[12], times[0], times[24]
             );
         }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Golden fixtures (the real Rust-MLX engine's dumps). Without them every test below prints
+    // SKIP and passes; CHIME_REQUIRE_FIXTURES=1 turns the skip into a failure.
+    //
+    // CHIME_VOICE_GOLDEN_DIR: golden/voice. Default: CHIME_GOLDEN_DIR itself or its sibling
+    // `../voice`.
+    // CHIME_AUDIO_DIR: the 14 wav clips. Default: CHIME_AUDIO, then `<golden/voice>/../../audio`.
+    // ----------------------------------------------------------------------------------------
+
+    fn require_fixtures() -> bool {
+        std::env::var_os("CHIME_REQUIRE_FIXTURES").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn skip<T>(what: &str) -> Option<T> {
+        assert!(
+            !require_fixtures(),
+            "CHIME_REQUIRE_FIXTURES is set but {what} is unavailable"
+        );
+        eprintln!("SKIP: {what}");
+        None
+    }
+
+    fn env_path(var: &str) -> Option<PathBuf> {
+        std::env::var_os(var).map(PathBuf::from)
+    }
+
+    fn voice_golden_dir() -> Option<PathBuf> {
+        let golden = env_path("CHIME_GOLDEN_DIR");
+        [
+            env_path("CHIME_VOICE_GOLDEN_DIR"),
+            golden.clone(),
+            golden.map(|g| g.join("..").join("voice")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|d| d.join("real_engine").is_dir() && d.join("tolerances.json").is_file())
+        .or_else(|| skip("CHIME_VOICE_GOLDEN_DIR (golden/voice) / CHIME_GOLDEN_DIR"))
+    }
+
+    fn audio_dir(voice: &Path) -> Option<PathBuf> {
+        [
+            env_path("CHIME_AUDIO_DIR"),
+            env_path("CHIME_AUDIO"),
+            Some(voice.join("..").join("..").join("audio")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|d| d.join("zh_short_1s.wav").is_file())
+        .or_else(|| skip("CHIME_AUDIO_DIR (the 14 wav clips)"))
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    type F32Tensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+    /// The `f32` tensors of a safetensors file whose names satisfy `keep`.
+    fn read_f32(path: &Path, keep: impl Fn(&str) -> bool) -> F32Tensors {
+        let bytes = fs::read(path).unwrap();
+        let st = SafeTensors::deserialize(&bytes).unwrap();
+        st.tensors()
+            .into_iter()
+            .filter(|(name, view)| view.dtype() == Dtype::F32 && keep(name))
+            .map(|(name, view)| {
+                let data = view
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                (name, (view.shape().to_vec(), data))
+            })
+            .collect()
+    }
+
+    /// 16 kHz mono 16-bit WAV (`RIFF` chunks are walked, so the `LIST` chunk of some clips is fine)
+    /// as `f32` samples `s16 / 32768`.
+    fn read_wav(path: &Path) -> Vec<f32> {
+        let b = fs::read(path).unwrap();
+        assert!(
+            b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
+            "{}",
+            path.display()
+        );
+        let (mut pos, mut format_ok) = (12, false);
+        while pos + 8 <= b.len() {
+            let size =
+                u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+            let body = &b[pos + 8..(pos + 8 + size).min(b.len())];
+            match &b[pos..pos + 4] {
+                b"fmt " => {
+                    let u16_at = |o: usize| u16::from_le_bytes([body[o], body[o + 1]]);
+                    let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                    // PCM, mono, 16 kHz, 16 bit
+                    format_ok =
+                        u16_at(0) == 1 && u16_at(2) == 1 && rate == 16_000 && u16_at(14) == 16;
+                    assert!(format_ok, "{}: not 16 kHz mono s16 PCM", path.display());
+                }
+                b"data" => {
+                    assert!(format_ok, "{}: data before fmt", path.display());
+                    return body
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
+                        .collect();
+                }
+                _ => {}
+            }
+            pos += 8 + size + (size & 1);
+        }
+        panic!("{}: no data chunk", path.display());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Tol {
+        max_abs: f64,
+        rms: f64,
+    }
+
+    /// `tolerances.json` `candle_tol` of a node (`{"max_abs": ..., "rms": ...}`).
+    fn tol_of(node: &Value) -> Tol {
+        let c = &node["candle_tol"];
+        Tol {
+            max_abs: c["max_abs"].as_f64().unwrap(),
+            rms: c["rms"].as_f64().unwrap(),
+        }
+    }
+
+    /// The pass rule of `chime_golden::judge`: `max|C-G| <= max_abs && rms(C-G) <= rms`, in `f64`.
+    /// Returns the measured `(max, rms)`; the error text names the worst element.
+    fn judge(what: &str, got: &[f32], want: &[f32], tol: Tol) -> Result<(f64, f64), String> {
+        if got.len() != want.len() {
+            return Err(format!(
+                "{what}: length {} != golden {}",
+                got.len(),
+                want.len()
+            ));
+        }
+        let (mut max, mut at, mut sq) = (0.0_f64, 0, 0.0_f64);
+        for (i, (&c, &g)) in got.iter().zip(want).enumerate() {
+            let d = f64::from(c) - f64::from(g);
+            if d.is_nan() {
+                return Err(format!("{what}: NaN at [{i}] (got {c}, golden {g})"));
+            }
+            if d.abs() > max {
+                (max, at) = (d.abs(), i);
+            }
+            sq += d * d;
+        }
+        let rms = (sq / got.len().max(1) as f64).sqrt();
+        if max > tol.max_abs || rms > tol.rms {
+            return Err(format!(
+                "{what}: max|C-G| = {max:.3e} at [{at}] (tol {:.3e}), rms = {rms:.3e} (tol {:.3e})",
+                tol.max_abs, tol.rms
+            ));
+        }
+        Ok((max, rms))
+    }
+
+    /// Judges one tensor, prints its line (`--nocapture`) and records a failure.
+    fn check(failures: &mut Vec<String>, what: &str, got: &[f32], want: &[f32], tol: Tol) {
+        match judge(what, got, want, tol) {
+            Ok((max, rms)) => eprintln!(
+                "{what:<30} max {max:.3e} (tol {:.3e})  rms {rms:.3e} (tol {:.3e})",
+                tol.max_abs, tol.rms
+            ),
+            Err(e) => failures.push(e),
+        }
+    }
+
+    fn to_f32(v: &[f64]) -> Vec<f32> {
+        v.iter().map(|&x| x as f32).collect()
+    }
+
+    #[test]
+    fn the_14_real_clips_match_the_real_engine_within_the_real_mel_tolerance() {
+        let Some(voice) = voice_golden_dir() else {
+            return;
+        };
+        let Some(audio) = audio_dir(&voice) else {
+            return;
+        };
+        let tolerances = read_json(&voice.join("tolerances.json"));
+        let tol = tol_of(&tolerances["real_mel"]);
+        let meta = read_json(&voice.join("real_engine/mel.json"));
+        let golden = read_f32(&voice.join("real_engine/mel.safetensors"), |_| true);
+
+        let clips = meta["clips"].as_object().unwrap();
+        assert_eq!(clips.len(), 14, "the oracle dumps 14 clips");
+        eprintln!(
+            "clip                       frames     max abs        rms   log10_max err   (tol \
+             {:.2e} / {:.2e})",
+            tol.max_abs, tol.rms
+        );
+        let mut failures = Vec::new();
+        for (clip, info) in clips {
+            // input convention of the dumps: s16 / 32768, then 200 ms (3200 samples) of zeros
+            let mut pcm = read_wav(&audio.join(format!("{clip}.wav")));
+            assert_eq!(
+                pcm.len() as u64,
+                info["pcm_len"].as_u64().unwrap(),
+                "{clip}: pcm_len"
+            );
+            pcm.extend([0.0; 3200]);
+            assert_eq!(
+                pcm.len() as u64,
+                info["padded_len"].as_u64().unwrap(),
+                "{clip}: padded_len"
+            );
+
+            let got = host_log_mel(&pcm);
+            let (shape, want) = &golden[&format!("{clip}.mel")];
+            assert_eq!(shape, &[128, got.n_frames], "{clip}: shape");
+            assert_eq!(
+                got.n_frames as u64,
+                info["frames"].as_u64().unwrap(),
+                "{clip}: frames"
+            );
+            let log10_err = (f64::from(got.log10_max) - info["log10_max"].as_f64().unwrap()).abs();
+            match judge(clip, &got.data, want, tol) {
+                Ok((max, rms)) => eprintln!(
+                    "{clip:<26} {:>6} {max:>11.3e} {rms:>10.3e} {log10_err:>13.3e}",
+                    got.n_frames
+                ),
+                Err(e) => failures.push(e),
+            }
+            // `out = (log10 + 4) / 4`: the log10 maximum is judged with 4x the output tolerance
+            if log10_err > 4.0 * tol.max_abs {
+                failures.push(format!("{clip}: log10_max off by {log10_err:.3e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn the_mel_and_rfft_unit_cases_match_the_real_engine() {
+        let Some(voice) = voice_golden_dir() else {
+            return;
+        };
+        let tolerances = read_json(&voice.join("tolerances.json"));
+        let meta = read_json(&voice.join("real_engine/unit_cases.json"));
+        let g = read_f32(&voice.join("real_engine/unit_cases.safetensors"), |n| {
+            n.starts_with("mel.") || n.starts_with("rfft.")
+        });
+        let tol =
+            |name: &str| tol_of(&tolerances["tensors"][format!("unit_cases/{name}").as_str()]);
+        // `floors.fft` of `tolerances.json` (max_abs 1e-5 * max, rms 1e-6 * rms) applied to the
+        // complex magnitudes of a spectrum, for the `mel.*` spectra that have no entry of their own
+        let fft_tol = |re: &[f32], im: &[f32]| {
+            let f = &tolerances["floors"]["fft"];
+            let mags = re
+                .iter()
+                .zip(im)
+                .map(|(&r, &i)| f64::from(r).hypot(f64::from(i)));
+            let max = mags.clone().fold(0.0_f64, f64::max);
+            let rms = (mags.map(|m| m * m).sum::<f64>() / re.len() as f64).sqrt();
+            Tol {
+                max_abs: f["max_abs_rel"].as_f64().unwrap() * max,
+                rms: f["rms_rel"].as_f64().unwrap() * rms,
+            }
+        };
+        let tables = tables();
+        let mut failures = Vec::new();
+
+        // rfft alone: [8, 400] frames -> [8, 201] spectra
+        let (shape, frames) = &g["rfft.frames"];
+        assert_eq!(shape, &[8, 400]);
+        let (mut re, mut im) = (Vec::new(), Vec::new());
+        for frame in frames.as_chunks::<N_FFT>().0 {
+            let x: [f64; N_FFT] = std::array::from_fn(|i| f64::from(frame[i]));
+            let (r, i) = fft_of(&x);
+            re.extend(to_f32(&r));
+            im.extend(to_f32(&i));
+        }
+        for (name, got) in [("rfft.spec.re", &re), ("rfft.spec.im", &im)] {
+            check(&mut failures, name, got, &g[name].1, tol(name));
+        }
+
+        // the whole pipeline on the six synthetic signals of the oracle
+        for case in [
+            "noise",
+            "one_sample",
+            "short1000",
+            "sine1k",
+            "tiny100",
+            "two_tone",
+        ] {
+            let pcm = &g[&format!("mel.{case}.pcm")].1;
+            let got = host_log_mel(pcm);
+            let (shape, want) = &g[&format!("mel.{case}.out")];
+            assert_eq!(shape, &[128, got.n_frames], "{case}: shape");
+            let out = format!("mel.{case}.out");
+            check(&mut failures, &out, &got.data, want, tol(&out));
+            let want_max = meta["mel_cases"][case]["log10_max"].as_f64().unwrap();
+            let err = (f64::from(got.log10_max) - want_max).abs();
+            if err > 4.0 * tol(&out).max_abs {
+                failures.push(format!("mel.{case}.log10_max off by {err:.3e}"));
+            }
+
+            let Some((_, want_power)) = g.get(&format!("mel.{case}.power")) else {
+                continue;
+            };
+            // intermediates: spectra [T, 201], power [T, 201], mel energies [128, T]
+            let padded = reflect_pad(pcm);
+            let mut scratch = Scratch::new();
+            let (mut re, mut im, mut power) = (Vec::new(), Vec::new(), Vec::new());
+            let mut mel_t = vec![0.0_f32; NUM_MEL_BINS * got.n_frames];
+            for f in 0..got.n_frames {
+                let frame = &padded[f * HOP_LENGTH..f * HOP_LENGTH + N_FFT];
+                tables.analyse(frame, &mut scratch);
+                re.extend(to_f32(&scratch.re));
+                im.extend(to_f32(&scratch.im));
+                power.extend(to_f32(&scratch.power));
+                for (m, &v) in scratch.mel.iter().enumerate() {
+                    mel_t[m * got.n_frames + f] = v as f32;
+                }
+                if case == "sine1k" {
+                    // padding and windowing are the same f32 arithmetic as the real engine:
+                    // bit-exact
+                    let want_frames = &g["mel.sine1k.frames"].1[f * N_FFT..(f + 1) * N_FFT];
+                    let mine: Vec<f32> =
+                        frame.iter().zip(&tables.hann).map(|(a, b)| a * b).collect();
+                    assert_eq!(&mine[..], want_frames, "sine1k frame {f}");
+                }
+            }
+            let p = format!("mel.{case}.power");
+            check(&mut failures, &p, &power, want_power, tol(&p));
+            let mp = format!("mel.{case}.mel_power");
+            check(&mut failures, &mp, &mel_t, &g[&mp].1, tol(&mp));
+            let want_re = &g[&format!("mel.{case}.spec.re")].1;
+            let want_im = &g[&format!("mel.{case}.spec.im")].1;
+            let spec_tol = fft_tol(want_re, want_im);
+            check(
+                &mut failures,
+                &format!("mel.{case}.spec.re"),
+                &re,
+                want_re,
+                spec_tol,
+            );
+            check(
+                &mut failures,
+                &format!("mel.{case}.spec.im"),
+                &im,
+                want_im,
+                spec_tol,
+            );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
