@@ -192,25 +192,7 @@ impl Linear {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::Affine { w, bias } => add_bias(w.matmul_t(x)?, bias.as_ref()),
-            Self::Dense { weight_t, bias } => {
-                let dims = x.dims();
-                let Some((&k, lead_dims)) = dims.split_last() else {
-                    return Err(Error::Msg("linear: input has no dimension".into()));
-                };
-                // The CPU multiplies in F32 (see the variant docs); a GPU in the weight dtype.
-                let compute = if x.device().is_cpu() && weight_t.dtype() != DType::F64 {
-                    DType::F32
-                } else {
-                    weight_t.dtype()
-                };
-                let rows: usize = lead_dims.iter().product();
-                let x2 = to_dtype(&x.contiguous()?, compute)?.reshape((rows, k))?;
-                let y = x2.matmul(&to_dtype(weight_t, compute)?)?;
-                let mut out_dims = lead_dims.to_vec();
-                out_dims.push(weight_t.dim(1)?);
-                let y = to_dtype(&y.reshape(out_dims)?, x.dtype())?;
-                add_bias(y, bias.as_ref())
-            }
+            Self::Dense { weight_t, bias } => add_bias(dense_matmul(x, weight_t)?, bias.as_ref()),
         }
     }
 
@@ -320,6 +302,26 @@ pub(crate) fn affine_from_tensors(
     }
     AffineQTensor::new(weight, scales, biases, spec.bits, spec.group_size)
         .map_err(|e| Error::Msg(format!("`{prefix}`: {e}")))
+}
+
+/// `x[.., k] @ w_t[k, n]` -> `[.., n]` in the dtype of `x` (a dense projection): the CPU multiplies
+/// in F32 (candle's Accelerate matmul has no half kernel), a GPU in the weight dtype.
+pub(crate) fn dense_matmul(x: &Tensor, w_t: &Tensor) -> Result<Tensor> {
+    let dims = x.dims();
+    let Some((&k, lead_dims)) = dims.split_last() else {
+        return Err(Error::Msg("matmul: input has no dimension".into()));
+    };
+    let compute = if x.device().is_cpu() && w_t.dtype() != DType::F64 {
+        DType::F32
+    } else {
+        w_t.dtype()
+    };
+    let rows: usize = lead_dims.iter().product();
+    let x2 = to_dtype(&x.contiguous()?, compute)?.reshape((rows, k))?;
+    let y = x2.matmul(&to_dtype(w_t, compute)?)?;
+    let mut out_dims = lead_dims.to_vec();
+    out_dims.push(w_t.dim(1)?);
+    to_dtype(&y.reshape(out_dims)?, x.dtype())
 }
 
 /// Promotes F16 / BF16 dense parameters that live on the CPU to F32 (see [`Linear::Dense`]).
