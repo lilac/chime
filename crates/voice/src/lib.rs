@@ -11,11 +11,14 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+#[cfg(feature = "candle")]
+mod candle;
 mod deliver_hygiene;
 mod edit_tagger;
 mod edit_tagger_mlx;
 mod engine;
 mod error;
+pub mod host_mel;
 mod mel;
 mod mel_mlx;
 mod mlx_impl;

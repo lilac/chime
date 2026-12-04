@@ -16,6 +16,14 @@ pub enum VoiceError {
     /// MLX Metal tensor or operator failure.
     #[error("MLX voice inference error: {0}")]
     Mlx(String),
+    /// Failure reported by a non-MLX compute backend (candle, reference).
+    #[error("{backend} voice inference error: {message}")]
+    Backend {
+        /// Backend identifier.
+        backend: &'static str,
+        /// Runtime message.
+        message: String,
+    },
     /// Subprocess or socket I/O failure.
     #[error("voice worker I/O error: {0}")]
     Io(#[from] io::Error),
@@ -30,6 +38,7 @@ impl From<chime_nn::NnError> for VoiceError {
             chime_nn::NnError::MissingTensor(k) => {
                 Self::InvalidPack(format!("missing tensor `{k}` in model.safetensors"))
             }
+            chime_nn::NnError::Backend { backend, message } => Self::Backend { backend, message },
             other => Self::Parse(other.to_string()),
         }
     }
