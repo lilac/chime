@@ -78,8 +78,9 @@ use std::{
 use candle_nn::kv_cache::kv_append_rows;
 
 use crate::{
-    attn::{Mask, RaggedPlan, RowKeys, sdpa, sdpa_ragged},
+    attn::{LayerAttend, Mask, RaggedPlan, RawQkv, RowKeys, sdpa, sdpa_ragged},
     device::{DType, Device, Error, Result, Tensor},
+    ops::qk_rope_append,
 };
 
 /// Extra positions a grown arena gets beyond what the growing step needs.
@@ -659,6 +660,68 @@ impl CachedStep {
     }
 }
 
+/// One layer of a [`CachedStep`] as the `attend` of a [`crate::block::Qwen3Block`]
+/// (`block.forward_layer(&h, &ctx, step.layer(l, scale))`): the closure form
+/// `|q, k, v| step.attend(l, q, k, v, scale)` does the same, but this handle also offers the fused
+/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CachedLayer<'a> {
+    step: &'a CachedStep,
+    layer: usize,
+    scale: f32,
+}
+
+impl CachedStep {
+    /// The handle of `layer` of this step, attending with `scale`.
+    #[must_use]
+    pub const fn layer(&self, layer: usize, scale: f32) -> CachedLayer<'_> {
+        CachedLayer {
+            step: self,
+            layer,
+            scale,
+        }
+    }
+}
+
+impl LayerAttend for CachedLayer<'_> {
+    fn attend(self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        self.step.attend(self.layer, q, k, v, self.scale)
+    }
+
+    fn fuses(&self) -> bool {
+        qk_rope_append::enabled() && self.step.storage.device.is_metal()
+    }
+
+    fn attend_raw(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
+        let step = self.step;
+        step.storage.check_layer(self.layer)?;
+        if raw.q.dim(0)? != 1 || raw.q.dim(1)? != step.len {
+            return Ok(None);
+        }
+        let (keys, values) = (
+            &step.storage.keys[self.layer],
+            &step.storage.values[self.layer],
+        );
+        let Some(q) = qk_rope_append::apply(raw, keys, values, &step.offsets)? else {
+            return Ok(None);
+        };
+        let kv_len = step.start + step.len;
+        let mask = if step.len > 1 {
+            Mask::Causal
+        } else {
+            Mask::None
+        };
+        sdpa(
+            &q,
+            &keys.narrow(2, 0, kv_len)?,
+            &values.narrow(2, 0, kv_len)?,
+            self.scale,
+            mask,
+        )
+        .map(Some)
+    }
+}
+
 /// One own position of a beam in the arena (persistent singly linked list, newest first).
 #[derive(Debug)]
 struct ChainNode {
@@ -991,6 +1054,55 @@ impl RaggedStep {
             .tail
             .fetch_max(self.start + self.rows(), Ordering::SeqCst);
         Ok(self.children)
+    }
+}
+
+/// One layer of a [`RaggedStep`] as the `attend` of a [`crate::block::Qwen3Block`]
+/// (`block.forward_layer(&h, &ctx, step.layer(l, scale))`): the closure form
+/// `|q, k, v| step.attend(l, q, k, v, scale)` does the same, but this handle also offers the fused
+/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]) in front of the attention.
+#[derive(Debug, Clone, Copy)]
+pub struct RaggedLayer<'a> {
+    step: &'a RaggedStep,
+    layer: usize,
+    scale: f32,
+}
+
+impl RaggedStep {
+    /// The handle of `layer` of this step, attending with `scale`.
+    #[must_use]
+    pub const fn layer(&self, layer: usize, scale: f32) -> RaggedLayer<'_> {
+        RaggedLayer {
+            step: self,
+            layer,
+            scale,
+        }
+    }
+}
+
+impl LayerAttend for RaggedLayer<'_> {
+    fn attend(self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        self.step.attend(self.layer, q, k, v, self.scale)
+    }
+
+    fn fuses(&self) -> bool {
+        qk_rope_append::enabled() && self.step.storage.device.is_metal()
+    }
+
+    fn attend_raw(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
+        let step = self.step;
+        step.storage.check_layer(self.layer)?;
+        if raw.q.dim(0)? != step.rows() || raw.q.dim(1)? != 1 {
+            return Ok(None);
+        }
+        let (keys, values) = (
+            &step.storage.keys[self.layer],
+            &step.storage.values[self.layer],
+        );
+        let Some(q) = qk_rope_append::apply(raw, keys, values, &step.offsets)? else {
+            return Ok(None);
+        };
+        sdpa_ragged(&q, keys, values, &step.plan, self.scale).map(Some)
     }
 }
 

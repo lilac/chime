@@ -1,6 +1,12 @@
-//! Fused operators (ownership: WS-O). Empty in the landing skeleton.
+//! Fused operators (ownership: WS-O).
 //!
-//! One file per fused op, each a `CustomOp1/2/3` with a CPU and a Metal implementation, reached
-//! through a function that has the signature of the composed candle code and falls back to it, so
-//! correctness never depends on a kernel. Each op ships a unit golden test and a micro-benchmark.
-//! Kernels that need `unsafe` live here, with a `SAFETY` comment and a test.
+//! One file per fused op, each reached through a function that has the signature of the composed
+//! candle code and falls back to it, so correctness never depends on a kernel. Each op has a
+//! process wide switch (environment variable read once, or a setter) so that a benchmark can
+//! alternate the composed and the fused code in one process. The kernels live in the candle fork
+//! (`candle-metal-kernels`, `candle-nn`); the files here are the Chime wiring: when the kernel
+//! applies, the plans it needs, the fallbacks and the tests. Kernels that need `unsafe` would live
+//! here, with a `SAFETY` comment and a test.
+
+pub mod qk_rope_append;
+pub mod ragged_sdpa;
