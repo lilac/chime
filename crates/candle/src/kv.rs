@@ -580,6 +580,25 @@ impl BeamKvHandle {
     pub fn same_arena(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store.resolve(), &other.store.resolve())
     }
+
+    /// The keys and values of `layer` in logical order, `[1, n_kv, seq_len, head_dim]` each (a
+    /// gathering copy). For tests, exports and debugging (the host KV taps of the conformance
+    /// suites); the hot path never calls it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `layer` is out of range or on a device error.
+    pub fn gather_layer(&self, layer: usize) -> Result<(Tensor, Tensor)> {
+        let store = self.store.resolve();
+        store.check_layer(layer)?;
+        let mut idx: Vec<u32> = (self.lo..self.hi).map(to_word).collect::<Result<_>>()?;
+        idx.extend(chain_positions(self.chain.as_ref()));
+        let idx = Tensor::from_vec(idx, self.seq_len(), &store.device)?;
+        Ok((
+            store.keys[layer].index_select(&idx, 2)?,
+            store.values[layer].index_select(&idx, 2)?,
+        ))
+    }
 }
 
 /// Where the query row of a ragged step gets its context from.
@@ -1258,6 +1277,24 @@ mod tests {
                 [7, 7, 7]
             );
             assert!(kids[0].same_arena(&root));
+
+            // the children's contexts gather to prefix ++ own token, in logical order
+            for (i, kid) in kids.iter().enumerate() {
+                let toks: Vec<usize> = (0..6).chain([10 + i]).collect();
+                for l in 0..LAYERS {
+                    let (k, v) = kid.gather_layer(l).unwrap();
+                    assert_eq!(k.dims(), &[1, N_KV, 7, HD]);
+                    assert_eq!(
+                        to_f32(&k).unwrap(),
+                        to_f32(&block_tensor(&toks, l, 0, &device)).unwrap()
+                    );
+                    assert_eq!(
+                        to_f32(&v).unwrap(),
+                        to_f32(&block_tensor(&toks, l, 1, &device)).unwrap()
+                    );
+                }
+            }
+            assert!(kids[0].gather_layer(LAYERS).is_err());
 
             // step 2: ragged parents (root of length 6, children of length 7), repeated parents
             let with =

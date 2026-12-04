@@ -5,7 +5,13 @@
 //! `/Users/USER/chime-port/models`). A test whose fixtures are absent prints a `SKIP` line and
 //! passes, so the suite runs everywhere.
 
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss
+)]
 
 use std::path::{Path, PathBuf};
 
