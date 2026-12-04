@@ -27,6 +27,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chime_candle::{
+    CandleBackend,
     device::{DType, Device, Tensor},
     loader::RawTensors,
     lora::LoraOverlay,
@@ -34,12 +35,15 @@ use chime_candle::{
 use serde_json::json;
 
 use super::super::{
+    asr::CandleAsrDevice,
     audio_lora::OverlayMap,
     decoder::{Decoded, Decoder},
     spec::{self, verify_loop},
+    stream::CandleAudioCache,
 };
 use crate::{
-    VoiceError, VoiceModelConfig, model_config::PreviewCancel, spec_decode::SpeculativeDrafter,
+    AsrEngine, VoiceError, VoiceModelConfig, model_config::PreviewCancel,
+    spec_decode::SpeculativeDrafter,
 };
 
 const VOCAB: usize = 512;
@@ -820,4 +824,17 @@ fn a_pack_with_a_missing_or_misshaped_tensor_is_an_invalid_pack_error() {
     cfg.text.num_hidden_layers = 0;
     let mut raw = raw_tensors(1, |_, _| {});
     assert!(load(&mut raw, &cfg).contains("positive"));
+}
+
+/// The engine of the candle backend moves between threads and is shared behind a lock, like the
+/// MLX one (`chime-ffi` keeps its engine in a `Mutex` inside a handle the host may call from any
+/// thread): the device must be `Send` and `Sync`, its audio cache and the engine `Send`.
+#[test]
+fn the_engine_of_the_candle_backend_can_move_between_threads() {
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    send::<CandleAsrDevice>();
+    sync::<CandleAsrDevice>();
+    send::<CandleAudioCache>();
+    send::<AsrEngine<CandleBackend>>();
 }
