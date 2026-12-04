@@ -519,6 +519,41 @@ impl Decoder {
         Ok((normed, logits))
     }
 
+    /// The embeddings `[1, n, hidden]` of token ids that live on the device (a `U32` tensor, the
+    /// `argmax` of the previous step): the gather reads them in place, without a host round trip
+    /// and without checking them (an id outside the table selects a row of zeros).
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::Backend`] on a dtype or device mismatch.
+    pub(super) fn embed_device_ids(&self, ids: &Tensor) -> Result<Tensor, VoiceError> {
+        let rows = match &self.embed {
+            Embedding::Affine { w } => w.gather_dequantize_unchecked(ids),
+            Embedding::Dense { .. } => self.embed.lookup_ids(ids),
+        }
+        .and_then(|e| cast(&e, self.dtype))
+        .and_then(|e| e.unsqueeze(0))
+        .map_err(|e| backend_err("token embedding", e))?;
+        Ok(rows)
+    }
+
+    /// The greedy token after the last position of `h` `[1, L, hidden]`, left on the device as a
+    /// `U32` tensor `[1]` (no synchronization).
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::Backend`] on a device failure.
+    pub(super) fn argmax_last_device(&self, h: &Tensor) -> Result<Tensor, VoiceError> {
+        let (_, seq, _) = h.dims3().map_err(|e| backend_err("decoder head", e))?;
+        let last = h
+            .narrow(1, seq - 1, 1)
+            .map_err(|e| backend_err("decoder head", e))?;
+        self.logits(&last)?
+            .argmax(D::Minus1)
+            .and_then(|i| i.flatten_all())
+            .map_err(|e| backend_err("argmax", e))
+    }
+
     /// The greedy token after the last position of `h` `[1, L, hidden]` (`decoder_step`): the
     /// index of the largest logit, the lowest on ties, read back to the host (the one
     /// synchronization of a token).

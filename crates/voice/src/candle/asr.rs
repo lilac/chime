@@ -38,7 +38,7 @@ use chime_candle::{
 
 use super::{
     audio_lora::load_overlays,
-    audio_tower::{AudioTower, activation_dtype, mel_tensor},
+    audio_tower::{AudioTower, activation_dtype, backend_err, mel_tensor},
     decoder::{Decoded, Decoder},
     spec,
     stream::CandleAudioCache,
@@ -64,6 +64,8 @@ pub struct CandleAsrDevice {
     device: Device,
     tower: AudioTower,
     decoder: Decoder,
+    /// Mel bins of the front end (128).
+    mel_bins: usize,
 }
 
 impl CandleAsrDevice {
@@ -95,17 +97,48 @@ impl CandleAsrDevice {
                 decoder.hidden()
             )));
         }
+        let dev = Self {
+            device: device.clone(),
+            tower,
+            decoder,
+            mel_bins: cfg.audio.num_mel_bins,
+        };
+        dev.warm_up()?;
         Ok((
-            Self {
-                device: device.clone(),
-                tower,
-                decoder,
-            },
+            dev,
             AsrLoadInfo {
                 lora_names: loaded.names,
                 has_eagle: false,
             },
         ))
+    }
+
+    /// Runs the paths a dictation takes on silence and drops the result, so that the first real
+    /// dictation finds every Metal kernel compiled and the KV arena allocated.
+    ///
+    /// Candle builds the kernels it uses from source at first use (about 12 s for a whole engine
+    /// when the system shader cache has never seen this binary, a few milliseconds from a warm
+    /// cache), and the quantized matmul and the attention pick a different kernel by the number of
+    /// rows: one row (a decode step), 8 rows (a verification pass), a short prompt (a 1 s clip is
+    /// 28 rows), a long prompt (more than 48 rows), and a second attention window (an utterance
+    /// beyond 8 s). One 1 s and one 12 s silence cover them all; the shared engine's `warmup`
+    /// then only has to touch the tokenizer and the Pass 2 prompt.
+    fn warm_up(&self) -> Result<(), VoiceError> {
+        const FRAMES: [usize; 2] = [100, 1_200];
+        // the log-mel of silence is a constant (the floor of the dynamic range)
+        let silence = -1.5_f32;
+        for frames in FRAMES {
+            let mel = Tensor::full(silence, (self.mel_bins, frames), &self.device)
+                .map_err(|e| backend_err("warm-up mel", e))?;
+            let feats = self.tower.encode(&mel)?;
+            let prefix = [0_i32; 9];
+            let suffix = [0_i32; 6];
+            let x = self.decoder.prompt_embeds(&prefix, &feats, &suffix, &[])?;
+            // a plain decode (prefill, single steps), then one with a draft (verification passes)
+            self.decoder.decode(&x, &[], &[], 3, None)?;
+            self.decoder.decode(&x, &[], &[0; 12], 12, None)?;
+        }
+        Ok(())
     }
 
     /// The device the model runs on.

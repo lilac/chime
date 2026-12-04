@@ -953,3 +953,4 @@ mod fixtures;
 mod gates;
 mod invariants;
 mod synthetic;
+mod timing;

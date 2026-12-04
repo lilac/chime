@@ -45,22 +45,11 @@ use super::{
         probe::{self, Probe},
     },
     fixtures::{
-        Fixtures, Pack, asr_json, asr_tensors, clip_pcm, device_name, devices, fixtures, host,
-        ids_of, load_device, read_json, read_wav, serial, speech_clips, tol_lp, voice_config,
+        Fixtures, Pack, asr_json, asr_tensors, clip_pcm, device_name, devices, engine, fixtures,
+        host, ids_of, load_device, read_json, read_wav, serial, speech_clips, tol_lp,
     },
 };
-use crate::{
-    AsrDevice, AsrEngine, AsrStreamCache, PreviewCancel, Qwen3Tokenizer, has_speech_energy,
-};
-
-/// A fresh engine of a pack on a device (its own device, not the cached one: the engine owns it).
-fn engine(fx: &Fixtures, pack: Pack, device: &Device) -> AsrEngine<CandleBackend> {
-    let dir = fx.pack_dir(pack);
-    let cfg = voice_config(&dir);
-    let tokenizer = Qwen3Tokenizer::from_dir(&dir).unwrap();
-    let (dev, _) = CandleAsrDevice::load_on(&dir, &cfg, device).unwrap();
-    AsrEngine::from_parts(cfg, tokenizer, dev)
-}
+use crate::{AsrDevice, AsrStreamCache, PreviewCancel, has_speech_energy};
 
 /// The rows of a dump whose golden top-1/top-2 margin is below `2 tol_lp` (near-ties).
 fn near_tie_rows(lp: &[f32], tol: f64) -> impl Fn(usize) -> bool + '_ {

@@ -700,3 +700,49 @@ fn the_budget_of_zero_emits_only_the_forced_prefix() {
     let out = dec.decode(&x, &[], &[1, 2, 3], 0, None).unwrap();
     assert_eq!(out.ids.len(), 0);
 }
+
+/// MLX's `argmax` returns the lowest index among equal maxima, and the greedy rule of the ASR
+/// decoder depends on it (an `f16` logit row has ties). The candle device reduction must agree on
+/// every device and at every position of the row, also across the thread groups of a long row.
+#[test]
+fn the_device_argmax_of_equal_logits_is_the_lowest_index() {
+    use chime_candle::device::D;
+    for device in super::fixtures::devices() {
+        let name = super::fixtures::device_name(&device);
+        let n = 51_648;
+        for dtype in [DType::F16, DType::F32] {
+            for ties in [
+                vec![7, 30_000, 51_647],
+                vec![30_000, 51_647],
+                vec![1_023, 1_024, 40_000],
+                vec![51_646, 51_647],
+                vec![0, 1],
+                vec![255, 256, 257, 4_096, 49_152],
+            ] {
+                let mut row = vec![-3.0_f32; n];
+                // some noise below the maximum so that the reduction has real work to do
+                let mut rng = Rng(ties[0] as u64);
+                for v in &mut row {
+                    *v += rng.uniform();
+                }
+                for &t in &ties {
+                    row[t] = 20.5; // exactly representable in f16
+                }
+                let logits = Tensor::from_vec(row, (1, 1, n), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+                    .to_device(&device)
+                    .unwrap();
+                let got = logits
+                    .argmax(D::Minus1)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<u32>()
+                    .unwrap();
+                assert_eq!(got, [ties[0] as u32], "{name} {dtype:?} ties {ties:?}");
+            }
+        }
+    }
+}

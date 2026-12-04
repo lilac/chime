@@ -33,6 +33,7 @@ use std::{
 };
 
 use chime_candle::{
+    CandleBackend,
     device::{DType, Device, Tensor, select},
     loader::{RawTensors, load_raw_tensors},
 };
@@ -40,7 +41,7 @@ use chime_nn::ComputeDevice;
 use serde_json::Value;
 
 use super::super::asr::CandleAsrDevice;
-use crate::{AsrDevice, VoiceModelConfig};
+use crate::{AsrDevice, AsrEngine, Qwen3Tokenizer, VoiceModelConfig};
 
 pub(super) fn require_fixtures() -> bool {
     std::env::var_os("CHIME_REQUIRE_FIXTURES").is_some_and(|v| !v.is_empty() && v != "0")
@@ -329,6 +330,16 @@ pub(super) fn load_device(fx: &Fixtures, pack: Pack, device: &Device) -> Arc<Can
     let dev = Arc::new(dev);
     cache.lock().unwrap().insert(key, Arc::clone(&dev));
     dev
+}
+
+/// A fresh engine of a pack on a device (its own device load, not the cached one: the engine owns
+/// its device).
+pub(super) fn engine(fx: &Fixtures, pack: Pack, device: &Device) -> AsrEngine<CandleBackend> {
+    let dir = fx.pack_dir(pack);
+    let cfg = voice_config(&dir);
+    let tokenizer = Qwen3Tokenizer::from_dir(&dir).unwrap();
+    let (dev, _) = CandleAsrDevice::load_on(&dir, &cfg, device).unwrap();
+    AsrEngine::from_parts(cfg, tokenizer, dev)
 }
 
 /// The intended text of a clip (`audio/transcripts.txt`, tab separated: file, category, source,

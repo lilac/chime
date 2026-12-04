@@ -33,9 +33,10 @@ use chime_candle::device::{Device, Tensor};
 use super::{
     super::{asr::CandleAsrDevice, decoder::Decoder},
     fixtures::{
-        Pack, asr_json, asr_tensors, clip_pcm, derived_row_tolerance, device_name, devices,
-        fixtures, host, host_ints, ids_equal_up_to_near_tie, ids_of, judge_real, judge_row,
-        load_device, real_tolerance, serial, speech_clips, tol_lp, top5,
+        Pack, asr_json, asr_tensors, cer_exact, clip_pcm, derived_row_tolerance, device_name,
+        devices, engine, fixtures, host, host_ints, ids_equal_up_to_near_tie, ids_of,
+        intended_text, judge_real, judge_row, load_device, read_json, real_tolerance, serial,
+        speech_clips, tol_lp, top5,
     },
 };
 use crate::AsrDevice;
@@ -309,3 +310,81 @@ per_pack_and_device!(v2_1_decoder_rows_pro_lora, run_v2_1, Pack::ProLora);
 per_pack_and_device!(v2_2_greedy_ids_0_6b, run_v2_2, Pack::Base);
 per_pack_and_device!(v2_2_greedy_ids_pro, run_v2_2, Pack::Pro);
 per_pack_and_device!(v2_2_greedy_ids_pro_lora, run_v2_2, Pack::ProLora);
+
+/// **V2.4** the character error rate of every clip is not above the real engine's, and the
+/// per-model mean stays at the summary of `transcripts.json` (0.6B 0.1092, Pro 0.1554, Pro+LoRA
+/// 0.162). The text is the raw model output of `AsrEngine::transcribe` (the engine's own API);
+/// the references are the intended texts of `audio/transcripts.txt` and the real engine's CER of
+/// each clip, computed by `oracle/voice/make_transcripts.py` (edits over the characters of the
+/// reference, punctuation and spaces counted).
+fn run_v2_4(pack: Pack, device: &Device) {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    if !fx.has_pack(pack) {
+        eprintln!("SKIP: pack {pack:?}");
+        return;
+    }
+    let _serial = serial();
+    let eng = engine(fx, pack, device);
+    let asr = asr_json(fx, pack);
+    let transcripts = read_json(&fx.voice.join("transcripts.json"));
+    let summary = transcripts["summary"][pack.tag()]["mean_cer_exact_raw_model_output"]
+        .as_f64()
+        .unwrap();
+    let mut failures = Vec::new();
+    let (mut sum, mut golden_sum, mut n) = (0.0, 0.0, 0);
+    for clip in clips_for(device, &speech_clips(asr)) {
+        let Some(intended) = intended_text(fx, &clip).filter(|t| !t.is_empty()) else {
+            continue; // noise and silence have no reference text
+        };
+        let pcm = clip_pcm(fx, &clip);
+        let text = eng.transcribe(&pcm, "", 256).unwrap();
+        let cer = cer_exact(&intended, &text);
+        let golden = transcripts["clips"][clip.as_str()]["models"][pack.tag()]["raw_model_output"]
+            ["cer_exact"]
+            .as_f64()
+            .unwrap();
+        if cer > golden + 5e-5 {
+            failures.push(format!(
+                "{clip}: CER {cer:.4} is above the real engine's {golden:.4}"
+            ));
+        }
+        if text != c_text(asr, &clip) {
+            failures.push(format!("{clip}: text {text:?} differs from the dump"));
+        }
+        sum += cer;
+        golden_sum += golden;
+        n += 1;
+    }
+    let mean = sum / f64::from(n);
+    eprintln!(
+        "V2.4 {pack:?} on {}: mean CER {mean:.4} over {n} clips (the real engine's mean over the \
+         same clips {:.4}, summary of all 12 scored clips {summary:.4})",
+        device_name(device),
+        golden_sum / f64::from(n)
+    );
+    assert!(
+        failures.is_empty(),
+        "V2.4 {pack:?} on {}:\n{}",
+        device_name(device),
+        failures.join("\n")
+    );
+    if n >= 12 {
+        assert!(
+            mean <= summary + 5e-5,
+            "mean CER {mean:.4} above {summary:.4}"
+        );
+    }
+}
+
+fn c_text(asr: &serde_json::Value, clip: &str) -> String {
+    asr["clips"][clip]["parsed_text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+per_pack_and_device!(v2_4_cer_0_6b, run_v2_4, Pack::Base);
+per_pack_and_device!(v2_4_cer_pro, run_v2_4, Pack::Pro);
+per_pack_and_device!(v2_4_cer_pro_lora, run_v2_4, Pack::ProLora);
