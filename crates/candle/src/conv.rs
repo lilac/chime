@@ -7,6 +7,9 @@
 //! construction and the activations around the call; candle's Metal convolution is composed
 //! (im2col + matmul) and about 3.4x slower than MLX's, which makes it a WS-O target, hence the
 //! single entry point.
+//!
+//! The activation of that tower, [`gelu`], lives here too: it is the exact (erf) GELU of
+//! `mlx_rs::nn::gelu`, not candle's tanh approximation.
 
 use crate::device::{DType, Device, Error, Result, Tensor};
 
@@ -136,6 +139,20 @@ pub fn conv2d_nhwc(
     Conv2dNhwc::new(weight, bias, stride, pad)?.forward(x)
 }
 
+/// The exact (erf) GELU, `x * (1 + erf(x / sqrt(2))) / 2`: the activation after every stage and in
+/// every feed-forward of the audio tower, the analogue of `mlx_rs::nn::gelu`.
+///
+/// Engines call this function and never `Tensor::gelu`: candle's `gelu` is the *tanh
+/// approximation*, which differs from the exact form by up to 4.7e-4 (measured on `[-4, 4]`,
+/// F32), while this function is within 5e-7 of the exact value on the CPU and on Metal.
+///
+/// # Errors
+///
+/// Fails on a non-float dtype or a device error.
+pub fn gelu(x: &Tensor) -> Result<Tensor> {
+    x.gelu_erf()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -239,6 +256,56 @@ mod tests {
                     crate::device::name(&device)
                 );
             }
+        }
+    }
+
+    /// `erf` by its Maclaurin series: exact to f64 rounding for `|z| < 3`.
+    fn erf(z: f64) -> f64 {
+        let (mut term, mut sum) = (z, z);
+        for n in 1..80u32 {
+            term *= -z * z / f64::from(n);
+            sum += term / f64::from(2 * n + 1);
+        }
+        sum * 2.0 / std::f64::consts::PI.sqrt()
+    }
+
+    fn exact_gelu(x: f32) -> f32 {
+        let x = f64::from(x);
+        (x * 0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))) as f32
+    }
+
+    #[test]
+    fn gelu_is_the_exact_erf_form_and_not_the_tanh_approximation() {
+        // |x| <= 4 keeps |x / sqrt(2)| < 3, where the reference series is exact.
+        let xs: Vec<f32> = (-80..=80).map(|i| i as f32 * 0.05).collect();
+        for device in devices() {
+            let name = crate::device::name(&device);
+            let x = tensor(&xs, &[xs.len()], DType::F32, &device).unwrap();
+            let y = gelu(&x).unwrap();
+            assert_eq!((y.dims(), y.dtype()), (&[xs.len()][..], DType::F32));
+            let want: Vec<f32> = xs.iter().map(|&v| exact_gelu(v)).collect();
+            let (max, _) = diff(&to_f32(&y).unwrap(), &want);
+            let (approx, _) = diff(&to_f32(&x.gelu().unwrap()).unwrap(), &want);
+            println!(
+                "gelu on {name}: exact form within {max:.2e}, tanh approximation off by \
+                 {approx:.2e}"
+            );
+            assert!(max < 1e-5, "gelu on {name}: {max}");
+            assert!(
+                approx > 1e-4,
+                "candle's gelu is expected to be the tanh approximation, off by {approx} on {name}"
+            );
+            // F16 in, F16 out: compare with the exact function of the F16-rounded inputs.
+            let xh = tensor(&xs, &[xs.len()], DType::F16, &device).unwrap();
+            let yh = gelu(&xh).unwrap();
+            assert_eq!(yh.dtype(), DType::F16);
+            let want_h: Vec<f32> = to_f32(&xh)
+                .unwrap()
+                .iter()
+                .map(|&v| exact_gelu(v))
+                .collect();
+            let (max_h, _) = diff(&to_f32(&yh).unwrap(), &want_h);
+            assert!(max_h < 4e-3, "f16 gelu on {name}: {max_h}");
         }
     }
 
