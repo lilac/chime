@@ -4,10 +4,10 @@
 //! beam handle.
 //!
 //! ```text
-//! export CHIME_MODELS=/Users/USER/chime-port/models
+//! export CHIME_MODELS=$CHIME_PORT/models
 //! cargo run --release -p chime-candle --example kit_bench -- cold
 //! CANDLE_METAL_ENABLE_FAST_MATH=0 cargo run --release -p chime-candle --example kit_bench -- cold
-//! /Users/USER/chime-port/bin/with-bench-lock target/release/examples/kit_bench steps
+//! $CHIME_PORT/bin/with-bench-lock target/release/examples/kit_bench steps
 //! target/release/examples/kit_bench clone
 //! ```
 //!

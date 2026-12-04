@@ -1,9 +1,9 @@
 //! Helpers shared by the integration tests of the kit: devices, golden fixtures, real model packs.
 //!
 //! Fixtures come from the environment, as for every backend (`chime-golden`):
-//! `CHIME_GOLDEN_DIR` (e.g. `/Users/USER/chime-port/golden/neural`) and `CHIME_MODELS` (e.g.
-//! `/Users/USER/chime-port/models`). A test whose fixtures are absent prints a `SKIP` line and
-//! passes, so the suite runs everywhere.
+//! `CHIME_GOLDEN_DIR` (e.g. `$CHIME_PORT/golden/neural`) and `CHIME_MODELS` (e.g.
+//! `$CHIME_PORT/models`). A test whose fixtures are absent prints a `SKIP` line and passes, so the
+//! suite runs everywhere.
 
 #![allow(
     dead_code,
