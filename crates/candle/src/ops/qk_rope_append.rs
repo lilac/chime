@@ -58,7 +58,7 @@ pub fn set_enabled(on: bool) {
 }
 
 /// Whether the kernel handles these projections: Metal, a float dtype, head size 64 or 128.
-fn supported(raw: &RawQkv<'_>) -> bool {
+pub(crate) fn supported(raw: &RawQkv<'_>) -> bool {
     let Ok((_, _, _, d)) = raw.q.dims4() else {
         return false;
     };
@@ -66,6 +66,27 @@ fn supported(raw: &RawQkv<'_>) -> bool {
         && matches!(raw.q.dtype(), DType::F16 | DType::BF16 | DType::F32)
         && [64, 128].contains(&d)
         && raw.q_norm.is_some() == raw.k_norm.is_some()
+}
+
+/// Checks on the host that the rows of `raw` and their positions fit the rotary tables (the
+/// kernels would write NaNs for a position beyond them: the positions never leave the host check).
+pub(crate) fn check_positions(raw: &RawQkv<'_>) -> Result<()> {
+    let (rows, seq, _, _) = raw.q.dims4()?;
+    if raw.positions.rows() != rows {
+        return Err(Error::Msg(format!(
+            "rope: {} start positions for {rows} batch rows",
+            raw.positions.rows()
+        )));
+    }
+    let last = raw.positions.starts().iter().max().map_or(0, |&s| s + seq);
+    if last > raw.rope.max_positions() {
+        return Err(Error::Msg(format!(
+            "rope: position {} is beyond the {} positions of the tables",
+            last - 1,
+            raw.rope.max_positions()
+        )));
+    }
+    Ok(())
 }
 
 /// Normalizes, rotates and caches the q, k, v of one layer of a step: returns the rotated queries
@@ -85,21 +106,7 @@ pub(crate) fn apply(
     if !enabled() || !supported(raw) {
         return Ok(None);
     }
-    let (rows, seq, _, _) = raw.q.dims4()?;
-    if raw.positions.rows() != rows {
-        return Err(Error::Msg(format!(
-            "rope: {} start positions for {rows} batch rows",
-            raw.positions.rows()
-        )));
-    }
-    let last = raw.positions.starts().iter().max().map_or(0, |&s| s + seq);
-    if last > raw.rope.max_positions() {
-        return Err(Error::Msg(format!(
-            "rope: position {} is beyond the {} positions of the tables",
-            last - 1,
-            raw.rope.max_positions()
-        )));
-    }
+    check_positions(raw)?;
     let (cos, sin) = raw.rope.tables();
     CALLS.fetch_add(1, Ordering::Relaxed);
     qk_norm_rope_kv_append(

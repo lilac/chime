@@ -8,5 +8,6 @@
 //! applies, the plans it needs, the fallbacks and the tests. Kernels that need `unsafe` would live
 //! here, with a `SAFETY` comment and a test.
 
+pub mod fused_attention;
 pub mod qk_rope_append;
 pub mod ragged_sdpa;

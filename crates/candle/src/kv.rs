@@ -80,7 +80,7 @@ use candle_nn::kv_cache::kv_append_rows;
 use crate::{
     attn::{LayerAttend, Mask, RaggedPlan, RawQkv, RowKeys, sdpa, sdpa_ragged},
     device::{DType, Device, Error, Result, Tensor},
-    ops::qk_rope_append,
+    ops::{fused_attention, qk_rope_append},
 };
 
 /// Extra positions a grown arena gets beyond what the growing step needs.
@@ -1099,6 +1099,19 @@ impl LayerAttend for RaggedLayer<'_> {
             &step.storage.keys[self.layer],
             &step.storage.values[self.layer],
         );
+        // One dispatch for the whole attention when the rows extend existing sequences ...
+        if let Some(plan_keys) = step.plan.keys()
+            && let Some(attn) = fused_attention::apply(
+                raw,
+                (keys, values, &step.offsets),
+                step.start,
+                plan_keys,
+                self.scale,
+            )?
+        {
+            return Ok(Some(attn));
+        }
+        // ... else the norm + rope + cache write, then the ragged attention.
         let Some(q) = qk_rope_append::apply(raw, keys, values, &step.offsets)? else {
             return Ok(None);
         };
