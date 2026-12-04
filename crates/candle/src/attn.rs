@@ -406,58 +406,9 @@ pub fn sdpa_ragged(
 )]
 mod tests {
     use super::*;
-    use crate::device::testing::{devices, diff, noise, tensor, to_f32};
-
-    /// f64 reference attention over host f32 data; `visible(b, i, j)` says whether query `i` of
-    /// batch row `b` sees key `j`; a query that sees nothing outputs zeros.
-    fn reference(
-        q: &[f32],
-        k: &[f32],
-        v: &[f32],
-        dims: (usize, usize, usize, usize, usize),
-        scale: f32,
-        visible: &dyn Fn(usize, usize, usize) -> bool,
-    ) -> Vec<f32> {
-        let (b, hq, hkv, tq, tk) = dims;
-        let d = q.len() / (b * hq * tq);
-        let g = hq / hkv;
-        let mut out = vec![0f32; b * hq * tq * d];
-        for bi in 0..b {
-            for h in 0..hq {
-                let kvh = h / g;
-                for i in 0..tq {
-                    let qrow = &q[((bi * hq + h) * tq + i) * d..][..d];
-                    let keys: Vec<usize> = (0..tk).filter(|&j| visible(bi, i, j)).collect();
-                    if keys.is_empty() {
-                        continue;
-                    }
-                    let scores: Vec<f64> = keys
-                        .iter()
-                        .map(|&j| {
-                            let krow = &k[((bi * hkv + kvh) * tk + j) * d..][..d];
-                            f64::from(scale)
-                                * qrow
-                                    .iter()
-                                    .zip(krow)
-                                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                                    .sum::<f64>()
-                        })
-                        .collect();
-                    let mx = scores.iter().copied().fold(f64::MIN, f64::max);
-                    let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
-                    let total: f64 = exps.iter().sum();
-                    let orow = &mut out[((bi * hq + h) * tq + i) * d..][..d];
-                    for (e, &j) in exps.iter().zip(&keys) {
-                        let vrow = &v[((bi * hkv + kvh) * tk + j) * d..][..d];
-                        for (o, x) in orow.iter_mut().zip(vrow) {
-                            *o += (e / total * f64::from(*x)) as f32;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
+    use crate::device::testing::{
+        attention_reference as reference, devices, diff, noise, tensor, to_f32,
+    };
 
     struct Case {
         b: usize,

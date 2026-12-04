@@ -40,15 +40,37 @@
 //! arena is imported into the step's arena once), so a step is always correct, never a silent
 //! `continue`.
 //!
+//! # Growth and reuse
+//!
+//! A step that needs more room than the arena has grows it into a new, larger storage that holds a
+//! copy of everything claimed so far; the old storage forwards to it, so every existing handle
+//! keeps working at the same positions and the owner adopts the new storage before its next
+//! mutation. Positions claimed by beams are reclaimed when the owner hands out a new root while no
+//! handle is alive (the usual "same prefix, next keystroke" flow runs in a constant arena); while
+//! handles are alive (a replay cache), the arena grows by doubling instead.
+//!
 //! # No host synchronization
 //!
 //! Nothing in this module reads a device tensor back: planning is host bookkeeping plus one small
 //! upload per step (positions, the append offset and the visibility mask).
 
-use crate::{
-    attn::{RaggedPlan, sdpa_ragged},
-    device::{DType, Device, Result, Tensor, not_implemented},
+use std::{
+    fmt,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+use candle_nn::kv_cache::kv_append_rows;
+
+use crate::{
+    attn::{Mask, RaggedPlan, RowKeys, sdpa, sdpa_ragged},
+    device::{DType, Device, Error, Result, Tensor},
+};
+
+/// Extra positions a grown arena gets beyond what the growing step needs.
+const GROW_HEADROOM: usize = 64;
 
 /// Geometry of a KV arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +83,161 @@ pub struct KvShape {
     pub head_dim: usize,
     /// Element type of the cached keys and values (the activation dtype).
     pub dtype: DType,
+}
+
+/// The device storage behind arenas and handles. Shared through `Arc`; the tensors are mutated
+/// in place by `kv_append_rows` (only at positions nobody can see yet), everything else is
+/// immutable or atomic.
+struct ArenaStorage {
+    shape: KvShape,
+    cap: usize,
+    device: Device,
+    /// `[2 * layers, n_kv, cap, head_dim]`: index `2 * l` holds the keys of layer `l`, `2 * l + 1`
+    /// its values (so that one dispatch copies every layer).
+    data: Tensor,
+    /// `[1, n_kv, cap, head_dim]` views of the keys of every layer.
+    keys: Vec<Tensor>,
+    /// The same for the values.
+    values: Vec<Tensor>,
+    /// First position nobody has claimed: positions `>= tail` are free.
+    tail: AtomicUsize,
+    /// Set when a step needed more room: the storage that holds a copy of `0..tail` and carries
+    /// on (the positions of this storage stay valid in it).
+    grown: OnceLock<Arc<ArenaStorage>>,
+}
+
+impl fmt::Debug for ArenaStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArenaStorage")
+            .field("shape", &self.shape)
+            .field("cap", &self.cap)
+            .field("tail", &self.tail.load(Ordering::Relaxed))
+            .field("grown", &self.grown.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ArenaStorage {
+    /// A zero-initialized storage of `cap` positions.
+    fn new(shape: KvShape, cap: usize, device: &Device) -> Result<Arc<Self>> {
+        if shape.layers == 0 || shape.n_kv == 0 || shape.head_dim == 0 || cap == 0 {
+            return Err(Error::Msg(format!(
+                "kv arena: empty geometry {shape:?} x {cap}"
+            )));
+        }
+        let data = Tensor::zeros(
+            (2 * shape.layers, shape.n_kv, cap, shape.head_dim),
+            shape.dtype,
+            device,
+        )?;
+        let view = |i: usize| data.narrow(0, i, 1);
+        let keys = (0..shape.layers)
+            .map(|l| view(2 * l))
+            .collect::<Result<Vec<_>>>()?;
+        let values = (0..shape.layers)
+            .map(|l| view(2 * l + 1))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(Self {
+            shape,
+            cap,
+            device: device.clone(),
+            data,
+            keys,
+            values,
+            tail: AtomicUsize::new(0),
+            grown: OnceLock::new(),
+        }))
+    }
+
+    /// The storage that carries on after growth (follows the forwarding pointers).
+    fn resolve(self: &Arc<Self>) -> Arc<Self> {
+        let mut cur = Arc::clone(self);
+        while let Some(next) = cur.grown.get() {
+            cur = Arc::clone(next);
+        }
+        cur
+    }
+
+    /// Copies positions `0..len` of every layer of `src` to the same positions of `self` (one
+    /// dispatch for all layers and both tensors).
+    fn copy_prefix_from(&self, src: &Self, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if src.shape != self.shape || len > self.cap || len > src.cap {
+            return Err(Error::Msg(format!(
+                "kv arena: cannot copy {len} positions between {:?}x{} and {:?}x{}",
+                src.shape, src.cap, self.shape, self.cap
+            )));
+        }
+        let zeros = Tensor::zeros(2 * self.shape.layers, DType::U32, &self.device)?;
+        kv_append_rows(&self.data, &src.data.narrow(2, 0, len)?, &zeros)
+    }
+
+    /// A new storage of at least `cap` positions holding a copy of positions `0..len` of `self`.
+    fn fork(&self, len: usize, cap: usize) -> Result<Arc<Self>> {
+        let new = Self::new(self.shape, cap.max(len).max(1), &self.device)?;
+        new.copy_prefix_from(self, len)?;
+        new.tail.store(len, Ordering::SeqCst);
+        Ok(new)
+    }
+
+    /// Returns `self` or, when `needed` positions do not fit, the grown successor (created and
+    /// registered as the forwarding target on first use).
+    fn with_room(self: &Arc<Self>, needed: usize) -> Result<Arc<Self>> {
+        let cur = self.resolve();
+        if needed <= cur.cap {
+            return Ok(cur);
+        }
+        let cap = (2 * cur.cap).max(needed + GROW_HEADROOM);
+        let new = cur.fork(cur.tail.load(Ordering::SeqCst), cap)?;
+        // Single-threaded owner: nobody else can have set it since `resolve`.
+        let _ = cur.grown.set(Arc::clone(&new));
+        Ok(cur.grown.get().map_or(new, Arc::clone))
+    }
+
+    fn check_layer(&self, layer: usize) -> Result<()> {
+        if layer >= self.shape.layers {
+            return Err(Error::Msg(format!(
+                "kv arena: layer {layer} of {}",
+                self.shape.layers
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks the `[1, n_kv, rows, head_dim]` shape of new keys or values.
+    fn check_new(&self, t: &Tensor, rows: usize, what: &str) -> Result<()> {
+        if t.dims() != [1, self.shape.n_kv, rows, self.shape.head_dim]
+            || t.dtype() != self.shape.dtype
+        {
+            return Err(Error::Msg(format!(
+                "kv arena: new {what} {:?} {:?}, expected [1, {}, {rows}, {}] {:?}",
+                t.shape(),
+                t.dtype(),
+                self.shape.n_kv,
+                self.shape.head_dim,
+                self.shape.dtype
+            )));
+        }
+        Ok(())
+    }
+
+    /// Appends `k`, `v` (`[1, n_kv, rows, head_dim]`) of `layer` at the position in `offsets`.
+    fn append(
+        &self,
+        layer: usize,
+        offsets: &Tensor,
+        rows: usize,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        self.check_layer(layer)?;
+        self.check_new(k, rows, "keys")?;
+        self.check_new(v, rows, "values")?;
+        kv_append_rows(&self.keys[layer], k, offsets)?;
+        kv_append_rows(&self.values[layer], v, offsets)
+    }
 }
 
 /// The owner-side KV cache of one sequence: the prefix cache of the Pinyin model, the cache of a
@@ -76,9 +253,8 @@ pub struct KvShape {
 #[derive(Debug, Clone)]
 pub struct KvArena {
     shape: KvShape,
+    storage: Arc<ArenaStorage>,
     offset: usize,
-    capacity: usize,
-    device: Device,
 }
 
 impl KvArena {
@@ -92,8 +268,11 @@ impl KvArena {
     ///
     /// Fails on an empty shape or when the device cannot allocate the arena.
     pub fn new(shape: KvShape, capacity: usize, device: &Device) -> Result<Self> {
-        let _ = (shape, capacity, device);
-        not_implemented("kv::KvArena::new")
+        Ok(Self {
+            shape,
+            storage: ArenaStorage::new(shape, capacity, device)?,
+            offset: 0,
+        })
     }
 
     /// The geometry of the arena.
@@ -104,8 +283,8 @@ impl KvArena {
 
     /// The device the arena lives on.
     #[must_use]
-    pub const fn device(&self) -> &Device {
-        &self.device
+    pub fn device(&self) -> &Device {
+        &self.storage.device
     }
 
     /// Number of cached positions (`ChunkedKvCache::offset`).
@@ -116,8 +295,8 @@ impl KvArena {
 
     /// Number of positions the current storage can hold without growing.
     #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
+    pub fn capacity(&self) -> usize {
+        self.storage.resolve().cap
     }
 
     /// Whether no position is cached.
@@ -135,8 +314,17 @@ impl KvArena {
     ///
     /// Fails when the copy-on-write storage cannot be allocated.
     pub fn truncate(&mut self, keep: usize) -> Result<()> {
-        let _ = keep;
-        not_implemented("kv::KvArena::truncate")
+        if keep >= self.offset {
+            return Ok(());
+        }
+        self.adopt_grown();
+        if Arc::strong_count(&self.storage) == 1 {
+            self.storage.tail.store(keep, Ordering::SeqCst);
+        } else {
+            self.storage = self.storage.fork(keep, self.storage.cap)?;
+        }
+        self.offset = keep;
+        Ok(())
     }
 
     /// Forgets every cached position (`truncate(0)`).
@@ -156,8 +344,29 @@ impl KvArena {
     ///
     /// Fails when the storage cannot be grown or allocated.
     pub fn begin(&mut self, new_tokens: usize) -> Result<CachedStep> {
-        let _ = new_tokens;
-        not_implemented("kv::KvArena::begin")
+        self.adopt_grown();
+        if Arc::strong_count(&self.storage) == 1 {
+            // No handle is alive: whatever beams claimed beyond the prefix is garbage.
+            self.storage.tail.store(self.offset, Ordering::SeqCst);
+        }
+        let needed = self.offset + new_tokens;
+        let claimed = self.storage.tail.load(Ordering::SeqCst) != self.offset;
+        if claimed || needed > self.storage.cap {
+            let cap = if needed > self.storage.cap {
+                (2 * self.storage.cap).max(needed + GROW_HEADROOM)
+            } else {
+                self.storage.cap
+            };
+            self.storage = self.storage.fork(self.offset, cap)?;
+        }
+        let start = u32::try_from(self.offset)
+            .map_err(|_| Error::Msg("kv arena: offset overflow".into()))?;
+        Ok(CachedStep {
+            storage: Arc::clone(&self.storage),
+            start: self.offset,
+            len: new_tokens,
+            offsets: Tensor::from_vec(vec![start], 1, &self.storage.device)?,
+        })
     }
 
     /// Commits a step: `offset()` advances by the step's token count.
@@ -165,10 +374,16 @@ impl KvArena {
     /// # Errors
     ///
     /// Fails when `step` was not begun on this arena at the current offset.
-    #[allow(clippy::needless_pass_by_value)] // consumed by the real body
+    #[allow(clippy::needless_pass_by_value)] // a step is committed exactly once
     pub fn commit(&mut self, step: CachedStep) -> Result<()> {
-        let _ = step;
-        not_implemented("kv::KvArena::commit")
+        if !Arc::ptr_eq(&step.storage, &self.storage) || step.start != self.offset {
+            return Err(Error::Msg(
+                "kv arena: the step was not begun on this arena at its current offset".into(),
+            ));
+        }
+        self.offset += step.len;
+        self.storage.tail.store(self.offset, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The cached keys and values of `layer`, `[1, n_kv, offset(), head_dim]` strided views of the
@@ -178,8 +393,11 @@ impl KvArena {
     ///
     /// Fails when `layer` is out of range.
     pub fn views(&self, layer: usize) -> Result<(Tensor, Tensor)> {
-        let _ = layer;
-        not_implemented("kv::KvArena::views")
+        self.storage.check_layer(layer)?;
+        Ok((
+            self.storage.keys[layer].narrow(2, 0, self.offset)?,
+            self.storage.values[layer].narrow(2, 0, self.offset)?,
+        ))
     }
 
     /// A root [`BeamKvHandle`] sharing the cached prefix (`MlxPrefixCache::to_beam_kv`): O(1), no
@@ -187,7 +405,46 @@ impl KvArena {
     /// owner never change what it sees.
     #[must_use]
     pub fn to_beam_kv(&self) -> BeamKvHandle {
-        BeamKvHandle { hi: self.offset }
+        // Decide before taking our own reference to the newest storage: it would count as alive.
+        let reclaim = !self.handles_alive();
+        let store = self.storage.resolve();
+        if reclaim {
+            // No handle is alive: the positions beyond the prefix are free again.
+            store.tail.store(self.offset, Ordering::SeqCst);
+        }
+        BeamKvHandle {
+            store,
+            lo: 0,
+            hi: self.offset,
+            chain: None,
+        }
+    }
+
+    /// Moves to the storage the beams grew this one into (it holds a copy of everything below
+    /// its `tail`, so the cached prefix is intact) before the owner mutates anything: the owner
+    /// must never modify a storage that has a successor, or the successor would go stale.
+    fn adopt_grown(&mut self) {
+        let newest = self.storage.resolve();
+        if !Arc::ptr_eq(&newest, &self.storage) {
+            self.storage = newest;
+        }
+    }
+
+    /// Whether a handle or a clone can still see positions of this arena or of a storage it grew
+    /// into. The owner holds one reference to its storage and every storage holds one to its
+    /// successor, so one reference per storage is "nobody else".
+    fn handles_alive(&self) -> bool {
+        let mut cur = &self.storage;
+        if Arc::strong_count(cur) > 1 {
+            return true;
+        }
+        while let Some(next) = cur.grown.get() {
+            if Arc::strong_count(next) > 1 {
+                return true;
+            }
+            cur = next;
+        }
+        false
     }
 }
 
@@ -196,8 +453,10 @@ impl KvArena {
 /// Holds the storage and the append offset on the device; passed to every layer of the step.
 #[derive(Debug, Clone)]
 pub struct CachedStep {
+    storage: Arc<ArenaStorage>,
     start: usize,
     len: usize,
+    offsets: Tensor,
 }
 
 impl CachedStep {
@@ -226,8 +485,7 @@ impl CachedStep {
     ///
     /// Fails on a shape or dtype mismatch or an out-of-range layer.
     pub fn append_rows(&self, layer: usize, k: &Tensor, v: &Tensor) -> Result<()> {
-        let _ = (layer, k, v);
-        not_implemented("kv::CachedStep::append_rows")
+        self.storage.append(layer, &self.offsets, self.len, k, v)
     }
 
     /// Appends the new `k` / `v` of `layer` and attends over the whole cache
@@ -245,18 +503,66 @@ impl CachedStep {
         v: &Tensor,
         scale: f32,
     ) -> Result<Tensor> {
-        let _ = (layer, q, k, v, scale);
-        not_implemented("kv::CachedStep::attend")
+        self.append_rows(layer, k, v)?;
+        let kv_len = self.start + self.len;
+        let keys = self.storage.keys[layer].narrow(2, 0, kv_len)?;
+        let values = self.storage.values[layer].narrow(2, 0, kv_len)?;
+        let mask = if self.len > 1 {
+            Mask::Causal
+        } else {
+            Mask::None
+        };
+        sdpa(q, &keys, &values, scale, mask)
     }
+}
+
+/// One own position of a beam in the arena (persistent singly linked list, newest first).
+#[derive(Debug)]
+struct ChainNode {
+    parent: Option<Arc<ChainNode>>,
+    pos: u32,
+    /// Number of nodes up to and including this one.
+    depth: u32,
+}
+
+/// The arena positions of a chain, oldest first.
+fn chain_positions(chain: Option<&Arc<ChainNode>>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(chain.map_or(0, |c| c.depth as usize));
+    let mut cur = chain;
+    while let Some(node) = cur {
+        out.push(node.pos);
+        cur = node.parent.as_ref();
+    }
+    out.reverse();
+    out
+}
+
+fn chain_depth(chain: Option<&Arc<ChainNode>>) -> usize {
+    chain.map_or(0, |c| c.depth as usize)
 }
 
 /// A beam's KV state: an immutable, cheaply clonable value (`MlxBeamKv`).
 ///
 /// `Clone` is two reference-count bumps (the arena and the chain), never a device copy, so the
 /// 6 clone sites of the beam search cost nanoseconds. See the [module docs](self).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BeamKvHandle {
+    store: Arc<ArenaStorage>,
+    /// The beam sees the arena positions `lo..hi` ...
+    lo: usize,
     hi: usize,
+    /// ... plus the positions of its own suffix.
+    chain: Option<Arc<ChainNode>>,
+}
+
+impl fmt::Debug for BeamKvHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeamKvHandle")
+            .field("seq_len", &self.seq_len())
+            .field("prefix", &(self.lo..self.hi))
+            .field("suffix", &chain_depth(self.chain.as_ref()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl BeamKvHandle {
@@ -264,16 +570,15 @@ impl BeamKvHandle {
     /// prefix plus the beam's own suffix. This is the `RoPE` position of the token the handle's
     /// next step computes.
     #[must_use]
-    pub const fn seq_len(&self) -> usize {
-        self.hi
+    pub fn seq_len(&self) -> usize {
+        (self.hi - self.lo) + chain_depth(self.chain.as_ref())
     }
 
     /// Whether `self` and `other` live in the same arena (so one step can advance them together
     /// without importing anything).
     #[must_use]
     pub fn same_arena(&self, other: &Self) -> bool {
-        let _ = other;
-        false
+        Arc::ptr_eq(&self.store.resolve(), &other.store.resolve())
     }
 }
 
@@ -288,6 +593,20 @@ pub enum RowParent<'a> {
     Row(usize),
 }
 
+/// The context a row extends, resolved against the step's arena.
+#[derive(Clone)]
+struct Context {
+    lo: usize,
+    hi: usize,
+    chain: Option<Arc<ChainNode>>,
+}
+
+impl Context {
+    fn seq_len(&self) -> usize {
+        (self.hi - self.lo) + chain_depth(self.chain.as_ref())
+    }
+}
+
 /// One forward pass over `rows` query rows that each extend a [`BeamKvHandle`] or an earlier row:
 /// the beam step and the candidate-scoring pass.
 ///
@@ -295,8 +614,14 @@ pub enum RowParent<'a> {
 /// then one [`Self::attend`] per layer, then [`Self::finish`].
 #[derive(Debug)]
 pub struct RaggedStep {
-    rows: usize,
-    plan: Option<RaggedPlan>,
+    storage: Arc<ArenaStorage>,
+    /// First arena position of the step's rows.
+    start: usize,
+    offsets: Tensor,
+    /// `RoPE` position of every row.
+    positions: Vec<usize>,
+    plan: RaggedPlan,
+    children: Vec<BeamKvHandle>,
 }
 
 impl RaggedStep {
@@ -311,8 +636,40 @@ impl RaggedStep {
     /// Fails on an empty list, on a `Row` that does not refer to an earlier row, or when the
     /// arena cannot be grown or the plan cannot be uploaded.
     pub fn new(parents: &[RowParent<'_>]) -> Result<Self> {
-        let _ = parents;
-        not_implemented("kv::RaggedStep::new")
+        let rows = parents.len();
+        let first = parents
+            .iter()
+            .find_map(|p| match p {
+                RowParent::Handle(h) => Some(*h),
+                RowParent::Row(_) => None,
+            })
+            .ok_or_else(|| Error::Msg("ragged step: needs at least one handle".into()))?;
+        let primary = first.store.resolve();
+        let (mut imports, row_import) = classify_parents(parents, &primary)?;
+        if imports
+            .iter()
+            .any(|i| !i.handle.store.device.same_device(&primary.device))
+        {
+            return Err(Error::Msg(
+                "ragged step: parents live on different devices".into(),
+            ));
+        }
+        // Make room for the imports and the rows, then copy the foreign parents in.
+        let import_total: usize = imports.iter().map(|i| i.handle.seq_len()).sum();
+        let primary =
+            primary.with_room(primary.tail.load(Ordering::SeqCst) + import_total + rows)?;
+        let start = import_foreign(&primary, &mut imports)?;
+        let (keys, positions, children) =
+            resolve_rows(parents, &imports, &row_import, &primary, start)?;
+        let plan = RaggedPlan::new(keys, start + rows, primary.shape.dtype, &primary.device)?;
+        Ok(Self {
+            offsets: Tensor::from_vec(vec![to_word(start)?], 1, &primary.device)?,
+            storage: primary,
+            start,
+            positions,
+            plan,
+            children,
+        })
     }
 
     /// The beam step: row `b` extends `parents[b]`. `parents` may repeat a handle (siblings) and
@@ -350,20 +707,24 @@ impl RaggedStep {
     /// Number of query rows.
     #[must_use]
     pub const fn rows(&self) -> usize {
-        self.rows
+        self.plan_rows()
+    }
+
+    const fn plan_rows(&self) -> usize {
+        self.positions.len()
     }
 
     /// The logical (`RoPE`) position of every row: the `seq_len` of its context. Feed this to
     /// `RopeTables::positions`.
     #[must_use]
     pub fn positions(&self) -> &[usize] {
-        &[]
+        &self.positions
     }
 
     /// The visibility plan of the step.
     #[must_use]
-    pub const fn plan(&self) -> Option<&RaggedPlan> {
-        self.plan.as_ref()
+    pub const fn plan(&self) -> &RaggedPlan {
+        &self.plan
     }
 
     /// Writes the new `k` / `v` rows of `layer` (`[rows, n_kv, 1, head_dim]`) to the step's
@@ -373,8 +734,19 @@ impl RaggedStep {
     ///
     /// Fails on a shape or dtype mismatch or an out-of-range layer.
     pub fn append_rows(&self, layer: usize, k: &Tensor, v: &Tensor) -> Result<()> {
-        let _ = (layer, k, v);
-        not_implemented("kv::RaggedStep::append_rows")
+        let rows = self.rows();
+        // [rows, n_kv, 1, d] -> [1, n_kv, rows, d]: a strided view, `kv_append_rows` reads strides.
+        let fold = |t: &Tensor| -> Result<Tensor> {
+            if t.dim(0)? != rows || t.dim(2)? != 1 {
+                return Err(Error::Msg(format!(
+                    "ragged step: new keys/values {:?} for {rows} rows",
+                    t.shape()
+                )));
+            }
+            t.transpose(0, 2)
+        };
+        self.storage
+            .append(layer, &self.offsets, rows, &fold(k)?, &fold(v)?)
     }
 
     /// Appends the new `k` / `v` of `layer` and attends: `q[rows, n_heads, 1, head_dim]`,
@@ -392,8 +764,14 @@ impl RaggedStep {
         v: &Tensor,
         scale: f32,
     ) -> Result<Tensor> {
-        let _ = (layer, q, k, v, scale, sdpa_ragged);
-        not_implemented("kv::RaggedStep::attend")
+        self.append_rows(layer, k, v)?;
+        sdpa_ragged(
+            q,
+            &self.storage.keys[layer],
+            &self.storage.values[layer],
+            &self.plan,
+            scale,
+        )
     }
 
     /// Ends the step. With `keep_children` the new positions are claimed and one child handle per
@@ -405,7 +783,795 @@ impl RaggedStep {
     ///
     /// Fails when the arena cannot be updated.
     pub fn finish(self, keep_children: bool) -> Result<Vec<BeamKvHandle>> {
-        let _ = keep_children;
-        not_implemented("kv::RaggedStep::finish")
+        if !keep_children {
+            return Ok(Vec::new());
+        }
+        self.storage
+            .tail
+            .fetch_max(self.start + self.rows(), Ordering::SeqCst);
+        Ok(self.children)
+    }
+}
+
+/// A position as a device word.
+fn to_word(pos: usize) -> Result<u32> {
+    u32::try_from(pos).map_err(|_| Error::Msg("kv: position overflow".into()))
+}
+
+/// Splits the parents of a step into those living in the step's arena and the distinct foreign
+/// ones (to be imported once each); returns the imports and, per row, the import it uses.
+fn classify_parents(
+    parents: &[RowParent<'_>],
+    primary: &Arc<ArenaStorage>,
+) -> Result<(Vec<Import>, Vec<Option<usize>>)> {
+    let mut imports: Vec<Import> = Vec::new();
+    let mut row_import = vec![None; parents.len()];
+    for (r, p) in parents.iter().enumerate() {
+        match p {
+            RowParent::Handle(h) if !Arc::ptr_eq(&h.store.resolve(), primary) => {
+                let key = (
+                    std::ptr::from_ref::<ArenaStorage>(h.store.resolve().as_ref()) as usize,
+                    h.lo,
+                    h.hi,
+                    h.chain.as_ref().map(|c| Arc::as_ptr(c) as usize),
+                );
+                let idx = imports
+                    .iter()
+                    .position(|i| i.key == key)
+                    .unwrap_or_else(|| {
+                        imports.push(Import {
+                            key,
+                            handle: (*h).clone(),
+                            dest: 0,
+                        });
+                        imports.len() - 1
+                    });
+                row_import[r] = Some(idx);
+            }
+            RowParent::Row(q) if *q >= r => {
+                return Err(Error::Msg(format!(
+                    "ragged step: row {r} extends row {q}, which is not an earlier row"
+                )));
+            }
+            RowParent::Handle(_) | RowParent::Row(_) => {}
+        }
+    }
+    Ok((imports, row_import))
+}
+
+/// Copies every foreign parent into `primary` at the free tail (gathering its visible positions
+/// in logical order, one gather and one append each), records where, and returns the first free
+/// position after the copies.
+fn import_foreign(primary: &Arc<ArenaStorage>, imports: &mut [Import]) -> Result<usize> {
+    let mut cursor = primary.tail.load(Ordering::SeqCst);
+    let words = 2 * primary.shape.layers;
+    for imp in imports {
+        imp.dest = cursor;
+        let len = imp.handle.seq_len();
+        let mut idx: Vec<u32> = (imp.handle.lo..imp.handle.hi)
+            .map(to_word)
+            .collect::<Result<_>>()?;
+        idx.extend(chain_positions(imp.handle.chain.as_ref()));
+        let src = imp.handle.store.resolve();
+        let gathered = src
+            .data
+            .index_select(&Tensor::from_vec(idx, len, &src.device)?, 2)?;
+        let offsets = Tensor::from_vec(vec![to_word(cursor)?; words], words, &primary.device)?;
+        kv_append_rows(&primary.data, &gathered, &offsets)?;
+        cursor += len;
+    }
+    Ok(cursor)
+}
+
+/// Resolves the context of every row (its keys, `RoPE` position and the child handle that
+/// extends it by the row's own position `start + r`).
+fn resolve_rows(
+    parents: &[RowParent<'_>],
+    imports: &[Import],
+    row_import: &[Option<usize>],
+    primary: &Arc<ArenaStorage>,
+    start: usize,
+) -> Result<(Vec<RowKeys>, Vec<usize>, Vec<BeamKvHandle>)> {
+    let mut contexts: Vec<Context> = Vec::with_capacity(parents.len());
+    let mut children = Vec::with_capacity(parents.len());
+    let mut positions = Vec::with_capacity(parents.len());
+    let mut keys = Vec::with_capacity(parents.len());
+    for (r, p) in parents.iter().enumerate() {
+        let base = match p {
+            RowParent::Handle(h) => match row_import[r] {
+                Some(i) => Context {
+                    lo: imports[i].dest,
+                    hi: imports[i].dest + imports[i].handle.seq_len(),
+                    chain: None,
+                },
+                None => Context {
+                    lo: h.lo,
+                    hi: h.hi,
+                    chain: h.chain.clone(),
+                },
+            },
+            RowParent::Row(q) => contexts[*q].clone(),
+        };
+        let own = to_word(start + r)?;
+        let mut extra = chain_positions(base.chain.as_ref());
+        extra.push(own);
+        keys.push(RowKeys {
+            prefix: base.lo..base.hi,
+            extra,
+        });
+        positions.push(base.seq_len());
+        let node = Arc::new(ChainNode {
+            parent: base.chain.clone(),
+            pos: own,
+            depth: to_word(chain_depth(base.chain.as_ref()) + 1)?,
+        });
+        children.push(BeamKvHandle {
+            store: Arc::clone(primary),
+            lo: base.lo,
+            hi: base.hi,
+            chain: Some(Arc::clone(&node)),
+        });
+        contexts.push(Context {
+            lo: base.lo,
+            hi: base.hi,
+            chain: Some(node),
+        });
+    }
+    Ok((keys, positions, children))
+}
+
+/// A foreign parent copied into the step's arena.
+struct Import {
+    /// Identity of the foreign context (storage address, prefix range, chain address).
+    key: (usize, usize, usize, Option<usize>),
+    handle: BeamKvHandle,
+    /// First arena position of the copy (set once the room exists).
+    dest: usize,
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::needless_range_loop,
+    clippy::similar_names
+)]
+mod tests {
+    use super::*;
+    use crate::device::testing::{attention_reference, devices, diff, noise, tensor, to_f32};
+
+    const LAYERS: usize = 2;
+    const N_KV: usize = 2;
+    const HQ: usize = 4;
+    const HD: usize = 64;
+
+    fn shape() -> KvShape {
+        KvShape {
+            layers: LAYERS,
+            n_kv: N_KV,
+            head_dim: HD,
+            dtype: DType::F16,
+        }
+    }
+
+    fn scale() -> f32 {
+        1.0 / (HD as f32).sqrt()
+    }
+
+    /// The (f16-rounded) key (`which` 0) or value (`which` 1) of token `tok` in `layer`:
+    /// `[N_KV * HD]`.
+    fn tok_data(tok: usize, layer: usize, which: u64) -> Vec<f32> {
+        let raw = noise(
+            N_KV * HD,
+            tok as u64 * 131 + layer as u64 * 7 + which * 3 + 1,
+            1.5,
+        );
+        to_f32(&tensor(&raw, &[N_KV * HD], DType::F16, &Device::Cpu).unwrap()).unwrap()
+    }
+
+    /// The new keys or values of one token per row, `[rows, N_KV, 1, HD]`.
+    fn rows_tensor(toks: &[usize], layer: usize, which: u64, device: &Device) -> Tensor {
+        let data: Vec<f32> = toks
+            .iter()
+            .flat_map(|&t| tok_data(t, layer, which))
+            .collect();
+        tensor(&data, &[toks.len(), N_KV, 1, HD], DType::F16, device).unwrap()
+    }
+
+    /// The same tokens as one chunk, `[1, N_KV, T, HD]`.
+    fn block_tensor(toks: &[usize], layer: usize, which: u64, device: &Device) -> Tensor {
+        let mut data = vec![0f32; N_KV * toks.len() * HD];
+        for (t, &tok) in toks.iter().enumerate() {
+            let d = tok_data(tok, layer, which);
+            for h in 0..N_KV {
+                data[(h * toks.len() + t) * HD..][..HD].copy_from_slice(&d[h * HD..(h + 1) * HD]);
+            }
+        }
+        tensor(&data, &[1, N_KV, toks.len(), HD], DType::F16, device).unwrap()
+    }
+
+    /// Queries `[rows, HQ, 1, HD]` (or `[1, HQ, rows, HD]` when `folded`).
+    fn queries(rows: usize, seed: u64, folded: bool, device: &Device) -> Tensor {
+        let shape: [usize; 4] = if folded {
+            [1, HQ, rows, HD]
+        } else {
+            [rows, HQ, 1, HD]
+        };
+        tensor(
+            &noise(rows * HQ * HD, seed, 1.5),
+            &shape,
+            DType::F16,
+            device,
+        )
+        .unwrap()
+    }
+
+    /// Reference output of one query row (`q` `[HQ * HD]`) attending the tokens `ctx`.
+    fn ref_row(q: &[f32], ctx: &[usize], layer: usize) -> Vec<f32> {
+        let len = ctx.len();
+        let (mut k, mut v) = (vec![0f32; N_KV * len * HD], vec![0f32; N_KV * len * HD]);
+        for (t, &tok) in ctx.iter().enumerate() {
+            let (kd, vd) = (tok_data(tok, layer, 0), tok_data(tok, layer, 1));
+            for h in 0..N_KV {
+                k[(h * len + t) * HD..][..HD].copy_from_slice(&kd[h * HD..(h + 1) * HD]);
+                v[(h * len + t) * HD..][..HD].copy_from_slice(&vd[h * HD..(h + 1) * HD]);
+            }
+        }
+        attention_reference(q, &k, &v, (1, HQ, N_KV, 1, len), scale(), &|_, _, _| true)
+    }
+
+    /// Reference output of a chunk of causal queries: query `i` of `toks` attends `past ++
+    /// toks[..=i]`.
+    fn ref_chunk(q: &[f32], past: &[usize], toks: &[usize], layer: usize) -> Vec<f32> {
+        // q is [1, HQ, T, HD]
+        let t = toks.len();
+        let mut out = vec![0f32; HQ * t * HD];
+        for i in 0..t {
+            let ctx: Vec<usize> = past.iter().chain(&toks[..=i]).copied().collect();
+            let mut qi = vec![0f32; HQ * HD];
+            for h in 0..HQ {
+                qi[h * HD..(h + 1) * HD].copy_from_slice(&q[(h * t + i) * HD..][..HD]);
+            }
+            let o = ref_row(&qi, &ctx, layer);
+            for h in 0..HQ {
+                out[(h * t + i) * HD..][..HD].copy_from_slice(&o[h * HD..(h + 1) * HD]);
+            }
+        }
+        out
+    }
+
+    /// Appends `toks` to `arena` through `CachedStep::attend` and checks the attention output of
+    /// every layer against the reference. Returns nothing; the arena is committed.
+    fn append_and_check(
+        arena: &mut KvArena,
+        past: &[usize],
+        toks: &[usize],
+        seed: u64,
+        device: &Device,
+    ) {
+        let step = arena.begin(toks.len()).unwrap();
+        assert_eq!(
+            (step.start(), step.len(), step.is_empty()),
+            (arena.offset(), toks.len(), toks.is_empty())
+        );
+        for l in 0..LAYERS {
+            let q = queries(toks.len(), seed + l as u64, true, device);
+            let k = block_tensor(toks, l, 0, device);
+            let v = block_tensor(toks, l, 1, device);
+            let out = step.attend(l, &q, &k, &v, scale()).unwrap();
+            assert_eq!(out.dims(), &[1, HQ, toks.len(), HD]);
+            let want = ref_chunk(&to_f32(&q).unwrap(), past, toks, l);
+            let (max, rms) = diff(&to_f32(&out).unwrap(), &want);
+            assert!(
+                max < 0.012 && rms < 0.004,
+                "layer {l} chunk {toks:?}: max {max} rms {rms}"
+            );
+        }
+        arena.commit(step).unwrap();
+    }
+
+    /// The cached tokens of `arena` equal `toks` (exact comparison of keys and values).
+    fn assert_cached(arena: &KvArena, toks: &[usize]) {
+        assert_eq!(arena.offset(), toks.len());
+        for l in 0..LAYERS {
+            let (k, v) = arena.views(l).unwrap();
+            assert_eq!(k.dims(), &[1, N_KV, toks.len(), HD]);
+            let dev = k.device().clone();
+            assert_eq!(
+                to_f32(&k).unwrap(),
+                to_f32(&block_tensor(toks, l, 0, &dev)).unwrap(),
+                "keys of layer {l}"
+            );
+            assert_eq!(
+                to_f32(&v).unwrap(),
+                to_f32(&block_tensor(toks, l, 1, &dev)).unwrap(),
+                "values of layer {l}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_arena_prefills_decodes_truncates_and_grows() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 4, &device).unwrap();
+            assert!(arena.is_empty() && arena.views(2).is_err());
+            assert_eq!((arena.shape(), arena.capacity()), (shape(), 4));
+            // prefill larger than the capacity grows the arena (copy of an empty prefix)
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4], 1, &device);
+            assert!(arena.capacity() >= 5);
+            assert_cached(&arena, &[0, 1, 2, 3, 4]);
+            // a decode step
+            append_and_check(&mut arena, &[0, 1, 2, 3, 4], &[5], 2, &device);
+            assert_cached(&arena, &[0, 1, 2, 3, 4, 5]);
+            // growth with a non-empty prefix keeps the cached tokens
+            let cap = arena.capacity();
+            let many: Vec<usize> = (6..6 + cap + 3).collect();
+            let past: Vec<usize> = (0..6).collect();
+            append_and_check(&mut arena, &past, &many, 3, &device);
+            assert!(arena.capacity() > cap);
+            let all: Vec<usize> = (0..6 + many.len()).collect();
+            assert_cached(&arena, &all);
+            // truncate in place, then overwrite
+            arena.truncate(3).unwrap();
+            arena.truncate(100).unwrap(); // beyond the end: no-op
+            assert_cached(&arena, &[0, 1, 2]);
+            append_and_check(&mut arena, &[0, 1, 2], &[100, 101], 4, &device);
+            assert_cached(&arena, &[0, 1, 2, 100, 101]);
+            arena.reset().unwrap();
+            assert!(arena.is_empty());
+            append_and_check(&mut arena, &[], &[7], 5, &device);
+            assert_cached(&arena, &[7]);
+        }
+    }
+
+    #[test]
+    fn a_step_must_be_committed_on_its_own_arena() {
+        let device = Device::Cpu;
+        let mut a = KvArena::new(shape(), 8, &device).unwrap();
+        let mut b = KvArena::new(shape(), 8, &device).unwrap();
+        let step = a.begin(2).unwrap();
+        assert!(b.commit(step).is_err());
+        let s1 = a.begin(1).unwrap();
+        let s2 = a.begin(1).unwrap();
+        a.commit(s1).unwrap();
+        assert!(a.commit(s2).is_err(), "a second step at the same offset");
+        assert!(
+            KvArena::new(
+                KvShape {
+                    layers: 0,
+                    ..shape()
+                },
+                4,
+                &device
+            )
+            .is_err()
+        );
+        assert!(KvArena::new(shape(), 0, &device).is_err());
+    }
+
+    #[test]
+    fn handles_are_immutable_snapshots_of_the_prefix() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 16, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4, 5], 1, &device);
+            let root = arena.to_beam_kv();
+            assert_eq!(root.seq_len(), 6);
+            // the owner rewinds and writes other tokens at the same positions
+            arena.truncate(2).unwrap();
+            append_and_check(&mut arena, &[0, 1], &[50, 51, 52], 2, &device);
+            assert_cached(&arena, &[0, 1, 50, 51, 52]);
+            // the handle still sees the original prefix: a beam step from it matches the reference
+            let step = RaggedStep::beams(&[&root]).unwrap();
+            assert_eq!(step.positions(), &[6]);
+            for l in 0..LAYERS {
+                let q = queries(1, 9 + l as u64, false, &device);
+                let out = step
+                    .attend(
+                        l,
+                        &q,
+                        &rows_tensor(&[90], l, 0, &device),
+                        &rows_tensor(&[90], l, 1, &device),
+                        scale(),
+                    )
+                    .unwrap();
+                let want = ref_row(&to_f32(&q).unwrap(), &[0, 1, 2, 3, 4, 5, 90], l);
+                let (max, _) = diff(&to_f32(&out).unwrap(), &want);
+                assert!(max < 0.012, "snapshot layer {l}: {max}");
+            }
+            // and the owner extends in place when nothing was claimed beyond its prefix
+            let mut owner = KvArena::new(shape(), 16, &device).unwrap();
+            append_and_check(&mut owner, &[], &[0, 1, 2], 3, &device);
+            let healed = owner.to_beam_kv();
+            append_and_check(&mut owner, &[0, 1, 2], &[3], 4, &device);
+            let full = owner.to_beam_kv();
+            assert_eq!((healed.seq_len(), full.seq_len()), (3, 4));
+            assert!(healed.same_arena(&full), "extension keeps one arena");
+        }
+    }
+
+    /// Runs one ragged step: the new token of row `r` is `new[r]`; checks every layer against the
+    /// reference where row `r` attends `ctxs[r] ++ [new[r]]`.
+    fn check_step(
+        step: &RaggedStep,
+        ctxs: &[Vec<usize>],
+        new: &[usize],
+        seed: u64,
+        device: &Device,
+    ) {
+        assert_eq!(step.rows(), new.len());
+        assert_eq!(
+            step.positions(),
+            ctxs.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        for l in 0..LAYERS {
+            let q = queries(new.len(), seed + l as u64, false, device);
+            let out = step
+                .attend(
+                    l,
+                    &q,
+                    &rows_tensor(new, l, 0, device),
+                    &rows_tensor(new, l, 1, device),
+                    scale(),
+                )
+                .unwrap();
+            assert_eq!(out.dims(), &[new.len(), HQ, 1, HD]);
+            let qh = to_f32(&q).unwrap();
+            let got = to_f32(&out).unwrap();
+            for (r, ctx) in ctxs.iter().enumerate() {
+                let mut full = ctx.clone();
+                full.push(new[r]);
+                let want = ref_row(&qh[r * HQ * HD..(r + 1) * HQ * HD], &full, l);
+                let (max, rms) = diff(&got[r * HQ * HD..(r + 1) * HQ * HD], &want);
+                assert!(
+                    max < 0.012 && rms < 0.004,
+                    "layer {l} row {r}: max {max} rms {rms}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn beam_steps_share_prefixes_and_handle_ragged_parents() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 10, &device).unwrap(); // small: forces growth
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4, 5], 1, &device);
+            let root = arena.to_beam_kv();
+            let prefix: Vec<usize> = (0..6).collect();
+
+            // step 1: siblings of one parent (B = 3), new tokens 10, 11, 12
+            let s1 = RaggedStep::beams(&[&root, &root, &root]).unwrap();
+            check_step(
+                &s1,
+                &[prefix.clone(), prefix.clone(), prefix.clone()],
+                &[10, 11, 12],
+                100,
+                &device,
+            );
+            let kids = s1.finish(true).unwrap();
+            assert_eq!(
+                kids.iter().map(BeamKvHandle::seq_len).collect::<Vec<_>>(),
+                [7, 7, 7]
+            );
+            assert!(kids[0].same_arena(&root));
+
+            // step 2: ragged parents (root of length 6, children of length 7), repeated parents
+            let with =
+                |extra: usize| -> Vec<usize> { prefix.iter().copied().chain([extra]).collect() };
+            let s2 = RaggedStep::beams(&[&kids[2], &root, &kids[0], &kids[2]]).unwrap();
+            check_step(
+                &s2,
+                &[with(12), prefix.clone(), with(10), with(12)],
+                &[20, 21, 22, 23],
+                200,
+                &device,
+            );
+            let grand = s2.finish(true).unwrap();
+            assert_eq!(
+                grand.iter().map(BeamKvHandle::seq_len).collect::<Vec<_>>(),
+                [8, 7, 8, 8]
+            );
+
+            // parents are never mutated: stepping from a parent again gives the same answer
+            let s3 = RaggedStep::beams(&[&kids[0], &grand[0], &grand[1]]).unwrap();
+            check_step(
+                &s3,
+                &[
+                    with(10),
+                    vec![0, 1, 2, 3, 4, 5, 12, 20],
+                    vec![0, 1, 2, 3, 4, 5, 21],
+                ],
+                &[30, 31, 32],
+                300,
+                &device,
+            );
+            // a step that is not kept claims nothing: the next step reuses its positions
+            drop(s3);
+            let s4 = RaggedStep::beams(&[&grand[3], &grand[2]]).unwrap();
+            check_step(
+                &s4,
+                &[
+                    vec![0, 1, 2, 3, 4, 5, 12, 23],
+                    vec![0, 1, 2, 3, 4, 5, 10, 22],
+                ],
+                &[40, 41],
+                400,
+                &device,
+            );
+            assert!(s4.finish(false).unwrap().is_empty());
+            let s5 = RaggedStep::beams(&[&grand[3]]).unwrap();
+            check_step(&s5, &[vec![0, 1, 2, 3, 4, 5, 12, 23]], &[42], 500, &device);
+
+            // children outlive the owner and their parents
+            let (g0, k2) = (grand[0].clone(), kids[2].clone());
+            drop((grand, kids, root, arena));
+            let s6 = RaggedStep::beams(&[&g0, &k2]).unwrap();
+            check_step(
+                &s6,
+                &[vec![0, 1, 2, 3, 4, 5, 12, 20], with(12)],
+                &[60, 61],
+                600,
+                &device,
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_are_causal_chains_over_the_shared_prompt() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 32, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4], 1, &device);
+            let root = arena.to_beam_kv();
+            let steps = [3usize, 1, 2];
+            let step = RaggedStep::candidates(&root, &steps).unwrap();
+            assert_eq!(step.rows(), 6);
+            assert_eq!(step.positions(), &[5, 6, 7, 5, 5, 6]);
+            // candidate 0 = tokens 10 11 12, candidate 1 = 20, candidate 2 = 30 31
+            let toks = [10usize, 11, 12, 20, 30, 31];
+            let ctxs: Vec<Vec<usize>> = vec![
+                vec![0, 1, 2, 3, 4],
+                vec![0, 1, 2, 3, 4, 10],
+                vec![0, 1, 2, 3, 4, 10, 11],
+                vec![0, 1, 2, 3, 4],
+                vec![0, 1, 2, 3, 4],
+                vec![0, 1, 2, 3, 4, 30],
+            ];
+            check_step(&step, &ctxs, &toks, 7, &device);
+            assert!(step.finish(false).unwrap().is_empty());
+            // the arena is unchanged by the pass
+            let again = RaggedStep::candidates(&root, &[2]).unwrap();
+            check_step(
+                &again,
+                &[vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4, 77]],
+                &[77, 78],
+                8,
+                &device,
+            );
+            assert!(RaggedStep::new(&[]).is_err());
+            assert!(RaggedStep::new(&[RowParent::Row(0)]).is_err());
+            assert!(RaggedStep::new(&[RowParent::Handle(&root), RowParent::Row(1)]).is_err());
+        }
+    }
+
+    #[test]
+    fn parents_of_different_arenas_are_imported() {
+        for device in devices() {
+            // two prompts in two arenas (as after a copy-on-write of the prefix cache)
+            let mut a = KvArena::new(shape(), 16, &device).unwrap();
+            append_and_check(&mut a, &[], &[0, 1, 2, 3], 1, &device);
+            let mut b = KvArena::new(shape(), 16, &device).unwrap();
+            append_and_check(&mut b, &[], &[40, 41, 42], 2, &device);
+            let (ra, rb) = (a.to_beam_kv(), b.to_beam_kv());
+            assert!(!ra.same_arena(&rb));
+            // a child in each arena, then a mixed step
+            let ca = {
+                let s = RaggedStep::beams(&[&ra]).unwrap();
+                check_step(&s, &[vec![0, 1, 2, 3]], &[10], 3, &device);
+                s.finish(true).unwrap().remove(0)
+            };
+            let cb = {
+                let s = RaggedStep::beams(&[&rb]).unwrap();
+                check_step(&s, &[vec![40, 41, 42]], &[50], 4, &device);
+                s.finish(true).unwrap().remove(0)
+            };
+            let mixed = RaggedStep::beams(&[&ca, &cb, &ca, &ra]).unwrap();
+            check_step(
+                &mixed,
+                &[
+                    vec![0, 1, 2, 3, 10],
+                    vec![40, 41, 42, 50],
+                    vec![0, 1, 2, 3, 10],
+                    vec![0, 1, 2, 3],
+                ],
+                &[60, 61, 62, 63],
+                5,
+                &device,
+            );
+            let kids = mixed.finish(true).unwrap();
+            // the imported contexts keep working as parents
+            let next = RaggedStep::beams(&[&kids[1], &kids[0], &kids[3]]).unwrap();
+            check_step(
+                &next,
+                &[
+                    vec![40, 41, 42, 50, 61],
+                    vec![0, 1, 2, 3, 10, 60],
+                    vec![0, 1, 2, 3, 63],
+                ],
+                &[70, 71, 72],
+                6,
+                &device,
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_arena_grows_and_old_handles_follow_it() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 8, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3, 4, 5], 1, &device);
+            let root = arena.to_beam_kv();
+            let start_cap = arena.capacity();
+            let mut parents = vec![root.clone()];
+            let mut ctxs = vec![vec![0usize, 1, 2, 3, 4, 5]];
+            let mut next_tok = 100;
+            // beams double each step until the arena of 8 positions has to grow several times
+            for round in 0..4 {
+                let refs: Vec<&BeamKvHandle> = parents.iter().chain(parents.iter()).collect();
+                let all_ctx: Vec<Vec<usize>> = ctxs.iter().chain(ctxs.iter()).cloned().collect();
+                let new: Vec<usize> = (0..refs.len()).map(|i| next_tok + i).collect();
+                next_tok += refs.len();
+                let step = RaggedStep::beams(&refs).unwrap();
+                check_step(&step, &all_ctx, &new, 10 + round, &device);
+                let kids = step.finish(true).unwrap();
+                ctxs = all_ctx
+                    .iter()
+                    .zip(&new)
+                    .map(|(c, &n)| c.iter().copied().chain([n]).collect())
+                    .collect();
+                parents = kids;
+            }
+            // the root (created before every growth) still works after them
+            let s = RaggedStep::beams(&[&root, &parents[0], &parents[5]]).unwrap();
+            check_step(
+                &s,
+                &[vec![0, 1, 2, 3, 4, 5], ctxs[0].clone(), ctxs[5].clone()],
+                &[900, 901, 902],
+                99,
+                &device,
+            );
+            // the beams grew the arena: the owner follows it, and as handles are still alive its
+            // next append copies instead of overwriting what the beams claimed
+            assert!(arena.capacity() > start_cap);
+            append_and_check(&mut arena, &[0, 1, 2, 3, 4, 5], &[7], 55, &device);
+            let s = RaggedStep::beams(&[&parents[1]]).unwrap();
+            check_step(&s, &[ctxs[1].clone()], &[903], 98, &device);
+        }
+    }
+
+    #[test]
+    fn repeated_decodes_reuse_the_arena_when_no_handle_is_alive() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 24, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3], 1, &device);
+            let cap = arena.capacity();
+            for round in 0..30u64 {
+                let root = arena.to_beam_kv();
+                let s = RaggedStep::beams(&[&root, &root, &root, &root]).unwrap();
+                let kids = s.finish(true).unwrap();
+                let s = RaggedStep::beams(&[&kids[0], &kids[3]]).unwrap();
+                let _ = s.finish(true).unwrap();
+                assert_eq!(
+                    arena.capacity(),
+                    cap,
+                    "round {round}: the arena must not grow"
+                );
+            }
+            // with a handle kept alive the claimed positions are not reused, so it grows
+            let keep = arena.to_beam_kv();
+            let (mut kept, mut kept_tok) = (Vec::new(), Vec::new());
+            for round in 0..8usize {
+                let s = RaggedStep::beams(&[&keep, &keep, &keep, &keep]).unwrap();
+                let new: Vec<usize> = (0..4).map(|i| 200 + round * 4 + i).collect();
+                check_step(
+                    &s,
+                    &vec![vec![0, 1, 2, 3]; 4],
+                    &new,
+                    20 + round as u64,
+                    &device,
+                );
+                kept.extend(s.finish(true).unwrap());
+                kept_tok.extend(new);
+            }
+            assert!(
+                arena.capacity() > cap,
+                "32 claimed rows do not fit the arena of {cap}"
+            );
+            assert!(keep.same_arena(&kept[31]));
+            let s = RaggedStep::beams(&[&kept[0], &kept[31]]).unwrap();
+            check_step(
+                &s,
+                &[
+                    vec![0, 1, 2, 3, kept_tok[0]],
+                    vec![0, 1, 2, 3, kept_tok[31]],
+                ],
+                &[1, 2],
+                3,
+                &device,
+            );
+        }
+    }
+
+    #[test]
+    fn growth_during_decodes_does_not_leak_positions_across_rounds() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 8, &device).unwrap();
+            append_and_check(&mut arena, &[], &[0, 1, 2, 3], 1, &device);
+            let mut caps = Vec::new();
+            for round in 0..12u64 {
+                let root = arena.to_beam_kv();
+                let rows: Vec<&BeamKvHandle> = vec![&root; 12];
+                let step = RaggedStep::beams(&rows).unwrap();
+                let new: Vec<usize> = (0..12).map(|i| 300 + i).collect();
+                check_step(
+                    &step,
+                    &vec![vec![0, 1, 2, 3]; 12],
+                    &new,
+                    40 + round,
+                    &device,
+                );
+                let kids = step.finish(true).unwrap();
+                // a second step on the grown arena, then everything is dropped
+                let s2 = RaggedStep::beams(&[&kids[0], &kids[11]]).unwrap();
+                check_step(
+                    &s2,
+                    &[vec![0, 1, 2, 3, 300], vec![0, 1, 2, 3, 311]],
+                    &[400, 401],
+                    70 + round,
+                    &device,
+                );
+                let _ = s2.finish(true).unwrap();
+                caps.push(arena.capacity());
+            }
+            assert!(
+                caps[0] > 8,
+                "the first round had to grow the arena: {caps:?}"
+            );
+            assert!(
+                caps.iter().all(|&c| c == caps[0]),
+                "later rounds reuse the grown arena: {caps:?}"
+            );
+            // the owner can keep going on the grown arena (it adopts it)
+            append_and_check(&mut arena, &[0, 1, 2, 3], &[9], 5, &device);
+            assert_cached(&arena, &[0, 1, 2, 3, 9]);
+            assert_eq!(arena.capacity(), caps[0]);
+        }
+    }
+
+    #[test]
+    fn cloning_a_handle_is_a_reference_count_bump() {
+        let device = Device::Cpu;
+        let mut arena = KvArena::new(shape(), 64, &device).unwrap();
+        let toks: Vec<usize> = (0..20).collect();
+        append_and_check(&mut arena, &[], &toks, 1, &device);
+        let root = arena.to_beam_kv();
+        let s = RaggedStep::beams(&[&root]).unwrap();
+        let kid = s.finish(true).unwrap().remove(0);
+        let start = std::time::Instant::now();
+        let n = 10_000;
+        for _ in 0..n {
+            let c = std::hint::black_box(kid.clone());
+            drop(c);
+        }
+        let per_clone = start.elapsed() / n;
+        eprintln!("BeamKvHandle::clone of a 21-token context: {per_clone:?}");
+        assert!(
+            per_clone < std::time::Duration::from_micros(10),
+            "clone took {per_clone:?}"
+        );
+        assert!(format!("{kid:?}").contains("seq_len"));
     }
 }
