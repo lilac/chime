@@ -21,6 +21,7 @@ mod phonetic_rag;
 mod postprocess;
 mod protocol;
 mod session;
+mod spec_decode;
 mod tokenizer;
 mod vad;
 mod worker;
