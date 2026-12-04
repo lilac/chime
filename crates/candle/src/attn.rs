@@ -21,12 +21,14 @@
 //!
 //! The rows of a beam step have different lengths, and all of them extend the same prompt, so
 //! giving each row its own padded copy of the keys would cost a copy per step (what the real
-//! engine's `concatenate_gpu` spends 28% of a step on). The ragged variant instead folds the
-//! beams into the **query** dimension of one batch row over one shared KV arena:
-//! `q [rows, n_heads, 1, head_dim]` attends the arena `[1, n_kv_heads, kv_len, head_dim]` and a
-//! [`RaggedPlan`] says which arena positions each row may see (the shared prefix range plus the
-//! positions of its own suffix). Nothing is copied or padded; a fused flash-decode kernel (WS-O)
-//! can read the same plan through index lists instead of a dense mask.
+//! engine's `concatenate_gpu` spends 28% of a step on). The ragged variant instead attends one
+//! shared KV arena: `q [rows, n_heads, 1, head_dim]` against the arena
+//! `[1, n_kv_heads, kv_len, head_dim]`, and a [`RaggedPlan`] says which arena positions each row
+//! may see (the shared prefix range plus the positions of its own suffix). Nothing is copied or
+//! padded. On Metal the arena is broadcast over the rows with a stride of zero (every row a batch
+//! entry with a single query, its own row of the mask); on the CPU the rows are folded into the
+//! query axis of one batch row. A fused flash-decode kernel (WS-O) can read the same plan through
+//! index lists instead of a dense mask.
 
 use std::ops::Range;
 
@@ -379,8 +381,25 @@ pub fn sdpa_ragged(
     }
     let k = k.narrow(2, 0, plan.kv_len())?;
     let v = v.narrow(2, 0, plan.kv_len())?;
-    // Fold the rows into the query axis of the single batch row: [rows, h, 1, d] -> [1, h, rows,
-    // d].
+    if q.device().is_metal() {
+        // The fused kernels read strides: the arena is *broadcast* over the rows (stride 0 on the
+        // batch axis) and each row gets its own mask row, so a row is a batch entry with one
+        // query. The result is already `[rows, n_heads, 1, head_dim]`: no folding, no re-layout
+        // copy, and every row is an independent threadgroup (the tiled kernel of the folded form
+        // would launch one per head only).
+        let (_, n_kv_heads, kv_len, head_dim) = k.dims4()?;
+        let shape = (rows, n_kv_heads, kv_len, head_dim);
+        let mask = plan.mask().reshape((rows, 1, 1, kv_len))?;
+        return sdpa(
+            q,
+            &k.broadcast_as(shape)?,
+            &v.broadcast_as(shape)?,
+            scale,
+            Mask::Additive(&mask),
+        );
+    }
+    // Elsewhere (the composed implementation copies its operands) fold the rows into the query
+    // axis of the single batch row instead: [rows, h, 1, d] -> [1, h, rows, d].
     let out = sdpa(
         &q.transpose(0, 2)?,
         &k,
