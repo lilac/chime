@@ -17,8 +17,9 @@
 //! # `EAGLE`
 //!
 //! No shipped voice pack has a draft head (`has_eagle_drafter()` is false in production, see
-//! `golden/voice/ARCHITECTURE.md` section 9.3), and the candle head of WS-E (`eagle.rs`) is not in
-//! this tree, so the device never mounts one. The loop is ready for it: a drafter that
+//! `golden/voice/ARCHITECTURE.md` section 9.3), and the voice drafter of WS-E (`eagle.rs`, an
+//! empty skeleton here, to be built on the kit's `EagleDraftHead`) is not in this tree, so the
+//! device never mounts one. The loop is ready for it: a drafter that
 //! `needs_hidden()` is handed, after every pass, the final-normed hidden states of the `1 + draft`
 //! valid rows (`[1, 1 + draft.len(), hidden]`, `Decoder::argmax_rows` with `want_hidden`), exactly
 //! as the reference device does, and the synthetic tests drive such a drafter (and check that it
