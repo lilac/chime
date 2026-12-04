@@ -246,6 +246,72 @@ mod engine {
         }
     }
 
+    /// Beams claim arena positions that the kit hands back only when no handle is alive: the
+    /// cache moves to a fresh arena once its current one has grown, children made before stay
+    /// valid and keep stepping correctly (mixed with handles of the new arena).
+    #[test]
+    fn the_prefix_cache_moves_to_a_fresh_arena_after_the_beams_grew_it() {
+        let (_dir, cfg, lm) = tiny();
+        let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
+        let mut cache = prefilled(&lm, &[1, 2, 3]);
+        let initial = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        // Keep one lineage alive (like the replay cache of the beam search) while 260 positions
+        // are claimed: the arena has to grow beyond its headroom.
+        let mut kept = cache.to_beam_kv();
+        let mut path = vec![1_u32, 2, 3];
+        for i in 0..260_u32 {
+            let tok = 1 + i % 5;
+            let root = cache.to_beam_kv();
+            let (_, kids) = lm
+                .step_beams_gather_lps(&[&kept, &root], &[tok, tok], &allowed[..4], &[])
+                .unwrap();
+            kept = kids.into_iter().next().unwrap();
+            path.push(tok);
+        }
+        let grown = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        assert!(grown > initial, "the arena grew: {initial} -> {grown}");
+        // the next prefix update (a hit) compacts
+        lm.ensure_prefix_cached_with_scales(&[1, 2, 3], &[], &mut cache)
+            .unwrap();
+        let after = cache
+            .arena
+            .as_ref()
+            .map(chime_candle::kv::KvArena::capacity)
+            .unwrap();
+        assert!(after <= 3 + 192, "fresh arena: {after}");
+        assert_eq!(cache.len(), 3);
+        // the old lineage still steps correctly: equal to the prefix path of its whole history
+        let (lps, _) = lm
+            .step_beams_gather_lps(&[&kept], &[4], &allowed, &[])
+            .unwrap();
+        path.push(4);
+        let fresh = prefilled(&lm, &path);
+        for (i, (&got, &want)) in lps.iter().zip(fresh.next_token_log_probs()).enumerate() {
+            assert!((got - want).abs() < 2e-4, "id {i}: {got} vs {want}");
+        }
+        // and mixing it with a handle of the new arena in one step is the same as stepping alone
+        let root = cache.to_beam_kv();
+        let (mixed, _) = lm
+            .step_beams_gather_lps(&[&kept, &root], &[4, 4], &allowed, &[])
+            .unwrap();
+        let m = allowed.len();
+        for i in 0..m {
+            assert!((mixed[i] - lps[i]).abs() < 2e-4, "mixed row 0, id {i}");
+        }
+        let one = prefilled(&lm, &[1, 2, 3, 4]);
+        for (i, &want) in one.next_token_log_probs().iter().enumerate() {
+            assert!((mixed[m + i] - want).abs() < 2e-4, "mixed row 1, id {i}");
+        }
+    }
+
     /// The root of a cache that holds no token steps like a one-token prefix, and cannot be
     /// mixed with filled parents (an error, not a panic).
     #[test]
