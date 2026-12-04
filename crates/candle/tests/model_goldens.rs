@@ -2,7 +2,9 @@
 //! `forward_seqs` goldens (prefix path through `KvArena`, 21 sequences up to the tile boundaries
 //! 31..33 and 47..48) and the `beam_steps` goldens (ragged beam steps over parents injected from
 //! the golden KV, through `RaggedStep` with arena KV, SNLM and exact heads, child KV compared with
-//! `BeamKvHandle::gather_layer`), on CPU and Metal, against the shipped MLX build and the primary
+//! `BeamKvHandle::gather_layer`), the `incremental` goldens (one full pass, the prefix cache's
+//! one-token extensions and single-beam steps on the same tokens) and the `mask_modes` goldens
+//! (bidirectional attention), on CPU and Metal, against the shipped MLX build and the primary
 //! build. This is the evidence that the KV design (no concatenation, shared arena, tree
 //! attention) reproduces the MLX numerics, ahead of the engine that WS-N builds on top of it.
 
@@ -21,6 +23,7 @@
 mod common;
 
 use chime_candle::{
+    attn::{Mask, sdpa},
     block::StepCtx,
     device::{DType, Tensor},
     kv::{BeamKvHandle, KvArena, RaggedStep},
@@ -183,9 +186,7 @@ fn beam_steps(model: &Model, gold: &Golden, v: &mut Verdicts) {
         let mut h = model.embed.lookup_batch(&tokens, b, 1).expect("embed");
         for (l, block) in model.blocks.iter().enumerate() {
             h = block
-                .forward(&h, &ctx, |q, k, vv| {
-                    step.attend(l, q, k, vv, CFG.attn_scale())
-                })
+                .forward_layer(&h, &ctx, step.layer(l, CFG.attn_scale()))
                 .expect("block");
         }
         let normed = rms_norm(&h, &model.final_norm, 1e-6)
@@ -256,6 +257,144 @@ fn beam_steps(model: &Model, gold: &Golden, v: &mut Verdicts) {
     }
 }
 
+/// `incremental`: the same token string through three decode paths (one full causal pass; the
+/// prefix cache: a prefill then one-token extensions; the beam path: single-beam steps from the
+/// prefix cache's root), with the exact log-probabilities, the SNLM scores and the KV of
+/// layers 0 and 11.
+fn incremental(model: &Model, gold: &Golden, v: &mut Verdicts) {
+    let g: Group = gold.group("incremental").expect("incremental");
+    for case in g.cases() {
+        let id = case["id"].as_str().expect("id");
+        let tokens: Vec<u32> = case["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .map(|t| u32::try_from(t.as_u64().expect("tok")).expect("u32"))
+            .collect();
+        let n = usize::try_from(case["n_prefill"].as_u64().expect("n")).expect("usize");
+        let k = usize::try_from(case["k_steps"].as_u64().expect("k")).expect("usize");
+        let allowed: Vec<u32> = g
+            .tensor(&format!("{id}.allowed_ids"))
+            .expect("allowed")
+            .as_i32()
+            .iter()
+            .map(|&a| u32::try_from(a).expect("id"))
+            .collect();
+        let mut put = |name: &str, got: &[f32]| {
+            let key = format!("{id}.{name}");
+            v.judge(
+                gold,
+                "incremental",
+                &key,
+                g.tensor(&key).expect("golden"),
+                got,
+                &model.device,
+            );
+        };
+        // (full) one causal pass over all the tokens
+        let (_, residuals, full_arena) = model.prefill(&tokens[..n + k]);
+        let h_final = rms_norm(&residuals[LAYERS - 1], &model.final_norm, 1e-6).expect("norm");
+        let rows_at = |h: &Tensor, from: usize, count: usize| -> Tensor {
+            h.narrow(1, from, count)
+                .expect("rows")
+                .reshape((count, CFG.hidden))
+                .expect("reshape")
+        };
+        // row j: the distribution after tokens[..n + j], i.e. the hidden of position n + j - 1
+        put("full_lp", &model.exact(&rows_at(&h_final, n - 1, k + 1)));
+        let snlm = |hidden: &Tensor| -> Vec<f32> {
+            host(&model.embed.rows_dot(hidden, &allowed).expect("rows_dot"))
+                .iter()
+                .map(|d| d - model.log_z)
+                .collect()
+        };
+        put("full_snlm", &snlm(&rows_at(&h_final, n, k)));
+        // (pc) prefill n tokens, then k one-token extensions
+        let (_, residuals, mut pc_arena) = model.prefill(&tokens[..n]);
+        let last = |h: &Tensor| -> Tensor {
+            let h = rms_norm(h, &model.final_norm, 1e-6).expect("norm");
+            let len = h.dim(1).expect("len");
+            rows_at(&h, len - 1, 1)
+        };
+        let mut pc_lp = model.exact(&last(&residuals[LAYERS - 1]));
+        for j in 0..k {
+            let h = model.extend(&mut pc_arena, &tokens[n + j..=n + j]);
+            pc_lp.extend(model.exact(&last(&h)));
+        }
+        put("pc_lp", &pc_lp);
+        // (beam) the root of the prefix cache, then single-beam steps
+        let (_, _, root_arena) = model.prefill(&tokens[..n]);
+        let mut handle = root_arena.to_beam_kv();
+        let mut beam_snlm = Vec::new();
+        for j in 0..k {
+            let (scores, mut kids) =
+                model.step_beams(&[&handle], &tokens[n + j..=n + j], &allowed, true);
+            beam_snlm.extend(scores);
+            handle = kids.remove(0);
+        }
+        put("beam_snlm", &beam_snlm);
+        // the KV of layers 0 and 11: the beam path and the full pass
+        for l in [0usize, LAYERS - 1] {
+            let (bk, bv) = handle.gather_layer(l).expect("gather");
+            let (fk, fv) = full_arena.views(l).expect("views");
+            let flat = |t: &Tensor| host(&t.reshape((8, n + k, 128)).expect("reshape"));
+            put(&format!("beam_k_l{l}"), &flat(&bk));
+            put(&format!("beam_v_l{l}"), &flat(&bv));
+            put(&format!("full_k_l{l}"), &flat(&fk));
+            put(&format!("full_v_l{l}"), &flat(&fv));
+        }
+    }
+}
+
+/// `mask_modes`: the bidirectional pass (every position attends every position, no mask) of the
+/// tagger / judge encoders, with the residual stream after layers 0 and 11 and the final hidden.
+fn mask_modes(model: &Model, gold: &Golden, v: &mut Verdicts) {
+    let g: Group = gold.group("mask_modes").expect("mask_modes");
+    for case in g.cases() {
+        let id = case["id"].as_str().expect("id");
+        let tokens: Vec<u32> = case["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .map(|t| u32::try_from(t.as_u64().expect("tok")).expect("u32"))
+            .collect();
+        let pos = model.rope.offset(0, 1).expect("positions");
+        let ctx = StepCtx {
+            rope: &model.rope,
+            positions: &pos,
+            lora_scales: &[],
+        };
+        let mut h = model
+            .embed
+            .lookup_batch(&tokens, 1, tokens.len())
+            .expect("embed");
+        let put = |name: &str, got: &Tensor, v: &mut Verdicts| {
+            let key = format!("{id}.{name}");
+            let rows = got.reshape((tokens.len(), CFG.hidden)).expect("rows");
+            v.judge(
+                gold,
+                "mask_modes",
+                &key,
+                g.tensor(&key).expect("golden"),
+                &host(&rows),
+                &model.device,
+            );
+        };
+        for (l, block) in model.blocks.iter().enumerate() {
+            h = block
+                .forward(&h, &ctx, |q, k, vv| {
+                    sdpa(q, k, vv, CFG.attn_scale(), Mask::None)
+                })
+                .expect("block");
+            if l == 0 || l == LAYERS - 1 {
+                put(&format!("bidir_h_layer{l}"), &h, v);
+            }
+        }
+        let normed = rms_norm(&h, &model.final_norm, 1e-6).expect("norm");
+        put("bidir_h_final", &normed, v);
+    }
+}
+
 #[test]
 fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
     let Some(dir) = model_path("base/neural") else {
@@ -269,11 +408,30 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
             forward_seqs(&model, &gold, label, &mut v);
             let forward_count = v.judged.len();
             beam_steps(&model, &gold, &mut v);
+            let beam_count = v.judged.len();
+            incremental(&model, &gold, &mut v);
+            let incremental_count = v.judged.len();
+            mask_modes(&model, &gold, &mut v);
             eprintln!(
-                "{} tensors of forward_seqs and {} of beam_steps",
+                "{} tensors of forward_seqs, {} of beam_steps, {} of incremental and {} of \
+                 mask_modes",
                 forward_count,
-                v.judged.len() - forward_count
+                beam_count - forward_count,
+                incremental_count - beam_count,
+                v.judged.len() - incremental_count
             );
+            // the fused ops are what the goldens judged on the GPU
+            if chime_candle::device::is_gpu(&device) {
+                use chime_candle::ops::{qk_rope_append, ragged_sdpa};
+                assert!(
+                    !qk_rope_append::enabled() || qk_rope_append::calls() > 0,
+                    "the fused q / k norm + rope + append never ran"
+                );
+                assert!(
+                    !ragged_sdpa::enabled() || ragged_sdpa::calls() > 0,
+                    "the fused ragged attention never ran"
+                );
+            }
             assert!(
                 v.failures.is_empty(),
                 "{} violations on {} vs {label}:\n{}",
