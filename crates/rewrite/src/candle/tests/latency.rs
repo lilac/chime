@@ -1,0 +1,229 @@
+//! R.3: latency and memory against the MLX engine (by hand, under the bench lock).
+//!
+//! `generate_stream` is timed over the five dumped prompts, `CHIME_BENCH_ROUNDS` (default 6) rounds
+//! each; the very first request is reported on its own (it carries whatever the engine still has
+//! to compile) and the others give the time to the first token (TTFT: prompt assembly, tokenizer,
+//! prefill, first sample and callback) and the interval between consecutive tokens. Every test is
+//! one engine on one variant, so that each process reports its own peak memory:
+//!
+//! ```text
+//! source $CHIME_PORT/env.sh
+//! # candle (no MLX needed)
+//! with-bench-lock /usr/bin/time -l cargo test -p chime-rewrite --release \
+//!     --no-default-features --features candle --lib candle::tests::latency::candle_lora \
+//!     -- --ignored --exact --nocapture
+//! # MLX: the same loop through the MLX decoder, built with both engines
+//! source $CHIME_PORT/bin/mlx-env.sh <tag>
+//! with-bench-lock /usr/bin/time -l cargo test -p chime-rewrite --release --features mlx,candle \
+//!     --lib candle::tests::latency::mlx_lora -- --ignored --exact --nocapture
+//! ```
+//!
+//! `candle_step_split` separates the host time of a decode step (`forward_tokens` encodes 28
+//! layers and returns) from the wait of `sample_next`; `CHIME_BENCH_STEPS` sets the steps per
+//! prompt. `CHIME_TEST_DEVICES=cpu` times the candle engine on the CPU; the number of kernels per
+//! Metal command buffer is the environment variable `CANDLE_METAL_COMPUTE_PER_BUFFER` of the fork.
+
+use std::time::Instant;
+
+use chime_candle::{CandleBackend, device};
+
+use super::{apply_device_request, golden::golden_cases, model_pack, voice_golden_dir};
+use crate::{
+    ChatLm, Qwen3Config, Qwen3RewriteModel, RewriteBackend, SamplingConfig,
+    candle::lm::CandleChatLm,
+};
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn run<B: RewriteBackend>(label: &str, variant: &str, rounds: usize, sampled: bool) {
+    let rounds = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(rounds);
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, &format!("rewrite-run-{variant}")) else {
+        return;
+    };
+    apply_device_request();
+    let t0 = Instant::now();
+    let model = Qwen3RewriteModel::<B>::load(&pack).unwrap();
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let sampling = if sampled {
+        SamplingConfig::default()
+    } else {
+        SamplingConfig {
+            max_tokens: Some(160),
+            ..SamplingConfig::greedy()
+        }
+    };
+    let cases = golden_cases(&golden, variant);
+    let (mut ttft, mut first_ttft, mut tok_ms, mut tps, mut prompt_tokens) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for round in 0..rounds {
+        for case in &cases {
+            let mut stamps = Vec::new();
+            let start = Instant::now();
+            let r = model
+                .generate_stream(
+                    &case.selected,
+                    &case.instruction,
+                    &case.history,
+                    &sampling,
+                    |_| {
+                        stamps.push(start.elapsed().as_secs_f64() * 1e3);
+                        true
+                    },
+                )
+                .unwrap();
+            let first = stamps.first().copied().unwrap_or(0.0);
+            if round == 0 && case.name == cases[0].name {
+                first_ttft.push(first);
+                continue;
+            }
+            ttft.push(first);
+            prompt_tokens.push(case.prompt_ids.len() as f64);
+            tok_ms.extend(stamps.windows(2).map(|w| w[1] - w[0]));
+            if stamps.len() > 1 {
+                tps.push((stamps.len() - 1) as f64 / ((stamps[stamps.len() - 1] - first) / 1e3));
+            }
+            let _ = r;
+        }
+    }
+    ttft.sort_by(f64::total_cmp);
+    tok_ms.sort_by(f64::total_cmp);
+    tps.sort_by(f64::total_cmp);
+    let q = |v: &[f64]| [0.0, 0.05, 0.1, 0.5, 0.95].map(|p| percentile(v, p));
+    let [t0, t5, t10, t50, t95] = q(&ttft);
+    let [k0, k5, k10, k50, k95] = q(&tok_ms);
+    eprintln!(
+        "R3 {label} {variant} {}: load {load_ms:.0} ms | first request TTFT {:.0} ms | TTFT \
+         min/p5/p10/p50/p95 {t0:.1}/{t5:.1}/{t10:.1}/{t50:.1}/{t95:.1} ms (prompts {:.0} tokens \
+         avg) | per-token min/p5/p10/p50/p95 {k0:.2}/{k5:.2}/{k10:.2}/{k50:.2}/{k95:.2} ms | \
+         decode {:.0} tok/s p50 ({} requests, {} tokens)",
+        if sampled { "sampled T0.2" } else { "greedy" },
+        first_ttft[0],
+        prompt_tokens.iter().sum::<f64>() / prompt_tokens.len() as f64,
+        percentile(&tps, 0.5),
+        ttft.len(),
+        tok_ms.len(),
+    );
+}
+
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_lora() {
+    run::<CandleBackend>("candle", "lora", 6, false);
+}
+
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_lora_sampled() {
+    run::<CandleBackend>("candle", "lora", 6, true);
+}
+
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_nolora() {
+    run::<CandleBackend>("candle", "nolora", 6, false);
+}
+
+#[cfg(chime_mlx)]
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn mlx_lora() {
+    run::<chime_mlx::MlxBackend>("mlx", "lora", 6, false);
+}
+
+#[cfg(chime_mlx)]
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn mlx_lora_sampled() {
+    run::<chime_mlx::MlxBackend>("mlx", "lora", 6, true);
+}
+
+#[cfg(chime_mlx)]
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn mlx_nolora() {
+    run::<chime_mlx::MlxBackend>("mlx", "nolora", 6, false);
+}
+
+/// Where a decode step of the candle engine goes: the host time of `forward_tokens` (it encodes
+/// the 28 layers and returns without waiting) against the time `sample_next` then waits for the
+/// device (the GPU work not yet done plus the readback of the sampled id), for `steps` greedy
+/// decode steps after the prefill of each dumped prompt. A step whose encode time is close to its
+/// total is bound by the host (kernel count), one with a long wait by the device.
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_step_split() {
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let steps = std::env::var("CHIME_BENCH_STEPS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(60);
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device::default_device()).unwrap();
+    let (mut prefill, mut encode, mut wait) = (Vec::new(), Vec::new(), Vec::new());
+    for round in 0..3 {
+        for case in golden_cases(&golden, "lora") {
+            let mut kv = lm.new_kv();
+            let t = Instant::now();
+            let mut logits = lm.forward_tokens(&case.prompt_ids, &mut kv).unwrap();
+            let encoded = t.elapsed().as_secs_f64() * 1e3;
+            let mut rng = 0u64;
+            let mut tok = lm
+                .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                .unwrap();
+            if round > 0 {
+                prefill.push(t.elapsed().as_secs_f64() * 1e3);
+                eprintln!(
+                    "prefill {} tokens: encode {encoded:.1} ms, total with first sample {:.1} ms",
+                    case.prompt_ids.len(),
+                    prefill[prefill.len() - 1]
+                );
+            }
+            for _ in 0..steps {
+                let t = Instant::now();
+                logits = lm
+                    .forward_tokens(&[i32::try_from(tok).unwrap()], &mut kv)
+                    .unwrap();
+                let e = t.elapsed().as_secs_f64() * 1e3;
+                tok = lm
+                    .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                    .unwrap();
+                if round > 0 {
+                    encode.push(e);
+                    wait.push(t.elapsed().as_secs_f64() * 1e3 - e);
+                }
+            }
+        }
+    }
+    let total: Vec<f64> = encode.iter().zip(&wait).map(|(e, w)| e + w).collect();
+    let line = |name: &str, v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        eprintln!(
+            "R3 step split {name}: min {:.2} p5 {:.2} p10 {:.2} p50 {:.2} p95 {:.2} ms ({} steps)",
+            percentile(&v, 0.0),
+            percentile(&v, 0.05),
+            percentile(&v, 0.1),
+            percentile(&v, 0.5),
+            percentile(&v, 0.95),
+            v.len()
+        );
+    };
+    line("forward_tokens (host encode)", &encode);
+    line("sample_next (wait + readback)", &wait);
+    line("token total", &total);
+}
