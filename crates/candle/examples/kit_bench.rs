@@ -321,9 +321,21 @@ fn quiet_gate(device: &Device, best: &mut f64) -> (f64, bool) {
     }
 }
 
+/// Turns the kernels for the neural accelerators of the M5 on (`Some(true)`), off (`Some(false)`)
+/// or back to the environment (`None`) for the steps that follow.
+#[cfg(target_vendor = "apple")]
+fn set_accelerators(on: Option<bool>) {
+    candle_nn::affine::set_nax_override(on);
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_accelerators(_: Option<bool>) {}
+
 /// `ab [--kv ..] [--cases ..] [--policies all,none,..] [--iters N]`: the step with several fusion
 /// policies, one iteration of each in turn (the p10 / p50 of every policy and its ratio to the
-/// first).
+/// first). A policy `nax0:all` runs `all` with the kernels for the neural accelerators off and
+/// `nax1:all` with them on (the others follow `CANDLE_METAL_DISABLE_NAX`), so that those kernels
+/// are compared in the same process, one step after the other.
 fn ab() {
     let kvs: Vec<usize> = list_arg("--kv").map_or_else(
         || vec![4, 16, 64],
@@ -354,12 +366,17 @@ fn ab() {
                 .collect()
         },
     );
-    let policies: Vec<(String, FusionPolicy)> = list_arg("--policies")
+    let policies: Vec<(String, FusionPolicy, Option<bool>)> = list_arg("--policies")
         .unwrap_or_else(|| vec!["none".into(), "all".into()])
         .into_iter()
         .map(|p| {
-            let policy = FusionPolicy::parse(&p);
-            (p, policy)
+            let (accelerators, fusion) = match p.split_once(':') {
+                Some(("nax0", rest)) => (Some(false), rest),
+                Some(("nax1", rest)) => (Some(true), rest),
+                _ => (None, p.as_str()),
+            };
+            let policy = FusionPolicy::parse(fusion);
+            (p.clone(), policy, accelerators)
         })
         .collect();
     let iters: usize = list_arg("--iters").map_or(400, |v| v[0].parse().expect("--iters"));
@@ -377,8 +394,8 @@ fn ab() {
     let ids = allowed(32);
     let mut best_probe = f64::INFINITY;
     println!(
-        "{:<8} {:>3} {:>5} {:<14} {:>8} {:>8} {:>8} {:>7}  {:>9} {}",
-        "kind", "B", "KV", "policy", "p10", "p50", "p95", "ratio", "probe us", "quiet"
+        "{:<8} {:>3} {:>5} {:<14} {:>8} {:>8} {:>8} {:>7}  {:>9} quiet",
+        "kind", "B", "KV", "policy", "p10", "p50", "p95", "ratio", "probe us"
     );
     for (kind, b) in cases.iter().map(|(k, b)| (k.as_str(), *b)) {
         for &kv in &kvs {
@@ -391,10 +408,11 @@ fn ab() {
             let (p, quiet) = quiet_gate(&device, &mut best_probe);
             let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); policies.len()];
             for i in 0..iters + 40 {
-                for (pi, (_, policy)) in policies.iter().enumerate() {
+                for (pi, (_, policy, accelerators)) in policies.iter().enumerate() {
                     for block in &mut model.blocks {
                         block.set_fusion(*policy);
                     }
+                    set_accelerators(*accelerators);
                     let t = Instant::now();
                     let (scores, _) = model.step_beams(&refs, &toks, &ids, false);
                     std::hint::black_box(scores);
@@ -408,7 +426,8 @@ fn ab() {
                 s.sort_by(f64::total_cmp);
                 percentile(&s, 0.5)
             };
-            for ((name, _), s) in policies.iter().zip(&mut samples) {
+            set_accelerators(None);
+            for ((name, _, _), s) in policies.iter().zip(&mut samples) {
                 s.sort_by(f64::total_cmp);
                 println!(
                     "{kind:<8} {b:>3} {kv:>5} {name:<14} {:>8.3} {:>8.3} {:>8.3} {:>7.3}  \
