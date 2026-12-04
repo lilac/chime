@@ -20,7 +20,7 @@
 use std::sync::Mutex;
 
 use crate::{
-    device::{DType, Device, Error, Result, Tensor},
+    device::{DType, Device, Error, Result, Tensor, cast},
     loader::RawTensors,
     quant::dense_matmul,
 };
@@ -56,9 +56,10 @@ impl LoraOverlay {
                 b.shape()
             )));
         }
+        // `cast`: an adapter of rank 0 has empty matrices.
         Ok(Self {
-            a_t: a.t()?.to_dtype(dtype)?.contiguous()?,
-            b_t: b.t()?.to_dtype(dtype)?.contiguous()?,
+            a_t: cast(&a.t()?, dtype)?.contiguous()?,
+            b_t: cast(&b.t()?, dtype)?.contiguous()?,
         })
     }
 
@@ -131,7 +132,7 @@ pub fn apply_loras(
         if (scale - 1.0).abs() > f32::EPSILON {
             delta = delta.affine(f64::from(scale), 0.0)?;
         }
-        acc = acc.add(&delta.to_dtype(out.dtype())?)?;
+        acc = acc.add(&cast(&delta, out.dtype())?)?;
     }
     Ok(acc)
 }
@@ -243,7 +244,7 @@ impl LoraStack {
         let scaled_b = self.scaled_b(scales)?;
         let low = dense_matmul(x, &self.a_cat_t)?;
         let delta = dense_matmul(&low, &scaled_b)?;
-        out.add(&delta.to_dtype(out.dtype())?)
+        out.add(&cast(&delta, out.dtype())?)
     }
 
     /// `B_cat^T` with every adapter's scale folded into its rank rows, cached by scale vector.
@@ -265,8 +266,10 @@ impl LoraStack {
             .iter()
             .flat_map(|&(a, r)| std::iter::repeat_n(scales.get(a).copied().unwrap_or(0.0), r))
             .collect();
-        let gate = Tensor::from_vec(gate, (self.total_rank(), 1), self.b_cat_t.device())?
-            .to_dtype(self.b_cat_t.dtype())?;
+        let gate = cast(
+            &Tensor::from_vec(gate, (self.total_rank(), 1), self.b_cat_t.device())?,
+            self.b_cat_t.dtype(),
+        )?;
         let folded = self.b_cat_t.broadcast_mul(&gate)?;
         if cache.len() >= SCALED_CACHE {
             cache.remove(0);
@@ -555,6 +558,60 @@ mod tests {
             let y3 = stack.apply(&b3, &x3, &[1.0, 1.0, 1.0]).unwrap();
             assert_eq!(y3.dims(), &[1, rows, D_OUT]);
             assert!(apply_loras(&base, &x, &overlays, &[1.0]).is_err());
+        }
+    }
+
+    /// An adapter of rank 0 and inputs of no row are legal: no cast or matmul kernel may be
+    /// dispatched on the empty tensors (that panics on Metal and poisons the device).
+    #[test]
+    fn adapters_of_rank_zero_and_inputs_of_no_row_are_harmless() {
+        for device in devices() {
+            // a rank-0 overlay stored in F32 for F16 activations: its empty matrices are cast
+            let a = tensor(&[], &[0, D_IN], DType::F32, &device).unwrap();
+            let b = tensor(&[], &[D_OUT, 0], DType::F32, &device).unwrap();
+            let none = LoraOverlay::from_raw(&a, &b, DType::F16).unwrap();
+            assert_eq!(
+                (none.rank(), none.in_features(), none.out_features()),
+                (0, D_IN, D_OUT)
+            );
+            assert!(LoraStack::new(&[(0, &none)]).is_err());
+            let layer = LoraAdapterLayer {
+                q: Some(none),
+                ..LoraAdapterLayer::default()
+            };
+            assert!(BlockLoras::stack(&[&layer]).unwrap().q.is_none());
+
+            // inputs of no row, in the dtype of the adapter and in another one
+            let (a, b) = adapter(4, 5, &device);
+            let overlay = LoraOverlay::from_raw(&a, &b, DType::F16).unwrap();
+            let stack = LoraStack::new(&[(0, &overlay)]).unwrap();
+            for dtype in [DType::F16, DType::F32] {
+                let x = tensor(&[], &[0, D_IN], dtype, &device).unwrap();
+                let out = tensor(&[], &[0, D_OUT], dtype, &device).unwrap();
+                let statics = apply_loras(&out, &x, std::slice::from_ref(&overlay), &[0.5]);
+                for y in [statics.unwrap(), stack.apply(&out, &x, &[0.5]).unwrap()] {
+                    assert_eq!((y.dims(), y.dtype()), (&[0, D_OUT][..], dtype));
+                }
+                let (x3, out3) = (
+                    tensor(&[], &[2, 0, D_IN], dtype, &device).unwrap(),
+                    tensor(&[], &[2, 0, D_OUT], dtype, &device).unwrap(),
+                );
+                assert_eq!(
+                    stack.apply(&out3, &x3, &[0.5]).unwrap().dims(),
+                    &[2, 0, D_OUT]
+                );
+            }
+            // activations and output of different dtypes: the adapter delta is cast to the output's
+            let x = tensor(&[], &[0, D_IN], DType::F16, &device).unwrap();
+            let out = tensor(&[], &[0, D_OUT], DType::F32, &device).unwrap();
+            let statics = apply_loras(&out, &x, std::slice::from_ref(&overlay), &[0.5]);
+            for y in [statics.unwrap(), stack.apply(&out, &x, &[0.5]).unwrap()] {
+                assert_eq!((y.dims(), y.dtype()), (&[0, D_OUT][..], DType::F32));
+            }
+            // the device still computes
+            let x = tensor(&noise(D_IN, 6, 1.0), &[1, D_IN], DType::F16, &device).unwrap();
+            let out = tensor(&noise(D_OUT, 7, 1.0), &[1, D_OUT], DType::F16, &device).unwrap();
+            assert!(to_f32(&stack.apply(&out, &x, &[0.5]).unwrap()).is_ok());
         }
     }
 

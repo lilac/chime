@@ -12,7 +12,7 @@
 
 use chime_candle::{
     block::{BlockConfig, Qwen3Block, StepCtx},
-    device::{DType, Device, Tensor},
+    device::{DType, Device, Tensor, cast},
     embedding::Embedding,
     kv::{BeamKvHandle, KvArena, KvShape, RaggedStep},
     loader::{RawTensors, load_raw_tensors, take},
@@ -105,14 +105,36 @@ impl Model {
         let mut residuals = Vec::new();
         for (l, block) in self.blocks.iter().enumerate() {
             h = block
-                .forward(&h, &ctx, |q, k, v| {
-                    step.attend(l, q, k, v, CFG.attn_scale())
-                })
+                .forward_layer(&h, &ctx, step.layer(l, CFG.attn_scale()))
                 .expect("block");
             residuals.push(h.clone());
         }
         arena.commit(step).expect("commit");
         (emb, residuals, arena)
+    }
+
+    /// Appends `tokens` to `arena` (one chunk through the layer handles of a [`CachedStep`]) and
+    /// returns the residual stream after the last layer, `[1, tokens.len(), hidden]`.
+    pub fn extend(&self, arena: &mut KvArena, tokens: &[u32]) -> Tensor {
+        let start = arena.offset();
+        let step = arena.begin(tokens.len()).expect("begin");
+        let pos = self.rope.offset(start, 1).expect("pos");
+        let ctx = StepCtx {
+            rope: &self.rope,
+            positions: &pos,
+            lora_scales: &[],
+        };
+        let mut h = self
+            .embed
+            .lookup_batch(tokens, 1, tokens.len())
+            .expect("embed");
+        for (l, block) in self.blocks.iter().enumerate() {
+            h = block
+                .forward_layer(&h, &ctx, step.layer(l, CFG.attn_scale()))
+                .expect("block");
+        }
+        arena.commit(step).expect("commit");
+        h
     }
 
     /// Exact log-probabilities after a final-normed hidden row `[rows, d]`: `[rows, vocab]` f32.
@@ -146,21 +168,20 @@ impl Model {
         let mut h = self.embed.lookup_batch(tokens, b, 1).expect("embed");
         for (l, block) in self.blocks.iter().enumerate() {
             h = block
-                .forward(&h, &ctx, |q, k, v| {
-                    step.attend(l, q, k, v, CFG.attn_scale())
-                })
+                .forward_layer(&h, &ctx, step.layer(l, CFG.attn_scale()))
                 .expect("block");
         }
         let normed = rms_norm(&h, &self.final_norm, 1e-6)
             .expect("norm")
             .reshape((b, CFG.hidden))
             .expect("rows");
-        let dots = self
-            .embed
-            .rows_dot(&normed, allowed)
-            .expect("rows_dot")
-            .to_dtype(DType::F32)
-            .expect("f32");
+        // `cast`, not `to_dtype`: `allowed` may be empty and a cast of an empty tensor panics on
+        // Metal.
+        let dots = cast(
+            &self.embed.rows_dot(&normed, allowed).expect("rows_dot"),
+            DType::F32,
+        )
+        .expect("f32");
         self.last_encode.set(started.elapsed());
         let scores: Vec<f32> = dots
             .flatten_all()

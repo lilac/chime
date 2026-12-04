@@ -14,7 +14,15 @@
 
 use candle_nn::rotary_emb;
 
-use crate::device::{DType, Device, Error, Result, Tensor};
+use crate::device::{DType, Device, Error, MAX_ROWS, Result, Tensor};
+
+/// Largest head dimension [`RopeTables::new`] accepts (Chime models use 128).
+pub const MAX_HEAD_DIM: usize = 1 << 12;
+
+/// Largest pair of tables, in bytes (`2 * max_pos * head_dim / 2` F32 values): Chime tables are
+/// below 50 MB (128 dimensions over 40960 positions). A larger request is an error, because the
+/// CPU allocator aborts the process on a request of terabytes.
+pub const MAX_TABLE_BYTES: usize = 1 << 30;
 
 /// The F32 cosine and sine tables of one `(head_dim, theta)` pair, `[max_pos, head_dim / 2]`.
 #[derive(Debug, Clone)]
@@ -30,7 +38,10 @@ impl RopeTables {
     ///
     /// # Errors
     ///
-    /// Fails when `head_dim` is odd or zero, or on a device error.
+    /// Fails when `head_dim` is odd, zero or above [`MAX_HEAD_DIM`], when `theta` is not a
+    /// positive finite number, when there is no position or more than the 32-bit positions of the
+    /// kernels, when the tables would exceed [`MAX_TABLE_BYTES`] (or their size overflows), or on
+    /// a device error.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // table values
     pub fn new(head_dim: usize, theta: f32, max_pos: usize, device: &Device) -> Result<Self> {
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
@@ -38,15 +49,37 @@ impl RopeTables {
                 "rope: head dimension {head_dim} is not even"
             )));
         }
+        if head_dim > MAX_HEAD_DIM {
+            return Err(Error::Msg(format!(
+                "rope: head dimension {head_dim} is above the limit of {MAX_HEAD_DIM}"
+            )));
+        }
+        if !theta.is_finite() || theta <= 0.0 {
+            return Err(Error::Msg(format!(
+                "rope: theta {theta} is not a positive finite number"
+            )));
+        }
         if max_pos == 0 {
             return Err(Error::Msg("rope: no positions".into()));
         }
         let half = head_dim / 2;
+        // Two F32 tables of `max_pos * half` values; positions are 32-bit words on the device.
+        let table_bytes = max_pos
+            .checked_mul(half)
+            .and_then(|n| n.checked_mul(2 * std::mem::size_of::<f32>()))
+            .filter(|&bytes| bytes <= MAX_TABLE_BYTES && u32::try_from(max_pos).is_ok());
+        let Some(table_bytes) = table_bytes else {
+            return Err(Error::Msg(format!(
+                "rope: {max_pos} positions of {head_dim} dimensions exceed the limit of \
+                 {MAX_TABLE_BYTES} bytes"
+            )));
+        };
+        let table_len = table_bytes / (2 * std::mem::size_of::<f32>());
         let inv_freq: Vec<f64> = (0..half)
             .map(|i| f64::from(theta).powf(-2.0 * i as f64 / head_dim as f64))
             .collect();
-        let mut cos = Vec::with_capacity(max_pos * half);
-        let mut sin = Vec::with_capacity(max_pos * half);
+        let mut cos = Vec::with_capacity(table_len);
+        let mut sin = Vec::with_capacity(table_len);
         for p in 0..max_pos {
             for f in &inv_freq {
                 let angle = p as f64 * f;
@@ -75,6 +108,12 @@ impl RopeTables {
         self.head_dim
     }
 
+    /// The F32 cosine and sine tables `[max_pos, head_dim / 2]` (for the fused kernels of
+    /// `ops`, which read them directly).
+    pub(crate) const fn tables(&self) -> (&Tensor, &Tensor) {
+        (&self.cos, &self.sin)
+    }
+
     /// Start positions of `starts.len()` batch rows, uploaded once (see [`RowPositions`]).
     ///
     /// # Errors
@@ -101,8 +140,14 @@ impl RopeTables {
     ///
     /// # Errors
     ///
-    /// As [`Self::positions`].
+    /// As [`Self::positions`], and when `rows` is above 2^20 (a count that large is a mistake,
+    /// and it would be allocated).
     pub fn offset(&self, start: usize, rows: usize) -> Result<RowPositions> {
+        if rows > MAX_ROWS {
+            return Err(Error::Msg(format!(
+                "rope: {rows} batch rows, at most {MAX_ROWS} are accepted"
+            )));
+        }
         self.positions(&vec![start; rows])
     }
 
@@ -171,11 +216,11 @@ pub fn rope_rows(x: &Tensor, pos: &RowPositions, tables: &RopeTables) -> Result<
             pos.rows()
         )));
     }
-    let last = pos.host.iter().max().map_or(0, |&s| s + seq);
+    let last = pos.host.iter().max().map_or(0, |&s| s.saturating_add(seq));
     if last > tables.max_positions() {
         return Err(Error::Msg(format!(
             "rope: position {} is beyond the {} positions of the tables",
-            last - 1,
+            last.saturating_sub(1),
             tables.max_positions()
         )));
     }
