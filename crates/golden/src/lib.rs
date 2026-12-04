@@ -1,20 +1,87 @@
-//! Golden-fixture loader and tolerance judge shared by every backend's tests .
+//! Golden-fixture loader and tolerance judges shared by every backend's tests (dev-only).
 //!
-//! Reads exactly what the oracle
-//! (`/Users/USER/chime-port/oracle/neural/{gen_goldens,calibrate}.py`) writes, so MLX (Rust),
-//! candle and any future backend are judged by the same code:
+//! Three things live here, all of them thresholds-from-files, never thresholds-in-test-code:
+//!
+//! * the **tensor judge** ([`Golden`], [`Group`], [`Tolerances`], [`judge`], [`judge_top1`],
+//!   [`judge_topk`]): reads what the Python MLX oracle writes and applies the calibrated
+//!   `candle_tol` of `tolerances.json`;
+//! * the **product-parity judge** ([`parity`], binary `chime-parity`): gate N.3, a candidate
+//!   engine's `chime bench --dump-cands` file against the real Rust-MLX engine's;
+//! * the **voice / rewrite primitives** ([`tokens`]): token-id equality with the near-tie rule and
+//!   the character error rate.
+//!
+//! # Layout of the fixtures
 //!
 //! ```text
-//! $CHIME_GOLDEN_DIR/                      e.g. /Users/USER/chime-port/golden/neural
+//! $CHIME_GOLDEN_DIR/                      golden/neural of the port workspace ($CHIME_PORT)
 //!   manifest.json  tolerances.json
-//!   <group>.json + <group>.safetensors    primary build (MLX 0.32.5)
-//!   alt_mlx_0.32.2/<group>.*              the MLX build Chime's Rust actually links
+//!   <group>.json + <group>.safetensors    primary build (MLX 0.32.5, NAX)
+//!   alt_mlx_0.32.2/<group>.*              the MLX build Chime's Rust actually links (non-NAX)
+//! golden/product/mlx_<suite>_cands.jsonl  the real engine's Top-5 candidates per benchmark query
+//! golden/voice/real_engine/<name>.{json,safetensors}   voice and rewrite dumps (see its README)
 //! ```
 //!
-//! Pass rule (`tolerances.json`): an output `C` passes golden `G` when
-//! `max|C-G| <= candle_tol.max_abs` **and** `rms(C-G) <= candle_tol.rms`. Log-prob lists
-//! additionally follow the argmax / top-k rules of `tolerances.json["rules"]` ([`judge_top1`],
-//! [`judge_topk`]).
+//! Pass rule (`tolerances.json`): an output `C` passes golden `G` when `max|C-G| <=
+//! candle_tol.max_abs` **and** `rms(C-G) <= candle_tol.rms`. Log-prob lists additionally follow the
+//! argmax / top-k rules of `tolerances.json["rules"]` ([`judge_top1`], [`judge_topk`]).
+//!
+//! # Running the gates (for WS-N, WS-E, WS-V1/V2, WS-R)
+//!
+//! `$CHIME_PORT` is the directory of the port workspace (models, goldens, oracles, toolchains, the
+//! helper scripts in `bin/`); `source $CHIME_PORT/env.sh` defines it and puts the pinned Rust
+//! toolchain first on `PATH`.
+//!
+//! | variable | value | read by |
+//! |---|---|---|
+//! | `CHIME_GOLDEN_DIR` | `$CHIME_PORT/golden/neural` | this crate's fixture tests, [`Golden::from_env`] |
+//! | `CHIME_GOLDEN_BUILD` | optional, e.g. `alt_mlx_0.32.2` | [`Golden::from_env`] |
+//! | `CHIME_SEAM_GOLDEN` | `$CHIME_PORT/golden/tiny/tiny-rand-v1` (holds `exact/` and `snlm/`) | `chime-neural` tiny-fixture conformance |
+//! | `CHIME_REAL_GOLDEN_DIR` | `$CHIME_PORT/golden/neural`, or `.../alt_mlx_0.32.2` for the shipped build | `chime-neural` real goldens (145 checks) |
+//! | `CHIME_REAL_MODEL_DIR` | `$CHIME_PORT/models/base/neural` | real goldens, `chime-parity` (vocabulary) |
+//! | `CHIME_REAL_LORA_CLASSICS` | `$CHIME_PORT/models/pack-classics/classics-poetry.imepack/lora.safetensors` | real goldens |
+//! | `CHIME_REAL_LORA_TECH` | `$CHIME_PORT/models/pack-tech/tech-developer.imepack/lora.safetensors` | real goldens |
+//! | `CHIME_PRODUCT_GOLDEN_DIR` | `$CHIME_PORT/golden/product` (default: `$CHIME_GOLDEN_DIR/../product`) | `chime-parity` |
+//! | `CHIME_REQUIRE_FIXTURES` | `1` | this crate's and `chime-neural`'s tests: a fixture-based test **fails** instead of skipping when its variables are unset |
+//!
+//! Without the variables every fixture-based test prints `SKIP` and passes, so a green run on a
+//! machine without the model packs proves nothing: set `CHIME_REQUIRE_FIXTURES=1` when the result
+//! matters. The one-screen board that sets all of this up is `$CHIME_PORT/bin/candle-gates`.
+//!
+//! ```sh
+//! source $CHIME_PORT/env.sh
+//! # The board: every `candle::` test of chime-neural, ignored or already enabled, in its own
+//! # process (a shared test body abort()s on an engine error, which would end a single
+//! # `-- --ignored` run at the first failure), the real goldens on both MLX builds, the synthetic
+//! # judge, the seam laws, and product parity
+//! $CHIME_PORT/bin/candle-gates [--suite dev_suite:300]
+//! # One arm by hand (no MLX needed: the candle engine builds on its own); the owner deletes the
+//! # `#[ignore]` of a test in candle/tests.rs when its gate is green
+//! CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-neural --no-default-features \
+//!     --features candle,conformance --lib -- --ignored --exact candle::tests::<name>
+//! # N.1 real goldens, the shipped MLX build instead of the primary one:
+//! CHIME_REAL_GOLDEN_DIR=$CHIME_PORT/golden/neural/alt_mlx_0.32.2 ...
+//! # N.3 product parity: run the candle engine on a suite, then judge its dump
+//! cargo build --release -p chime-cli --no-default-features --features candle
+//! $CARGO_TARGET_DIR/release/chime bench benchmarks/dev_suite.tsv --route-a --beam-width 8 \
+//!     --backend candle --dict <core.imedict> --neural $CHIME_REAL_MODEL_DIR --dump-cands out.jsonl
+//! cargo run -p chime-golden --bin chime-parity -- --suite dev_suite out.jsonl
+//! ```
+//!
+//! ## Which tolerance judges what
+//!
+//! * Tensors: per tensor `candle_tol`. Log-prob top-k lists: [`judge_top1`] / [`judge_topk`] with
+//!   `rules.tol_lp` (0.0985 nats for the Tier-1 LM; 0.1834 for the ASR decoder, from
+//!   `golden/voice/tolerances.json`). Candidate scalars: `max(0.06, 3 x per_token x n_tokens)`.
+//! * Compare against `alt_mlx_0.32.2` (the shipped, non-NAX build): the real engine reproduces its
+//!   Python oracle bit for bit on 568 of 569 tensors, while the primary build (NAX kernels) differs
+//!   by f16 noise.
+//! * End-to-end ghost punctuation probabilities (`ghost_e2e`) are fed by the backbone's hidden
+//!   state, which differs by f16 noise between MLX builds: 6 of 22 contexts move by 1.0e-4 ..
+//!   4.5e-4 against the primary goldens. The 1e-4 `smart_punct_prob` tolerance is valid only for
+//!   identical hidden inputs (the `smart_punct` group); judge `ghost_e2e` on the class and the
+//!   ghost string, and on the probability only against the shipped-build goldens.
+//! * Product parity ([`parity`]) never asks for identical scores: running the real engine's own
+//!   queries in reverse order moves scores by up to 0.032 nats (prefix-cache chunking).
 
 use std::{
     collections::BTreeMap,
@@ -24,6 +91,12 @@ use std::{
 
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
+
+pub mod parity;
+pub mod tokens;
+
+#[cfg(test)]
+mod fixture_tests;
 
 /// Result type of this module; the messages are written to be pasted into test failures.
 pub type Result<T> = std::result::Result<T, String>;
@@ -457,7 +530,13 @@ mod tests {
     const ALT_BUILD: &str = "alt_mlx_0.32.2"; // the MLX build Chime's Rust links
 
     fn golden() -> Option<(PathBuf, Golden)> {
-        let root = PathBuf::from(std::env::var_os("CHIME_GOLDEN_DIR")?);
+        let Some(root) = std::env::var_os("CHIME_GOLDEN_DIR").map(PathBuf::from) else {
+            assert!(
+                std::env::var_os("CHIME_REQUIRE_FIXTURES").is_none_or(|v| v.is_empty() || v == "0"),
+                "CHIME_REQUIRE_FIXTURES is set but CHIME_GOLDEN_DIR is not"
+            );
+            return None;
+        };
         let g = Golden::open(&root, None).ok()?;
         Some((root, g))
     }
