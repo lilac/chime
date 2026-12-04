@@ -27,8 +27,9 @@
 //!    <= win_cnn`, otherwise `[ceil(S / win_cnn), win_cnn, d]` with the rows of the last window
 //!    zero-padded and an additive `-1e4` key mask `[n_win, 1, 1, win_cnn]` over the padding. Each
 //!    layer is pre-norm: `h += out(sdpa(q, k, v))`, `h += fc2(gelu(fc1(ln(h))))`, with `LayerNorm`
-//!    (eps 1e-5), unfused `q`, `k`, `v` projections with bias, 14 or 16 heads of 64, no `RoPE`, no
-//!    causal mask, and an exact GELU.
+//!    (eps 1e-5), `q`, `k`, `v` projections with bias (the reference engine runs them as three
+//!    products; here one product over the packed rows of the three when no adapter touches them,
+//!    the same arithmetic), 14 or 16 heads of 64, no `RoPE`, no causal mask, and an exact GELU.
 //! 6. **Projector.** `ln_post`, dense `proj1` + GELU, dense `proj2`: the `[S, d_text]` features.
 //!
 //! # Numerics and devices
