@@ -17,8 +17,6 @@ use std::{
     time::Instant,
 };
 
-use mlx_rs::{Array, Dtype, transforms::eval};
-
 use crate::{
     VoiceError,
     mel::{HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE},
@@ -285,40 +283,30 @@ impl CausalMelVad {
     /// Returns [`VoiceError`] if the file cannot be read or any expected tensor shape mismatches.
     #[allow(clippy::similar_names)]
     pub fn load_from_file(path: &Path) -> Result<Self, VoiceError> {
-        let mut raw = Array::load_safetensors(path).map_err(|e| {
-            VoiceError::Mlx(format!(
+        let mut raw = chime_nn::st_header::read_all_f32(path).map_err(|e| {
+            VoiceError::InvalidPack(format!(
                 "failed loading VAD safetensors {}: {e}",
                 path.display()
             ))
         })?;
 
-        let read_vec = |map: &mut std::collections::HashMap<String, Array>,
-                        key: &str,
-                        expected_shape: &[i32]|
-         -> Result<Vec<f32>, VoiceError> {
-            let arr = map
-                .remove(key)
-                .ok_or_else(|| VoiceError::InvalidPack(format!("VAD missing tensor {key}")))?;
-            if arr.shape() != expected_shape {
-                return Err(VoiceError::InvalidPack(format!(
-                    "VAD tensor {key} shape {:?} != expected {expected_shape:?}",
-                    arr.shape()
-                )));
-            }
-            let f32_arr = arr
-                .as_dtype(Dtype::Float32)
-                .map_err(|e| VoiceError::Mlx(format!("VAD f32 cast {key} failed: {e}")))?;
-            eval([&f32_arr]).map_err(|e| VoiceError::Mlx(format!("VAD eval {key} failed: {e}")))?;
-            Ok(f32_arr.as_slice::<f32>().to_vec())
-        };
+        let read_vec =
+            |map: &mut std::collections::HashMap<String, chime_nn::st_header::HostTensor>,
+             key: &str,
+             expected_shape: &[usize]|
+             -> Result<Vec<f32>, VoiceError> {
+                let (shape, data) = map
+                    .remove(key)
+                    .ok_or_else(|| VoiceError::InvalidPack(format!("VAD missing tensor {key}")))?;
+                if shape != expected_shape {
+                    return Err(VoiceError::InvalidPack(format!(
+                        "VAD tensor {key} shape {shape:?} != expected {expected_shape:?}",
+                    )));
+                }
+                Ok(data)
+            };
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let (h, m, k, g) = (
-            HIDDEN_DIM as i32,
-            NUM_MEL_BINS as i32,
-            KERNEL_SIZE as i32,
-            GRU_GATES as i32,
-        );
+        let (h, m, k, g) = (HIDDEN_DIM, NUM_MEL_BINS, KERNEL_SIZE, GRU_GATES);
 
         let c1_raw = read_vec(&mut raw, "conv1.weight", &[h, m, k])?;
         let c1_b_vec = read_vec(&mut raw, "conv1.bias", &[h])?;
@@ -844,6 +832,52 @@ mod tests {
         for fr in &outs {
             assert!((0.0..=1.0).contains(&fr.speech_prob));
             assert!((0.0..=1.0).contains(&fr.eou_prob));
+        }
+    }
+
+    /// Equality proof for the host-neutral weight loader (edit class V): `read_all_f32` must return
+    /// exactly the `f32` values that the former loader (`Array::load_safetensors` +
+    /// `as_dtype(Float32)`) produced, for every one of the 65,536 bit patterns of both
+    /// half-precision formats. NaN payloads are only required to stay NaN: hardware conversions
+    /// quieten signalling NaNs, and weights are never NaN.
+    #[test]
+    fn host_weight_loader_matches_mlx_cast_for_every_16_bit_pattern() {
+        use mlx_rs::{Array, Dtype, transforms::eval};
+
+        let patterns: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let header = r#"{"half":{"dtype":"F16","shape":[65536],"data_offsets":[0,131072]},"brain":{"dtype":"BF16","shape":[256,256],"data_offsets":[131072,262144]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&patterns);
+        file.extend_from_slice(&patterns);
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        let path = dir.path().join("w.safetensors");
+        std::fs::write(&path, &file).unwrap_or_else(|_| std::process::abort());
+
+        let host =
+            chime_nn::st_header::read_all_f32(&path).unwrap_or_else(|_| std::process::abort());
+        let mlx = Array::load_safetensors(&path).unwrap_or_else(|_| std::process::abort());
+        for name in ["half", "brain"] {
+            let arr = mlx[name]
+                .as_dtype(Dtype::Float32)
+                .unwrap_or_else(|_| std::process::abort());
+            eval([&arr]).unwrap_or_else(|_| std::process::abort());
+            let (shape, data) = &host[name];
+            let want_shape: Vec<usize> = arr
+                .shape()
+                .iter()
+                .map(|&d| usize::try_from(d).unwrap_or(usize::MAX))
+                .collect();
+            assert_eq!(shape, &want_shape, "{name}: shape");
+            let reference = arr.as_slice::<f32>();
+            assert_eq!(data.len(), reference.len(), "{name}: length");
+            for (i, (&h, &m)) in data.iter().zip(reference).enumerate() {
+                if m.is_nan() {
+                    assert!(h.is_nan(), "{name}[{i}]: MLX gives NaN, host gives {h}");
+                } else {
+                    assert_eq!(h.to_bits(), m.to_bits(), "{name}[{i}]");
+                }
+            }
         }
     }
 }
