@@ -14,9 +14,15 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+# `cargo build -p chime-cli` = today's engine. `--no-default-features --features candle` is a
+# candle-only binary (no MLX, no Xcode, no metallib); `--features candle` on top of the default
+# carries both engines for `--backend` A/B runs (`decode`, `eval`, `bench`). Off Apple, candle is
+# forced by the target table below and `mlx` is a no-op.
 default = ["mlx"]
 mlx = ["chime-core/backend-mlx", "chime-neural/mlx"]
 candle = ["chime-core/backend-candle", "chime-neural/candle"]
+# The dense-f32 reference engine of the conformance harness (`--backend reference`; very slow).
+reference = ["chime-neural/ref-backend"]
 
 [dependencies]
 anyhow = { workspace = true }
