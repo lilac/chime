@@ -1,7 +1,8 @@
 //! The candle-only FFI build: the C ABI switches and the engine crates' backend controls reach the
 //! candle device policy.
 //!
-//! Compiled only when the engines behind the C ABI are candle:
+//! Compiled only when the engines behind the C ABI are candle: off Apple (candle is the only engine
+//! there, whatever the features say) and on Apple when MLX is left out:
 //!
 //! ```text
 //! cargo test -p chime-ffi --no-default-features --features neural-candle,voice-candle,rewrite-candle
@@ -9,12 +10,20 @@
 //!
 //! In a build that carries MLX the same C functions drive MLX (`DefaultBackend` is MLX whenever it
 //! is compiled in), and that path is covered by the engine tests instead.
-#![cfg(all(feature = "voice-candle", not(feature = "voice-mlx")))]
+#![cfg(all(
+    feature = "voice",
+    any(
+        not(target_vendor = "apple"),
+        all(feature = "voice-candle", not(feature = "voice-mlx"))
+    )
+))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[cfg(target_vendor = "apple")]
+use std::path::Path;
 use std::{
     ffi::CString,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Mutex, PoisonError},
 };
 
