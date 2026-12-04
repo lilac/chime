@@ -245,11 +245,45 @@ mod engine {
         }
     }
 
-    /// Beams claim arena positions that the kit hands back only when no handle is alive: the
-    /// cache moves to a fresh arena once its current one has grown, children made before stay
-    /// valid and keep stepping correctly (mixed with handles of the new arena).
+    /// Beams that die give their arena positions back although other handles of the arena stay
+    /// alive (the replay cache of the beam search): the arena does not grow and the attention
+    /// window stays at the size of what is alive.
     #[test]
-    fn the_prefix_cache_moves_to_a_fresh_arena_after_the_beams_grew_it() {
+    fn the_arena_does_not_grow_while_beams_come_and_go() {
+        let (_dir, cfg, lm) = tiny();
+        let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
+        let cache = prefilled(&lm, &[1, 2, 3]);
+        let arena = cache.arena.as_ref().unwrap();
+        let initial = arena.capacity();
+        // One lineage is always alive (like the replay cache) while 260 steps of two rows run.
+        let mut kept = cache.to_beam_kv();
+        for i in 0..260_u32 {
+            let tok = 1 + i % 5;
+            let root = cache.to_beam_kv();
+            let (_, kids) = lm
+                .step_beams_gather_lps(&[&kept, &root], &[tok, tok], &allowed[..4], &[])
+                .unwrap();
+            // the survivor is a child of the root: the previous one dies
+            kept = kids.into_iter().nth(1).unwrap();
+            assert!(
+                arena.window() < 3 + 16 + 16,
+                "step {i}: window {}",
+                arena.window()
+            );
+        }
+        assert_eq!(arena.capacity(), initial, "the arena never grew");
+        assert_eq!(
+            arena.live_positions(),
+            3 + 1,
+            "the prefix and the one survivor"
+        );
+    }
+
+    /// A lineage that really is long (260 live positions) grows the arena once; the cache keeps
+    /// using it in place (a prefix hit does not replace it), and the old handles keep stepping
+    /// correctly, alone and mixed with fresh roots of the same arena.
+    #[test]
+    fn a_long_lineage_grows_the_arena_once_and_the_cache_keeps_it() {
         let (_dir, cfg, lm) = tiny();
         let allowed: Vec<u32> = (0..cfg.vocab_size as u32).collect();
         let mut cache = prefilled(&lm, &[1, 2, 3]);
@@ -258,8 +292,6 @@ mod engine {
             .as_ref()
             .map(chime_candle::kv::KvArena::capacity)
             .unwrap();
-        // Keep one lineage alive (like the replay cache of the beam search) while 260 positions
-        // are claimed: the arena has to grow beyond its headroom.
         let mut kept = cache.to_beam_kv();
         let mut path = vec![1_u32, 2, 3];
         for i in 0..260_u32 {
@@ -277,7 +309,7 @@ mod engine {
             .map(chime_candle::kv::KvArena::capacity)
             .unwrap();
         assert!(grown > initial, "the arena grew: {initial} -> {grown}");
-        // the next prefix update (a hit) compacts
+        // a prefix hit leaves the arena alone
         lm.ensure_prefix_cached_with_scales(&[1, 2, 3], &[], &mut cache)
             .unwrap();
         let after = cache
@@ -285,9 +317,9 @@ mod engine {
             .as_ref()
             .map(chime_candle::kv::KvArena::capacity)
             .unwrap();
-        assert!(after <= 3 + 192, "fresh arena: {after}");
+        assert_eq!(after, grown, "the cache keeps its arena");
         assert_eq!(cache.len(), 3);
-        // the old lineage still steps correctly: equal to the prefix path of its whole history
+        // the lineage still steps correctly: equal to the prefix path of its whole history
         let (lps, _) = lm
             .step_beams_gather_lps(&[&kept], &[4], &allowed, &[])
             .unwrap();
@@ -296,7 +328,7 @@ mod engine {
         for (i, (&got, &want)) in lps.iter().zip(fresh.next_token_log_probs()).enumerate() {
             assert!((got - want).abs() < 2e-4, "id {i}: {got} vs {want}");
         }
-        // and mixing it with a handle of the new arena in one step is the same as stepping alone
+        // and mixing it with a root of the same arena in one step is the same as stepping alone
         let root = cache.to_beam_kv();
         let (mixed, _) = lm
             .step_beams_gather_lps(&[&kept, &root], &[4, 4], &allowed, &[])

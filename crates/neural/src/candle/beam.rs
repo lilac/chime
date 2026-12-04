@@ -18,13 +18,12 @@
 //!   ([`RaggedStep`]), so parents of different lengths need no padding and siblings share their
 //!   parent's prefix and suffix. Grouped-query heads are expanded inside the attention kernel.
 //!   Forking a beam is two reference-count bumps.
-//! * **Bounded arena.** The positions that beams claim in the arena are handed back by the kit only
-//!   when no handle of the arena is alive, and the beam search keeps handles alive across decodes
-//!   (its replay cache), so `prefix.rs` moves the cache to a fresh arena once beams have grown the
-//!   current one (`compact`). Without it a session on one prefix grew the attention window of every
-//!   step to thousands of positions (the dense visibility mask and the attention both scale with
-//!   the window) and the process to several GB; with it the window of a step stays at a few
-//!   hundred.
+//! * **Bounded arena.** The kit counts the holders of every arena position (the prefix, the leases
+//!   of the handles made from it, the chain node of each position a beam wrote), so a hypothesis
+//!   that the beam search forgets gives its position back at once, while the handles of its replay
+//!   cache keep the arena alive across decodes. A session on one prefix stays at the size of its
+//!   live hypotheses (an attention window of a few hundred positions, no copy, no second arena)
+//!   instead of growing the window to thousands of positions and the process to several GB.
 //! * **Per-row rotary positions.** One `[B]` position vector is uploaded per step and shared by
 //!   every layer, q and k.
 //! * **The head only touches what it needs.** The self-normalizing head multiplies by the `M`
@@ -341,7 +340,8 @@ impl CandleLm {
     }
 
     /// [`Self::layers`] with the layer handle of a KV owner (`step.layer(l, scale)`) instead of a
-    /// closure: the handle can fuse the q / k norm, the rotation, the cache write and the attention.
+    /// closure: the handle can fuse the q / k norm, the rotation, the cache write and the
+    /// attention.
     pub(super) fn layers_with<A, L>(
         &self,
         mut hidden: Tensor,

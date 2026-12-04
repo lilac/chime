@@ -28,16 +28,11 @@ use super::{
 };
 use crate::{NeuralError, PrefixCache};
 
-/// Positions an arena gets beyond the prefix it was created for: room for the rows the beams of a
-/// sentence claim (`prompt + 192` is the kit's recommendation for the Pinyin engine). A longer
-/// search grows the arena by doubling (one copy of what was claimed so far).
+/// Positions an arena gets beyond the prefix it was created for: room for the hypotheses of a
+/// sentence that are alive at once (`prompt + 192` is the kit's recommendation for the Pinyin
+/// engine). The kit gives the positions of dead beams back one by one, so a session on one prefix
+/// stays within it; a larger live set grows the arena by doubling (one copy of what is held).
 const ARENA_HEADROOM: usize = 192;
-
-/// An arena that has grown past this many positions beyond its prefix is replaced by a fresh one
-/// at the next prefix update (see [`CandleLm::compact`]): the room the beams claimed is never
-/// handed back while any handle is alive, and the replay cache of the beam search keeps handles
-/// alive across decodes.
-const COMPACT_SLACK: usize = ARENA_HEADROOM;
 
 /// Persistent prefix state: the K/V of the cached tokens and the next-token log-probabilities.
 #[derive(Debug, Default, Clone)]
@@ -139,9 +134,6 @@ impl CandleLm {
         let cached_layers = cache.arena.as_ref().is_some_and(|a| {
             a.offset() == cache.tokens.len() && !cache.tokens.is_empty() && !a.is_empty()
         });
-        if !prefix_ids.is_empty() {
-            self.compact(cache)?;
-        }
         let plan = plan_prefix(
             PrefixState {
                 cached_tokens: &cache.tokens,
@@ -170,41 +162,6 @@ impl CandleLm {
                 Err(e)
             }
         }
-    }
-
-    /// Moves the cache to a fresh arena holding only its prefix when beams grew the current one.
-    ///
-    /// Beams append their K/V rows to the arena of the prefix and the kit never returns those
-    /// positions while any handle of the arena is alive; the replay cache of the beam search holds
-    /// handles from one decode to the next, so a long session on one prefix (the common case: the
-    /// same left context for many keystrokes or queries) would grow the arena without bound, and
-    /// every step attends over the whole claimed tail with a dense mask. A `1258`-query run then
-    /// reached tails of 27,000 positions and 5.9 GB of device memory.
-    ///
-    /// The old arena stays alive for the handles that still point at it and is freed with the last
-    /// of them; a step that mixes such a handle with a handle of the new arena imports the former
-    /// (the kit copies the foreign context once), which is correct and happens at most once per
-    /// replayed hypothesis.
-    fn compact(&self, cache: &mut CandlePrefixCache) -> Result<(), NeuralError> {
-        let Some(old) = cache.arena.as_ref() else {
-            return Ok(());
-        };
-        let used = old.offset();
-        if old.capacity() <= used + COMPACT_SLACK {
-            return Ok(());
-        }
-        let mut fresh =
-            KvArena::new(self.kv_shape(), used + ARENA_HEADROOM, &self.device).map_err(err)?;
-        if used > 0 {
-            let step = fresh.begin(used).map_err(err)?;
-            for layer in 0..self.blocks.len() {
-                let (k, v) = old.views(layer).map_err(err)?;
-                step.append_rows(layer, &k, &v).map_err(err)?;
-            }
-            fresh.commit(step).map_err(err)?;
-        }
-        cache.arena = Some(fresh);
-        Ok(())
     }
 
     /// Rewinds the arena of `cache` to `keep` positions (creating it when absent), runs
