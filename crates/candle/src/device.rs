@@ -20,13 +20,31 @@
 //! A tensor with no element (a step of no rows, a prompt of no tokens, an empty parent handle, no
 //! candidate rows) is a legal input of every kit function that computes with activations, and
 //! gives an empty result of the right shape (the documented exception: attention over no key
-//! returns zeros). The kit takes care that **no kernel is dispatched on zero elements**: candle's
-//! Metal kernels (casts, `index_select`, comparisons, reductions, convolutions, ...) size their
-//! grid by dividing by the element count, so such a dispatch panics, and because the panic happens
-//! while the device's command lock is held, every later Metal call of the process fails with a
-//! `PoisonError`. Engines that post-process kit results with plain candle calls (`to_dtype`,
-//! `index_select`, ...) must apply the same rule to the empty results: [`cast`] is the safe
-//! `to_dtype`.
+//! returns zeros). That is the guarantee, on every device: such a call neither panics nor fails
+//! nor leaves the device unusable. It is tested for every public entry point on the CPU and on
+//! Metal (the sweep of `tests/degenerate_inputs.rs` and the unit tests of each module).
+//!
+//! It takes care on Metal. Several of candle's Metal kernels (casts, `index_select`,
+//! comparisons, reductions, convolutions, ...) size their grid by dividing by the element count,
+//! so running one on zero elements panics, and because the panic happens while the device's
+//! command lock is held, every later Metal call of the process fails with a `PoisonError`. The
+//! kit therefore answers empty inputs itself (an empty tensor, zeros or an error) instead of
+//! running those kernels, and every such guard is covered by a test that fails on Metal without
+//! it, **except four** (the fused attention of no query, the ragged attention of no row, and the
+//! KV copy and the KV append of no position): there the pinned fork's kernels tolerate an empty
+//! dispatch, so the guard is defensive and no test can see it (neither candle nor its allocator
+//! exposes a dispatch counter). Whether a given call dispatches nothing is therefore an
+//! implementation detail, not a promise; the promise is the one of the first paragraph.
+//!
+//! Engines that post-process kit results with plain candle calls (`to_dtype`, `index_select`,
+//! ...) must apply the same rule to the empty results: [`cast`] is the safe `to_dtype`.
+//!
+//! # No GPU, no abort
+//!
+//! Creating the Metal device can fail, and candle's constructor even panics on a machine without
+//! any Metal device (a virtual machine, a sandbox, a headless runner). [`default_device`] and
+//! [`select`] treat both as "no GPU": the default device is then the CPU and an explicit GPU
+//! request is an error. See [`gpu_available`].
 
 use std::sync::{
     OnceLock,

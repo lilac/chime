@@ -49,8 +49,9 @@
 //!
 //! A prefix of no token is a valid root (`ensure_prefix_cached([])`): a step from it sees only its
 //! own token, in the arena of the root or mixed with other lineages. A step of no token
-//! (`begin(0)`) appends and attends nothing. No kernel is ever dispatched on zero positions (that
-//! panics on Metal, see [`crate::device`]).
+//! (`begin(0)`) appends and attends nothing. Neither case panics on any device: the kernels that
+//! panic on Metal when they run on zero positions (a gather, a cast) are never given any, see the
+//! empty-tensor notes of [`crate::device`].
 //!
 //! # Growth and reuse
 //!
@@ -240,6 +241,8 @@ impl ArenaStorage {
     /// dispatch for all layers and both tensors).
     fn copy_prefix_from(&self, src: &Self, len: usize) -> Result<()> {
         if len == 0 {
+            // Nothing to copy. Defensive and not observable by a test: the fork's
+            // `kv_append_rows` also accepts no row.
             return Ok(());
         }
         if src.shape != self.shape || len > self.cap || len > src.cap {
@@ -319,7 +322,8 @@ impl ArenaStorage {
         self.check_new(k, rows, "keys")?;
         self.check_new(v, rows, "values")?;
         if rows == 0 {
-            // A step of no tokens writes nothing: no dispatch.
+            // A step of no tokens writes nothing. Defensive and not observable by a test: the
+            // fork's `kv_append_rows` also accepts no row.
             return Ok(());
         }
         kv_append_rows(&self.keys[layer], k, offsets)?;

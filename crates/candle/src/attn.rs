@@ -62,8 +62,8 @@ pub enum Mask<'a> {
 /// shapes and numerics.
 ///
 /// No query (`q_len == 0`, or an empty batch) gives the empty `[batch, n_heads, 0, head_dim]`;
-/// queries over no key (`kv_len == 0`) see nothing and get zeros (as with a fully masked row). No
-/// kernel runs in either case.
+/// queries over no key (`kv_len == 0`) see nothing and get zeros (as with a fully masked row).
+/// Neither case panics, on any device (see the empty-tensor notes of [`crate::device`]).
 ///
 /// # Errors
 ///
@@ -144,6 +144,10 @@ const FUSED_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
     if !q.device().is_metal()
         || !FUSED_HEAD_DIMS.contains(&d.head_dim)
+        // The fork's fused kernel also accepts a query of no row and answers the same empty
+        // tensor, so this test is defensive and no test can observe it. `kv_len == 0` is not
+        // defensive: the kernel refuses no key with an error where the kit answers zeros, and a
+        // test fails on Metal without it.
         || is_empty(q)
         || d.kv_len == 0
         || !matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
@@ -420,7 +424,8 @@ pub fn sdpa_ragged(
         )));
     }
     if rows == 0 {
-        // No row (a plan never has a row without a key): nothing to attend.
+        // No row (a plan never has a row without a key): nothing to attend. Defensive and not
+        // observable by a test: `sdpa` of no query below answers the same empty tensor.
         return Tensor::zeros(q.shape(), q.dtype(), q.device());
     }
     let k = k.narrow(2, 0, plan.kv_len())?;
