@@ -1174,4 +1174,55 @@ mod tests {
         }
         assert!(failures.is_empty(), "{failures:#?}");
     }
+
+    /// The frozen MLX extractor (`mel_mlx.rs`) on the same PCM, in one process: every length from 1
+    /// to 420 samples (padding longer than the signal, one-frame inputs, the first multi-frame
+    /// ones) and a few longer ones, judged with the `real_mel` tolerance of
+    /// `golden/voice/tolerances.json` (`candle_tol`, copied here because this test needs no
+    /// fixture files). The rms limit follows the construction rule of that file,
+    /// `max(rms, max_abs / sqrt(N))`: one bin at the max-abs limit must not fail a one-frame
+    /// input (`N = 128`).
+    #[cfg(chime_mlx)]
+    #[test]
+    fn host_mel_matches_the_mlx_extractor_on_awkward_lengths() {
+        use mlx_rs::ops::flatten;
+
+        const REAL_MEL: Tol = Tol {
+            max_abs: 0.000_488_107_466_180_220_94,
+            rms: 8.142_807_100_912_024e-6,
+        };
+        let extractor = crate::WhisperMelExtractor::new().unwrap();
+        let mut rng = Rng(21);
+        let lengths = (1..=420).chain([
+            479, 480, 481, 639, 640, 641, 1000, 1599, 1600, 1601, 16_000, 24_001,
+        ]);
+        let mut failures = Vec::new();
+        for n in lengths {
+            let pcm: Vec<f32> = if n % 2 == 0 {
+                test_signal(n, n as u64)
+            } else {
+                (0..n).map(|_| (0.3 * rng.signed()) as f32).collect()
+            };
+            let (mlx, mlx_log10_max) = extractor.extract_with_max(&pcm).unwrap();
+            // `[128, T]` is a transposed view of the `[T, 128]` product: read it in logical order
+            let flat = flatten(&mlx, None, None).unwrap();
+            flat.eval().unwrap();
+            let got = host_log_mel(&pcm);
+            assert_eq!(mlx.shape(), &[128, got.n_frames as i32], "n = {n}");
+            let tol = Tol {
+                max_abs: REAL_MEL.max_abs,
+                rms: REAL_MEL
+                    .rms
+                    .max(REAL_MEL.max_abs / (got.data.len() as f64).sqrt()),
+            };
+            if let Err(e) = judge(&format!("n = {n}"), &got.data, flat.as_slice::<f32>(), tol) {
+                failures.push(e);
+            }
+            let log10_max_err = (f64::from(got.log10_max) - f64::from(mlx_log10_max)).abs();
+            if log10_max_err > 4.0 * REAL_MEL.max_abs {
+                failures.push(format!("n = {n}: log10_max off by {log10_max_err:.3e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }
