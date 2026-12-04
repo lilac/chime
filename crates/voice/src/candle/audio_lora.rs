@@ -15,7 +15,8 @@
 //!   (`base_model.model.thinker.<p>.lora_A.weight`) and compact MLX (`<p>.lora_a`); a projection
 //!   gets an overlay only when both its `A` and its `B` tensor exist.
 //! * The scale of an adapter is `<stem>.json` / `lora_config.json` `scale`, else `alpha / rank`
-//!   (`rank` from the json when positive, else from the shape of `A`), else 1.
+//!   (the json rank when positive, the shape of `A` when the json has none; a json rank of 0 is not
+//!   a divisor and gives 1), else 1.
 //! * `B` is multiplied by the scale in `f16` (the product of two `f16` values is exact in `f32`, so
 //!   this is one rounding, as on the GPU) only when `|scale - 1| > 1e-6`; the scale is then part of
 //!   the matrix and the overlay is applied with the factor 1.
