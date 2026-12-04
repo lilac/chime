@@ -16,6 +16,14 @@ pub enum RewriteError {
     /// MLX Metal tensor or operator failure.
     #[error("MLX rewrite inference error: {0}")]
     Mlx(String),
+    /// Failure reported by a non-MLX compute backend (candle, reference).
+    #[error("{backend} rewrite inference error: {message}")]
+    Backend {
+        /// Backend identifier.
+        backend: &'static str,
+        /// Runtime message.
+        message: String,
+    },
     /// Filesystem or worker stdio I/O failure.
     #[error("rewrite I/O error: {0}")]
     Io(#[from] io::Error),
@@ -33,6 +41,7 @@ impl From<chime_nn::NnError> for RewriteError {
             chime_nn::NnError::MissingTensor(key) => {
                 Self::InvalidPack(format!("missing tensor `{key}` in model safetensors"))
             }
+            chime_nn::NnError::Backend { backend, message } => Self::Backend { backend, message },
             other => Self::Parse(other.to_string()),
         }
     }

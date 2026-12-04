@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     RewriteError,
+    backend::RewriteBackend,
     model::{Qwen3RewriteModel, SamplingConfig},
     prompt::FollowUpTurn,
 };
@@ -116,10 +117,10 @@ enum WorkerInput {
 /// lines to `stdout`, and automatically exits with code `0` after [`DEFAULT_IDLE_EXIT_SECS`] (60s)
 /// of inactivity so macOS reclaims 100% of Metal unified memory.
 #[must_use]
-pub fn run_worker_main() -> i32 {
+pub fn run_worker_main_with<B: RewriteBackend>() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_worker_loop(
+    run_worker_loop::<B, _, _>(
         stdin,
         stdout.lock(),
         Duration::from_secs(DEFAULT_IDLE_EXIT_SECS),
@@ -187,9 +188,9 @@ where
     rx
 }
 
-fn handle_load_command<W: Write>(
+fn handle_load_command<B: RewriteBackend, W: Write>(
     writer: &mut W,
-    loaded_model: &mut Option<(PathBuf, Qwen3RewriteModel)>,
+    loaded_model: &mut Option<(PathBuf, Qwen3RewriteModel<B>)>,
     model_dir: String,
 ) -> io::Result<()> {
     let target_path = PathBuf::from(&model_dir);
@@ -199,7 +200,7 @@ fn handle_load_command<W: Write>(
     if already_loaded {
         return emit_event(writer, &OutboundRewriteEvent::Ready { model_dir });
     }
-    match Qwen3RewriteModel::load(Path::new(&model_dir)) {
+    match Qwen3RewriteModel::<B>::load(Path::new(&model_dir)) {
         Ok(model) => {
             *loaded_model = Some((target_path, model));
             emit_event(writer, &OutboundRewriteEvent::Ready { model_dir })
@@ -214,9 +215,9 @@ fn handle_load_command<W: Write>(
     }
 }
 
-fn handle_rewrite_command<W: Write>(
+fn handle_rewrite_command<B: RewriteBackend, W: Write>(
     writer: &mut W,
-    loaded_model: Option<&(PathBuf, Qwen3RewriteModel)>,
+    loaded_model: Option<&(PathBuf, Qwen3RewriteModel<B>)>,
     signals: &WorkerSignals,
     request_id: u64,
     selected_text: &str,
@@ -271,7 +272,7 @@ fn handle_rewrite_command<W: Write>(
         },
     );
 
-    let _ = mlx_rs::memory::clear_cache();
+    B::clear_cache();
 
     if let Some(err) = write_err {
         return Err(err);
@@ -294,8 +295,9 @@ fn handle_rewrite_command<W: Write>(
     emit_event(writer, &ev)
 }
 
-fn run_worker_loop<R, W>(reader: R, mut writer: W, idle_timeout: Duration) -> i32
+fn run_worker_loop<B, R, W>(reader: R, mut writer: W, idle_timeout: Duration) -> i32
 where
+    B: RewriteBackend,
     R: io::Read + Send + 'static,
     W: Write,
 {
@@ -305,7 +307,7 @@ where
         shutdown_flag: Arc::new(AtomicBool::new(false)),
     };
     let rx = spawn_stdin_reader(reader, &signals);
-    let mut loaded_model: Option<(PathBuf, Qwen3RewriteModel)> = None;
+    let mut loaded_model: Option<(PathBuf, Qwen3RewriteModel<B>)> = None;
 
     loop {
         if signals.shutdown_flag.load(Ordering::Acquire) {
@@ -350,7 +352,7 @@ where
     }
 
     drop(loaded_model);
-    let _ = mlx_rs::memory::clear_cache();
+    B::clear_cache();
     0
 }
 
@@ -415,7 +417,7 @@ mod tests {
             "{\"type\":\"shutdown\"}\n"
         );
         let mut output = Vec::new();
-        let code = run_worker_loop(
+        let code = run_worker_loop::<crate::testing::MockBackend, _, _>(
             Cursor::new(input.as_bytes().to_vec()),
             &mut output,
             Duration::from_secs(5),
@@ -441,7 +443,11 @@ mod tests {
             }
         }
         let mut output = Vec::new();
-        let code = run_worker_loop(NeverEndingReader, &mut output, Duration::from_millis(60));
+        let code = run_worker_loop::<crate::testing::MockBackend, _, _>(
+            NeverEndingReader,
+            &mut output,
+            Duration::from_millis(60),
+        );
         assert_eq!(code, 0);
         assert_eq!(output, [] as [u8; 0]);
     }
