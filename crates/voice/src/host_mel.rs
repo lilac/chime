@@ -857,7 +857,7 @@ mod tests {
         ]
         .into_iter()
         .flatten()
-        .find(|d| d.join("real_engine").is_dir() && d.join("tolerances.json").is_file())
+        .find(|d| d.join("real_engine/mel.json").is_file() && d.join("tolerances.json").is_file())
         .or_else(|| skip("CHIME_VOICE_GOLDEN_DIR (golden/voice) / CHIME_GOLDEN_DIR"))
     }
 
