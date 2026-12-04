@@ -73,6 +73,13 @@
 //!   behavior stays V2's (the cache is only touched inside this call).
 //! * Everything here runs eagerly on the command queue of the device and never synchronizes: the
 //!   caller's readback is the only wait.
+//! * Warm the tower up when the model is loaded. Candle builds its Metal kernel libraries from
+//!   source at the first use of a kernel, so the first `encode` of a process is slow and the first
+//!   multi-window one slower still: measured in fresh release processes on an M5 Max, a first 1 s
+//!   encode took 15 to 20 ms with a warm system shader cache, but 191 ms once and 1.9 s once (0.6B
+//!   pack), and the first 15 s encode added 11 to 45 ms. The steady state is 4 to 6 ms for 1 s and
+//!   18 to 28 ms for 15 s (0.6B to Pro with the adapter). One short and one 15 s dummy `encode` at
+//!   load time takes this off the first dictation.
 
 // Remove when `CandleAsrDevice` (WS-V2) mounts the audio tower: until then only the tests use it.
 #![allow(dead_code)]
@@ -2917,7 +2924,7 @@ mod tests {
             .clone()
     }
 
-    /// Time of the whole tower on the 15 s clip (`zh_long_15s`, 1533 mel frames, 199 feature
+    /// Time of the whole tower on the 15 s clip (`zh_long_15s`, 1533 mel frames, 200 feature
     /// rows) for the three models, plus where the host and the device spend it.
     #[test]
     #[ignore = "benchmark"]
