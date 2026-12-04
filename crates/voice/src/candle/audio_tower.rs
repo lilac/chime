@@ -164,6 +164,18 @@ impl AudioLinear {
             .map_err(|e| backend_err(prefix, e))?;
         let base = Linear::load(raw, prefix, spec).map_err(|e| backend_err(prefix, e))?;
         let loras = overlays.remove(prefix).unwrap_or_default();
+        for overlay in &loras {
+            let (n_in, n_out) = (overlay.in_features(), overlay.out_features());
+            if n_in != base.in_features() || n_out != base.out_features() {
+                return Err(VoiceError::InvalidPack(format!(
+                    "LoRA overlay of `{prefix}` maps {n_in} to {n_out} features (rank {}), the \
+                     projection maps {} to {}",
+                    overlay.rank(),
+                    base.in_features(),
+                    base.out_features()
+                )));
+            }
+        }
         let ones = vec![1.0; loras.len()];
         Ok(Self {
             base,
@@ -2193,5 +2205,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_overlay_that_does_not_fit_its_projection_is_rejected_at_load() {
+        let _serial = serial();
+        let device = Device::Cpu;
+        let mut raw = RawTensors::new();
+        put_linear(&mut raw, "p", (6, 8), 16, true, 7, &device);
+        let a = f16_tensor(&noise(2 * 9, 8, 0.5), &[2, 9], &device); // 9 inputs, the projection has 8
+        let b = f16_tensor(&noise(6 * 2, 9, 0.5), &[6, 2], &device);
+        let mut overlays = OverlayMap::new();
+        overlays.insert(
+            "p".into(),
+            vec![LoraOverlay::from_raw(&a, &b, DType::F32).unwrap()],
+        );
+        let err = AudioLinear::load(&mut raw, &mut overlays, "p", None, DType::F32).unwrap_err();
+        assert!(
+            matches!(&err, VoiceError::InvalidPack(m) if m.contains("`p`") && m.contains("9 to 6")),
+            "{err}"
+        );
+    }
+
+    /// `erf` (Abramowitz and Stegun 7.1.26, absolute error below 1.5e-7).
+    fn erf(x: f64) -> f64 {
+        let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+        let poly = t
+            * (0.254_829_592
+                + t * (-0.284_496_736
+                    + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+        let y = 1.0 - poly * (-x * x).exp();
+        if x >= 0.0 { y } else { -y }
+    }
+
+    #[test]
+    fn the_activations_are_the_exact_erf_gelu() {
+        // Candle's `Tensor::gelu` is the tanh approximation, 4.7e-4 off the exact function: the
+        // golden tolerances (f16 noise, 3e-3 and up) cannot tell the two apart, so the activation
+        // of every stage is pinned here on the `f32` CPU path, where the exact form is within 1e-6.
+        let device = Device::Cpu;
+        let tower = tiny_tower(4, &device);
+        let x = synth_mel(100, &device);
+        let (chunks, _) = tower.chunk_mel(&x).unwrap();
+        let mut input = chunks;
+        for stage in 0..3 {
+            let (pre, post) = tower.conv_stage(stage, &input).unwrap();
+            let (pre_v, post_v) = (host(&pre), host(&post));
+            let worst = pre_v
+                .iter()
+                .zip(&post_v)
+                .map(|(&p, &q)| {
+                    let p = f64::from(p);
+                    (p * 0.5 * (1.0 + erf(p / std::f64::consts::SQRT_2)) - f64::from(q)).abs()
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                worst < 1e-5,
+                "stage {stage}: worst deviation from erf-GELU {worst:.2e}"
+            );
+            input = post;
+        }
+        // The encoder and the projector call the same function; keep the tanh form out of them.
+        let source = include_str!("audio_tower.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains(".gelu()"),
+            "Tensor::gelu is the tanh approximation"
+        );
     }
 }
