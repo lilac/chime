@@ -31,7 +31,8 @@ pub trait VoiceBackend: Backend {
 /// Shorthand for the per-utterance audio cache type of a backend.
 pub type AudioCacheOf<B> = <<B as VoiceBackend>::Asr as AsrDevice>::AudioCache;
 
-/// Device-side per-utterance cache of finalized `AuT` windows (`[n_full * 104, 1024]` features).
+/// Device-side per-utterance cache of finalized `AuT` windows (`[n_full * 104, d_text]` features,
+/// `d_text` being the text hidden size: 1024 for the 0.6B pack, 2048 for Pro).
 pub trait AudioCache: Default + Debug {
     /// Drops all cached windows (utterance reset, system-prompt change, PCM timeline change).
     fn reset(&mut self);
