@@ -1,12 +1,13 @@
 //! Candle Qwen3 Instruct decoder (ownership: WS-R): [`CandleChatLm`], the candle implementation of
 //! [`ChatLm`].
 //!
-//! The layers are the kit's `Qwen3Block` (fused QKV and gate/up projections, per-head q/k RMS
-//! norm, `RoPE`, grouped-query attention, `SwiGLU`), the cache is one `KvArena` per request, and
-//! the weights stay packed 4-bit on the device. The optional rewrite `LoRA` of the MLX engine
-//! (`rewrite_lora.safetensors` on `q_proj`, `v_proj`, `o_proj`, `down_proj`, applied unfused as
-//! `out += (x A^T) (B^T * scale)`) is mounted as one kit adapter per layer with `B` pre-scaled in
-//! `f16` exactly like `take_optional_lora`.
+//! The layers are [`RewriteLayer`] (the kit's `Qwen3Block` arithmetic: fused QKV and gate/up
+//! projections, per-head q/k RMS norm, `RoPE`, grouped-query attention, `SwiGLU`, with the rewrite
+//! adapter applied in a form that candle's Metal kernels run fast), the cache is one `KvArena` per
+//! request, and the weights stay packed 4-bit on the device. The optional rewrite `LoRA` of the MLX
+//! engine (`rewrite_lora.safetensors` on `q_proj`, `v_proj`, `o_proj`, `down_proj`, applied unfused
+//! as `out += (x A^T) (B^T * scale)`) is loaded here with `A` and `B` cast to `f16` and `B`
+//! multiplied by the scale in `f16`, exactly like `take_optional_lora`.
 //!
 //! # Activation dtype
 //!
@@ -15,11 +16,14 @@
 //! mounted, so `f32` is the regime of the shipped variant and, for the bare base, removes the
 //! `bf16` rounding noise of the reference instead of copying it.
 //!
-//! # One command stream per token
+//! # No synchronization inside a token
 //!
 //! `forward_tokens` encodes the whole step (embedding, every layer, final norm, `lm_head` of the
 //! last row) without waiting for the device; the only synchronization of a token is the readback
-//! of the sampled id (or of the logits for non-greedy sampling) in `sample_next`.
+//! of the sampled id (or of the logits for non-greedy sampling) in `sample_next`. The device
+//! submits what is encoded in command buffers of `CANDLE_METAL_COMPUTE_PER_BUFFER` kernels (50 by
+//! default, read when the device is created): a decode step is about 25 kernels per layer with
+//! the rewrite `LoRA` and 16 without (by construction).
 
 use std::{
     fs,
@@ -28,12 +32,11 @@ use std::{
 };
 
 use chime_candle::{
-    block::{BlockConfig, Qwen3Block, StepCtx},
+    block::{BlockConfig, StepCtx},
     device::{self, DType, Device, Tensor},
     embedding::Embedding,
     kv::KvShape,
     loader::{self, RawTensors},
-    lora::{BlockLoras, LoraAdapterLayer, LoraOverlay},
     norm::rms_norm,
     quant::{Linear, QuantSpec},
     rope::RopeTables,
@@ -41,7 +44,7 @@ use chime_candle::{
 use chime_nn::QuantConfig;
 use serde::Deserialize;
 
-use super::{backend_error, kv::CandleKv, pack_error, sample};
+use super::{backend_error, kv::CandleKv, layer::RewriteLayer, pack_error, sample};
 use crate::{ChatLm, Qwen3Config, RewriteError, SamplingConfig};
 
 /// Dtype of every activation of the network (see the module docs).
@@ -63,14 +66,11 @@ pub struct CandleChatLm {
     device: Device,
     block: BlockConfig,
     embed: Embedding,
-    blocks: Vec<Qwen3Block>,
+    layers: Vec<RewriteLayer>,
     final_norm: Tensor,
     lm_head: Linear,
     /// Grown on demand by [`Self::rope_tables`].
     rope: RwLock<RopeTables>,
-    /// Scales of the mounted adapters (`[1.0]` with the rewrite `LoRA`, whose scale is folded into
-    /// `B` at load; empty without).
-    lora_scales: Vec<f32>,
 }
 
 impl ChatLm for CandleChatLm {
@@ -167,27 +167,21 @@ impl CandleChatLm {
             )));
         }
 
-        let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for idx in 0..cfg.num_hidden_layers {
             let prefix = format!("model.layers.{idx}");
-            // Norm weights are stored `bf16`; converting them once keeps a cast out of every norm
-            // of every step.
-            for name in [
-                "input_layernorm",
-                "post_attention_layernorm",
-                "self_attn.q_norm",
-                "self_attn.k_norm",
-            ] {
-                cast_if_present(&mut raw, &format!("{prefix}.{name}.weight"))?;
-            }
-            let mut layer =
-                Qwen3Block::load(&mut raw, &prefix, block, layer_spec).map_err(pack_error)?;
-            if let Some(lora) = lora.as_mut()
-                && let Some(loras) = layer_loras(lora, &prefix, device)?
-            {
-                layer.set_loras(loras);
-            }
-            blocks.push(layer);
+            layers.push(
+                RewriteLayer::load(
+                    &mut raw,
+                    lora.as_mut(),
+                    &prefix,
+                    block,
+                    layer_spec,
+                    ACTIVATIONS,
+                    device,
+                )
+                .map_err(pack_error)?,
+            );
         }
 
         let rope = RopeTables::new(
@@ -202,15 +196,10 @@ impl CandleChatLm {
             device: device.clone(),
             block,
             embed,
-            blocks,
+            layers,
             final_norm,
             lm_head,
             rope: RwLock::new(rope),
-            lora_scales: if lora.is_some() {
-                vec![1.0]
-            } else {
-                Vec::new()
-            },
         };
         lm.warm_up()?;
         Ok(lm)
@@ -237,7 +226,7 @@ impl CandleChatLm {
         };
         let b = &self.block;
         let shape = KvShape {
-            layers: self.blocks.len(),
+            layers: self.layers.len(),
             n_kv: b.n_kv_heads,
             head_dim: b.head_dim,
             dtype: ACTIVATIONS,
@@ -253,7 +242,7 @@ impl CandleChatLm {
         let ctx = StepCtx {
             rope: &rope,
             positions: &positions,
-            lora_scales: &self.lora_scales,
+            lora_scales: &[],
         };
         let scale = b.attn_scale();
         let step = arena.begin(ids.len()).map_err(backend_error)?;
@@ -263,9 +252,9 @@ impl CandleChatLm {
             .lookup_batch(ids, 1, ids.len())
             .and_then(|e| e.to_dtype(ACTIVATIONS))
             .map_err(backend_error)?;
-        for (layer, block) in self.blocks.iter().enumerate() {
-            hidden = block
-                .forward(&hidden, &ctx, |q, k, v| step.attend(layer, q, k, v, scale))
+        for (index, layer) in self.layers.iter().enumerate() {
+            hidden = layer
+                .forward(&hidden, &ctx, |q, k, v| step.attend(index, q, k, v, scale))
                 .map_err(backend_error)?;
         }
         arena.commit(step).map_err(backend_error)?;
@@ -358,14 +347,6 @@ fn take_norm(raw: &mut RawTensors, key: &str) -> Result<Tensor, RewriteError> {
         .map_err(pack_error)
 }
 
-/// Converts the tensor `key` of `raw`, when there is one, to the activation dtype.
-fn cast_if_present(raw: &mut RawTensors, key: &str) -> Result<(), RewriteError> {
-    if let Some(w) = raw.get_mut(key) {
-        *w = w.to_dtype(ACTIVATIONS).map_err(pack_error)?;
-    }
-    Ok(())
-}
-
 /// The scale of the `rewrite_lora_config.json` next to the adapter.
 #[derive(Debug, Deserialize)]
 struct RewriteLoraConfig {
@@ -429,31 +410,4 @@ fn load_optional_lora(model_dir: &Path) -> Result<Option<RawTensors>, RewriteErr
         };
     }
     Ok(Some(tensors))
-}
-
-/// The adapter of one layer as a kit stack on `device`: the four projections the rewrite `LoRA`
-/// targets (`q`, `v`, `o`, `down`; other tensors of the file are ignored like the MLX engine
-/// does). `None` when the layer has no adapter tensors.
-fn layer_loras(
-    lora: &mut RawTensors,
-    prefix: &str,
-    device: &Device,
-) -> Result<Option<BlockLoras>, RewriteError> {
-    let mut take = |projection: &str| {
-        LoraOverlay::take(lora, &format!("{prefix}.{projection}"), ACTIVATIONS).map_err(pack_error)
-    };
-    let layer = LoraAdapterLayer {
-        q: take("self_attn.q_proj")?,
-        v: take("self_attn.v_proj")?,
-        o: take("self_attn.o_proj")?,
-        down: take("mlp.down_proj")?,
-        ..LoraAdapterLayer::default()
-    };
-    if layer.is_empty() {
-        return Ok(None);
-    }
-    BlockLoras::stack(&[&layer])
-        .and_then(|stack| stack.to_device(device))
-        .map(Some)
-        .map_err(pack_error)
 }

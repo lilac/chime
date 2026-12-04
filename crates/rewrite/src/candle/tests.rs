@@ -5,14 +5,15 @@
 //! 1. **Self-contained** (no fixtures, run everywhere, on the CPU and on Metal): [`reference`]
 //!    compares a random tiny pack (dense or 4-bit, tied or not, with and without the rewrite
 //!    `LoRA`) logit for logit with an independent `f64` host implementation of the Qwen3 decoder,
-//!    through prefill, incremental decode and KV arena growth; [`generic`] runs the generation tests
-//!    of `model.rs` on a zero-weight pack; [`sampling`] pins the greedy tie rule and the sampler.
+//!    through prefill, incremental decode and KV arena growth; [`adapter`] checks the low-rank
+//!    adapter of the layer at the shapes of Qwen3-1.7B; [`generic`] runs the generation tests of
+//!    `model.rs` on a zero-weight pack; [`sampling`] pins the greedy tie rule and the sampler.
 //! 2. **Gates with the real packs and the real engine's dumps** ([`golden`], `golden/voice/
 //!    real_engine`, `models/rewrite-run-{lora,nolora}`): R.1 greedy token ids and first-step logits
 //!    per prompt under the near-tie rule of `golden/voice/tolerances.json`, the `rewrite_sampler`
 //!    dump bit for bit (in [`sampling`]), R.2 the three greedy rewrites of the A/B driver equal to
-//!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and
-//!    passes; `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
+//!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and passes;
+//!    `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
 //!
 //! | variable | meaning |
 //! |---|---|
@@ -51,6 +52,7 @@
     missing_docs
 )]
 
+mod adapter;
 mod generic;
 mod golden;
 mod reference;
@@ -118,6 +120,10 @@ fn model_pack(voice_golden: &Path, name: &str) -> Option<PathBuf> {
     .map(|m| m.join(name))
     .find(|d| d.join("model.safetensors").is_file() && d.join("config.json").is_file())
     .or_else(|| skip(&format!("the pack models/{name} (CHIME_MODELS)")))
+}
+
+fn device_name(device: &Device) -> &'static str {
+    device::name(device)
 }
 
 fn gpu() -> Option<Device> {

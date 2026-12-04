@@ -551,7 +551,7 @@ fn the_engine_matches_an_independent_f64_decoder_through_prefill_and_decode() {
 
 #[test]
 fn a_chunked_prefill_and_a_long_decode_agree_with_one_shot_prefill() {
-    // 300 single-token steps outgrow the arena (prompt + 256 positions): the cache must grow
+    // 300 single-token steps outgrow the arena (prompt + 128 positions): the cache must grow
     // without changing a single row it already holds.
     let spec = SPECS[1];
     let dir = tempdir().unwrap();

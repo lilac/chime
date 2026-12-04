@@ -17,6 +17,7 @@
 //! own rounding noise of a tie (see `tests.rs` for the measured agreement).
 
 mod kv;
+mod layer;
 mod lm;
 mod sample;
 #[cfg(test)]

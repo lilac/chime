@@ -12,9 +12,9 @@ use chime_candle::{
     kv::{KvArena, KvShape},
 };
 
-/// Positions reserved beyond the prompt when the arena is created: most rewrites are a few dozen
-/// tokens, so growth is the exception.
-const HEADROOM: usize = 256;
+/// Positions reserved beyond the prompt when the arena is created (224 KiB each with the 28 layers
+/// of Qwen3-1.7B in `f32`): most rewrites are a few dozen tokens, so growth is the exception.
+const HEADROOM: usize = 128;
 
 /// Candle per-request KV cache.
 #[derive(Debug, Default)]
@@ -24,14 +24,14 @@ pub struct CandleKv {
 
 impl CandleKv {
     /// Number of cached positions (the `RoPE` offset of the next token).
-    #[must_use]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
         self.arena.as_ref().map_or(0, KvArena::offset)
     }
 
     /// Whether nothing is cached yet.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
