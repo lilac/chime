@@ -25,6 +25,14 @@
 //!   rows are written in one append per layer. Candidate scoring uses the same pass with an
 //!   explicit tree (`RowParent::Row`), so `N` candidate tokens are `N` rows, not a padded `[B,
 //!   L_max]` rectangle.
+//! * **The attention reads only what a row sees.** The plan lists, per row, the shared prefix run
+//!   and the row's own positions; the fork's ragged decode kernel reads exactly those (the dense
+//!   `[rows, arena tail]` mask of the composed attention is only built when the composed code
+//!   runs), so the cost of a step follows the length of its rows, not the length of the arena tail
+//!   that every discarded beam leaves behind, and nothing is ever copied: this is the zero-copy
+//!   "tree" design of the decode-step spike with the purpose-built kernel that the spike's bound
+//!   asks for. Through [`RaggedStep::layer`] the whole attention of a layer (q / k norm, rotation,
+//!   cache write and attention) is one dispatch.
 //!
 //! One step at a time: a [`RaggedStep`] or a [`CachedStep`] claims the arena from planning to
 //! `finish` / `commit` / drop, because every step allocates its positions at the free tail. A
