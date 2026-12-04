@@ -34,7 +34,7 @@ use std::ops::Range;
 
 use candle_nn::ops;
 
-use crate::device::{DType, Device, Error, Result, Tensor};
+use crate::device::{DType, Device, Error, Result, Tensor, is_empty};
 
 /// Which keys a query may see.
 #[derive(Debug, Clone, Copy)]
@@ -48,18 +48,22 @@ pub enum Mask<'a> {
     /// An additive mask broadcastable to `[batch, n_heads, q_len, kv_len]` (typically
     /// `[batch, 1, q_len, kv_len]` or `[batch, 1, 1, kv_len]`): added to the scaled scores, `-inf`
     /// removes a key. Any float dtype (converted to the dtype of `q`). A query that sees no key
-    /// gets a zero output.
+    /// gets a zero output (also when there is no key at all, `kv_len == 0`).
     Additive(&'a Tensor),
 }
 
 /// `softmax(scale * q k^T + mask) v` with grouped-query heads; see the [module docs](self) for
 /// shapes and numerics.
 ///
+/// No query (`q_len == 0`, or an empty batch) gives the empty `[batch, n_heads, 0, head_dim]`;
+/// queries over no key (`kv_len == 0`) see nothing and get zeros (as with a fully masked row). No
+/// kernel runs in either case.
+///
 /// # Errors
 ///
 /// Fails when the shapes are inconsistent (`n_heads` not a multiple of `n_kv_heads`, different
-/// head sizes, a mask that does not broadcast), on a dtype or device mismatch, or when an
-/// additive mask or a causal mask is requested with `q_len > kv_len`.
+/// head sizes, a mask that does not broadcast), on a dtype or device mismatch, or when a causal
+/// mask is requested with `q_len > kv_len`.
 pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, mask: Mask<'_>) -> Result<Tensor> {
     let dims = check_shapes(q, k, v)?;
     if !fused_supported(q, &dims, &mask) {
@@ -134,7 +138,7 @@ const FUSED_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
     if !q.device().is_metal()
         || !FUSED_HEAD_DIMS.contains(&d.head_dim)
-        || d.q_len == 0
+        || is_empty(q)
         || d.kv_len == 0
         || !matches!(q.dtype(), DType::F16 | DType::BF16 | DType::F32)
     {
@@ -162,6 +166,34 @@ fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
     }
 }
 
+/// Checks that `mask` fits the problem `d`: a causal mask needs `q_len <= kv_len`, an additive one
+/// must broadcast to `[batch, n_heads, q_len, kv_len]`.
+fn check_mask(mask: &Mask<'_>, d: &Dims) -> Result<()> {
+    match mask {
+        Mask::Causal if d.q_len > d.kv_len => Err(Error::Msg(format!(
+            "attention: a causal mask needs at most as many queries ({}) as keys ({})",
+            d.q_len, d.kv_len
+        ))),
+        Mask::None | Mask::Causal => Ok(()),
+        Mask::Additive(m) => {
+            let md = m.dims();
+            if md.len() == 4
+                && md[3] == d.kv_len
+                && [1, d.q_len].contains(&md[2])
+                && [1, d.batch].contains(&md[0])
+                && [1, d.n_heads].contains(&md[1])
+            {
+                Ok(())
+            } else {
+                Err(Error::Msg(format!(
+                    "attention: mask {md:?} does not broadcast to [{}, {}, {}, {}]",
+                    d.batch, d.n_heads, d.q_len, d.kv_len
+                )))
+            }
+        }
+    }
+}
+
 /// The composed (matmul + softmax) implementation of [`sdpa`]: runs on every device and is the
 /// reference the fused kernels are tested against. Same contract as [`sdpa`]; slower on Metal.
 ///
@@ -177,6 +209,12 @@ pub fn sdpa_composed(
     mask: Mask<'_>,
 ) -> Result<Tensor> {
     let d = check_shapes(q, k, v)?;
+    check_mask(&mask, &d)?;
+    if is_empty(q) || d.kv_len == 0 {
+        // No query: the empty output. No key: every query sees nothing, so the output is zero (the
+        // softmax over no key is undefined, and a zero-length dispatch panics on Metal).
+        return Tensor::zeros(q.shape(), q.dtype(), q.device());
+    }
     let (b, hkv, g) = (d.batch, d.n_kv_heads, d.n_heads / d.n_kv_heads);
     let (tq, tk) = (d.q_len, d.kv_len);
     // Heads that share a key/value head are stacked along the query axis: [b, hkv, g * tq, hd].
@@ -193,11 +231,6 @@ pub fn sdpa_composed(
     let (scores, may_be_empty) = match mask {
         Mask::None => (scores, false),
         Mask::Causal => {
-            if tq > tk {
-                return Err(Error::Msg(format!(
-                    "attention: a causal mask needs at most as many queries ({tq}) as keys ({tk})"
-                )));
-            }
             let mut m = vec![0f32; tq * tk];
             for i in 0..tq {
                 for j in (i + tk - tq + 1)..tk {
@@ -208,24 +241,13 @@ pub fn sdpa_composed(
             (scores.broadcast_add(&m)?, false)
         }
         Mask::Additive(m) => {
+            // `check_mask` verified that the dimensions broadcast.
             let md = m.dims();
-            if md.len() != 4 || md[3] != tk || ![1, tq].contains(&md[2]) || ![1, b].contains(&md[0])
-            {
-                return Err(Error::Msg(format!(
-                    "attention: mask {md:?} does not broadcast to [{b}, {}, {tq}, {tk}]",
-                    d.n_heads
-                )));
-            }
             let m = m.to_dtype(DType::F32)?;
             let m = if md[1] == 1 {
                 m.reshape((md[0], 1, 1, md[2], tk))?
-            } else if md[1] == d.n_heads {
-                m.reshape((md[0], hkv, g, md[2], tk))?
             } else {
-                return Err(Error::Msg(format!(
-                    "attention: mask {md:?} does not broadcast to [{b}, {}, {tq}, {tk}]",
-                    d.n_heads
-                )));
+                m.reshape((md[0], hkv, g, md[2], tk))?
             };
             (scores.broadcast_add(&m)?, true)
         }
@@ -378,6 +400,10 @@ pub fn sdpa_ragged(
             plan.rows(),
             plan.kv_len()
         )));
+    }
+    if rows == 0 {
+        // No row (a plan never has a row without a key): nothing to attend.
+        return Tensor::zeros(q.shape(), q.dtype(), q.device());
     }
     let k = k.narrow(2, 0, plan.kv_len())?;
     let v = v.narrow(2, 0, plan.kv_len())?;
@@ -710,6 +736,87 @@ mod tests {
             assert!(sdpa(&q3, &k3, &v3, 0.125, Mask::None).is_err());
             let kf = k.to_dtype(DType::F32).unwrap();
             assert!(sdpa(&q, &kf, &v, 0.125, Mask::None).is_err());
+        }
+    }
+
+    /// No query gives the empty output and no key gives zeros, without a kernel: a zero-length
+    /// dispatch panics on Metal (and poisons the device for the process).
+    #[test]
+    fn no_query_gives_the_empty_output_and_no_key_gives_zeros() {
+        for device in devices() {
+            for dtype in [DType::F16, DType::F32] {
+                for d in [64usize, 128] {
+                    let case = |b, tq, tk| Case {
+                        b,
+                        hq: 4,
+                        hkv: 2,
+                        tq,
+                        tk,
+                        d,
+                    };
+                    for run in [sdpa, sdpa_composed] {
+                        // no query, no key, nothing, an empty batch
+                        for (b, tq, tk) in [(1, 0, 5), (1, 0, 0), (0, 3, 5)] {
+                            let (q, k, v) = make(&case(b, tq, tk), 5, dtype, &device);
+                            for mask in [Mask::None, Mask::Causal] {
+                                let out = run(&q, &k, &v, 0.125, mask).unwrap();
+                                assert_eq!(
+                                    (out.dims(), out.dtype()),
+                                    (&[b, 4, tq, d][..], dtype),
+                                    "{b}x{tq}x{tk} {dtype:?} d={d}"
+                                );
+                            }
+                        }
+                        // queries over no key see nothing: zeros, whatever the (empty) mask says
+                        let (q, k, v) = make(&case(1, 3, 0), 6, dtype, &device);
+                        let out = run(&q, &k, &v, 0.125, Mask::None).unwrap();
+                        assert_eq!(out.dims(), &[1, 4, 3, d]);
+                        assert!(to_f32(&out).unwrap().iter().all(|&x| x == 0.0));
+                        let mask = tensor(&[], &[1, 1, 3, 0], dtype, &device).unwrap();
+                        let out = run(&q, &k, &v, 0.125, Mask::Additive(&mask)).unwrap();
+                        assert!(to_f32(&out).unwrap().iter().all(|&x| x == 0.0));
+                        // a causal mask still needs as many keys as queries; a mask that does
+                        // not broadcast is still an error
+                        assert!(run(&q, &k, &v, 0.125, Mask::Causal).is_err());
+                        let bad = tensor(&[0.0; 6], &[1, 1, 3, 2], dtype, &device).unwrap();
+                        assert!(run(&q, &k, &v, 0.125, Mask::Additive(&bad)).is_err());
+                    }
+                }
+            }
+            // ragged attention of no row, over an arena with and without positions
+            let k = tensor(
+                &noise(2 * 8 * 64, 2, 1.0),
+                &[1, 2, 8, 64],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let q = tensor(&[], &[0, 4, 1, 64], DType::F16, &device).unwrap();
+            for kv_len in [4, 0] {
+                let plan = RaggedPlan::new(vec![], kv_len, DType::F16, &device).unwrap();
+                let out = sdpa_ragged(&q, &k, &k, &plan, 0.125).unwrap();
+                assert_eq!(out.dims(), &[0, 4, 1, 64]);
+            }
+            // and the device still computes
+            let (q, k, v) = make(
+                &Case {
+                    b: 1,
+                    hq: 4,
+                    hkv: 2,
+                    tq: 2,
+                    tk: 5,
+                    d: 64,
+                },
+                7,
+                DType::F16,
+                &device,
+            );
+            assert!(
+                to_f32(&sdpa(&q, &k, &v, 0.125, Mask::None).unwrap())
+                    .unwrap()
+                    .iter()
+                    .any(|&x| x != 0.0)
+            );
         }
     }
 

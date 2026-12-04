@@ -42,8 +42,15 @@
 //! beyond it; truncating (`keep < offset`) is in place only while the arena is unshared;
 //! otherwise the owner moves to a fresh arena holding a copy of the kept prefix and the handles
 //! keep the old one. Handles of different arenas can be mixed in one step (a parent of a foreign
-//! arena is imported into the step's arena once), so a step is always correct, never a silent
-//! `continue`.
+//! arena is imported into the step's arena once; an empty one has nothing to import), so a step is
+//! always correct, never a silent `continue`.
+//!
+//! # Empty prefixes and steps
+//!
+//! A prefix of no token is a valid root (`ensure_prefix_cached([])`): a step from it sees only its
+//! own token, in the arena of the root or mixed with other lineages. A step of no token
+//! (`begin(0)`) appends and attends nothing. No kernel is ever dispatched on zero positions (that
+//! panics on Metal, see [`crate::device`]).
 //!
 //! # Growth and reuse
 //!
@@ -253,6 +260,10 @@ impl ArenaStorage {
         self.check_layer(layer)?;
         self.check_new(k, rows, "keys")?;
         self.check_new(v, rows, "values")?;
+        if rows == 0 {
+            // A step of no tokens writes nothing: no dispatch.
+            return Ok(());
+        }
         kv_append_rows(&self.keys[layer], k, offsets)?;
         kv_append_rows(&self.values[layer], v, offsets)
     }
@@ -384,9 +395,9 @@ impl KvArena {
         self.truncate(0)
     }
 
-    /// Starts a step that will append `new_tokens` positions at `offset()`: makes room (growing or
-    /// copy-on-write when needed) and uploads the append offset once. Nothing is committed until
-    /// [`Self::commit`].
+    /// Starts a step that will append `new_tokens` positions at `offset()` (possibly none): makes
+    /// room (growing or copy-on-write when needed) and uploads the append offset once. Nothing is
+    /// committed until [`Self::commit`].
     ///
     /// # Errors
     ///
@@ -543,7 +554,8 @@ impl CachedStep {
 
     /// Appends the new `k` / `v` of `layer` and attends over the whole cache
     /// `0..start() + len()`: `q[1, n_heads, len(), head_dim]`, result the same shape. Causal
-    /// (lower-right aligned) for `len() > 1`, unmasked for a single token (MLX's rule).
+    /// (lower-right aligned) for `len() > 1`, unmasked for a single token (MLX's rule); a step of
+    /// no token returns the empty output.
     ///
     /// # Errors
     ///
@@ -635,8 +647,8 @@ impl BeamKvHandle {
     }
 
     /// The keys and values of `layer` in logical order, `[1, n_kv, seq_len, head_dim]` each (a
-    /// gathering copy). For tests, exports and debugging (the host KV taps of the conformance
-    /// suites); the hot path never calls it.
+    /// gathering copy; empty tensors for a handle of no token). For tests, exports and debugging
+    /// (the host KV taps of the conformance suites); the hot path never calls it.
     ///
     /// # Errors
     ///
@@ -644,6 +656,17 @@ impl BeamKvHandle {
     pub fn gather_layer(&self, layer: usize) -> Result<(Tensor, Tensor)> {
         let store = self.store.resolve();
         store.check_layer(layer)?;
+        if self.seq_len() == 0 {
+            // Nothing to gather (a zero-length gather panics on Metal).
+            let empty = || {
+                Tensor::zeros(
+                    (1, store.shape.n_kv, 0, store.shape.head_dim),
+                    store.shape.dtype,
+                    &store.device,
+                )
+            };
+            return Ok((empty()?, empty()?));
+        }
         let mut idx: Vec<u32> = (self.lo..self.hi).map(to_word).collect::<Result<_>>()?;
         idx.extend(chain_positions(self.chain.as_ref()));
         let idx = Tensor::from_vec(idx, self.seq_len(), &store.device)?;
@@ -702,8 +725,9 @@ impl RaggedStep {
     /// Plans a step whose rows extend `parents` (arbitrary mix of handles and earlier rows).
     ///
     /// All new keys and values go to consecutive free positions of the step's arena (the arena
-    /// of the first handle; handles of other arenas are imported, a full arena grows). Nothing is
-    /// claimed until [`Self::finish`] keeps the children.
+    /// of the first handle; handles of other arenas are imported, a full arena grows; a handle of
+    /// no token has nothing to import). Nothing is claimed until [`Self::finish`] keeps the
+    /// children.
     ///
     /// # Errors
     ///
@@ -927,6 +951,11 @@ fn import_foreign(primary: &Arc<ArenaStorage>, imports: &mut [Import]) -> Result
     for imp in imports {
         imp.dest = cursor;
         let len = imp.handle.seq_len();
+        if len == 0 {
+            // An empty parent has nothing to copy: its context is the empty range at `cursor` (a
+            // zero-length gather panics on Metal).
+            continue;
+        }
         let mut idx: Vec<u32> = (imp.handle.lo..imp.handle.hi)
             .map(to_word)
             .collect::<Result<_>>()?;
@@ -1470,6 +1499,162 @@ mod tests {
             );
             let next = RaggedStep::beams(&[&kids[1], &root]).unwrap();
             check_step(&next, &[vec![6], vec![]], &[7, 8], 22, &device);
+        }
+    }
+
+    #[test]
+    fn an_empty_parent_of_another_arena_is_imported_without_a_copy() {
+        // A foreign parent of no token has nothing to gather (a zero-length gather panics on Metal
+        // and poisons the device for the process): its row sees only its own token.
+        for device in devices() {
+            let a = KvArena::new(shape(), 4, &device).unwrap(); // no token
+            let mut b = KvArena::new(shape(), 16, &device).unwrap();
+            append_and_check(&mut b, &[], &[40, 41, 42], 1, &device);
+            let (ra, rb) = (a.to_beam_kv(), b.to_beam_kv());
+            assert!(!ra.same_arena(&rb));
+            let p: Vec<usize> = vec![40, 41, 42];
+
+            // the empty foreign parent after, before and around non-empty ones
+            let s1 = RaggedStep::beams(&[&rb, &ra]).unwrap();
+            check_step(&s1, &[p.clone(), vec![]], &[60, 61], 2, &device);
+            let kids1 = s1.finish(true).unwrap();
+            let s2 = RaggedStep::beams(&[&ra, &rb]).unwrap();
+            check_step(&s2, &[vec![], p.clone()], &[62, 63], 3, &device);
+            let kids2 = s2.finish(true).unwrap();
+            let s3 = RaggedStep::beams(&[&ra, &rb, &ra]).unwrap();
+            check_step(&s3, &[vec![], p.clone(), vec![]], &[64, 65, 66], 4, &device);
+            drop(s3);
+
+            // the children of both lineages (and the empty roots) keep working as parents
+            let s4 = RaggedStep::beams(&[&kids1[1], &kids2[0], &ra, &kids1[0], &rb]).unwrap();
+            let with = |extra: usize| -> Vec<usize> { p.iter().copied().chain([extra]).collect() };
+            check_step(
+                &s4,
+                &[vec![61], vec![62], vec![], with(60), p.clone()],
+                &[70, 71, 72, 73, 74],
+                5,
+                &device,
+            );
+            let kids4 = s4.finish(true).unwrap();
+            assert_eq!(
+                kids4.iter().map(BeamKvHandle::seq_len).collect::<Vec<_>>(),
+                [2, 2, 1, 5, 4]
+            );
+            // and the gathered contexts are exact (the child of an empty parent holds only its
+            // own token)
+            for (kid, toks) in kids4.iter().zip([
+                vec![61usize, 70],
+                vec![62, 71],
+                vec![72],
+                with(60).into_iter().chain([73]).collect(),
+                with(74),
+            ]) {
+                for l in 0..LAYERS {
+                    let (k, v) = kid.gather_layer(l).unwrap();
+                    assert_eq!(
+                        to_f32(&k).unwrap(),
+                        to_f32(&block_tensor(&toks, l, 0, &device)).unwrap()
+                    );
+                    assert_eq!(
+                        to_f32(&v).unwrap(),
+                        to_f32(&block_tensor(&toks, l, 1, &device)).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gather_of_an_empty_handle_is_empty_and_a_step_of_no_tokens_changes_nothing() {
+        for device in devices() {
+            let mut arena = KvArena::new(shape(), 8, &device).unwrap();
+            let empty = arena.to_beam_kv();
+            for l in 0..LAYERS {
+                let (k, v) = empty.gather_layer(l).unwrap();
+                assert_eq!(k.dims(), &[1, N_KV, 0, HD]);
+                assert_eq!((v.dims(), k.dtype()), (&[1, N_KV, 0, HD][..], DType::F16));
+                assert_eq!(to_f32(&k).unwrap().len(), 0);
+            }
+            assert!(empty.gather_layer(LAYERS).is_err());
+
+            // a step of no tokens (an empty prefill) appends nothing and attends nothing
+            let attend_nothing = |step: &CachedStep| {
+                for l in 0..LAYERS {
+                    let q = queries(0, 1, true, &device);
+                    let kv = block_tensor(&[], l, 0, &device);
+                    let out = step.attend(l, &q, &kv, &kv, scale()).unwrap();
+                    assert_eq!(out.dims(), &[1, HQ, 0, HD]);
+                }
+            };
+            let step = arena.begin(0).unwrap();
+            attend_nothing(&step);
+            arena.commit(step).unwrap();
+            assert!(arena.is_empty());
+            // ... also on a filled arena, which stays as it was
+            append_and_check(&mut arena, &[], &[0, 1, 2], 2, &device);
+            let step = arena.begin(0).unwrap();
+            attend_nothing(&step);
+            arena.commit(step).unwrap();
+            assert_cached(&arena, &[0, 1, 2]);
+        }
+    }
+
+    /// A small deterministic generator (an LCG) for the randomized test.
+    struct Lcg(u64);
+
+    impl Lcg {
+        /// A number in `0..bound`.
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % bound
+        }
+    }
+
+    #[test]
+    fn randomized_steps_over_mixed_lineages_and_empty_roots_match_the_reference() {
+        // Roots in four arenas (two of them empty, one that has to grow while it is filled), and
+        // random steps whose rows extend random members of a pool of handles from all of them:
+        // every step mixes lineages and, often, empty parents.
+        for device in devices() {
+            let mut rng = Lcg(0x5eed);
+            let prompts: [Vec<usize>; 4] = [vec![], vec![0, 1, 2], vec![], (10..19).collect()];
+            let mut pool: Vec<(BeamKvHandle, Vec<usize>)> = Vec::new();
+            let mut owners = Vec::new();
+            for (i, prompt) in prompts.iter().enumerate() {
+                let mut arena = KvArena::new(shape(), if i == 3 { 4 } else { 8 }, &device).unwrap();
+                if !prompt.is_empty() {
+                    append_and_check(&mut arena, &[], prompt, 1 + i as u64, &device);
+                }
+                pool.push((arena.to_beam_kv(), prompt.clone()));
+                owners.push(arena);
+            }
+            let mut next_tok = 100;
+            for round in 0..30u64 {
+                let rows = 1 + rng.below(6);
+                let picks: Vec<usize> = (0..rows).map(|_| rng.below(pool.len())).collect();
+                let parents: Vec<&BeamKvHandle> = picks.iter().map(|&i| &pool[i].0).collect();
+                let ctxs: Vec<Vec<usize>> = picks.iter().map(|&i| pool[i].1.clone()).collect();
+                let new: Vec<usize> = (next_tok..next_tok + rows).collect();
+                next_tok += rows;
+                let step = RaggedStep::beams(&parents).unwrap();
+                check_step(&step, &ctxs, &new, 1000 + round, &device);
+                if rng.below(3) != 0 {
+                    for ((kid, mut ctx), tok) in
+                        step.finish(true).unwrap().into_iter().zip(ctxs).zip(new)
+                    {
+                        ctx.push(tok);
+                        if pool.len() >= 14 {
+                            // forget a random descendant, never one of the four roots
+                            let victim = 4 + rng.below(pool.len() - 4);
+                            pool.swap_remove(victim);
+                        }
+                        pool.push((kid, ctx));
+                    }
+                }
+            }
         }
     }
 

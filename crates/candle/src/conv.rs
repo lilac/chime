@@ -11,7 +11,7 @@
 //! The activation of that tower, [`gelu`], lives here too: it is the exact (erf) GELU of
 //! `mlx_rs::nn::gelu`, not candle's tanh approximation.
 
-use crate::device::{DType, Device, Error, Result, Tensor};
+use crate::device::{DType, Device, Error, Result, Tensor, is_empty};
 
 /// A prepared 2-D convolution with an optional bias (`mlx_rs::ops::conv2d` + bias add).
 #[derive(Debug, Clone)]
@@ -69,19 +69,38 @@ impl Conv2dNhwc {
     }
 
     /// Applies the convolution (and the bias) to `x[N, H, W, in]`, returning
-    /// `[N, H', W', out]` in the dtype of `x`.
+    /// `[N, H', W', out]` in the dtype of `x` (an empty batch, `N == 0`, gives the empty result).
     ///
     /// # Errors
     ///
-    /// Fails when `x` is not 4-D with `in` channels, or on a dtype or device mismatch.
+    /// Fails when `x` is not 4-D with `in` channels, when a spatial dimension is empty or smaller
+    /// than the kernel, or on a dtype or device mismatch.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (_, _, _, c_in) = x.dims4()?;
-        let (c_out, w_in, _, _) = self.weight.dims4()?;
+        let (batch, height, width, c_in) = x.dims4()?;
+        let (c_out, w_in, kh, kw) = self.weight.dims4()?;
         if c_in != w_in {
             return Err(Error::Msg(format!(
                 "conv2d: input {:?} has {c_in} channels, the weight takes {w_in}",
                 x.shape()
             )));
+        }
+        if is_empty(x) {
+            // A zero-length convolution panics on Metal: size the empty result by hand.
+            let out_len = |len: usize, kernel: usize| -> Option<usize> {
+                if len == 0 {
+                    return None;
+                }
+                (len + 2 * self.pad.0)
+                    .checked_sub(kernel)
+                    .map(|span| span / self.stride.0 + 1)
+            };
+            return match (batch, out_len(height, kh), out_len(width, kw)) {
+                (0, Some(ho), Some(wo)) => Tensor::zeros((0, ho, wo, c_out), x.dtype(), x.device()),
+                _ => Err(Error::Msg(format!(
+                    "conv2d: input {:?} has an empty or too small spatial dimension",
+                    x.shape()
+                ))),
+            };
         }
         let compute = self.weight.dtype();
         let to_compute = |t: &Tensor| -> Result<Tensor> {
@@ -341,6 +360,51 @@ mod tests {
                     vec![1, 32, 25, 16],
                     vec![1, 16, 13, 16]
                 ]
+            );
+        }
+    }
+
+    /// An empty batch convolves to an empty result (a zero-length convolution panics on Metal and
+    /// poisons the device for the process); an empty or too small spatial dimension is an error.
+    #[test]
+    fn a_convolution_of_an_empty_batch_is_empty() {
+        for device in devices() {
+            let w = tensor(
+                &noise(3 * 3 * 3 * 2, 1, 0.5),
+                &[3, 3, 3, 2],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let b = tensor(&noise(3, 2, 0.5), &[3], DType::F16, &device).unwrap();
+            for dtype in [DType::F16, DType::F32] {
+                let none = tensor(&[], &[0, 8, 8, 2], dtype, &device).unwrap();
+                let y = conv2d_nhwc(&none, &w, Some(&b), (2, 2), (1, 1)).unwrap();
+                assert_eq!((y.dims(), y.dtype()), (&[0, 4, 4, 3][..], dtype));
+                let conv = Conv2dNhwc::new(&w, None, (1, 1), (0, 0)).unwrap();
+                assert_eq!(conv.forward(&none).unwrap().dims(), &[0, 6, 6, 3]);
+                assert_eq!(gelu(&none).unwrap().dims(), &[0, 8, 8, 2]);
+                // an empty spatial dimension, a kernel larger than the input, a wrong channel count
+                let flat = tensor(&[], &[1, 0, 8, 2], dtype, &device).unwrap();
+                assert!(conv2d_nhwc(&flat, &w, None, (2, 2), (1, 1)).is_err());
+                let tiny = tensor(&[], &[0, 1, 1, 2], dtype, &device).unwrap();
+                assert!(conv2d_nhwc(&tiny, &w, None, (1, 1), (0, 0)).is_err());
+                let wide = tensor(&[], &[0, 8, 8, 5], dtype, &device).unwrap();
+                assert!(conv2d_nhwc(&wide, &w, None, (2, 2), (1, 1)).is_err());
+            }
+            // the device still computes
+            let x = tensor(
+                &noise(8 * 8 * 2, 3, 1.0),
+                &[1, 8, 8, 2],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            assert_eq!(
+                conv2d_nhwc(&x, &w, Some(&b), (2, 2), (1, 1))
+                    .unwrap()
+                    .dims(),
+                &[1, 4, 4, 3]
             );
         }
     }

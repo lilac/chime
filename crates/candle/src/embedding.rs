@@ -15,7 +15,7 @@
 use candle_nn::ops::log_softmax;
 
 use crate::{
-    device::{D, DType, Device, Error, Result, Tensor},
+    device::{D, DType, Device, Error, Result, Tensor, cast, is_empty},
     loader::{RawTensors, take},
     quant::{AffineQTensor, Linear, QuantSpec, affine_from_tensors, take_quant_tensors},
 };
@@ -97,6 +97,10 @@ impl Embedding {
             Self::Dense { weight } => {
                 let mut out_dims = ids.dims().to_vec();
                 out_dims.push(weight.dim(1)?);
+                if is_empty(ids) {
+                    // No id: no gather (a zero-length gather panics on Metal).
+                    return Tensor::zeros(out_dims, weight.dtype(), weight.device());
+                }
                 let flat = ids.flatten_all()?;
                 if flat.device().is_cpu() {
                     // Dense tables do not occur in the Chime packs; ids on the CPU are checked,
@@ -169,14 +173,20 @@ impl Embedding {
 
     /// Exact next-token log-probabilities: `log_softmax(project_logits(hidden))` over the whole
     /// vocabulary, **computed in F32** (the logits are cast first), returned as F32
-    /// `[..., vocab]`. This is the head of the prefix cache, of candidate scoring and of the
-    /// exact (non-SNLM) beam step; the SNLM step uses [`Self::rows_dot`] instead.
+    /// `[..., vocab]` (an empty tensor for no row). This is the head of the prefix cache, of
+    /// candidate scoring and of the exact (non-SNLM) beam step; the SNLM step uses
+    /// [`Self::rows_dot`] instead.
     ///
     /// # Errors
     ///
     /// Fails on a shape, dtype or device mismatch.
     pub fn log_probs(&self, hidden: &Tensor) -> Result<Tensor> {
-        let logits = self.project_logits(hidden)?.to_dtype(DType::F32)?;
+        let logits = cast(&self.project_logits(hidden)?, DType::F32)?;
+        if is_empty(&logits) {
+            // No row to normalize: `log_softmax` of nothing is an error on the CPU and a panic on
+            // Metal.
+            return Ok(logits);
+        }
         log_softmax(&logits, D::Minus1)
     }
 
@@ -184,7 +194,7 @@ impl Embedding {
     /// dtype of `h`, F32 accumulation. Only the `ids.len()` selected rows are read and
     /// multiplied (the self-normalizing head: `rows_dot(h, allowed) - snlm_log_z`); duplicate and
     /// unsorted ids are fine, ids beyond the table are clamped to the last row like
-    /// [`Self::lookup_slice`].
+    /// [`Self::lookup_slice`]. No id gives `[..., 0]`.
     ///
     /// # Errors
     ///
@@ -194,6 +204,10 @@ impl Embedding {
         match self {
             Self::Affine { w } => w.matmul_t_rows(h, &rows),
             Self::Dense { weight } => {
+                if ids.is_empty() {
+                    // No candidate row: no gather (a zero-length gather panics on Metal).
+                    return self.no_rows(h);
+                }
                 let selected = weight.index_select(&rows.to_device(weight.device())?, 0)?;
                 Linear::Dense {
                     weight_t: selected.t()?,
@@ -202,6 +216,22 @@ impl Embedding {
                 .forward(h)
             }
         }
+    }
+
+    /// The `[..., 0]` scores of `h[..., dim]` over no candidate row.
+    fn no_rows(&self, h: &Tensor) -> Result<Tensor> {
+        let mut dims = h.dims().to_vec();
+        match dims.last_mut() {
+            Some(last) if *last == self.dim() => *last = 0,
+            _ => {
+                return Err(Error::Msg(format!(
+                    "rows_dot: hidden states {:?} do not match the table width {}",
+                    h.shape(),
+                    self.dim()
+                )));
+            }
+        }
+        Tensor::zeros(dims, h.dtype(), h.device())
     }
 
     /// `ids` clamped to the table and uploaded as a CPU `U32` tensor.
@@ -399,6 +429,36 @@ mod tests {
                 let tied = e.to_tied_linear().forward(&h).unwrap();
                 let (max, _) = diff(&to_f32(&tied).unwrap(), &to_f32(&got).unwrap());
                 assert!(max < 1e-3, "tied head {max}");
+            }
+        }
+    }
+
+    /// No row and no id are legal inputs: the result is empty on every device (a zero-length
+    /// gather, cast or reduction panics on Metal and poisons the device for the process).
+    #[test]
+    fn heads_and_lookups_of_nothing_are_empty_on_every_device() {
+        for device in devices() {
+            for quantized in [true, false] {
+                let e = table(&device, quantized);
+                let none = tensor(&[], &[0, DIM], DType::F16, &device).unwrap();
+                // lookups of no id, from host ids and from an id tensor of any rank
+                assert_eq!(e.lookup_slice(&[]).unwrap().dims(), &[0, DIM]);
+                assert_eq!(e.lookup_batch(&[], 2, 0).unwrap().dims(), &[2, 0, DIM]);
+                let ids = Tensor::from_vec(Vec::<u32>::new(), (2, 0), &device).unwrap();
+                assert_eq!(e.lookup_ids(&ids).unwrap().dims(), &[2, 0, DIM]);
+                // the heads over no row
+                assert_eq!(e.project_logits(&none).unwrap().dims(), &[0, VOCAB]);
+                let lp = e.log_probs(&none).unwrap();
+                assert_eq!((lp.dims(), lp.dtype()), (&[0, VOCAB][..], DType::F32));
+                assert_eq!(e.rows_dot(&none, &[1, 2]).unwrap().dims(), &[0, 2]);
+                // the SNLM head over no candidate id, and a width that does not fit the table
+                let h = tensor(&noise(2 * DIM, 4, 1.0), &[2, DIM], DType::F16, &device).unwrap();
+                let rows = e.rows_dot(&h, &[]).unwrap();
+                assert_eq!((rows.dims(), rows.dtype()), (&[2, 0][..], DType::F16));
+                let narrow = tensor(&noise(2 * 7, 4, 1.0), &[2, 7], DType::F16, &device).unwrap();
+                assert!(e.rows_dot(&narrow, &[]).is_err(), "quantized={quantized}");
+                // and the device is still usable
+                assert_eq!(e.log_probs(&h).unwrap().dims(), &[2, VOCAB]);
             }
         }
     }

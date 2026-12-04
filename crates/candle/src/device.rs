@@ -14,6 +14,19 @@
 //! The module also re-exports the candle types that appear in the signatures of the whole kit, so
 //! that the engine crates, which depend on `chime-candle` only, name them through the kit and
 //! always get exactly the candle build (the Chime fork) the kit was compiled against.
+//!
+//! # Empty tensors
+//!
+//! A tensor with no element (a step of no rows, a prompt of no tokens, an empty parent handle, no
+//! candidate rows) is a legal input of every kit function that computes with activations, and
+//! gives an empty result of the right shape (the documented exception: attention over no key
+//! returns zeros). The kit takes care that **no kernel is dispatched on zero elements**: candle's
+//! Metal kernels (casts, `index_select`, comparisons, reductions, convolutions, ...) size their
+//! grid by dividing by the element count, so such a dispatch panics, and because the panic happens
+//! while the device's command lock is held, every later Metal call of the process fails with a
+//! `PoisonError`. Engines that post-process kit results with plain candle calls (`to_dtype`,
+//! `index_select`, ...) must apply the same rule to the empty results: [`cast`] is the safe
+//! `to_dtype`.
 
 use std::sync::{
     OnceLock,
@@ -183,6 +196,32 @@ pub fn nn_error(err: Error) -> NnError {
     NnError::Backend {
         backend: "candle",
         message: format!("{err}"),
+    }
+}
+
+/// Whether `t` has no element (some dimension is zero): the tensors no kernel may be dispatched
+/// on (see the module docs).
+#[must_use]
+pub(crate) fn is_empty(t: &Tensor) -> bool {
+    t.elem_count() == 0
+}
+
+/// `t` converted to `dtype`: a clone when it already has that dtype, and a fresh empty tensor of
+/// the same shape, **without a cast kernel**, when it has no element.
+///
+/// `Tensor::to_dtype` of an empty tensor panics on Metal (and poisons the device for the process),
+/// see the module docs; this is the cast to use on a tensor that may be empty.
+///
+/// # Errors
+///
+/// Fails when the conversion or the allocation fails.
+pub fn cast(t: &Tensor, dtype: DType) -> Result<Tensor> {
+    if t.dtype() == dtype {
+        Ok(t.clone())
+    } else if is_empty(t) {
+        Tensor::zeros(t.shape(), dtype, t.device())
+    } else {
+        t.to_dtype(dtype)
     }
 }
 
@@ -385,6 +424,28 @@ mod tests {
             gpu_available()
         );
         assert_eq!(names[0], "cpu");
+    }
+
+    #[test]
+    fn cast_converts_and_survives_empty_tensors_on_every_device() {
+        for device in testing::devices() {
+            let x = testing::tensor(&[1.5, -2.0, 3.25], &[3], DType::F32, &device).unwrap();
+            assert!(!is_empty(&x));
+            let h = cast(&x, DType::F16).unwrap();
+            assert_eq!(h.dtype(), DType::F16);
+            assert_eq!(testing::to_f32(&h).unwrap(), [1.5, -2.0, 3.25]);
+            assert_eq!(cast(&x, DType::F32).unwrap().dtype(), DType::F32);
+            // `Tensor::to_dtype` of an empty tensor panics on Metal: `cast` does not run a kernel
+            for dims in [&[0usize, 4][..], &[2, 0, 3], &[0]] {
+                let empty = testing::tensor(&[], dims, DType::F16, &device).unwrap();
+                assert!(is_empty(&empty));
+                for dtype in [DType::F32, DType::BF16, DType::F16, DType::U32] {
+                    let c = cast(&empty, dtype).unwrap();
+                    assert_eq!((c.dims(), c.dtype()), (dims, dtype));
+                    assert_eq!(c.device().location(), device.location());
+                }
+            }
+        }
     }
 
     #[test]

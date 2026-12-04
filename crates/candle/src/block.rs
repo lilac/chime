@@ -26,7 +26,7 @@
 //! and the residual epilogues.
 
 use crate::{
-    device::{Device, Error, Result, Tensor},
+    device::{Device, Error, Result, Tensor, is_empty},
     loader::{RawTensors, take},
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
@@ -249,6 +249,9 @@ impl Qwen3Block {
     /// `[batch, n_heads, seq, head_dim]`; it is where the KV cache is appended to and the mask is
     /// applied. Position `ctx.positions.starts()[b] + t` rotates token `t` of row `b`.
     ///
+    /// An input of no token or no row has nothing to compute: it is returned as it is and
+    /// `attend` is not called.
+    ///
     /// # Errors
     ///
     /// Fails on a shape, dtype or device mismatch, when the positions do not match the batch, or
@@ -258,9 +261,22 @@ impl Qwen3Block {
     where
         A: FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     {
-        let (batch, seq, _) = x.dims3()?;
+        let (batch, seq, hidden) = x.dims3()?;
         let c = &self.cfg;
         let scales = ctx.lora_scales;
+        if is_empty(x) {
+            // No token: no dispatch (a zero-length dispatch panics on Metal), and the KV cache of
+            // the caller has nothing to append.
+            if hidden != c.hidden || ctx.positions.rows() != batch {
+                return Err(Error::Msg(format!(
+                    "block: input {:?} with {} start positions does not fit hidden size {}",
+                    x.shape(),
+                    ctx.positions.rows(),
+                    c.hidden
+                )));
+            }
+            return Ok(x.clone());
+        }
         let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
 
         // Fused QKV, split into per-head views [b, t, heads, d].
@@ -1161,6 +1177,62 @@ mod tests {
         let mut raw = layer_raw("l", false, &device);
         raw.remove("l.post_attention_layernorm.weight");
         assert!(Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).is_err());
+    }
+
+    /// An input of no token or no row is returned as it is and `attend` is not called (every
+    /// kernel of the layer would be a zero-length dispatch, which panics on Metal and poisons the
+    /// device for the process); the layer still checks the shapes and still computes afterwards.
+    #[test]
+    fn an_input_of_no_token_or_no_row_is_returned_as_it_is() {
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            for dims in [
+                [1usize, 0, CFG.hidden],
+                [0, 1, CFG.hidden],
+                [3, 0, CFG.hidden],
+            ] {
+                let pos = rope.offset(0, dims[0]).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                let x = tensor(&[], &dims, DType::F16, &device).unwrap();
+                let y = block
+                    .forward(&x, &ctx, |_, _, _| panic!("attend must not be called"))
+                    .unwrap();
+                assert_eq!((y.dims(), y.dtype()), (&dims[..], DType::F16));
+                // a width or a number of start positions that does not fit is still an error
+                let narrow = tensor(&[], &[dims[0], dims[1], 7], DType::F16, &device).unwrap();
+                assert!(
+                    block
+                        .forward(&narrow, &ctx, |q, _, _| Ok(q.clone()))
+                        .is_err()
+                );
+                let lonely = rope.offset(0, dims[0] + 1).unwrap();
+                let ctx = StepCtx {
+                    positions: &lonely,
+                    ..ctx
+                };
+                assert!(block.forward(&x, &ctx, |q, _, _| Ok(q.clone())).is_err());
+            }
+            // the device still computes
+            let (x, _) = inputs(2, 5, &device);
+            let pos = rope.offset(0, 1).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &pos,
+                lora_scales: &[],
+            };
+            let y = block
+                .forward(&x, &ctx, |q, k, v| {
+                    sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                })
+                .unwrap();
+            assert_eq!(y.dims(), &[1, 2, CFG.hidden]);
+        }
     }
 
     #[test]
