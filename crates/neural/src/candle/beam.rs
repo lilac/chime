@@ -18,6 +18,13 @@
 //!   ([`RaggedStep`]), so parents of different lengths need no padding and siblings share their
 //!   parent's prefix and suffix. Grouped-query heads are expanded inside the attention kernel.
 //!   Forking a beam is two reference-count bumps.
+//! * **Bounded arena.** The positions that beams claim in the arena are handed back by the kit only
+//!   when no handle of the arena is alive, and the beam search keeps handles alive across decodes
+//!   (its replay cache), so `prefix.rs` moves the cache to a fresh arena once beams have grown the
+//!   current one (`compact`). Without it a session on one prefix grew the attention window of every
+//!   step to thousands of positions (the dense visibility mask and the attention both scale with
+//!   the window) and the process to several GB; with it the window of a step stays at a few
+//!   hundred.
 //! * **Per-row rotary positions.** One `[B]` position vector is uploaded per step and shared by
 //!   every layer, q and k.
 //! * **The head only touches what it needs.** The self-normalizing head multiplies by the `M`
