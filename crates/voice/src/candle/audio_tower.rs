@@ -2610,4 +2610,696 @@ mod tests {
             }
         }
     }
+
+    // ----------------------------------------------------------------------------------------
+    // Benchmarks (ignored). Release build, one at a time, under `with-bench-lock`:
+    //   with-bench-lock cargo test --release -p chime-voice --no-default-features \
+    //     --features candle --lib -- --ignored --nocapture --test-threads=1 bench_
+    // `CHIME_BENCH_CPU=1` adds the CPU, `CHIME_BENCH_ITERS` sets the number of timed runs.
+    // ----------------------------------------------------------------------------------------
+
+    use std::time::Instant;
+
+    fn bench_devices() -> Vec<Device> {
+        let cpu = std::env::var("CHIME_BENCH_CPU").is_ok_and(|v| v == "1");
+        devices()
+            .into_iter()
+            .filter(|d| cpu || !d.is_cpu())
+            .collect()
+    }
+
+    fn bench_iters(default: usize) -> usize {
+        std::env::var("CHIME_BENCH_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    fn percentile(sorted: &[f64], p: f64) -> f64 {
+        sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+    }
+
+    fn summary(label: &str, mut ms: Vec<f64>) {
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label}: min {:.3} p10 {:.3} p50 {:.3} p90 {:.3} ms (n = {})",
+            ms[0],
+            percentile(&ms, 0.1),
+            percentile(&ms, 0.5),
+            percentile(&ms, 0.9),
+            ms.len()
+        );
+    }
+
+    /// Wall time of `f` followed by a device synchronization, `n` times after `warm` runs.
+    fn time_synced(device: &Device, warm: usize, n: usize, mut f: impl FnMut()) -> Vec<f64> {
+        for _ in 0..warm {
+            f();
+            device.synchronize().unwrap();
+        }
+        (0..n)
+            .map(|_| {
+                let t0 = Instant::now();
+                f();
+                device.synchronize().unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            })
+            .collect()
+    }
+
+    /// Host time of `f` alone (the encoding of the work, the GPU still runs behind it), the
+    /// device is drained before every run so that runs do not queue behind each other.
+    fn time_enqueue(device: &Device, warm: usize, n: usize, mut f: impl FnMut()) -> Vec<f64> {
+        for _ in 0..warm {
+            f();
+            device.synchronize().unwrap();
+        }
+        (0..n)
+            .map(|_| {
+                device.synchronize().unwrap();
+                let t0 = Instant::now();
+                f();
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                device.synchronize().unwrap();
+                ms
+            })
+            .collect()
+    }
+
+    /// `reps` back-to-back calls of `f` and one synchronization: the per-call time of an op in a
+    /// pipeline (dispatch, GPU time and encoding included, no per-call wait).
+    fn per_op_us(device: &Device, reps: usize, mut f: impl FnMut()) -> f64 {
+        for _ in 0..3 {
+            f();
+        }
+        device.synchronize().unwrap();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            device.synchronize().unwrap();
+            best = best.min(t0.elapsed().as_secs_f64() * 1e6 / reps as f64);
+        }
+        best
+    }
+
+    fn golden_mel(fx: &Fixtures, clip: &str, device: &Device) -> Tensor {
+        load_file(&fx.voice.join("real_engine/mel.safetensors"), device)[&format!("{clip}.mel")]
+            .clone()
+    }
+
+    /// Time of the whole tower on the 15 s clip (`zh_long_15s`, 1533 mel frames, 199 feature
+    /// rows) for the three models, plus where the host and the device spend it.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_audio_tower_on_the_15s_clip() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let n = bench_iters(40);
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                let tower = tower(&pack, &device);
+                let label = format!(
+                    "tower {tag} on {} (T = {})",
+                    device_name(&device),
+                    mel.dim(1).unwrap()
+                );
+                let run = || {
+                    let _ = tower.encode(&mel).unwrap();
+                };
+                summary(
+                    &format!("{label}, encode + sync"),
+                    time_synced(&device, 5, n, run),
+                );
+                summary(
+                    &format!("{label}, encode (host enqueue only)"),
+                    time_enqueue(&device, 5, n, run),
+                );
+                let FrontEnd { hidden, win_cnn } = tower.front_end(&mel).unwrap();
+                summary(
+                    &format!("{label}, front end (conv + conv_out) + sync"),
+                    time_synced(&device, 5, n, || {
+                        let _ = tower.front_end(&mel).unwrap();
+                    }),
+                );
+                summary(
+                    &format!("{label}, encoder + projector + sync"),
+                    time_synced(&device, 5, n, || {
+                        let _ = tower.encode_hidden(&hidden, win_cnn).unwrap();
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Per-stage wall time with a synchronization after every stage (this inflates every stage
+    /// by the cost of a wait, about 0.1 ms, so read it as an upper bound that shows the shares).
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_audio_tower_stages_on_the_15s_clip() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let n = bench_iters(15);
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                let tower = tower(&pack, &device);
+                let mut totals: Vec<(String, Vec<f64>)> = Vec::new();
+                for run in 0..n + 3 {
+                    let mut stages: Vec<(String, f64)> = Vec::new();
+                    let mut t = Instant::now();
+                    let mut lap = |name: &str| {
+                        device.synchronize().unwrap();
+                        let dt = t.elapsed().as_secs_f64() * 1e3;
+                        match stages.iter_mut().find(|(k, _)| k == name) {
+                            Some((_, v)) => *v += dt,
+                            None => stages.push((name.to_string(), dt)),
+                        }
+                        t = Instant::now();
+                    };
+                    profile_pass(&tower, &mel, &mut lap);
+                    if run >= 3 {
+                        for (name, ms) in stages {
+                            match totals.iter_mut().find(|(k, _)| *k == name) {
+                                Some((_, v)) => v.push(ms),
+                                None => totals.push((name, vec![ms])),
+                            }
+                        }
+                    }
+                }
+                let mut sum = 0.0;
+                eprintln!(
+                    "stages of {tag} on {} (median of {n}, ms):",
+                    device_name(&device)
+                );
+                for (name, mut v) in totals {
+                    v.sort_by(f64::total_cmp);
+                    let med = percentile(&v, 0.5);
+                    sum += med;
+                    eprintln!("  {name:<22} {med:>8.3}");
+                }
+                eprintln!("  {:<22} {sum:>8.3}", "total (with waits)");
+            }
+        }
+    }
+
+    /// The tower, stage by stage, calling `lap(name)` after each (same arithmetic as `encode`).
+    fn profile_pass(tower: &AudioTower, mel: &Tensor, lap: &mut impl FnMut(&str)) {
+        let (mut x, lens) = tower.chunk_mel(mel).unwrap();
+        lap("chunk mel");
+        for i in 0..CONV_STAGES {
+            let pre = tower.conv[i].forward(&x).unwrap();
+            lap(&format!("conv{} (+bias)", i + 1));
+            x = gelu(&pre).unwrap();
+            lap(&format!("gelu{}", i + 1));
+        }
+        let x = tower.project_frames(&x).unwrap();
+        lap("conv_out + pos");
+        let FrontEnd { hidden, win_cnn } = tower.valid_rows(&x, &lens).unwrap();
+        lap("valid rows");
+        let (mut h, mask) = tower.windows(&hidden, win_cnn).unwrap();
+        lap("windows");
+        let (b, s, d) = h.dims3().unwrap();
+        let heads = tower.cfg.encoder_attention_heads;
+        let head_dim = d / heads;
+        let scale = (head_dim as f32).powf(-0.5);
+        for layer in &tower.layers {
+            let hn =
+                layer_norm(&h, &layer.attn_ln_w, Some(&layer.attn_ln_b), LAYER_NORM_EPS).unwrap();
+            lap("layer norm");
+            let q = layer.q.forward(&hn).unwrap();
+            let k = layer.k.forward(&hn).unwrap();
+            let v = layer.v.forward(&hn).unwrap();
+            lap("q k v");
+            let split = |t: Tensor| {
+                t.reshape((b, s, heads, head_dim))
+                    .unwrap()
+                    .transpose(1, 2)
+                    .unwrap()
+            };
+            let m = mask.as_ref().map_or(Mask::None, Mask::Additive);
+            let a = sdpa(&split(q), &split(k), &split(v), scale, m).unwrap();
+            lap("sdpa");
+            let a = a.transpose(1, 2).unwrap().reshape((b, s, d)).unwrap();
+            lap("attention copy");
+            let o = layer.out.forward(&a).unwrap();
+            lap("out_proj");
+            let h1 = h.add(&o).unwrap();
+            lap("residual add");
+            let hn = layer_norm(
+                &h1,
+                &layer.final_ln_w,
+                Some(&layer.final_ln_b),
+                LAYER_NORM_EPS,
+            )
+            .unwrap();
+            lap("layer norm");
+            let f1 = layer.fc1.forward(&hn).unwrap();
+            lap("fc1");
+            let g = gelu(&f1).unwrap();
+            lap("gelu");
+            let f2 = layer.fc2.forward(&g).unwrap();
+            lap("fc2");
+            h = h1.add(&f2).unwrap();
+            lap("residual add");
+        }
+        let _ = tower.head(&h).unwrap();
+        lap("head");
+    }
+
+    /// Per-call cost of the ops of the tower at their real shapes (15 s clip: 16 chunks, 208
+    /// window rows), each repeated back to back with one wait at the end.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_audio_tower_ops_on_the_15s_clip() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                if tag == "pro-lora" {
+                    continue;
+                }
+                let tower = tower(&pack, &device);
+                let dt = tower.dtype();
+                eprintln!(
+                    "per-op cost of {tag} on {} (us per call, best of 5 x 5 back to back):",
+                    device_name(&device)
+                );
+                let mut x = tower.chunk_mel(&mel).unwrap().0;
+                let chunks = x.dim(0).unwrap();
+                let mut c_in = 1;
+                for i in 0..CONV_STAGES {
+                    let inp = x.clone();
+                    let weight_ohwi =
+                        f16_tensor(&noise(480 * 9 * c_in, 3, 0.05), &[480, 3, 3, c_in], &device);
+                    let bias_vec = f16_tensor(&noise(480, 6, 0.05), &[480], &device);
+                    let kit_conv = chime_candle::conv::Conv2dNhwc::new(
+                        &weight_ohwi,
+                        Some(&bias_vec),
+                        (2, 2),
+                        (1, 1),
+                    )
+                    .unwrap();
+                    let kit = per_op_us(&device, 5, || {
+                        let _ = kit_conv.forward(&inp).unwrap();
+                    });
+                    let ours = per_op_us(&device, 5, || {
+                        let _ = tower.conv[i].forward(&inp).unwrap();
+                    });
+                    let pre = tower.conv[i].forward(&inp).unwrap();
+                    let act = per_op_us(&device, 5, || {
+                        let _ = gelu(&pre).unwrap();
+                    });
+                    // candle's native NCHW convolution, random weights of the same shape
+                    let (n, h, w, _) = inp.dims4().unwrap();
+                    let (c_out, h_out, w_out) = (480, h.div_ceil(2), w.div_ceil(2));
+                    let nchw = inp.permute((0, 3, 1, 2)).unwrap().contiguous().unwrap();
+                    let weight = f16_tensor(
+                        &noise(c_out * c_in * 9, 3, 0.05),
+                        &[c_out, c_in, 3, 3],
+                        &device,
+                    )
+                    .to_dtype(dt)
+                    .unwrap();
+                    let native = per_op_us(&device, 5, || {
+                        let _ = nchw.conv2d(&weight, 1, 2, 1, 1).unwrap();
+                    });
+                    // the matrix product of an im2col convolution: [n*Ho*Wo, 9*Cin] x [9*Cin, Cout]
+                    let lhs = f16_tensor(
+                        &noise(n * h_out * w_out * 9 * c_in, 4, 0.5),
+                        &[n * h_out * w_out, 9 * c_in],
+                        &device,
+                    )
+                    .to_dtype(dt)
+                    .unwrap();
+                    let rhs = f16_tensor(
+                        &noise(9 * c_in * c_out, 5, 0.05),
+                        &[9 * c_in, c_out],
+                        &device,
+                    )
+                    .to_dtype(dt)
+                    .unwrap();
+                    let gemm = per_op_us(&device, 5, || {
+                        let _ = lhs.matmul(&rhs).unwrap();
+                    });
+                    let to_nhwc = per_op_us(&device, 5, || {
+                        let _ = nchw.permute((0, 2, 3, 1)).unwrap().contiguous().unwrap();
+                    });
+                    eprintln!(
+                        "  conv{} {:?}->{:?}: kit conv2d_nhwc {kit:>8.0} | gathered conv \
+                         {ours:>8.0} | native NCHW conv2d {native:>8.0} | gemm only {gemm:>8.0} | \
+                         NCHW->NHWC copy {to_nhwc:>7.0} | gelu {act:>7.0}",
+                        i + 1,
+                        inp.dims(),
+                        pre.dims()
+                    );
+                    x = gelu(&pre).unwrap();
+                    c_in = 480;
+                }
+                let proj_in = tower.chunk_mel(&mel).unwrap().1.len();
+                let _ = (chunks, proj_in);
+                // one encoder layer at 2 windows x 104 rows
+                let d = tower.cfg.d_model;
+                let layer = &tower.layers[0];
+                let h = f16_tensor(&noise(2 * 104 * d, 6, 1.0), &[2, 104, d], &device)
+                    .to_dtype(dt)
+                    .unwrap();
+                let report = |name: &str, us: f64| eprintln!("  {name:<46} {us:>9.1}");
+                report(
+                    "layer norm [2,104,d]",
+                    per_op_us(&device, 20, || {
+                        let _ = layer_norm(
+                            &h,
+                            &layer.attn_ln_w,
+                            Some(&layer.attn_ln_b),
+                            LAYER_NORM_EPS,
+                        )
+                        .unwrap();
+                    }),
+                );
+                for (name, lin) in [
+                    ("q", &layer.q),
+                    ("k", &layer.k),
+                    ("v", &layer.v),
+                    ("out", &layer.out),
+                    ("fc1", &layer.fc1),
+                    ("fc2", &layer.fc2),
+                ] {
+                    let k_in = lin.base.in_features();
+                    let input =
+                        f16_tensor(&noise(2 * 104 * k_in, 7, 1.0), &[2, 104, k_in], &device)
+                            .to_dtype(dt)
+                            .unwrap();
+                    report(
+                        &format!(
+                            "{name} matmul [208,{k_in}] x [{k_in},{}] (quantized)",
+                            lin.base.out_features()
+                        ),
+                        per_op_us(&device, 20, || {
+                            let _ = lin.forward(&input).unwrap();
+                        }),
+                    );
+                    let dense = lin.base.dense_weight(dt).unwrap();
+                    let wt = dense.t().unwrap().contiguous().unwrap();
+                    let flat = input.reshape((208, k_in)).unwrap();
+                    report(
+                        &format!("{name} dense f16 matmul, same shape"),
+                        per_op_us(&device, 20, || {
+                            let _ = flat.matmul(&wt).unwrap();
+                        }),
+                    );
+                }
+                let fused =
+                    Linear::concat_outputs(&[&layer.q.base, &layer.k.base, &layer.v.base]).unwrap();
+                let input = f16_tensor(&noise(2 * 104 * d, 8, 1.0), &[2, 104, d], &device)
+                    .to_dtype(dt)
+                    .unwrap();
+                report(
+                    "fused qkv matmul [208,d] x [d,3d] (quantized)",
+                    per_op_us(&device, 20, || {
+                        let _ = fused.forward(&input).unwrap();
+                    }),
+                );
+                let heads = tower.cfg.encoder_attention_heads;
+                let split = |seed| {
+                    f16_tensor(&noise(2 * 104 * d, seed, 1.0), &[2, 104, d], &device)
+                        .to_dtype(dt)
+                        .unwrap()
+                        .reshape((2, 104, heads, d / heads))
+                        .unwrap()
+                        .transpose(1, 2)
+                        .unwrap()
+                };
+                let (q, k, v) = (split(11), split(12), split(13));
+                let mask = key_mask(2, 104, 13, dt, &device).unwrap();
+                report(
+                    "sdpa [2,H,104,64], key mask",
+                    per_op_us(&device, 20, || {
+                        let _ = sdpa(&q, &k, &v, 0.125, Mask::Additive(&mask)).unwrap();
+                    }),
+                );
+                report(
+                    "sdpa [2,H,104,64], no mask",
+                    per_op_us(&device, 20, || {
+                        let _ = sdpa(&q, &k, &v, 0.125, Mask::None).unwrap();
+                    }),
+                );
+                let o = sdpa(&q, &k, &v, 0.125, Mask::None).unwrap();
+                report(
+                    "attention output copy [2,H,104,64] -> [2,104,d]",
+                    per_op_us(&device, 20, || {
+                        let _ = o.transpose(1, 2).unwrap().reshape((2, 104, d)).unwrap();
+                    }),
+                );
+                let wide = f16_tensor(
+                    &noise(208 * layer.fc1.base.out_features(), 9, 1.0),
+                    &[208, layer.fc1.base.out_features()],
+                    &device,
+                )
+                .to_dtype(dt)
+                .unwrap();
+                report(
+                    "gelu [208, ffn]",
+                    per_op_us(&device, 20, || {
+                        let _ = gelu(&wide).unwrap();
+                    }),
+                );
+                report(
+                    "residual add [2,104,d]",
+                    per_op_us(&device, 20, || {
+                        let _ = h.add(&h).unwrap();
+                    }),
+                );
+            }
+        }
+    }
+
+    /// A steady loop of tower calls for `gpu-trace` (Metal System Trace): `CHIME_BENCH_PACK`
+    /// selects the model (default `0.6b`), `CHIME_BENCH_LOOPS` the number of calls (default 60).
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_audio_tower_loop_for_traces() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let want = std::env::var("CHIME_BENCH_PACK").unwrap_or_else(|_| "0.6b".into());
+        let loops = bench_iters(60);
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            for (tag, pack) in packs(fx) {
+                if tag != want {
+                    continue;
+                }
+                let tower = tower(&pack, &device);
+                for _ in 0..5 {
+                    let _ = tower.encode(&mel).unwrap();
+                }
+                device.synchronize().unwrap();
+                eprintln!("TRACE-WINDOW-START {tag} {}", device_name(&device));
+                let t0 = Instant::now();
+                for _ in 0..loops {
+                    let _ = tower.encode(&mel).unwrap();
+                    device.synchronize().unwrap();
+                }
+                eprintln!(
+                    "TRACE-WINDOW-END {tag}: {:.3} ms per call over {loops}",
+                    t0.elapsed().as_secs_f64() * 1e3 / loops as f64
+                );
+            }
+        }
+    }
+
+    /// The parts of the parity-plane convolution at the real shapes of the 15 s clip: where its
+    /// time goes (microseconds per call, back to back), next to the whole convolution of the
+    /// tower and the kit's.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_convolution_parts() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        for device in bench_devices() {
+            let mel = golden_mel(fx, "zh_long_15s", &device);
+            let (pack_tag, pack) = packs(fx).into_iter().next().unwrap();
+            let tower = tower(&pack, &device);
+            let dtype = tower.dtype();
+            let mut x = tower.chunk_mel(&mel).unwrap().0;
+            eprintln!(
+                "convolution parts on {} ({pack_tag}), us per call:",
+                device_name(&device)
+            );
+            for stage in 0..CONV_STAGES {
+                let (n, height, width, c_in) = x.dims4().unwrap();
+                let (out_h, out_w) = (conv_out_extent(height), conv_out_extent(width));
+                let total = per_op_us(&device, 5, || {
+                    let _ = tower.conv[stage].forward(&x).unwrap();
+                });
+                if c_in < PLANE_MIN_CHANNELS {
+                    eprintln!(
+                        "  conv{} [{n},{height},{width},{c_in}] gather strategy: forward \
+                         {total:>8.0}",
+                        stage + 1
+                    );
+                } else {
+                    let (h2, w2) = (out_h + 1, out_w + 1);
+                    let pad = per_op_us(&device, 5, || {
+                        let _ = x
+                            .pad_with_zeros(1, 1, 2 * h2 - height - 1)
+                            .unwrap()
+                            .pad_with_zeros(2, 1, 2 * w2 - width - 1)
+                            .unwrap();
+                    });
+                    let padded = x
+                        .pad_with_zeros(1, 1, 2 * h2 - height - 1)
+                        .unwrap()
+                        .pad_with_zeros(2, 1, 2 * w2 - width - 1)
+                        .unwrap();
+                    let pairs = padded.reshape((n * 2 * h2 * w2, 2, c_in)).unwrap();
+                    let column = per_op_us(&device, 5, || {
+                        let _ = pairs.narrow(1, 0, 1).unwrap().contiguous().unwrap();
+                    });
+                    let cols = pairs
+                        .narrow(1, 0, 1)
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                        .reshape((n * h2, 2, w2 * c_in))
+                        .unwrap();
+                    let row = per_op_us(&device, 5, || {
+                        let _ = cols.narrow(1, 0, 1).unwrap().contiguous().unwrap();
+                    });
+                    let plane = cols
+                        .narrow(1, 0, 1)
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                        .reshape((n * h2 * w2, c_in))
+                        .unwrap();
+                    let rows = n * h2 * w2 - (w2 + 1);
+                    let c_out = 480;
+                    let windows: Vec<Tensor> = (0..9)
+                        .map(|t| {
+                            plane
+                                .narrow(0, (t / 3 / 2) * w2 + (t % 3) / 2, rows)
+                                .unwrap()
+                        })
+                        .collect();
+                    let patch = per_op_us(&device, 5, || {
+                        let _ = Tensor::cat(&windows, 1).unwrap();
+                    });
+                    let patches = Tensor::cat(&windows, 1).unwrap();
+                    let weight = f16_tensor(
+                        &noise(c_out * 9 * c_in, 2, 0.05),
+                        &[c_out, 9 * c_in],
+                        &device,
+                    )
+                    .to_dtype(dtype)
+                    .unwrap();
+                    let weight_t = weight.t().unwrap();
+                    let gemm = per_op_us(&device, 5, || {
+                        let _ = patches.matmul(&weight_t).unwrap();
+                    });
+                    let term = patches.matmul(&weight_t).unwrap();
+                    let epilogue = per_op_us(&device, 5, || {
+                        let _ = term
+                            .pad_with_zeros(0, 0, w2 + 1)
+                            .unwrap()
+                            .reshape((n * h2, w2 * c_out))
+                            .unwrap()
+                            .narrow(1, 0, out_w * c_out)
+                            .unwrap()
+                            .contiguous()
+                            .unwrap()
+                            .reshape((n, h2, out_w * c_out))
+                            .unwrap()
+                            .narrow(1, 0, out_h)
+                            .unwrap()
+                            .contiguous()
+                            .unwrap();
+                    });
+                    eprintln!(
+                        "  conv{} [{n},{height},{width},{c_in}] planes: pad {pad:>6.0} | column \
+                         parity {column:>6.0} (x2) | row parity {row:>6.0} (x4) | 9 windows -> \
+                         patches {patch:>6.0} | gemm {gemm:>6.0} | epilogue (pad + 2 block \
+                         copies) {epilogue:>6.0} | forward {total:>8.0}",
+                        stage + 1
+                    );
+                }
+                x = gelu(&tower.conv[stage].forward(&x).unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// Where the f16 pipeline's error comes from, layer by layer, on the one clip whose golden
+    /// keeps every layer (`zh_short_1s`): the error of the GPU against the golden, of the CPU
+    /// (`f32` activations, the nearest thing to the truth) against the golden, and of the GPU
+    /// against the CPU, as relative rms of the residual stream.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn bench_layer_error_profile() {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let _serial = serial();
+        let devs = devices();
+        let Some(gpu) = devs.iter().find(|d| !d.is_cpu()) else {
+            return;
+        };
+        for (tag, pack) in packs(fx) {
+            let asr = load_file(
+                &fx.voice.join(format!("real_engine/asr_{tag}.safetensors")),
+                &Device::Cpu,
+            );
+            let mel = load_file(&fx.voice.join("real_engine/mel.safetensors"), &Device::Cpu)
+                ["zh_short_1s.mel"]
+                .clone();
+            let (cpu_tower, gpu_tower) = (tower(&pack, &Device::Cpu), tower(&pack, gpu));
+            let mut states = Vec::new();
+            for t in [&cpu_tower, &gpu_tower] {
+                let mel = mel.to_device(t.device()).unwrap();
+                let FrontEnd { hidden, win_cnn } = t.front_end(&mel).unwrap();
+                let (mut h, mask) = t.windows(&hidden, win_cnn).unwrap();
+                let mut layers = vec![host(&h)];
+                for layer in &t.layers {
+                    h = layer
+                        .forward(&h, mask.as_ref(), t.cfg.encoder_attention_heads)
+                        .unwrap()
+                        .1;
+                    layers.push(host(&h));
+                }
+                states.push(layers);
+            }
+            eprintln!("layer profile of {tag} (relative rms of the residual stream):");
+            let rel = |a: &[f32], b: &[f32]| {
+                let m = measure("x", a, b).unwrap();
+                m.rms / m.ref_rms
+            };
+            for l in 0..states[0].len() {
+                let golden = if l == 0 {
+                    host(&asr["zh_short_1s.audio.hidden_in"])
+                } else {
+                    host(&asr[&format!("zh_short_1s.audio.l{}.h", l - 1)])
+                };
+                eprintln!(
+                    "  layer {l:>2}: gpu vs golden {:.2e} | cpu vs golden {:.2e} | gpu vs cpu \
+                     {:.2e}",
+                    rel(&states[1][l], &golden),
+                    rel(&states[0][l], &golden),
+                    rel(&states[1][l], &states[0][l])
+                );
+            }
+        }
+    }
 }
