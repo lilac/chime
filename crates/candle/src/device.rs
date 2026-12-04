@@ -20,7 +20,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-pub use candle_core::{DType, Device, Error, Result, Tensor};
+pub use candle_core::{D, DType, Device, Error, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
 
 /// Set by [`set_force_cpu`]; read by [`default_device`] and [`select`].
@@ -328,6 +328,17 @@ mod tests {
         CandleBackend::set_cache_limit(256 << 20);
         CandleBackend::clear_cache();
         CandleBackend::configure(std::path::Path::new("."));
+    }
+
+    #[test]
+    fn lists_the_test_devices() {
+        // Visible with `--nocapture`: whether the Metal arms of the kit's tests really run.
+        let names: Vec<_> = testing::devices().iter().map(name).collect();
+        eprintln!(
+            "test devices: {names:?} (gpu_available = {})",
+            gpu_available()
+        );
+        assert_eq!(names[0], "cpu");
     }
 
     #[test]
