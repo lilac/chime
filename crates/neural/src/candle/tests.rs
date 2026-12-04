@@ -24,7 +24,7 @@ crate::backend_tests! {
         should_mount_multi_lora_sidecar_and_shift_scores_with_routing,
         batched_candidate_scoring_matches_individual_and_poetic_cadence_routing,
         route_a_constrained_beam_and_incremental_kv_cache,
-        #[ignore = "candle engine not landed"] smart_punct_and_eagle_ghost_on_real_bundle,
+        smart_punct_and_eagle_ghost_on_real_bundle,
     }
 }
 
@@ -50,7 +50,6 @@ crate::real_golden!(
 // E.3: a synthetic Tier-2 judge bundle (F32 and F16) loads, scores markers like the dense-f32
 // reference and reranks through `Tier2Reranker`. Needs no fixtures.
 crate::judge_roundtrip!(
-    #[ignore = "candle engine not landed"]
     candle_judge_matches_the_reference_on_a_synthetic_bundle: chime_candle::CandleBackend
 );
 
