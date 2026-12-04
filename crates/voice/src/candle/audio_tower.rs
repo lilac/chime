@@ -481,14 +481,68 @@ impl PlaneConv {
     }
 }
 
+/// The `q`, `k` and `v` projections of one layer, which share their input.
+#[derive(Debug)]
+enum QkvProjections {
+    /// One product with the packed rows of the three weights (`Linear::concat_outputs`, rows `q`,
+    /// then `k`, then `v`) and one bias add: 232 us instead of 3 x 75 us and 3 bias adds per layer
+    /// on the 15 s clip. Used when no `LoRA` overlay touches the three projections.
+    Fused { proj: Linear, bias: Option<Tensor> },
+    /// `q`, `k`, `v` (boxed: the variant is much larger than the fused one).
+    Split(Box<[AudioLinear; 3]>),
+}
+
+impl QkvProjections {
+    fn new(q: AudioLinear, k: AudioLinear, v: AudioLinear) -> DeviceResult<Self> {
+        let plain = q.loras.is_empty() && k.loras.is_empty() && v.loras.is_empty();
+        let biases = match (&q.bias, &k.bias, &v.bias) {
+            (Some(bq), Some(bk), Some(bv)) => Some(Some(Tensor::cat(&[bq, bk, bv], 0)?)),
+            (None, None, None) => Some(None),
+            _ => None,
+        };
+        match (plain, biases) {
+            (true, Some(bias)) => Ok(Self::Fused {
+                proj: Linear::concat_outputs(&[&q.base, &k.base, &v.base])?,
+                bias,
+            }),
+            _ => Ok(Self::Split(Box::new([q, k, v]))),
+        }
+    }
+
+    /// `q`, `k`, `v` of `hn [B, S, d]` as `[B, heads, S, head_dim]` views.
+    fn heads(&self, hn: &Tensor, n_heads: usize) -> DeviceResult<(Tensor, Tensor, Tensor)> {
+        let (batch, seq, dim) = hn.dims3()?;
+        let head_dim = dim / n_heads;
+        match self {
+            Self::Fused { proj, bias } => {
+                let mut y = proj.forward(hn)?;
+                if let Some(b) = bias {
+                    y = y.broadcast_add(b)?;
+                }
+                // `[B, S, 3, heads, head_dim]`: the three projections are views of one buffer
+                let y = y.reshape((batch, seq, 3, n_heads, head_dim))?;
+                let part = |i: usize| y.narrow(2, i, 1)?.squeeze(2)?.transpose(1, 2);
+                Ok((part(0)?, part(1)?, part(2)?))
+            }
+            Self::Split(parts) => {
+                let split = |t: Tensor| t.reshape((batch, seq, n_heads, head_dim))?.transpose(1, 2);
+                let [q, k, v] = &**parts;
+                Ok((
+                    split(q.forward(hn)?)?,
+                    split(k.forward(hn)?)?,
+                    split(v.forward(hn)?)?,
+                ))
+            }
+        }
+    }
+}
+
 /// One pre-norm encoder layer.
 #[derive(Debug)]
 struct EncoderLayer {
     attn_ln_w: Tensor,
     attn_ln_b: Tensor,
-    q: AudioLinear,
-    k: AudioLinear,
-    v: AudioLinear,
+    qkv: QkvProjections,
     out: AudioLinear,
     final_ln_w: Tensor,
     final_ln_b: Tensor,
@@ -518,9 +572,7 @@ impl EncoderLayer {
         Ok(Self {
             attn_ln_w: param("self_attn_layer_norm.weight")?,
             attn_ln_b: param("self_attn_layer_norm.bias")?,
-            q,
-            k,
-            v,
+            qkv: QkvProjections::new(q, k, v).map_err(|e| backend_err(&prefix, e))?,
             out,
             final_ln_w: param("final_layer_norm.weight")?,
             final_ln_b: param("final_layer_norm.bias")?,
@@ -542,10 +594,7 @@ impl EncoderLayer {
         #[allow(clippy::cast_precision_loss)]
         let scale = (head_dim as f32).powf(-0.5);
         let hn = layer_norm(x, &self.attn_ln_w, Some(&self.attn_ln_b), LAYER_NORM_EPS)?;
-        let heads = |t: Tensor| t.reshape((batch, seq, n_heads, head_dim))?.transpose(1, 2);
-        let query = heads(self.q.forward(&hn)?)?;
-        let key = heads(self.k.forward(&hn)?)?;
-        let value = heads(self.v.forward(&hn)?)?;
+        let (query, key, value) = self.qkv.heads(&hn, n_heads)?;
         let mask = mask.map_or(Mask::None, Mask::Additive);
         let attn = sdpa(&query, &key, &value, scale, mask)?
             .transpose(1, 2)?
@@ -1491,6 +1540,31 @@ mod tests {
         t.to_dtype(tower.dtype()).unwrap()
     }
 
+    /// The `q`, `k` and `v` projections of a layer as three separate matrices (a copy of the
+    /// fused rows when the layer runs them as one product).
+    fn split_qkv(layer: &EncoderLayer, dim: usize) -> [Linear; 3] {
+        match &layer.qkv {
+            QkvProjections::Split(parts) => {
+                let [q, k, v] = &**parts;
+                [q.base.clone(), k.base.clone(), v.base.clone()]
+            }
+            QkvProjections::Fused { proj, .. } => std::array::from_fn(|i| match proj {
+                Linear::Affine { w, .. } => Linear::Affine {
+                    w: w.narrow_rows(i * dim, dim).unwrap(),
+                    bias: None,
+                },
+                Linear::Dense { weight_t, .. } => Linear::Dense {
+                    weight_t: weight_t
+                        .narrow(1, i * dim, dim)
+                        .unwrap()
+                        .contiguous()
+                        .unwrap(),
+                    bias: None,
+                },
+            }),
+        }
+    }
+
     // ----------------------------------------------------------------------------------------
     // V1.2: the `conv.*`, `enc.*` and `encode.*` unit cases
     // ----------------------------------------------------------------------------------------
@@ -1623,9 +1697,10 @@ mod tests {
                 let tower = tower(&pack, &device);
                 let mut board = Board::default();
                 // The quantized matmuls with the real weights, without bias and overlays.
+                let q0 = &split_qkv(&tower.layers[0], tower.cfg.d_model)[0];
                 let linears: [(&str, &Linear, &[usize]); 4] = [
                     ("audio_conv_out", &tower.conv_out.base, &[1, 7, 26]),
-                    ("audio_l0_q", &tower.layers[0].q.base, &[1, 104]),
+                    ("audio_l0_q", q0, &[1, 104]),
                     ("audio_l0_fc1", &tower.layers[0].fc1.base, &[1, 104]),
                     ("audio_l0_fc2", &tower.layers[0].fc2.base, &[104]),
                 ];
@@ -2611,6 +2686,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_fused_qkv_projection_equals_the_three_separate_ones() {
+        let _serial = serial();
+        for device in devices() {
+            let dtype = activation_dtype(&device);
+            for bits in [16, 4] {
+                let load = |seed: u64| {
+                    let mut raw = RawTensors::new();
+                    put_linear(&mut raw, "p", (64, 64), bits, true, seed, &device);
+                    let spec = (bits < 16).then(|| QuantSpec::new(bits as usize, 32));
+                    AudioLinear::load(&mut raw, &mut OverlayMap::new(), "p", spec, dtype).unwrap()
+                };
+                let (q, k, v) = (load(1), load(2), load(3));
+                let separate = QkvProjections::Split(Box::new([load(1), load(2), load(3)]));
+                let fused = QkvProjections::new(q, k, v).unwrap();
+                assert!(matches!(fused, QkvProjections::Fused { .. }));
+                let hn = f16_tensor(&noise(2 * 20 * 64, 9, 1.0), &[2, 20, 64], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let (a, b) = (
+                    fused.heads(&hn, 2).unwrap(),
+                    separate.heads(&hn, 2).unwrap(),
+                );
+                for (got, want) in [(&a.0, &b.0), (&a.1, &b.1), (&a.2, &b.2)] {
+                    assert_eq!(got.dims(), [2, 2, 20, 32]);
+                    assert_eq!(got.dims(), want.dims());
+                    let (max, rel) = gap(&got.contiguous().unwrap(), want);
+                    assert!(
+                        rel < same_math(&device),
+                        "{bits} bits on {}: max {max:.3e} rel {rel:.3e}",
+                        device_name(&device)
+                    );
+                }
+            }
+            // an adapter on any of the three keeps them apart
+            let mut raw = RawTensors::new();
+            put_linear(&mut raw, "p", (64, 64), 16, true, 5, &device);
+            let a = f16_tensor(&noise(2 * 64, 8, 0.5), &[2, 64], &device);
+            let b = f16_tensor(&noise(64 * 2, 9, 0.5), &[64, 2], &device);
+            let mut overlays = OverlayMap::new();
+            overlays.insert(
+                "p".into(),
+                vec![LoraOverlay::from_raw(&a, &b, dtype).unwrap()],
+            );
+            let adapted = AudioLinear::load(&mut raw, &mut overlays, "p", None, dtype).unwrap();
+            let mut raw = RawTensors::new();
+            put_linear(&mut raw, "p", (64, 64), 16, true, 6, &device);
+            let plain =
+                AudioLinear::load(&mut raw, &mut OverlayMap::new(), "p", None, dtype).unwrap();
+            let mut raw = RawTensors::new();
+            put_linear(&mut raw, "p", (64, 64), 16, true, 7, &device);
+            let plain2 =
+                AudioLinear::load(&mut raw, &mut OverlayMap::new(), "p", None, dtype).unwrap();
+            assert!(matches!(
+                QkvProjections::new(plain, adapted, plain2).unwrap(),
+                QkvProjections::Split(_)
+            ));
+        }
+    }
+
     // ----------------------------------------------------------------------------------------
     // Benchmarks (ignored). Release build, one at a time, under `with-bench-lock`:
     //   with-bench-lock cargo test --release -p chime-voice --no-default-features \
@@ -2834,18 +2969,10 @@ mod tests {
             let hn =
                 layer_norm(&h, &layer.attn_ln_w, Some(&layer.attn_ln_b), LAYER_NORM_EPS).unwrap();
             lap("layer norm");
-            let q = layer.q.forward(&hn).unwrap();
-            let k = layer.k.forward(&hn).unwrap();
-            let v = layer.v.forward(&hn).unwrap();
+            let (q, k, v) = layer.qkv.heads(&hn, heads).unwrap();
             lap("q k v");
-            let split = |t: Tensor| {
-                t.reshape((b, s, heads, head_dim))
-                    .unwrap()
-                    .transpose(1, 2)
-                    .unwrap()
-            };
             let m = mask.as_ref().map_or(Mask::None, Mask::Additive);
-            let a = sdpa(&split(q), &split(k), &split(v), scale, m).unwrap();
+            let a = sdpa(&q, &k, &v, scale, m).unwrap();
             lap("sdpa");
             let a = a.transpose(1, 2).unwrap().reshape((b, s, d)).unwrap();
             lap("attention copy");
@@ -2987,15 +3114,16 @@ mod tests {
                         .unwrap();
                     }),
                 );
+                let [q_lin, k_lin, v_lin] = split_qkv(layer, d);
                 for (name, lin) in [
-                    ("q", &layer.q),
-                    ("k", &layer.k),
-                    ("v", &layer.v),
-                    ("out", &layer.out),
-                    ("fc1", &layer.fc1),
-                    ("fc2", &layer.fc2),
+                    ("q", &q_lin),
+                    ("k", &k_lin),
+                    ("v", &v_lin),
+                    ("out", &layer.out.base),
+                    ("fc1", &layer.fc1.base),
+                    ("fc2", &layer.fc2.base),
                 ] {
-                    let k_in = lin.base.in_features();
+                    let k_in = lin.in_features();
                     let input =
                         f16_tensor(&noise(2 * 104 * k_in, 7, 1.0), &[2, 104, k_in], &device)
                             .to_dtype(dt)
@@ -3003,13 +3131,13 @@ mod tests {
                     report(
                         &format!(
                             "{name} matmul [208,{k_in}] x [{k_in},{}] (quantized)",
-                            lin.base.out_features()
+                            lin.out_features()
                         ),
                         per_op_us(&device, 20, || {
                             let _ = lin.forward(&input).unwrap();
                         }),
                     );
-                    let dense = lin.base.dense_weight(dt).unwrap();
+                    let dense = lin.dense_weight(dt).unwrap();
                     let wt = dense.t().unwrap().contiguous().unwrap();
                     let flat = input.reshape((208, k_in)).unwrap();
                     report(
@@ -3019,8 +3147,7 @@ mod tests {
                         }),
                     );
                 }
-                let fused =
-                    Linear::concat_outputs(&[&layer.q.base, &layer.k.base, &layer.v.base]).unwrap();
+                let fused = Linear::concat_outputs(&[&q_lin, &k_lin, &v_lin]).unwrap();
                 let input = f16_tensor(&noise(2 * 104 * d, 8, 1.0), &[2, 104, d], &device)
                     .to_dtype(dt)
                     .unwrap();
