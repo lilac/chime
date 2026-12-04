@@ -142,18 +142,15 @@ impl CandleAsrDevice {
     }
 
     /// The device the model runs on.
+    #[cfg(test)]
     pub(super) const fn device(&self) -> &Device {
         &self.device
     }
 
     /// The decoder (conformance tests and benchmarks drive its steps directly).
+    #[cfg(test)]
     pub(super) const fn decoder(&self) -> &Decoder {
         &self.decoder
-    }
-
-    /// The audio tower.
-    pub(super) const fn tower(&self) -> &AudioTower {
-        &self.tower
     }
 }
 

@@ -41,14 +41,16 @@
 //!
 //! # Numerics
 //!
-//! Activations are the dtype of the embedding rows (`f16` in the packs, on the GPU and on the CPU
-//! alike; the kit's dense products and attention promote internally where a device has no
-//! half-precision kernel), the matmuls accumulate in `f32` and round once to `f16`, like MLX.
-//! Greedy token ids therefore agree with the reference wherever its own top-1/top-2 margin is
-//! beyond `f16` rounding noise (`golden/voice/tolerances.json`, `parity.asr_decoder`); a
-//! verification pass uses the batch kernels of the quantized matmul where plain decoding uses the
-//! single-row ones, so a verified token can differ from a cold one only at a near-tie, exactly as
-//! in the reference device (ARCHITECTURE.md section 9).
+//! Activations are `f16` on a GPU, like the reference engine, and `f32` on the CPU, whose matmul
+//! has no half-precision kernel (the audio tower makes the same choice, so its features feed the
+//! decoder without a cast on either device). The weights stay packed and the matmuls accumulate in
+//! `f32` and round once to the activation dtype, like MLX. Greedy token ids therefore agree with
+//! the reference wherever its own top-1/top-2 margin is beyond `f16` rounding noise
+//! (`golden/voice/tolerances.json`, `parity.asr_decoder`; on the 13 clips x 3 models of the dumps
+//! they are equal everywhere, on both devices). A verification pass uses the batch kernels of the
+//! quantized matmul where plain decoding uses the single-row ones, so a verified token can differ
+//! from a cold one only at a near-tie, exactly as in the reference device
+//! (`ARCHITECTURE.md` section 9; the tests replay every verification pass of the dumps).
 
 use std::{
     ops::{Deref, DerefMut},
@@ -113,7 +115,7 @@ impl Decoded {
 #[derive(Debug)]
 pub(super) struct Decoder {
     device: Device,
-    /// Activation dtype (the dtype of the embedding rows).
+    /// Activation dtype (`f16` on a GPU, `f32` on the CPU).
     dtype: DType,
     block: BlockConfig,
     embed: Embedding,
@@ -312,12 +314,8 @@ impl Decoder {
         })
     }
 
-    /// The device the decoder runs on.
-    pub(super) const fn device(&self) -> &Device {
-        &self.device
-    }
-
     /// The dtype of the activations and of the prompt embeddings.
+    #[cfg(test)]
     pub(super) const fn dtype(&self) -> DType {
         self.dtype
     }
@@ -325,11 +323,6 @@ impl Decoder {
     /// The model dimension (the width of the audio features).
     pub(super) const fn hidden(&self) -> usize {
         self.hidden
-    }
-
-    /// Number of decoder layers.
-    pub(super) fn layers(&self) -> usize {
-        self.layers.len()
     }
 
     /// Whether `token` ends the generation (`eos_token_ids` of `voice_config.json`).
@@ -526,6 +519,7 @@ impl Decoder {
     /// # Errors
     ///
     /// [`VoiceError::Backend`] on a dtype or device mismatch.
+    #[cfg(test)]
     pub(super) fn embed_device_ids(&self, ids: &Tensor) -> Result<Tensor, VoiceError> {
         let rows = match &self.embed {
             Embedding::Affine { w } => w.gather_dequantize_unchecked(ids),
@@ -543,6 +537,7 @@ impl Decoder {
     /// # Errors
     ///
     /// [`VoiceError::Backend`] on a device failure.
+    #[cfg(test)]
     pub(super) fn argmax_last_device(&self, h: &Tensor) -> Result<Tensor, VoiceError> {
         let (_, seq, _) = h.dims3().map_err(|e| backend_err("decoder head", e))?;
         let last = h

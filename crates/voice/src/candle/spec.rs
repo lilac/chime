@@ -97,6 +97,7 @@ pub(super) fn verify_loop<D: SpeculativeDrafter<Tensor>>(
         }
 
         let base_offset = arena.offset();
+        #[cfg(test)]
         let anchor = next_tok;
         let (preds, hidden) =
             dec.verify_batch(next_tok, &spec_draft, drafter.needs_hidden(), arena)?;
