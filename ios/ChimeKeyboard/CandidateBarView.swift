@@ -166,33 +166,33 @@ final class CandidateBarView: UIView {
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let micConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        micButton.setImage(UIImage(systemName: "mic.fill", withConfiguration: micConfig), for: .normal)
-        micButton.accessibilityLabel = "离线语音听写"
+        let micConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        var micCfg = UIButton.Configuration.plain()
+        micCfg.image = UIImage(systemName: "waveform", withConfiguration: micConfig)
+        micCfg.title = "语音"
+        micCfg.imagePadding = 4
+        micCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 11)
+        micCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .semibold)
+            return out
+        }
+        micButton.configuration = micCfg
+        micButton.layer.cornerRadius = 14
+        micButton.accessibilityLabel = "Chime 离线语音听写"
         micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
 
-        let dismissConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        dismissButton.setImage(
-            UIImage(systemName: "keyboard.chevron.compact.down", withConfiguration: dismissConfig),
-            for: .normal
-        )
-        dismissButton.accessibilityLabel = "收起键盘"
-        dismissButton.addTarget(self, action: #selector(handleDismissTap), for: .touchUpInside)
-
-        toolbarStack.addArrangedSubview(modeButton)
-        toolbarStack.addArrangedSubview(punctButton)
-        toolbarStack.addArrangedSubview(schemeBadge)
+        // Minimalist native idle strip: no duplicate `[中]` / `[全拼]` / `[。，]` clutter.
         toolbarStack.addArrangedSubview(hintLabel)
-        toolbarStack.addArrangedSubview(spacer)
         toolbarStack.addArrangedSubview(ghostButton)
+        toolbarStack.addArrangedSubview(spacer)
         toolbarStack.addArrangedSubview(micButton)
-        toolbarStack.addArrangedSubview(dismissButton)
 
-        // Post-commit smart punctuation + mobile Tab continuation bar (`RES-150 Wave 12b`).
+        // Post-commit smart punctuation + mobile Tab continuation bar (calm, borderless native style).
         postCommitStack.translatesAutoresizingMaskIntoConstraints = false
         postCommitStack.axis = .horizontal
         postCommitStack.alignment = .center
-        postCommitStack.spacing = 6
+        postCommitStack.spacing = 4
         postCommitStack.isHidden = true
         addSubview(postCommitStack)
 
@@ -200,9 +200,9 @@ final class CandidateBarView: UIView {
             let btn = UIButton(type: .system)
             btn.tag = idx
             btn.titleLabel?.font = .systemFont(ofSize: 18, weight: idx == 0 ? .semibold : .regular)
-            btn.layer.cornerRadius = 9
-            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 40 : 34).isActive = true
-            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            btn.layer.cornerRadius = 8
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 38 : 32).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
             btn.addTarget(self, action: #selector(handleQuickPunctTap(_:)), for: .touchUpInside)
             postCommitPunctButtons.append(btn)
             postCommitStack.addArrangedSubview(btn)
@@ -222,8 +222,9 @@ final class CandidateBarView: UIView {
         postCommitGhostButton.addTarget(self, action: #selector(handleGhostTap), for: .touchUpInside)
         postCommitStack.addArrangedSubview(postCommitGhostButton)
 
-        postCommitMicButton.setImage(UIImage(systemName: "mic.fill", withConfiguration: micConfig), for: .normal)
-        postCommitMicButton.accessibilityLabel = "离线语音听写"
+        postCommitMicButton.configuration = micCfg
+        postCommitMicButton.layer.cornerRadius = 14
+        postCommitMicButton.accessibilityLabel = "Chime 离线语音听写"
         postCommitMicButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
         postCommitStack.addArrangedSubview(postCommitMicButton)
 
@@ -285,11 +286,10 @@ final class CandidateBarView: UIView {
             postCommitStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             postCommitStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
 
-            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
-            postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 146),
-            micButton.widthAnchor.constraint(equalToConstant: 34),
-            postCommitMicButton.widthAnchor.constraint(equalToConstant: 32),
-            dismissButton.widthAnchor.constraint(equalToConstant: 34),
+            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 196),
+            postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 132),
+            micButton.heightAnchor.constraint(equalToConstant: 28),
+            postCommitMicButton.heightAnchor.constraint(equalToConstant: 28),
         ])
     }
 
@@ -386,8 +386,13 @@ final class CandidateBarView: UIView {
                 postCommitMicButton.isHidden = hideMic
             }
             let voiceReady = hasFullAccess && settings.voiceEnabled
-            micButton.tintColor = voiceReady ? .systemBlue : .secondaryLabel
-            postCommitMicButton.tintColor = voiceReady ? .systemBlue : .secondaryLabel
+            let isDark = traitCollection.userInterfaceStyle == .dark
+            let readyBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.12)
+            let mutedBg = isDark ? UIColor.white.withAlphaComponent(0.10) : UIColor.black.withAlphaComponent(0.06)
+            for btn in [micButton, postCommitMicButton] {
+                btn.tintColor = voiceReady ? .systemBlue : .secondaryLabel
+                btn.backgroundColor = voiceReady ? readyBg : mutedBg
+            }
             if lastGhostText != effectiveGhost {
                 lastGhostText = effectiveGhost
                 if !effectiveGhost.isEmpty {
@@ -526,7 +531,7 @@ final class CandidateBarView: UIView {
                 btn.backgroundColor = ghostBg
                 btn.setTitleColor(.systemBlue, for: .normal)
             } else {
-                btn.backgroundColor = pillBg
+                btn.backgroundColor = .clear
                 btn.setTitleColor(fg, for: .normal)
             }
         }
@@ -534,8 +539,6 @@ final class CandidateBarView: UIView {
         preeditLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         schemeBadge.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         hintLabel.textColor = .systemOrange
-        micButton.tintColor = .systemBlue
-        postCommitMicButton.tintColor = .systemBlue
         expandButton.tintColor = fg
         dismissButton.tintColor = fg
         if !currentCandidates.isEmpty {

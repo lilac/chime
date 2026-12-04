@@ -29,7 +29,10 @@ final class AudioCaptureManager {
         return granted
     }
 
-    func startRecording(onPCM: @escaping @Sendable ([Float]) -> Void) async -> Bool {
+    func startRecording(
+        onRawBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)? = nil,
+        onPCM: @escaping @Sendable ([Float]) -> Void
+    ) async -> Bool {
         errorMessage = nil
         guard await requestPermissionIfNeeded() else { return false }
 
@@ -73,6 +76,7 @@ final class AudioCaptureManager {
                 hwFormat: hwFormat,
                 converter: converter,
                 targetFormat: targetFormat,
+                onRawBuffer: onRawBuffer,
                 onPCM: onPCM
             ) { [weak self] level in
                 Task { @MainActor [weak self] in
@@ -139,10 +143,12 @@ final class AudioCaptureManager {
         hwFormat: AVAudioFormat,
         converter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
+        onRawBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?,
         onPCM: @escaping @Sendable ([Float]) -> Void,
         onLevel: @escaping @Sendable (Float) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
+            onRawBuffer?(buffer)
             let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
             guard !samples.isEmpty else { return }
             let level = Self.computeRMSLevel(samples)

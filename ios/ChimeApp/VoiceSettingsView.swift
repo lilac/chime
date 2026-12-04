@@ -12,8 +12,7 @@ struct VoiceSettingsView: View {
     @State private var showPurgeConfirm: Bool = false
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     Toggle("启用 100% 离线语音输入", isOn: $settings.voiceEnabled)
                         .onChange(of: settings.voiceEnabled) { _, _ in
@@ -71,7 +70,8 @@ struct VoiceSettingsView: View {
                     Text("在键盘工具栏点击 🎙️ 按钮时，会通过 chime://dictate 呼起此面板完成听写，切回原应用自动上屏。密码输入框内会自动禁用语音。")
                 }
             }
-            .navigationTitle("离线语音")
+            .navigationTitle("双语增强模型包")
+            .navigationBarTitleDisplayMode(.inline)
             .task {
                 modelStore.refreshInstalledState()
                 if modelStore.manifest == nil {
@@ -79,8 +79,9 @@ struct VoiceSettingsView: View {
                 }
             }
             .onChange(of: modelStore.isModelReady) { wasReady, isNowReady in
-                if !wasReady && isNowReady && !settings.voiceEnabled {
+                if !wasReady && isNowReady {
                     settings.voiceEnabled = true
+                    settings.voiceEngineMode = .qwen3Pro
                     settings.save()
                 }
             }
@@ -91,14 +92,13 @@ struct VoiceSettingsView: View {
             ) {
                 Button("删除全部权重（归零 0 字节）", role: .destructive) {
                     modelStore.deleteAllVoiceWeights()
-                    settings.voiceEnabled = false
+                    settings.voiceEngineMode = .appleOnDevice
                     settings.save()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将彻底移除 App Group voice-models/ 下的全部模型与缓存文件，恢复为 0 字节占用。后续可随时重新按需下载。")
+                Text("将彻底移除本地双语语音模型包，恢复为 0 字节占用；离线语音仍可通过极速端侧流式模式正常使用。")
             }
-        }
     }
 
     @ViewBuilder

@@ -14,6 +14,7 @@ import UIKit
 final class KeyboardViewController: UIInputViewController {
     private var engineBridge: ChimeEngineBridge?
     private var settings: ChimeSharedSettings = ChimeSharedSettings.load()
+    private var lastAppliedSettings: ChimeSharedSettings?
     private var lastResponse: ChimeEngineResponse = .empty
     private var isGridExpanded: Bool = false
 
@@ -32,6 +33,10 @@ final class KeyboardViewController: UIInputViewController {
     private var microRerankGen: UInt64 = 0
     private var microRerankWork: DispatchWorkItem?
     private var microRerankedEngineIndices: [Int]?
+    private var candidatesPresentedAt: CFTimeInterval = 0
+    /// Once the user explicitly interacts with candidates (partial pick, paging, or grid expansion)
+    /// during a composition, lock the candidate bar so async ANE reranking NEVER swaps their pick.
+    private var userLockedCandidateBar: Bool = false
     private var hadBackspaceDuringComposition: Bool = false
     /// Context-ranked post-commit punctuation pills shown in `CandidateBarView` (`RES-150 Wave 12b`).
     private var postCommitPunctuations: [String] = []
@@ -289,8 +294,12 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.hapticsEnabled = settings.hapticsEnabled
         qwertyView.isChinesePunctuation = settings.chinesePunctuation
         qwertyView.shuangpinScheme = settings.scheme
+        qwertyView.swipeUpNumbersEnabled = settings.swipeUpNumbers
         qwertyView.reloadTouchCalibration()
-        engineBridge?.applySharedSettings(settings)
+        if lastAppliedSettings != settings {
+            lastAppliedSettings = settings
+            engineBridge?.applySharedSettings(settings)
+        }
     }
 
     private func syncSurroundingContext() {
@@ -311,16 +320,22 @@ final class KeyboardViewController: UIInputViewController {
         switch rkt {
         case .search, .google, .yahoo:
             qwertyView.returnKeyTitle = "搜索"
+            qwertyView.isPrimaryReturnAction = true
         case .send:
             qwertyView.returnKeyTitle = "发送"
+            qwertyView.isPrimaryReturnAction = true
         case .go:
             qwertyView.returnKeyTitle = "前往"
+            qwertyView.isPrimaryReturnAction = true
         case .done:
             qwertyView.returnKeyTitle = "完成"
+            qwertyView.isPrimaryReturnAction = true
         case .next:
             qwertyView.returnKeyTitle = "下一项"
+            qwertyView.isPrimaryReturnAction = false
         default:
             qwertyView.returnKeyTitle = "换行"
+            qwertyView.isPrimaryReturnAction = false
         }
     }
 
@@ -368,6 +383,16 @@ final class KeyboardViewController: UIInputViewController {
         }
         // Single ASCII punctuation routes through engine for smart punctuation & preedit auto-commit.
         if text.utf8.count == 1, let byte = text.utf8.first, let bridge = engineBridge {
+            // If CoreML reranked the visible #1 candidate, commit THAT exact displayed candidate
+            // first so Rust never falls back to its pre-rerank #0!
+            if !lastResponse.preeditText.isEmpty,
+               let map = microRerankedEngineIndices,
+               let displayedTopEngineIdx = map.first
+            {
+                cancelPendingMicroRerank()
+                let commitResp = bridge.selectCandidate(at: displayedTopEngineIdx)
+                applyEngineResponse(commitResp, fallbackInsert: nil)
+            }
             let resp = bridge.processKey(asciiChar: byte, keyCode: 0, shift: false, secureInput: false)
             applyEngineResponse(resp, fallbackInsert: resp.handled ? nil : text)
             return
@@ -413,6 +438,12 @@ final class KeyboardViewController: UIInputViewController {
             postCommitPunctuations = []
         } else {
             lastIdleSpaceEligibleForDoubleTap = false
+            // Strict WYSIWYG: if CoreML reranked the displayed #1 candidate, Space MUST commit the
+            // exact displayed #1 word rather than Rust's pre-rerank #0!
+            if let map = microRerankedEngineIndices, !map.isEmpty {
+                selectCandidate(at: 0)
+                return
+            }
         }
 
         guard let bridge = engineBridge else {
@@ -491,6 +522,7 @@ final class KeyboardViewController: UIInputViewController {
             engineIndex = index
         }
         cancelPendingMicroRerank()
+        userLockedCandidateBar = true
         let resp = bridge.selectCandidate(at: engineIndex)
         setGridExpanded(false)
         applyEngineResponse(resp, fallbackInsert: nil)
@@ -522,6 +554,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setGridExpanded(_ expanded: Bool) {
         isGridExpanded = expanded && !lastResponse.candidates.isEmpty
+        if isGridExpanded {
+            userLockedCandidateBar = true
+        }
         gridOverlay.isHidden = !isGridExpanded
         if isGridExpanded {
             gridOverlay.update(
@@ -534,6 +569,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private func advanceCandidatePage() {
         guard let bridge = engineBridge else { return }
+        cancelPendingMicroRerank()
+        userLockedCandidateBar = true
         let resp = bridge.nextCandidatePage()
         lastResponse = resp
         gridOverlay.update(
@@ -576,9 +613,11 @@ final class KeyboardViewController: UIInputViewController {
         }
         if resp.preeditText.isEmpty {
             hadBackspaceDuringComposition = false
+            userLockedCandidateBar = false
         }
         lastResponse = resp
         microRerankedEngineIndices = nil
+        candidatesPresentedAt = CACurrentMediaTime()
         updateValidNextKeyMask(for: resp)
         if resp.candidates.isEmpty && isGridExpanded {
             isGridExpanded = false
@@ -615,6 +654,7 @@ final class KeyboardViewController: UIInputViewController {
         guard !isSecureTextField,
               !resp.inlineEnglishMode,
               !isGridExpanded,
+              !userLockedCandidateBar,
               resp.preeditText.count >= 2,
               resp.candidates.count >= 2,
               CoreMLMicroReranker.shared.isAvailable
@@ -652,12 +692,22 @@ final class KeyboardViewController: UIInputViewController {
                 // Skip UI update if order is unchanged.
                 if reorderedPrefix == Array(0..<topK) { return }
 
+                // Anti-Jitter WYSIWYG lock: if Stage-1 candidates have already been visible for
+                // > 140 ms, the user's eye/thumb may already be moving to tap slot #1 — never swap
+                // slot #1 out from under their thumb!
+                var finalPrefix = reorderedPrefix
+                if (CACurrentMediaTime() - self.candidatesPresentedAt) > 0.14, finalPrefix.first != 0 {
+                    finalPrefix.removeAll { $0 == 0 }
+                    finalPrefix.insert(0, at: 0)
+                    if finalPrefix == Array(0..<topK) { return }
+                }
+
                 var newCandidates: [ChimeCandidate] = []
                 newCandidates.reserveCapacity(snapshotCandidates.count)
                 var indexMap: [Int] = []
                 indexMap.reserveCapacity(snapshotCandidates.count)
 
-                for origIdx in reorderedPrefix {
+                for origIdx in finalPrefix {
                     newCandidates.append(snapshotCandidates[origIdx])
                     indexMap.append(origIdx)
                 }
@@ -687,17 +737,32 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         microRerankWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(22), execute: work)
     }
 
     private func flushMarkedPreeditIfNeeded() {
+        let rerankedTop = microRerankedEngineIndices?.first
         cancelPendingMicroRerank()
         guard !lastResponse.preeditText.isEmpty, let bridge = engineBridge else { return }
-        let resp = bridge.commitCompositionIfActive()
-        if !resp.committedText.isEmpty {
-            textDocumentProxy.insertText(resp.committedText)
+        if let topIdx = rerankedTop {
+            let pickResp = bridge.selectCandidate(at: topIdx)
+            if !pickResp.committedText.isEmpty {
+                textDocumentProxy.insertText(pickResp.committedText)
+            }
+            if !pickResp.preeditText.isEmpty {
+                let tailResp = bridge.commitCompositionIfActive()
+                if !tailResp.committedText.isEmpty {
+                    textDocumentProxy.insertText(tailResp.committedText)
+                }
+            }
+        } else {
+            let resp = bridge.commitCompositionIfActive()
+            if !resp.committedText.isEmpty {
+                textDocumentProxy.insertText(resp.committedText)
+            }
         }
         hadBackspaceDuringComposition = false
+        userLockedCandidateBar = false
         qwertyView.discardPendingTouchSamples()
         qwertyView.validNextKeyMask = 0
         lastResponse = .empty
@@ -757,12 +822,12 @@ final class KeyboardViewController: UIInputViewController {
             self.inlineVoiceOverlay.apply(
                 state: VoiceBackgroundState(
                     phase: .error,
-                    errorMessage: "后台 CPU 识别超时，请点右下角「极速大屏」"
+                    errorMessage: "语音识别响应超时，请点右侧「大屏模式」"
                 )
             )
         }
         voiceDecodingWatchdog = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
     }
 
     private func handleBackgroundVoiceStateUpdate() {

@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// Host application entry point for Chime on iOS (`DES-359 §3.1`).
+/// Host application entry point for Chime on iOS (`v2`).
 ///
-/// Handles `chime://dictate` deep links launched from `ChimeKeyboard.appex` and coordinates
-/// App Group settings, on-demand voice model management, and foreground offline dictation.
+/// Clean 2-tab consumer layout:
+/// - **Chime**: Adaptive setup status + instant offline voice & typing note pad.
+/// - **设置**: Plain-language keyboard, voice, and Mac sync preferences (engineering diagnostics
+///   tucked cleanly into a sub-screen).
 @main
 struct ChimeIOSApp: App {
     @Environment(\.scenePhase) private var scenePhase
@@ -25,34 +27,30 @@ struct ChimeIOSApp: App {
                 SetupView(
                     scratchpadText: $scratchpadText,
                     settings: settings,
+                    modelStore: modelStore,
                     onOpenDictation: {
-                        autoStartDictation = false
+                        keepaliveModeBanner = false
+                        autoStartDictation = true
                         showDictationSheet = true
                     }
                 )
                 .tabItem {
-                    Label("开始使用", systemImage: "keyboard")
+                    Label("Chime", systemImage: "keyboard.fill")
                 }
 
                 SettingsView(
                     settings: $settings,
                     microModelStore: microModelStore,
-                    syncGeneration: syncGeneration
-                )
-                    .tabItem {
-                        Label("键盘设置", systemImage: "slider.horizontal.3")
-                    }
-
-                VoiceSettingsView(
-                    settings: $settings,
-                    modelStore: modelStore,
+                    voiceModelStore: modelStore,
+                    syncGeneration: syncGeneration,
                     onOpenDictation: {
+                        keepaliveModeBanner = false
                         autoStartDictation = false
                         showDictationSheet = true
                     }
                 )
                 .tabItem {
-                    Label("离线语音", systemImage: "mic.fill")
+                    Label("设置", systemImage: "gearshape.fill")
                 }
             }
             .sheet(isPresented: $showDictationSheet) {
@@ -62,10 +60,12 @@ struct ChimeIOSApp: App {
                     autoStart: autoStartDictation,
                     keepaliveHintVisible: keepaliveModeBanner,
                     onCommittedLocally: { text in
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
                         if !scratchpadText.isEmpty && !scratchpadText.hasSuffix("\n") {
-                            scratchpadText.append(" ")
+                            scratchpadText.append("\n")
                         }
-                        scratchpadText.append(text)
+                        scratchpadText.append(trimmed)
                     }
                 )
             }
@@ -79,6 +79,7 @@ struct ChimeIOSApp: App {
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
+                    settings = ChimeSharedSettings.load()
                     CloudSyncManager.shared.syncIfEnabled()
                     Task { await microModelStore.autoCheckAndInstallIfNeeded() }
                 } else if newPhase == .background {
@@ -125,7 +126,7 @@ struct ChimeIOSApp: App {
             if let report = bridge.importUserSyncData(data) {
                 syncGeneration += 1
                 syncAlertTitle = "个人词库同步完成"
-                syncAlertMessage = "已无损合并 \(report.habitsMerged) 条个人高频词、\(report.bigramsMerged) 条上下文连词、\(report.appAffinityMerged) 条应用偏好（当前累计 \(report.totalHabits) 条个人习惯），已实时同步至 Chime 键盘。"
+                syncAlertMessage = "已无损合并 \(report.habitsMerged) 条常用词、\(report.bigramsMerged) 条连词习惯（当前共 \(report.totalHabits) 条），键盘已立即生效。"
             } else {
                 syncAlertTitle = "导入失败"
                 syncAlertMessage = "文件不是有效的 Chime 词库同步包（.chimesync）。"

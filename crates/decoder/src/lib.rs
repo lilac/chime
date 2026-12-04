@@ -2997,8 +2997,9 @@ mod tests {
         let store = UserStore::new();
         let dec = LatticeDecoder::new();
 
-        // User typed exact `taimang`, with a mild neighbor hint `m -> l` (e.g. from right-edge thumb drift).
-        // Because `mang` is already an exact valid syllable, `l` must NOT outrank `太忙`!
+        // User typed exact `taimang`, with a mild neighbor hint `m -> l` (e.g. from right-edge
+        // thumb drift). Because `mang` is already an exact valid syllable, `l` must NOT outrank
+        // `太忙`!
         let mut hints = vec![TouchKeyHint::default(); 7];
         hints[3] = TouchKeyHint {
             neighbors: SmallVec::from_slice(&[chime_phonetics::TouchKeyAlt {

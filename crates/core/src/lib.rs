@@ -193,6 +193,10 @@ struct InputSession {
     all_candidates: Vec<Candidate>,
     selected_global_idx: usize,
     grid_expanded: bool,
+    /// True once the user explicitly interacts with the candidate bar (arrow keys, Tab, paging,
+    /// grid expansion, or picking a partial prefix) in the current composition — locks candidates
+    /// so background neural rerankers NEVER rewrite or swap out a manually selected word.
+    user_touched_candidates: bool,
     ghost_suggestion: Option<String>,
     ghost_dismissed: bool,
     /// Optional untyped prefix/verse completion (`MatchKind::Completion`) extracted strictly OUT
@@ -249,6 +253,7 @@ impl InputSession {
             all_candidates: Vec::new(),
             selected_global_idx: 0,
             grid_expanded: false,
+            user_touched_candidates: false,
             ghost_suggestion: None,
             ghost_dismissed: false,
             tab_completion: None,
@@ -300,6 +305,7 @@ impl InputSession {
         self.tab_completion = None;
         self.selected_global_idx = 0;
         self.grid_expanded = false;
+        self.user_touched_candidates = false;
         self.typo_rollback_prev_idx = None;
         self.decode_cache.clear();
         #[cfg(feature = "neural-mlx")]
@@ -1133,11 +1139,14 @@ impl ChimeEngine {
                 continue;
             };
             // Drop stale reranks from earlier keystrokes, or freeze the entire bar once the user
-            // has moved their selection cursor or expanded the 5x5 grid (WYSIWYG lock!).
+            // has interacted with candidates, moved their cursor, picked a partial prefix, or
+            // expanded the 5x5 grid (strict WYSIWYG lock!).
             if sess.generation_id != res.generation_id
                 || sess.all_candidates.is_empty()
                 || sess.selected_global_idx != 0
                 || sess.grid_expanded
+                || sess.user_touched_candidates
+                || !sess.partial_prefix.is_empty()
             {
                 continue;
             }
@@ -1205,6 +1214,8 @@ impl ChimeEngine {
                 || ra.candidates.is_empty()
                 || self.sessions[pos].selected_global_idx != 0
                 || self.sessions[pos].grid_expanded
+                || self.sessions[pos].user_touched_candidates
+                || !self.sessions[pos].partial_prefix.is_empty()
             {
                 if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
                     self.sessions[pos].pending_route_a_gen = None;
@@ -1226,17 +1237,12 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Allow Route A to seamlessly upgrade candidate #1 within 280ms of the keystroke
-            // (covering the 115-160ms burst-typing coalesce window plus 15-90ms incremental GPU
-            // beam decode on M1/M2 Air); only freeze #1 if severe contention delayed the reply
-            // beyond that point so the user never mis-commits.
+            // Respect the exact configured anti-jitter freeze window (`freeze_ms`, default 120 ms)
+            // so once the user has paused to read the candidate bar, slot #1 is NEVER swapped out
+            // underneath their eye or finger.
             self.sessions[pos].pending_route_a_gen = None;
-            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
-                &displayed,
-                merged,
-                ra.elapsed_ms,
-                freeze_ms.max(360),
-            );
+            self.sessions[pos].all_candidates =
+                apply_anti_jitter_freeze_window(&displayed, merged, ra.elapsed_ms, freeze_ms);
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1802,10 +1808,12 @@ impl ChimeEngine {
                     } else {
                         self.sessions[idx].selected_global_idx = (cur + 1) % total;
                     }
+                    self.sessions[idx].user_touched_candidates = true;
                     return Some(self.build_snapshot(idx, true, String::new()));
                 }
             }
             VirtualKey::Down if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 if !grid && total > page_size {
                     self.sessions[idx].grid_expanded = true;
                 } else if grid {
@@ -1819,6 +1827,7 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Up if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur = self.sessions[idx].selected_global_idx;
                 if grid {
                     if cur < 5 {
@@ -1833,16 +1842,19 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Right if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 self.sessions[idx].selected_global_idx =
                     (self.sessions[idx].selected_global_idx + 1) % total;
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::Left if total > 0 => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur = self.sessions[idx].selected_global_idx;
                 self.sessions[idx].selected_global_idx = if cur == 0 { total - 1 } else { cur - 1 };
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageDown if total > page_size => {
+                self.sessions[idx].user_touched_candidates = true;
                 let next_page =
                     ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
                 self.sessions[idx].selected_global_idx =
@@ -1850,6 +1862,7 @@ impl ChimeEngine {
                 return Some(self.build_snapshot(idx, true, String::new()));
             }
             VirtualKey::PageUp if total > page_size => {
+                self.sessions[idx].user_touched_candidates = true;
                 let cur_page = self.sessions[idx].selected_global_idx / page_size;
                 self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
                 return Some(self.build_snapshot(idx, true, String::new()));
@@ -1865,11 +1878,13 @@ impl ChimeEngine {
             || (self.config.bracket_paging && ch == b'[')
             || (self.config.comma_period_paging && ch == b',');
         if is_next_page_key && total > page_size {
+            self.sessions[idx].user_touched_candidates = true;
             let next_page = ((self.sessions[idx].selected_global_idx / page_size) + 1) * page_size;
             self.sessions[idx].selected_global_idx = if next_page < total { next_page } else { 0 };
             return Some(self.build_snapshot(idx, true, String::new()));
         }
         if is_prev_page_key && total > page_size {
+            self.sessions[idx].user_touched_candidates = true;
             let cur_page = self.sessions[idx].selected_global_idx / page_size;
             self.sessions[idx].selected_global_idx = cur_page.saturating_sub(1) * page_size;
             return Some(self.build_snapshot(idx, true, String::new()));
@@ -2791,21 +2806,22 @@ impl ChimeEngine {
         now_epoch_secs: u64,
         allow_route_a_flush: bool,
     ) -> EngineResponse {
-        // When blind touch-typing commits candidate #0 via Space/punctuation immediately after the
-        // final letter (`<= 180 ms` pause, before the user paused to read Stage-1) while the final
-        // Route-A neural decode is still coalescing, wake the coalesce sleep and wait briefly
-        // (`<= 140 ms`). Explicit number-key/mouse selection (`allow_route_a_flush == false`) or
-        // pausing `> 180 ms` to read the candidate bar NEVER alters the visible selection!
+        // Only allow a fast Route-A flush when blind touch-typing hits Space/punctuation
+        // immediately (`<= 80 ms`) AND the user has NOT touched the candidate bar or selected any
+        // partial prefix. Any manual selection, navigation, or visible pause commits strictly
+        // WYSIWYG!
         #[cfg(not(feature = "neural-mlx"))]
         let _ = allow_route_a_flush;
         #[cfg(feature = "neural-mlx")]
         if allow_route_a_flush
             && global_idx == 0
+            && !self.sessions[idx].user_touched_candidates
+            && self.sessions[idx].partial_prefix.is_empty()
             && !self.sessions[idx].raw_buffer.is_empty()
             && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
             && self.sessions[idx]
                 .last_recompute_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(180))
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(80))
         {
             self.sessions[idx].pending_route_a_gen = None;
             let session_id = self.sessions[idx].id;
@@ -2853,6 +2869,7 @@ impl ChimeEngine {
             let app_id = self.sessions[idx].app_bundle_id.clone();
             self.user_store
                 .record_commit(&prefix_keys, &chosen.text, &app_id, now_epoch_secs);
+            self.sessions[idx].user_touched_candidates = true;
             self.sessions[idx].partial_prefix.push_str(&chosen.text);
             self.sessions[idx].raw_buffer.drain(..consume);
             let hint_consume = consume.min(self.sessions[idx].touch_hints.len());

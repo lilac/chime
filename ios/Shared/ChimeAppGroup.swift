@@ -96,31 +96,117 @@ public enum ChimePinyinScheme: String, CaseIterable, Codable, Sendable, Identifi
     }
 }
 
+/// On-device offline voice recognition engine strategy (`v2` dual-tier architecture).
+public enum ChimeVoiceEngineMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    /// Default: Apple on-device streaming speech recognition (0 MB download, instant in-context
+    /// background support) + Chime offline filler/punctuation polisher.
+    case appleOnDevice
+    /// Optional Pro mode: Chime Qwen3-ASR-0.6B on foreground Metal GPU for heavy bilingual dictation,
+    /// falling back to Apple on-device streaming when invoked in background inside other apps.
+    case qwen3Pro
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .appleOnDevice: return "极速端侧流式（免下载）"
+        case .qwen3Pro: return "Chime 双语增强（需下载模型）"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .appleOnDevice:
+            return "零下载即开即用，支持微信内原地实时出字与自动口癖清理"
+        case .qwen3Pro:
+            return "前台大屏启用 Qwen3-ASR 离线双语精修，后台原地听写自动使用极速流式"
+        }
+    }
+}
+
 /// Shared keyboard & voice preferences synchronized via App Group `UserDefaults`.
 public struct ChimeSharedSettings: Codable, Equatable, Sendable {
+    public var schemaVersion: Int = 2
     public var scheme: ChimePinyinScheme = .full
-    public var fuzzyZzh: Bool = true
-    public var fuzzyCch: Bool = true
-    public var fuzzySsh: Bool = true
+    /// Standard Pinyin defaults: ALL fuzzy rules OFF by default so lattice search stays razor-fast
+    /// and never pollutes exact candidates with homophone noise.
+    public var fuzzyZzh: Bool = false
+    public var fuzzyCch: Bool = false
+    public var fuzzySsh: Bool = false
     public var fuzzyNl: Bool = false
     public var fuzzyFh: Bool = false
     public var fuzzyRl: Bool = false
-    public var fuzzyAnAng: Bool = true
-    public var fuzzyEnEng: Bool = true
-    public var fuzzyInIng: Bool = true
-    public var fuzzyIanIang: Bool = true
-    public var fuzzyUanUang: Bool = true
+    public var fuzzyAnAng: Bool = false
+    public var fuzzyEnEng: Bool = false
+    public var fuzzyInIng: Bool = false
+    public var fuzzyIanIang: Bool = false
+    public var fuzzyUanUang: Bool = false
     public var panguSpacing: Bool = true
     public var chinesePunctuation: Bool = true
     public var emojiSuggestions: Bool = true
-    public var kaomojiSuggestions: Bool = true
+    public var kaomojiSuggestions: Bool = false
     public var hapticsEnabled: Bool = true
-    public var voiceEnabled: Bool = false
+    public var swipeUpNumbers: Bool = true
+    public var voiceEnabled: Bool = true
+    public var voiceEngineMode: ChimeVoiceEngineMode = .appleOnDevice
     public var voiceOutputStyle: String = "light_clean"
 
     private static let storageKey = "chime.shared.settings.v1"
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, scheme
+        case fuzzyZzh, fuzzyCch, fuzzySsh, fuzzyNl, fuzzyFh, fuzzyRl
+        case fuzzyAnAng, fuzzyEnEng, fuzzyInIng, fuzzyIanIang, fuzzyUanUang
+        case panguSpacing, chinesePunctuation, emojiSuggestions, kaomojiSuggestions
+        case hapticsEnabled, swipeUpNumbers, voiceEnabled, voiceEngineMode, voiceOutputStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let ver = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
+        self.scheme = (try? c.decode(ChimePinyinScheme.self, forKey: .scheme)) ?? .full
+        self.panguSpacing = (try? c.decode(Bool.self, forKey: .panguSpacing)) ?? true
+        self.chinesePunctuation = (try? c.decode(Bool.self, forKey: .chinesePunctuation)) ?? true
+        self.emojiSuggestions = (try? c.decode(Bool.self, forKey: .emojiSuggestions)) ?? true
+        self.kaomojiSuggestions = (try? c.decode(Bool.self, forKey: .kaomojiSuggestions)) ?? false
+        self.hapticsEnabled = (try? c.decode(Bool.self, forKey: .hapticsEnabled)) ?? true
+        self.swipeUpNumbers = (try? c.decode(Bool.self, forKey: .swipeUpNumbers)) ?? true
+        self.voiceOutputStyle = (try? c.decode(String.self, forKey: .voiceOutputStyle)) ?? "light_clean"
+        self.voiceEngineMode = (try? c.decode(ChimeVoiceEngineMode.self, forKey: .voiceEngineMode)) ?? .appleOnDevice
+
+        if ver < 2 {
+            // One-time v1 -> v2 migration: v1 mistakenly shipped with 8 fuzzy pairs ON and voice OFF.
+            self.schemaVersion = 2
+            self.fuzzyZzh = false
+            self.fuzzyCch = false
+            self.fuzzySsh = false
+            self.fuzzyNl = false
+            self.fuzzyFh = false
+            self.fuzzyRl = false
+            self.fuzzyAnAng = false
+            self.fuzzyEnEng = false
+            self.fuzzyInIng = false
+            self.fuzzyIanIang = false
+            self.fuzzyUanUang = false
+            self.voiceEnabled = true
+        } else {
+            self.schemaVersion = ver
+            self.fuzzyZzh = (try? c.decode(Bool.self, forKey: .fuzzyZzh)) ?? false
+            self.fuzzyCch = (try? c.decode(Bool.self, forKey: .fuzzyCch)) ?? false
+            self.fuzzySsh = (try? c.decode(Bool.self, forKey: .fuzzySsh)) ?? false
+            self.fuzzyNl = (try? c.decode(Bool.self, forKey: .fuzzyNl)) ?? false
+            self.fuzzyFh = (try? c.decode(Bool.self, forKey: .fuzzyFh)) ?? false
+            self.fuzzyRl = (try? c.decode(Bool.self, forKey: .fuzzyRl)) ?? false
+            self.fuzzyAnAng = (try? c.decode(Bool.self, forKey: .fuzzyAnAng)) ?? false
+            self.fuzzyEnEng = (try? c.decode(Bool.self, forKey: .fuzzyEnEng)) ?? false
+            self.fuzzyInIng = (try? c.decode(Bool.self, forKey: .fuzzyInIng)) ?? false
+            self.fuzzyIanIang = (try? c.decode(Bool.self, forKey: .fuzzyIanIang)) ?? false
+            self.fuzzyUanUang = (try? c.decode(Bool.self, forKey: .fuzzyUanUang)) ?? false
+            self.voiceEnabled = (try? c.decode(Bool.self, forKey: .voiceEnabled)) ?? true
+        }
+    }
 
     public static func load() -> ChimeSharedSettings {
         guard let data = ChimeAppGroup.sharedDefaults.data(forKey: storageKey),
@@ -132,7 +218,9 @@ public struct ChimeSharedSettings: Codable, Equatable, Sendable {
     }
 
     public func save() {
-        guard let data = try? JSONEncoder().encode(self) else { return }
+        var copy = self
+        copy.schemaVersion = 2
+        guard let data = try? JSONEncoder().encode(copy) else { return }
         let defaults = ChimeAppGroup.sharedDefaults
         defaults.set(data, forKey: Self.storageKey)
         defaults.synchronize()
@@ -244,6 +332,7 @@ public struct VoiceBackgroundState: Codable, Equatable, Sendable {
     public let heartbeatTimestamp: TimeInterval
     public let level: Float
     public let elapsedSeconds: Double
+    public let partialText: String?
     public let errorMessage: String?
 
     public init(
@@ -251,12 +340,14 @@ public struct VoiceBackgroundState: Codable, Equatable, Sendable {
         heartbeatTimestamp: TimeInterval = Date().timeIntervalSince1970,
         level: Float = 0,
         elapsedSeconds: Double = 0,
+        partialText: String? = nil,
         errorMessage: String? = nil
     ) {
         self.phase = phase
         self.heartbeatTimestamp = heartbeatTimestamp
         self.level = level
         self.elapsedSeconds = elapsedSeconds
+        self.partialText = partialText
         self.errorMessage = errorMessage
     }
 }

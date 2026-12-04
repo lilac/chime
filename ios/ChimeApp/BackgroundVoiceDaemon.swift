@@ -3,16 +3,15 @@ import Foundation
 import Observation
 import UIKit
 
-/// Background audio keepalive & in-context offline voice daemon for `Chime.app` (`Mode B`).
+/// Background audio keepalive & in-context streaming offline voice daemon for `Chime.app` (`v2`).
 ///
-/// Once activated by a one-time foreground visit (`chime://dictate?mode=keepalive`), this daemon:
-/// 1. Keeps an iOS-sanctioned `UIBackgroundModes = audio` session alive (silent 0.0f mixer output)
-///    for up to 10 minutes of idle time so `ChimeKeyboard.appex` can trigger in-context voice
-///    dictation right inside WeChat / Notes without switching apps again.
-/// 2. Listens to App Group Darwin notifications (`voiceBgStart` / `voiceBgStop` / `voiceBgCancel`).
-/// 3. Streams 16 kHz mono PCM into `ChimeVoiceBackendFactory.shared`, switches MLX to
-///    `Device::cpu()` (Apple Accelerate) whenever running in background so iOS never rejects
-///    background Metal GPU submissions, and writes finalized text atomically to `VoiceHandoffStore`.
+/// First-principles iOS design:
+/// - **NEVER runs 600M-parameter LLM inference on throttled background CPU** (eliminates 18s timeouts
+///   and background Jetsam kills!).
+/// - Streams hardware microphone buffers directly into Apple's 100% on-device Neural Engine speech
+///   daemon (`AppleOnDeviceSpeechEngine`, `requiresOnDeviceRecognition = true`, ~0 MB app RAM).
+/// - Publishes live streaming `partialText` + audio levels into `InlineVoiceOverlayView` right inside
+///   WeChat / Notes, then runs `VoiceTextPolisher` (~1 ms) and writes atomically to `VoiceHandoffStore`.
 @MainActor
 @Observable
 final class BackgroundVoiceDaemon {
@@ -23,6 +22,7 @@ final class BackgroundVoiceDaemon {
     private(set) var lastError: String?
 
     private let keepaliveEngine = AVAudioEngine()
+    private let speechEngine = AppleOnDeviceSpeechEngine()
     private var silentSourceNode: AVAudioSourceNode?
     private var inputTapInstalled: Bool = false
     private let captureGate = CaptureGate()
@@ -31,6 +31,7 @@ final class BackgroundVoiceDaemon {
     private var lastActivityDate: Date = Date()
     private var lastLevelPushTime: TimeInterval = 0
     private var smoothedLevel: Float = 0
+    private var livePartialText: String = ""
 
     private final class CaptureGate: @unchecked Sendable {
         private let lock = NSLock()
@@ -79,31 +80,25 @@ final class BackgroundVoiceDaemon {
         }
     }
 
-    /// Activates background audio keepalive and pre-warms the resident offline ASR weights.
+    /// Activates ultra-light background audio keepalive for zero-switch in-context streaming dictation.
     @discardableResult
     func activateKeepalive(modelStore: VoiceModelStore) async -> Bool {
+        _ = modelStore
         lastError = nil
         lastActivityDate = Date()
 
-        let granted = await AVAudioApplication.requestRecordPermission()
-        guard granted else {
+        let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard micGranted else {
             lastError = "未获得麦克风权限，请在「设置 → Chime」开启麦克风。"
             publishState(phase: .error, errorMessage: lastError)
             return false
         }
 
-        let backend = ChimeVoiceBackendFactory.shared
-        if backend.isNativeInferenceAvailable,
-           let packDir = ChimeAppGroup.activeVoicePackDirectory(),
-           modelStore.isModelReady
-        {
-            do {
-                try await backend.loadModel(at: packDir)
-            } catch {
-                lastError = error.localizedDescription
-                publishState(phase: .error, errorMessage: lastError)
-                return false
-            }
+        let speechGranted = await AppleOnDeviceSpeechEngine.requestAuthorization()
+        guard speechGranted else {
+            lastError = "未获得离线语音识别权限，请在「设置 → Chime → 语音识别」开启。"
+            publishState(phase: .error, errorMessage: lastError)
+            return false
         }
 
         do {
@@ -114,7 +109,7 @@ final class BackgroundVoiceDaemon {
             startHeartbeatTimer()
             return true
         } catch {
-            lastError = "启动后台语音保活失败：\(error.localizedDescription)"
+            lastError = "启动原地语音就绪失败：\(error.localizedDescription)"
             publishState(phase: .error, errorMessage: lastError)
             return false
         }
@@ -123,6 +118,7 @@ final class BackgroundVoiceDaemon {
     /// Temporarily yields audio capture while the foreground `DictationSheetView` records directly.
     func suspendForForegroundRecorder() {
         stopSpeechTapOnly()
+        speechEngine.cancel()
         if inputTapInstalled {
             keepaliveEngine.inputNode.removeTap(onBus: 0)
             inputTapInstalled = false
@@ -149,6 +145,7 @@ final class BackgroundVoiceDaemon {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         stopSpeechTapOnly()
+        speechEngine.cancel()
         if inputTapInstalled {
             keepaliveEngine.inputNode.removeTap(onBus: 0)
             inputTapInstalled = false
@@ -166,7 +163,7 @@ final class BackgroundVoiceDaemon {
         publishState(phase: .inactive)
     }
 
-    // MARK: - Audio Engine Keepalive & Remote Capture
+    // MARK: - Audio Engine Keepalive & Streaming Speech Tap
 
     private func startSilentAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
@@ -187,32 +184,21 @@ final class BackgroundVoiceDaemon {
             silentSourceNode = node
         }
 
-        // Pre-install the hardware microphone input tap WHILE IN FOREGROUND so iOS initializes
-        // `inputNode` before backgrounding. When idle (`!captureGate.isCapturing`), buffers are
-        // discarded in O(1); when `voiceBgStart` fires from WeChat/Notes, PCM flows immediately!
+        // Pre-install the hardware microphone tap WHILE IN FOREGROUND so iOS initializes `inputNode`
+        // before backgrounding. When idle (`!captureGate.isCapturing`), buffers are discarded in O(1).
         if !inputTapInstalled {
             let inputNode = keepaliveEngine.inputNode
             let hwFormat = inputNode.outputFormat(forBus: 0)
-            if hwFormat.sampleRate > 0, hwFormat.channelCount > 0,
-               let targetFormat = AVAudioFormat(
-                   commonFormat: .pcmFormatFloat32,
-                   sampleRate: 16_000,
-                   channels: 1,
-                   interleaved: false
-               )
-            {
-                let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-                let backend = ChimeVoiceBackendFactory.shared
+            if hwFormat.sampleRate > 0, hwFormat.channelCount > 0 {
+                let engine = speechEngine
                 let gate = captureGate
                 inputNode.removeTap(onBus: 0)
                 Self.installNonisolatedTap(
                     on: inputNode,
                     hwFormat: hwFormat,
-                    converter: converter,
-                    targetFormat: targetFormat,
                     gate: gate,
-                    onPCM: { chunk in
-                        backend.pushPCMSync(chunk)
+                    onRawBuffer: { buffer in
+                        engine.appendAudioBuffer(buffer)
                     },
                     onLevel: { level in
                         Task { @MainActor in
@@ -261,23 +247,19 @@ final class BackgroundVoiceDaemon {
             return
         }
         let elapsed = isCapturingSpeech ? Date().timeIntervalSince(captureStartDate ?? Date()) : 0
-        publishState(phase: phase, level: isCapturingSpeech ? smoothedLevel : 0, elapsedSeconds: elapsed, notify: false)
+        publishState(
+            phase: phase,
+            level: isCapturingSpeech ? smoothedLevel : 0,
+            elapsedSeconds: elapsed,
+            partialText: isCapturingSpeech && !livePartialText.isEmpty ? livePartialText : nil,
+            notify: false
+        )
     }
 
     private func handleRemoteStart() async {
         guard isKeepaliveActive, !isCapturingSpeech else { return }
         lastActivityDate = Date()
-
-        let backend = ChimeVoiceBackendFactory.shared
-        // Never cold-load MLX Metal weights while backgrounded (iOS terminates background Metal GPU
-        // submissions); only load if we happen to be in foreground.
-        if UIApplication.shared.applicationState != .background,
-           backend.isNativeInferenceAvailable,
-           let packDir = ChimeAppGroup.activeVoicePackDirectory()
-        {
-            try? await backend.loadModel(at: packDir)
-        }
-        await backend.resetAudio()
+        livePartialText = ""
 
         do {
             if !keepaliveEngine.isRunning || !inputTapInstalled {
@@ -287,15 +269,34 @@ final class BackgroundVoiceDaemon {
                 publishState(phase: .error, errorMessage: "麦克风通道不可用，请切回 Chime 重新激活")
                 return
             }
+            try speechEngine.startSession { partial in
+                Task { @MainActor in
+                    BackgroundVoiceDaemon.shared.handlePartialTranscript(partial)
+                }
+            }
             isCapturingSpeech = true
             captureStartDate = Date()
             smoothedLevel = 0
             captureGate.setCapturing(true)
             phase = .listening
-            publishState(phase: .listening, level: 0.08, elapsedSeconds: 0)
+            publishState(phase: .listening, level: 0.08, elapsedSeconds: 0, partialText: nil)
         } catch {
             publishState(phase: .error, errorMessage: error.localizedDescription)
         }
+    }
+
+    private func handlePartialTranscript(_ text: String) {
+        guard isCapturingSpeech else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != livePartialText else { return }
+        livePartialText = trimmed
+        let elapsed = Date().timeIntervalSince(captureStartDate ?? Date())
+        publishState(
+            phase: .listening,
+            level: smoothedLevel,
+            elapsedSeconds: elapsed,
+            partialText: livePartialText
+        )
     }
 
     private func handleRemoteLevel(_ rawLevel: Float) {
@@ -303,10 +304,15 @@ final class BackgroundVoiceDaemon {
         let alpha: Float = rawLevel > smoothedLevel ? 0.65 : 0.30
         smoothedLevel = smoothedLevel + alpha * (rawLevel - smoothedLevel)
         let now = Date().timeIntervalSinceReferenceDate
-        guard now - lastLevelPushTime >= 0.08 else { return }
+        guard now - lastLevelPushTime >= 0.09 else { return }
         lastLevelPushTime = now
         let elapsed = Date().timeIntervalSince(captureStartDate ?? Date())
-        publishState(phase: .listening, level: smoothedLevel, elapsedSeconds: elapsed)
+        publishState(
+            phase: .listening,
+            level: smoothedLevel,
+            elapsedSeconds: elapsed,
+            partialText: livePartialText.isEmpty ? nil : livePartialText
+        )
     }
 
     private func handleRemoteStop() async {
@@ -316,42 +322,44 @@ final class BackgroundVoiceDaemon {
 
         phase = .decoding
         let elapsed = Date().timeIntervalSince(captureStartDate ?? Date())
-        publishState(phase: .decoding, level: 0, elapsedSeconds: elapsed)
+        publishState(
+            phase: .decoding,
+            level: 0,
+            elapsedSeconds: elapsed,
+            partialText: livePartialText.isEmpty ? nil : livePartialText
+        )
 
-        let backend = ChimeVoiceBackendFactory.shared
-        let isBackground = UIApplication.shared.applicationState == .background
-        // iOS forbids Metal GPU command buffers from backgrounded apps; transparently switch MLX
-        // to Apple Accelerate CPU when backgrounded and Metal GPU when foregrounded.
-        await backend.setCPUMode(isBackground)
-
+        let (rawText, err) = await speechEngine.finish(timeoutSeconds: 1.5)
         let settings = ChimeSharedSettings.load()
-        let result = await backend.flush(systemPrompt: "", outputStyle: settings.voiceOutputStyle)
-        await backend.setCPUMode(false)
+        let candidate = rawText.isEmpty ? livePartialText : rawText
+        let polished = VoiceTextPolisher.polish(
+            candidate,
+            style: settings.voiceOutputStyle,
+            panguSpacing: settings.panguSpacing
+        )
+        livePartialText = ""
 
-        let trimmed = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            _ = VoiceHandoffStore.write(finalText: trimmed)
+        if !polished.isEmpty {
+            _ = VoiceHandoffStore.write(finalText: polished)
             phase = .standby
             publishState(phase: .standby)
-        } else if let err = result.error, !err.isEmpty {
+        } else if let err, !err.isEmpty {
             phase = .error
             publishState(phase: .error, errorMessage: err)
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(2.0))
-                if self.phase == .error && self.isKeepaliveActive {
-                    self.phase = .standby
-                    self.publishState(phase: .standby)
-                }
-            }
+            scheduleRecoveryToStandby(delay: 2.0)
         } else {
             phase = .error
-            publishState(phase: .error, errorMessage: "未检测到有效语音，请重试")
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(1.8))
-                if self.phase == .error && self.isKeepaliveActive {
-                    self.phase = .standby
-                    self.publishState(phase: .standby)
-                }
+            publishState(phase: .error, errorMessage: "未检测到有效语音，请靠近麦克风重试")
+            scheduleRecoveryToStandby(delay: 1.6)
+        }
+    }
+
+    private func scheduleRecoveryToStandby(delay: Double) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(delay))
+            if self.phase == .error && self.isKeepaliveActive {
+                self.phase = .standby
+                self.publishState(phase: .standby)
             }
         }
     }
@@ -359,13 +367,12 @@ final class BackgroundVoiceDaemon {
     private func handleRemoteCancel() async {
         lastActivityDate = Date()
         stopSpeechTapOnly()
-        // Immediately restore `.standby` BEFORE awaiting actor-isolated `resetAudio()` so cancel
-        // never deadlocks behind an in-flight background CPU `flush()`.
+        livePartialText = ""
+        speechEngine.cancel()
         if isKeepaliveActive {
             phase = .standby
             publishState(phase: .standby)
         }
-        await ChimeVoiceBackendFactory.shared.resetAudio()
     }
 
     private func stopSpeechTapOnly() {
@@ -380,6 +387,7 @@ final class BackgroundVoiceDaemon {
         phase: VoiceBackgroundState.Phase,
         level: Float = 0,
         elapsedSeconds: Double = 0,
+        partialText: String? = nil,
         errorMessage: String? = nil,
         notify: Bool = true
     ) {
@@ -389,6 +397,7 @@ final class BackgroundVoiceDaemon {
                 heartbeatTimestamp: Date().timeIntervalSince1970,
                 level: level,
                 elapsedSeconds: elapsedSeconds,
+                partialText: partialText,
                 errorMessage: errorMessage
             ),
             notify: notify
@@ -398,70 +407,35 @@ final class BackgroundVoiceDaemon {
     private nonisolated static func installNonisolatedTap(
         on inputNode: AVAudioInputNode,
         hwFormat: AVAudioFormat,
-        converter: AVAudioConverter?,
-        targetFormat: AVAudioFormat,
         gate: CaptureGate,
-        onPCM: @escaping @Sendable ([Float]) -> Void,
+        onRawBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
         onLevel: @escaping @Sendable (Float) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { buffer, _ in
             guard gate.isCapturing else { return }
-            let samples = Self.convertTo16kMono(buffer: buffer, converter: converter, targetFormat: targetFormat)
-            guard !samples.isEmpty else { return }
-            let level = Self.computePerceptualLevel(samples)
-            onPCM(samples)
-            onLevel(level)
-        }
-    }
-
-    private nonisolated static func convertTo16kMono(
-        buffer: AVAudioPCMBuffer,
-        converter: AVAudioConverter?,
-        targetFormat: AVAudioFormat
-    ) -> [Float] {
-        if buffer.format.sampleRate == 16_000,
-           buffer.format.channelCount == 1,
-           let ptr = buffer.floatChannelData?[0]
-        {
-            return Array(UnsafeBufferPointer(start: ptr, count: Int(buffer.frameLength)))
-        }
-        guard let converter else { return [] }
-        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-        let outFrames = AVAudioFrameCount(max(1, Int(Double(buffer.frameLength) * ratio) + 16))
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
-            return []
-        }
-        final class InputFlag: @unchecked Sendable { var consumed = false }
-        let flag = InputFlag()
-        var convError: NSError?
-        converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-            if flag.consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+            onRawBuffer(buffer)
+            if let ptr = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                let level = Self.computePerceptualLevel(ptr: ptr, count: Int(buffer.frameLength))
+                onLevel(level)
             }
-            flag.consumed = true
-            outStatus.pointee = .haveData
-            return buffer
         }
-        guard convError == nil,
-              outBuffer.frameLength > 0,
-              let ptr = outBuffer.floatChannelData?[0]
-        else {
-            return []
-        }
-        return Array(UnsafeBufferPointer(start: ptr, count: Int(outBuffer.frameLength)))
     }
 
-    private nonisolated static func computePerceptualLevel(_ samples: [Float]) -> Float {
-        guard !samples.isEmpty else { return 0 }
+    private nonisolated static func computePerceptualLevel(ptr: UnsafePointer<Float>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
         var sumSq: Float = 0
         var peak: Float = 0
-        for s in samples {
-            let a = abs(s)
+        let strideStep = max(1, count / 256)
+        var n = 0
+        var i = 0
+        while i < count {
+            let a = abs(ptr[i])
             if a > peak { peak = a }
-            sumSq += s * s
+            sumSq += a * a
+            n += 1
+            i += strideStep
         }
-        let rms = sqrt(sumSq / Float(samples.count))
+        let rms = sqrt(sumSq / Float(max(1, n)))
         let blended = rms * 0.72 + peak * 0.28
         let db = 20.0 * log10f(max(blended, 1e-6))
         let normalized = max(0.0, min(1.0, (db + 56.0) / 46.0))

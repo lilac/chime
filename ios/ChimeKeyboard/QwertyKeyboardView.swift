@@ -82,6 +82,20 @@ final class QwertyKeyboardView: UIView {
             }
         }
     }
+    var isPrimaryReturnAction: Bool = false {
+        didSet {
+            if oldValue != isPrimaryReturnAction {
+                applyTheme()
+            }
+        }
+    }
+    var swipeUpNumbersEnabled: Bool = true {
+        didSet {
+            if oldValue != swipeUpNumbersEnabled {
+                updateDynamicLabels()
+            }
+        }
+    }
     /// 26-bit lowercase ASCII mask (`bit 0 = 'a' .. bit 25 = 'z'`) of valid next Pinyin/Shuangpin
     /// continuation letters fed by `ChimeEngineBridge` (`0` = neutral, no prior bonus).
     var validNextKeyMask: UInt32 = 0
@@ -186,11 +200,20 @@ final class QwertyKeyboardView: UIView {
 
     // Multi-touch rollover tracking (enables native two-thumb overlapping typing)
     private struct TrackedTouch {
+        let initialCap: KeyCapView
         var cap: KeyCapView
         var startPoint: CGPoint
         var lastPoint: CGPoint
         var committedEarly: Bool = false
+        var swipedUpDigit: String?
     }
+    private static let topRowSwipeDigits: [String: String] = [
+        "q": "1", "w": "2", "e": "3", "r": "4", "t": "5",
+        "y": "6", "u": "7", "i": "8", "o": "9", "p": "0",
+    ]
+    /// Deliberate slide distance required before a held letter key switches to a hovered neighbor.
+    /// Prevents fast thumb roll-off during lift from accidentally triggering an adjacent key.
+    private static let letterSlideUnlockDistance: CGFloat = 26
     private var trackedTouches: [UITouch: TrackedTouch] = [:]
     private weak var spaceTrackpadTouch: UITouch?
     private weak var backspaceTouch: UITouch?
@@ -214,6 +237,7 @@ final class QwertyKeyboardView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
+        clipsToBounds = false
         reloadTouchCalibration()
         impactGenerator.prepare()
         setupPopupBubble()
@@ -383,7 +407,7 @@ final class QwertyKeyboardView: UIView {
         case .letter, .symbol, .quickPunct, .space:
             return normalLetterBg
         case .returnKey:
-            return .systemBlue
+            return isPrimaryReturnAction ? .systemBlue : normalActionBg
         case .shift:
             return (shiftState == .off) ? normalActionBg : normalLetterBg
         default:
@@ -396,22 +420,23 @@ final class QwertyKeyboardView: UIView {
         backgroundColor = .clear
 
         normalLetterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
-        normalActionBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
+        normalActionBg = isDark ? UIColor(white: 0.23, alpha: 1.0) : UIColor(red: 0.70, green: 0.73, blue: 0.78, alpha: 1.0)
         pressedBg = isDark ? UIColor(white: 0.50, alpha: 1.0) : UIColor(white: 0.84, alpha: 1.0)
         let fg: UIColor = isDark ? .white : .label
 
         popupBubble.backgroundColor = normalLetterBg
         popupBubble.textColor = fg
-        popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.18).cgColor
+        popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.16).cgColor
 
-        let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.55) : UIColor.secondaryLabel
+        let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.48) : UIColor.secondaryLabel.withAlphaComponent(0.75)
         for cap in keyCaps {
             cap.backgroundColor = baseBackgroundColor(for: cap)
             cap.subLabel.textColor = subFg
             switch cap.spec.kind {
             case .returnKey:
-                cap.label.textColor = .white
-                cap.iconView.tintColor = .white
+                let returnFg: UIColor = isPrimaryReturnAction ? .white : fg
+                cap.label.textColor = returnFg
+                cap.iconView.tintColor = returnFg
             case .shift:
                 cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .black)
             default:
@@ -424,6 +449,7 @@ final class QwertyKeyboardView: UIView {
     private func updateDynamicLabels() {
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
         let showShuangpinHints = currentPage == .letters && !isEnglishMode && shuangpinScheme != .full
+        let showTopRowNumbers = currentPage == .letters && swipeUpNumbersEnabled && !showShuangpinHints
         for cap in keyCaps {
             cap.subLabel.text = nil
             cap.subLabel.isHidden = true
@@ -431,9 +457,12 @@ final class QwertyKeyboardView: UIView {
             case .letter(let ch):
                 cap.iconView.image = nil
                 cap.label.text = (shiftState == .off) ? ch : ch.uppercased()
-                cap.label.font = .systemFont(ofSize: showShuangpinHints ? 20 : 22, weight: .regular)
+                cap.label.font = .systemFont(ofSize: showShuangpinHints ? 20 : 22.5, weight: .regular)
                 if showShuangpinHints, let hint = Self.shuangpinSubLabel(for: ch, scheme: shuangpinScheme) {
                     cap.subLabel.text = hint
+                    cap.subLabel.isHidden = false
+                } else if showTopRowNumbers, let digit = Self.topRowSwipeDigits[ch] {
+                    cap.subLabel.text = digit
                     cap.subLabel.isHidden = false
                 }
                 cap.setNeedsLayout()
@@ -472,7 +501,7 @@ final class QwertyKeyboardView: UIView {
                 cap.iconView.image = nil
                 cap.label.text = isSpaceTrackpadActive
                     ? "◀ 滑动移动光标 ▶"
-                    : (isEnglishMode ? "space" : "Chime 空格")
+                    : (isEnglishMode ? "space" : "空格")
                 cap.label.font = .systemFont(ofSize: 15, weight: .regular)
             case .returnKey:
                 cap.iconView.image = nil
@@ -621,25 +650,72 @@ final class QwertyKeyboardView: UIView {
         )
     }
 
-    // MARK: - Touch Handling & 2D Spatial Key-Error Model
+    // MARK: - Touch Handling & Apple-Style Dynamic Hit-Target Gravity
 
-    private func hitKey(at point: CGPoint) -> KeyCapView? {
+    private func isValidNextLetter(_ ch: String) -> Bool {
+        guard validNextKeyMask != 0,
+              let ascii = ch.utf8.first,
+              ascii >= 97 && ascii <= 122
+        else { return false }
+        return (validNextKeyMask & (1 << UInt32(ascii - 97))) != 0
+    }
+
+    private func hitKey(at point: CGPoint, applyGravity: Bool = true) -> KeyCapView? {
+        // 1. Direct hit inside a key's confident inner core always wins deterministically.
         if let direct = keyCaps.first(where: { $0.frame.contains(point) }) {
+            let core = direct.frame.insetBy(
+                dx: direct.bounds.width * 0.22,
+                dy: direct.bounds.height * 0.20
+            )
+            if !applyGravity || validNextKeyMask == 0 || core.contains(point) {
+                return direct
+            }
+            if case .letter(let ch) = direct.spec.kind, !isValidNextLetter(ch) {
+                // Touch landed on the edge of an invalid next letter: check if a phonotactically
+                // valid adjacent letter is within subtle Apple-style dynamic gravity range!
+                if let gravityHit = nearestKeyWithGravity(at: point, maxRadius: 46) {
+                    return gravityHit
+                }
+            }
             return direct
         }
-        // Fallback to nearest key center (tolerant of 5 pt inter-key gutter taps!).
+        // 2. Inter-key gutter tap: choose nearest key with gentle validNextKeyMask gravity.
+        return nearestKeyWithGravity(at: point, maxRadius: 64)
+    }
+
+    private func nearestKeyWithGravity(at point: CGPoint, maxRadius: CGFloat) -> KeyCapView? {
         var best: KeyCapView?
-        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        let maxDistSq = maxRadius * maxRadius
+
         for cap in keyCaps {
-            let dx = point.x - cap.center.x
-            let dy = point.y - cap.center.y
-            let d2 = dx * dx + dy * dy
-            if d2 < bestDistSq {
-                bestDistSq = d2
+            let center: CGPoint
+            if case .letter(let ch) = cap.spec.kind {
+                center = calibratedCenter(
+                    for: cap,
+                    key: ch,
+                    keyPitchX: max(cap.bounds.width, 24),
+                    keyPitchY: max(cap.bounds.height, 36)
+                )
+            } else {
+                center = cap.center
+            }
+            let dx = point.x - center.x
+            let dy = point.y - center.y
+            let rawDistSq = dx * dx + dy * dy
+            guard rawDistSq <= maxDistSq else { continue }
+
+            var score = rawDistSq
+            if case .letter(let ch) = cap.spec.kind, isValidNextLetter(ch) {
+                // ~15% effective radius pull toward valid next Pinyin letters on edge/gutter taps.
+                score *= 0.72
+            }
+            if score < bestScore {
+                bestScore = score
                 best = cap
             }
         }
-        return bestDistSq <= (64 * 64) ? best : nil
+        return best
     }
 
     /// Computes up to 2 nearest neighboring letter keys weighted by 2D Gaussian proximity from the
@@ -749,14 +825,14 @@ final class QwertyKeyboardView: UIView {
                 oneStrokeNumbersTouch = touch
                 oneStrokeDraggedOntoSymbol = false
                 rebuildKeys(preservingOneStrokeTouch: touch)
-                if let originCap = hitKey(at: pt) {
-                    trackedTouches[touch] = TrackedTouch(cap: originCap, startPoint: pt, lastPoint: pt)
+                if let originCap = hitKey(at: pt, applyGravity: false) {
+                    trackedTouches[touch] = TrackedTouch(initialCap: originCap, cap: originCap, startPoint: pt, lastPoint: pt)
                     highlight(cap: originCap, pressed: true)
                 }
                 continue
             }
 
-            trackedTouches[touch] = TrackedTouch(cap: cap, startPoint: pt, lastPoint: pt)
+            trackedTouches[touch] = TrackedTouch(initialCap: cap, cap: cap, startPoint: pt, lastPoint: pt)
             highlight(cap: cap, pressed: true)
             fireHaptic()
 
@@ -817,9 +893,51 @@ final class QwertyKeyboardView: UIView {
                 continue
             }
 
-            if let hovered = hitKey(at: pt), hovered !== entry.cap {
+            // Top-row swipe-up numbers (`q..p` -> `1..0`) with zero `123` page switching!
+            if touch !== oneStrokeNumbersTouch,
+               swipeUpNumbersEnabled,
+               currentPage == .letters,
+               case .letter(let ch) = entry.initialCap.spec.kind,
+               let digit = Self.topRowSwipeDigits[ch]
+            {
+                let dx = pt.x - entry.startPoint.x
+                let dy = pt.y - entry.startPoint.y
+                if dy <= -22 && abs(dy) > abs(dx) * 1.15 {
+                    if entry.swipedUpDigit != digit {
+                        entry.swipedUpDigit = digit
+                        if entry.cap !== entry.initialCap {
+                            highlight(cap: entry.cap, pressed: false)
+                            entry.cap = entry.initialCap
+                            highlight(cap: entry.initialCap, pressed: true)
+                        }
+                        showPopup(for: entry.initialCap, overrideText: digit)
+                    }
+                    trackedTouches[touch] = entry
+                    continue
+                } else if entry.swipedUpDigit != nil {
+                    entry.swipedUpDigit = nil
+                    showPopup(for: entry.cap)
+                }
+            }
+
+            // Lock-key hysteresis: for normal letter taps, ignore minor thumb roll-off (< 26 pt)
+            // so fast typing never accidentally switches to a neighbor key on lift-off!
+            if touch !== oneStrokeNumbersTouch,
+               case .letter = entry.initialCap.spec.kind,
+               entry.cap === entry.initialCap
+            {
+                let moveDX = pt.x - entry.startPoint.x
+                let moveDY = pt.y - entry.startPoint.y
+                if (moveDX * moveDX + moveDY * moveDY) < (Self.letterSlideUnlockDistance * Self.letterSlideUnlockDistance) {
+                    trackedTouches[touch] = entry
+                    continue
+                }
+            }
+
+            if let hovered = hitKey(at: pt, applyGravity: false), hovered !== entry.cap {
                 highlight(cap: entry.cap, pressed: false)
                 entry.cap = hovered
+                entry.swipedUpDigit = nil
                 highlight(cap: hovered, pressed: true)
                 switch hovered.spec.kind {
                 case .letter, .symbol:
@@ -876,7 +994,9 @@ final class QwertyKeyboardView: UIView {
                     continue
                 }
                 if !wasSpaceTrackpad {
-                    if case .quickPunct = entry.cap.spec.kind {
+                    if let digit = entry.swipedUpDigit {
+                        onSymbolTap?(digit)
+                    } else if case .quickPunct = entry.cap.spec.kind {
                         let sym = quickPunctSymbol(from: entry.startPoint, to: pt)
                         onSymbolTap?(sym)
                     } else if case .space = entry.cap.spec.kind,
@@ -887,7 +1007,10 @@ final class QwertyKeyboardView: UIView {
                         fireHaptic()
                         onSpaceSwipeRight?()
                     } else {
-                        commitKey(cap: entry.cap, at: pt)
+                        // Use initial touchdown point for 2D spatial error modeling when key stayed locked
+                        // (avoids thumb lift-off roll skewing Gaussian neighbor costs).
+                        let samplePoint = (entry.cap === entry.initialCap) ? entry.startPoint : pt
+                        commitKey(cap: entry.cap, at: samplePoint)
                     }
                 }
             }
@@ -934,7 +1057,12 @@ final class QwertyKeyboardView: UIView {
                 entry.committedEarly = true
                 trackedTouches[touch] = entry
                 unhighlightIfUnused(cap: entry.cap)
-                commitKey(cap: entry.cap, at: entry.lastPoint)
+                if let digit = entry.swipedUpDigit {
+                    onSymbolTap?(digit)
+                } else {
+                    let samplePoint = (entry.cap === entry.initialCap) ? entry.startPoint : entry.lastPoint
+                    commitKey(cap: entry.cap, at: samplePoint)
+                }
             case .space:
                 if !isSpaceTrackpadActive {
                     cancelSpaceTrackpadTimer()
@@ -1015,7 +1143,11 @@ final class QwertyKeyboardView: UIView {
 
     private func highlight(cap: KeyCapView, pressed: Bool) {
         if case .returnKey = cap.spec.kind {
-            cap.backgroundColor = pressed ? UIColor.systemBlue.withAlphaComponent(0.72) : .systemBlue
+            if isPrimaryReturnAction {
+                cap.backgroundColor = pressed ? UIColor.systemBlue.withAlphaComponent(0.72) : .systemBlue
+            } else {
+                cap.backgroundColor = pressed ? pressedBg : normalActionBg
+            }
         } else {
             cap.backgroundColor = pressed ? pressedBg : baseBackgroundColor(for: cap)
         }
@@ -1024,7 +1156,7 @@ final class QwertyKeyboardView: UIView {
     private func showPopup(for cap: KeyCapView, overrideText: String? = nil) {
         popupBubble.text = overrideText ?? cap.label.text
         let w = max(cap.bounds.width * 1.45, 44)
-        let h = cap.bounds.height * 1.25
+        let h = cap.bounds.height * 1.22
         let x = min(max(2, cap.center.x - w * 0.5), bounds.width - w - 2)
         let y = cap.frame.minY - h - 4
         popupBubble.frame = CGRect(x: x, y: y, width: w, height: h)
@@ -1037,7 +1169,7 @@ final class QwertyKeyboardView: UIView {
 
     private func fireHaptic() {
         guard hapticsEnabled else { return }
-        impactGenerator.impactOccurred(intensity: 0.55)
+        impactGenerator.impactOccurred(intensity: 0.42)
         impactGenerator.prepare()
     }
 

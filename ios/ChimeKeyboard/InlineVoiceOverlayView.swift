@@ -12,6 +12,7 @@ final class InlineVoiceOverlayView: UIView {
     private let statusDot = UIView()
     private let statusLabel = UILabel()
     private let timerLabel = UILabel()
+    private let partialTranscriptLabel = UILabel()
     private let waveformContainer = UIView()
     private var barLayers: [CALayer] = []
     private var barLevels: [CGFloat] = Array(repeating: 0.10, count: 32)
@@ -49,14 +50,22 @@ final class InlineVoiceOverlayView: UIView {
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         statusDot.layer.cornerRadius = 4
 
-        statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        statusLabel.text = "正在原地聆听 · 音频绝不上传"
+        statusLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        statusLabel.text = "正在离线聆听 · 音频绝不上传"
 
         timerLabel.translatesAutoresizingMaskIntoConstraints = false
-        timerLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        timerLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         timerLabel.textAlignment = .center
         timerLabel.text = "00:00.0"
         addSubview(timerLabel)
+
+        partialTranscriptLabel.translatesAutoresizingMaskIntoConstraints = false
+        partialTranscriptLabel.font = .systemFont(ofSize: 16, weight: .medium)
+        partialTranscriptLabel.textAlignment = .center
+        partialTranscriptLabel.numberOfLines = 2
+        partialTranscriptLabel.lineBreakMode = .byTruncatingHead
+        partialTranscriptLabel.text = "请直接开口说话…"
+        addSubview(partialTranscriptLabel)
 
         waveformContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(waveformContainer)
@@ -106,34 +115,39 @@ final class InlineVoiceOverlayView: UIView {
             statusDot.widthAnchor.constraint(equalToConstant: 8),
             statusDot.heightAnchor.constraint(equalToConstant: 8),
 
-            statusRow.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            statusRow.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             statusRow.centerXAnchor.constraint(equalTo: centerXAnchor),
 
-            timerLabel.topAnchor.constraint(equalTo: statusRow.bottomAnchor, constant: 4),
+            timerLabel.topAnchor.constraint(equalTo: statusRow.bottomAnchor, constant: 2),
             timerLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
 
-            waveformContainer.topAnchor.constraint(equalTo: timerLabel.bottomAnchor, constant: 10),
-            waveformContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
-            waveformContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
-            waveformContainer.heightAnchor.constraint(equalToConstant: 56),
+            partialTranscriptLabel.topAnchor.constraint(equalTo: timerLabel.bottomAnchor, constant: 6),
+            partialTranscriptLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            partialTranscriptLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            partialTranscriptLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
 
-            stopButton.topAnchor.constraint(equalTo: waveformContainer.bottomAnchor, constant: 16),
+            waveformContainer.topAnchor.constraint(equalTo: partialTranscriptLabel.bottomAnchor, constant: 6),
+            waveformContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 28),
+            waveformContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -28),
+            waveformContainer.heightAnchor.constraint(equalToConstant: 34),
+
+            stopButton.topAnchor.constraint(equalTo: waveformContainer.bottomAnchor, constant: 12),
             stopButton.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stopButton.widthAnchor.constraint(equalToConstant: 152),
-            stopButton.heightAnchor.constraint(equalToConstant: 48),
+            stopButton.widthAnchor.constraint(equalToConstant: 148),
+            stopButton.heightAnchor.constraint(equalToConstant: 46),
 
             spinner.centerXAnchor.constraint(equalTo: stopButton.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: stopButton.centerYAnchor),
 
             cancelButton.centerYAnchor.constraint(equalTo: stopButton.centerYAnchor),
-            cancelButton.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -14),
-            cancelButton.widthAnchor.constraint(equalToConstant: 68),
-            cancelButton.heightAnchor.constraint(equalToConstant: 38),
+            cancelButton.trailingAnchor.constraint(equalTo: stopButton.leadingAnchor, constant: -12),
+            cancelButton.widthAnchor.constraint(equalToConstant: 66),
+            cancelButton.heightAnchor.constraint(equalToConstant: 36),
 
             fullStudioButton.centerYAnchor.constraint(equalTo: stopButton.centerYAnchor),
-            fullStudioButton.leadingAnchor.constraint(equalTo: stopButton.trailingAnchor, constant: 14),
+            fullStudioButton.leadingAnchor.constraint(equalTo: stopButton.trailingAnchor, constant: 12),
             fullStudioButton.widthAnchor.constraint(equalToConstant: 78),
-            fullStudioButton.heightAnchor.constraint(equalToConstant: 38),
+            fullStudioButton.heightAnchor.constraint(equalToConstant: 36),
         ])
     }
 
@@ -146,8 +160,10 @@ final class InlineVoiceOverlayView: UIView {
         currentPhase = .listening
         barLevels = Array(repeating: 0.12, count: barLevels.count)
         statusDot.backgroundColor = .systemRed
-        statusLabel.text = "正在原地聆听 · 音频绝不上传"
+        statusLabel.text = "正在离线聆听 · 音频绝不上传"
         timerLabel.text = "00:00.0"
+        partialTranscriptLabel.text = "请直接开口说话…"
+        partialTranscriptLabel.alpha = 0.55
         stopButton.isEnabled = true
         stopButton.backgroundColor = UIColor(red: 0.94, green: 0.24, blue: 0.26, alpha: 1.0)
         stopButton.setTitle("  说完上屏", for: .normal)
@@ -163,14 +179,22 @@ final class InlineVoiceOverlayView: UIView {
         switch state.phase {
         case .listening:
             statusDot.backgroundColor = .systemRed
-            statusLabel.text = "正在原地聆听 · 音频绝不上传"
+            statusLabel.text = "正在离线聆听 · 音频绝不上传"
             timerLabel.text = formatDuration(state.elapsedSeconds)
+            if let partial = state.partialText, !partial.isEmpty {
+                partialTranscriptLabel.text = partial
+                partialTranscriptLabel.alpha = 1.0
+            }
             barLevels.removeFirst()
             barLevels.append(CGFloat(max(0.08, min(1.0, state.level))))
             layoutWaveformBars()
         case .decoding:
             statusDot.backgroundColor = .systemIndigo
-            statusLabel.text = "正在设备端离线识别…"
+            statusLabel.text = "正在润色并上屏…"
+            if let partial = state.partialText, !partial.isEmpty {
+                partialTranscriptLabel.text = partial
+                partialTranscriptLabel.alpha = 0.85
+            }
             stopButton.isEnabled = false
             stopButton.backgroundColor = .systemIndigo
             stopButton.setTitle("", for: .normal)
@@ -181,6 +205,8 @@ final class InlineVoiceOverlayView: UIView {
             statusDot.backgroundColor = .systemOrange
             statusLabel.text = state.errorMessage ?? "语音识别失败，请重试"
             stopButton.isEnabled = true
+            stopButton.backgroundColor = UIColor(red: 0.94, green: 0.24, blue: 0.26, alpha: 1.0)
+            stopButton.setTitle("  重试", for: .normal)
             spinner.stopAnimating()
         case .standby, .inactive:
             break
@@ -229,6 +255,7 @@ final class InlineVoiceOverlayView: UIView {
             : UIColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 0.98)
         statusLabel.textColor = isDark ? .white : .label
         timerLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
+        partialTranscriptLabel.textColor = isDark ? .white : .label
         let pillBg = isDark ? UIColor.white.withAlphaComponent(0.12) : UIColor.white.withAlphaComponent(0.90)
         cancelButton.backgroundColor = pillBg
         cancelButton.setTitleColor(isDark ? .white : .label, for: .normal)
