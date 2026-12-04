@@ -27,6 +27,21 @@ mod gate_up_swiglu;
 mod linear_residual;
 mod rms_norm_linear;
 
+/// The fewest activation rows from which the fused products are used. With fewer rows the product
+/// kernels of the fork that take the work around the product (the simdgroup-matrix kernel, which
+/// wastes 7 of every 8 columns of its multiply on one row) are slower than the vector kernels that
+/// the composed code runs, by more than the saved dispatches are worth (measured on an Apple M5
+/// Max: a step of one beam is 7 to 11 % slower with the fused ops, with 6 and more beams 12 to 18
+/// % faster).
+pub const MIN_FUSED_ROWS: usize = 5;
+
+/// Number of rows of `x` (the product of its leading dimensions).
+fn rows_of(x: &crate::device::Tensor) -> usize {
+    x.dims()
+        .split_last()
+        .map_or(0, |(_, lead)| lead.iter().product())
+}
+
 use std::sync::OnceLock;
 
 pub use gate_up_swiglu::rms_norm_gate_up_swiglu;

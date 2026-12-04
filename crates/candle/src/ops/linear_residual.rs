@@ -18,6 +18,7 @@ use crate::{
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
+        && super::rows_of(x) >= super::MIN_FUSED_ROWS
         && residual.dims().last() == Some(&w.dims().0)
     {
         let fusion = Fusion::new().residual(residual);

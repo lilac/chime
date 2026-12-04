@@ -35,6 +35,7 @@ pub fn rms_norm_gate_up_swiglu(
     }
     if let Linear::Affine { w, bias: None } = gate_up
         && norm_weight.dtype() == x.dtype()
+        && super::rows_of(x) >= super::MIN_FUSED_ROWS
     {
         let fusion = Fusion::new()
             .rms_norm(norm_weight, eps)
