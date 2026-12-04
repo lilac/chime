@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "chime-parity"
+path = "src/bin/chime_parity.rs"
+
 [dependencies]
 safetensors = { workspace = true }
 serde_json = { workspace = true }

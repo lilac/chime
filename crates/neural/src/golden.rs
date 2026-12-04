@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use crate::{
     CausalLm, LoraMountSpec, LoraRouting, ModelConfig, NeuralBackend, PrefixCache, PrefixCacheOf,
+    conformance::abs_diff,
 };
 
 type Tensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
@@ -197,7 +198,15 @@ struct Tolerances {
 impl Tolerances {
     #[allow(clippy::cast_possible_truncation)]
     fn load(dir: &Path) -> Result<Self, String> {
-        let v = read_json(&dir.join("tolerances.json"))?;
+        // The shipped-build goldens (`golden/neural/alt_mlx_0.32.2`) are judged with the tolerances
+        // of the golden root, which sits one level above them.
+        let own = dir.join("tolerances.json");
+        let path = if own.is_file() {
+            own
+        } else {
+            dir.join("..").join("tolerances.json")
+        };
+        let v = read_json(&path)?;
         let mut tensors = HashMap::new();
         for (k, e) in v
             .get("tensors")
@@ -258,15 +267,12 @@ fn compare(
             want.len()
         ));
     }
+    // A NaN difference is infinite (`abs_diff`), so it fails both the max and the rms rule.
     let mut max_abs = 0.0_f32;
     let mut sq = 0.0_f64;
-    for (a, b) in got.iter().zip(want) {
-        let d = (a - b).abs();
-        if d.is_nan() {
-            max_abs = f32::INFINITY;
-        } else if d > max_abs {
-            max_abs = d;
-        }
+    for (&a, &b) in got.iter().zip(want) {
+        let d = abs_diff(a, b);
+        max_abs = max_abs.max(d);
         sq += f64::from(d) * f64::from(d);
     }
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -300,6 +306,12 @@ fn check_top32(
         .collect();
     rep.checks
         .push(compare(group, case, &got, gold_lp, tol.get(tol_key)?)?);
+    // `compare` sees only the golden ids, and `total_cmp` below sorts a NaN whose sign bit is set
+    // before every number, where `max_by` never looks: scan the whole vector for a NaN.
+    if let Some(id) = full.iter().position(|v| v.is_nan()) {
+        rep.violations
+            .push(format!("{group}/{case}: NaN log-prob at id {id}"));
+    }
     if gold_lp.len() >= 2 {
         let ours = full
             .iter()
@@ -467,6 +479,39 @@ fn beam_steps<B: NeuralBackend>(
     Ok(())
 }
 
+/// The candidate-scalar rule of `tolerances.json`, `|d| <= max(0.06, 3 * per_token * n_tokens)` per
+/// candidate, encoded as a [`Check`] whose observed value is the worst `|d| / allowed` (and whose
+/// tolerance is 1) so that [`RealGoldenReport`] stays uniform. A NaN score is an infinite ratio
+/// ([`abs_diff`]): it fails the check.
+#[allow(clippy::cast_precision_loss)]
+fn score_check(
+    case: &str,
+    per_token: f32,
+    cands: &[Vec<u32>],
+    got: &[f32],
+    want: &[f32],
+) -> Result<Check, String> {
+    if got.len() != want.len() || cands.len() != want.len() {
+        return Err(format!("score_candidates/{case}: length mismatch"));
+    }
+    let mut worst = 0.0_f32;
+    let mut ratio = 0.0_f32;
+    for ((&g, &w), c) in got.iter().zip(want).zip(cands) {
+        let allowed = (3.0 * per_token * c.len() as f32).max(0.06);
+        let d = abs_diff(g, w);
+        worst = worst.max(d);
+        ratio = ratio.max(d / allowed);
+    }
+    Ok(Check {
+        group: "score_candidates",
+        case: format!("{case} (abs {worst:.4})"),
+        max_abs: ratio,
+        rms: ratio,
+        tol_max_abs: 1.0,
+        tol_rms: 1.0,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn score_candidates<B: NeuralBackend>(
     p: &RealGoldenPaths,
@@ -475,7 +520,6 @@ fn score_candidates<B: NeuralBackend>(
     rep: &mut RealGoldenReport,
 ) -> Result<(), String> {
     let meta = read_json(&p.golden_dir.join("score_candidates.json"))?;
-    // Scalar rule from tolerances.json: |d| <= max(0.06, 3 * per_token * n_tokens).
     let check = |rep: &mut RealGoldenReport,
                  case: &str,
                  variant: &str,
@@ -483,28 +527,9 @@ fn score_candidates<B: NeuralBackend>(
                  got: &[f32],
                  want: &[f32]|
      -> Result<(), String> {
-        if got.len() != want.len() || cands.len() != want.len() {
-            return Err(format!("score_candidates/{case}: length mismatch"));
-        }
         let per_token = tol.per_token.get(variant).copied().unwrap_or(0.044);
-        let mut worst = 0.0_f32;
-        let mut ratio = 0.0_f32;
-        for ((g, w), c) in got.iter().zip(want).zip(cands) {
-            #[allow(clippy::cast_precision_loss)]
-            let allowed = (3.0 * per_token * c.len() as f32).max(0.06);
-            let d = (g - w).abs();
-            worst = worst.max(d);
-            ratio = ratio.max(d / allowed);
-        }
-        // Encode the per-candidate rule as (max_abs = ratio, tol = 1) so `Check` stays uniform.
-        rep.checks.push(Check {
-            group: "score_candidates",
-            case: format!("{case} (abs {worst:.4})"),
-            max_abs: ratio,
-            rms: ratio,
-            tol_max_abs: 1.0,
-            tol_rms: 1.0,
-        });
+        rep.checks
+            .push(score_check(case, per_token, cands, got, want)?);
         Ok(())
     };
     for c in arr(&meta, "cases")? {
@@ -846,41 +871,112 @@ pub fn run_real_goldens<B: NeuralBackend>(p: &RealGoldenPaths) -> Result<RealGol
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    /// `CHIME_REAL_GOLDEN_DIR` (golden/neural), `CHIME_REAL_MODEL_DIR` (models/base/neural),
-    /// `CHIME_REAL_LORA_CLASSICS` / `CHIME_REAL_LORA_TECH` (the two `lora.safetensors`). The tests
-    /// return early when they are unset, so CI without the model packs stays green.
-    fn paths() -> Option<RealGoldenPaths> {
-        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-        Some(RealGoldenPaths {
-            golden_dir: var("CHIME_REAL_GOLDEN_DIR")?,
-            model_dir: var("CHIME_REAL_MODEL_DIR")?,
-            classics_lora: var("CHIME_REAL_LORA_CLASSICS")?,
-            tech_lora: var("CHIME_REAL_LORA_TECH")?,
-        })
-    }
-
-    #[allow(unused_macros)] // only invoked per compiled-in engine (`mlx` today)
-    macro_rules! real_golden {
-        ($($name:ident: $backend:ty),+ $(,)?) => {$(
-            #[test]
-            fn $name() {
-                let Some(p) = paths() else { return };
-                let rep = match run_real_goldens::<$backend>(&p) {
-                    Ok(rep) => rep,
-                    Err(e) => {
-                        eprintln!("{} failed to run: {e}", stringify!($name));
-                        std::process::abort()
-                    }
-                };
-                eprintln!("{}\n{}", stringify!($name), rep.summary());
-                assert!(rep.all_passed(), "{}", rep.summary());
-            }
-        )+};
-    }
-
+    // `CHIME_REAL_GOLDEN_DIR`, `CHIME_REAL_MODEL_DIR`, `CHIME_REAL_LORA_CLASSICS` and
+    // `CHIME_REAL_LORA_TECH` select the fixtures (`test_support::real_golden_paths`); the arms of
+    // the other engines are invoked from their own directories (`candle/tests.rs`).
     #[cfg(chime_mlx)]
-    real_golden!(mlx_reproduces_the_shared_real_goldens: chime_mlx::MlxBackend);
+    crate::real_golden!(mlx_reproduces_the_shared_real_goldens: chime_mlx::MlxBackend);
+
+    // The comparators below decide whether an engine "reproduces the goldens": a NaN output of the
+    // engine under test must fail each of them (see `conformance::abs_diff`).
+
+    const TOL: (f32, f32) = (1e-2, 1e-2);
+
+    fn check_of(max_abs: f32, rms: f32) -> Check {
+        Check {
+            group: "g",
+            case: "c".into(),
+            max_abs,
+            rms,
+            tol_max_abs: 1.0,
+            tol_rms: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_check_with_a_nan_does_not_pass() {
+        assert!(check_of(0.5, 0.5).passed());
+        assert!(!check_of(f32::NAN, 0.5).passed());
+        assert!(!check_of(0.5, f32::NAN).passed());
+        let mut rep = RealGoldenReport::default();
+        rep.checks.push(check_of(f32::NAN, f32::NAN));
+        assert!(!rep.all_passed());
+    }
+
+    #[test]
+    fn compare_fails_a_nan_wherever_it_sits() {
+        let want = vec![-1.0_f32; 64];
+        assert!(compare("g", "same", &want, &want, TOL).unwrap().passed());
+        for at in [0, 31, 63] {
+            let mut got = want.clone();
+            got[at] = f32::NAN;
+            let c = compare("g", "nan", &got, &want, TOL).unwrap();
+            assert!(!c.passed(), "a NaN at [{at}] passed: {c:?}");
+            assert!(c.max_abs.is_infinite() && c.rms.is_infinite(), "{c:?}");
+        }
+        assert!(compare("g", "len", &want[..63], &want, TOL).is_err());
+    }
+
+    #[test]
+    fn score_check_applies_the_per_token_rule_and_fails_a_nan() {
+        // allowed = max(0.06, 3 * 0.044 * n_tokens): 0.264 for two tokens, 0.132 for one
+        let cands = vec![vec![1, 2], vec![3], vec![4, 5, 6]];
+        let want = [-3.0_f32, -2.0, -5.0];
+        let run = |got: [f32; 3]| score_check("c", 0.044, &cands, &got, &want).unwrap();
+        assert!(run(want).passed());
+        assert!(run([-3.25, -2.0, -5.0]).passed(), "0.25 < 0.264");
+        assert!(!run([-3.30, -2.0, -5.0]).passed(), "0.30 > 0.264");
+        assert!(!run([-3.0, -2.15, -5.0]).passed(), "0.15 > 0.132");
+        for at in 0..3 {
+            let mut got = want;
+            got[at] = f32::NAN;
+            let c = run(got);
+            assert!(!c.passed(), "a NaN score at [{at}] passed: {c:?}");
+            assert!(c.max_abs.is_infinite(), "{c:?}");
+        }
+        assert!(score_check("c", 0.044, &cands, &want[..2], &want[..2]).is_err());
+    }
+
+    #[test]
+    fn the_argmax_scan_sees_a_nan_outside_the_golden_ids() {
+        let tol = Tolerances {
+            tensors: HashMap::from([("t".to_string(), TOL)]),
+            per_token: HashMap::new(),
+            tol_lp: 0.1,
+        };
+        let (ids, lp) = ([3_u32, 7], [-0.1_f32, -2.5]);
+        let mut full = vec![-20.0_f32; 100];
+        full[3] = lp[0];
+        full[7] = lp[1];
+        let run = |full: &[f32]| {
+            let mut rep = RealGoldenReport::default();
+            check_top32(&mut rep, &tol, "g", "c", full, &ids, &lp, "t").unwrap();
+            rep
+        };
+        assert!(run(&full).all_passed());
+        // A NaN that no golden id covers, with either sign bit: `total_cmp` sorts the one whose
+        // sign bit is set below every number, so the argmax alone never sees it.
+        for bits in [0x7fc0_0000_u32, 0xffc0_0000] {
+            full[50] = f32::from_bits(bits);
+            assert!(
+                !run(&full).all_passed(),
+                "a NaN ({bits:#x}) at id 50 passed"
+            );
+        }
+        for bits in [0x7fc0_0000_u32, 0xffc0_0000] {
+            full[50] = f32::from_bits(bits);
+            let rep = run(&full);
+            assert!(
+                rep.violations
+                    .iter()
+                    .any(|v| v.contains("NaN log-prob at id 50")),
+                "a NaN ({bits:#x}) at id 50 is not reported as a NaN: {:?}",
+                rep.violations
+            );
+        }
+    }
 }
