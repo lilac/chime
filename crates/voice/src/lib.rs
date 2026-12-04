@@ -42,3 +42,20 @@ pub use crate::{
     vad::{CausalMelVad, VadFrame, VadStreamState, VadTrimStats, discover_vad_model_path},
     worker::{DEFAULT_IDLE_EXIT_SECS, deliver_single_utterance, run_stdio_worker},
 };
+
+/// Canonical cross-platform offline voice transcript polishing pipeline (`postprocess` +
+/// `deliver_hygiene` + optional CJK/Latin spacing), shared identically by macOS and iOS.
+#[must_use]
+pub fn polish_voice_transcript(raw: &str, style: VoiceOutputStyle, pangu_spacing: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || style == VoiceOutputStyle::Raw {
+        return trimmed.to_string();
+    }
+    let cleaned = postprocess::clean_transcript_with_style(trimmed, style);
+    let hygiened = deliver_hygiene::clean_deliver_residual_artifacts(&cleaned);
+    if pangu_spacing {
+        edit_tagger::normalize_script_punctuation_and_spacing(&hygiened)
+    } else {
+        hygiened
+    }
+}

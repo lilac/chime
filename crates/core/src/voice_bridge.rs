@@ -320,14 +320,23 @@ impl ChimeEngine {
                 sess.last_voice_commit = Some((new_trimmed.to_string(), now_epoch_secs));
             }
         }
-        let (_old_span, new_span) = extract_correction_diff(old_text, new_text)?;
+        let (old_span, new_span) = extract_correction_diff(old_text, new_text)?;
         let reading = derive_entity_reading(&new_span)?;
         // Direct user correction receives a 2x initial boost so it immediately surfaces in
-        // `active_personal_entities` on the very next utterance.
+        // `active_personal_entities` on the very next utterance, and records a cross-modal
+        // preference (`old_span -> new_span`) in `user_store` when both spans are concise.
         self.user_store
             .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
         self.user_store
             .record_commit(&reading, &new_span, &app_id, now_epoch_secs);
+        if !old_span.is_empty()
+            && old_span != new_span
+            && old_span.chars().count() <= 8
+            && new_span.chars().count() <= 8
+        {
+            self.user_store
+                .record_negative_feedback(&reading, &old_span, &new_span);
+        }
         self.record_session_entity(&new_span);
         let _ = self.promote_live_entity(&new_span);
         Some(new_span)

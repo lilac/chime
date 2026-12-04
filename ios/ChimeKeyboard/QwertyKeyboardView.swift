@@ -109,10 +109,41 @@ final class QwertyKeyboardView: UIView {
         }
     }
 
-    // Online per-key thumb-offset EMA calibration (`DES-370`: alpha=0.04, clamped to ±0.25w / ±0.28h).
+    // Online per-key 2D anisotropic Gaussian touch model (`DES-370` + Empirical Bayes shrinkage):
+    // tracks personal thumb mean `(muX, muY)` AND directional dispersion `(varX, varY)` per key.
     private struct KeyOffsetEMA: Codable, Equatable {
         var muX: Double
         var muY: Double
+        var varX: Double
+        var varY: Double
+        var count: Int
+
+        init(
+            muX: Double = 0,
+            muY: Double = 0,
+            varX: Double = QwertyKeyboardView.priorTouchVariance,
+            varY: Double = QwertyKeyboardView.priorTouchVariance,
+            count: Int = 0
+        ) {
+            self.muX = muX
+            self.muY = muY
+            self.varX = varX
+            self.varY = varY
+            self.count = count
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case muX, muY, varX, varY, count
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.muX = try c.decode(Double.self, forKey: .muX)
+            self.muY = try c.decode(Double.self, forKey: .muY)
+            self.varX = try c.decodeIfPresent(Double.self, forKey: .varX) ?? QwertyKeyboardView.priorTouchVariance
+            self.varY = try c.decodeIfPresent(Double.self, forKey: .varY) ?? QwertyKeyboardView.priorTouchVariance
+            self.count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        }
     }
     private struct PendingTouchSample {
         let key: String
@@ -121,6 +152,10 @@ final class QwertyKeyboardView: UIView {
     }
     static let touchCalibrationDefaultsKey = "touchCalibrationV1"
     private static let calibrationEMAAlpha: Double = 0.04
+    nonisolated private static let priorTouchVariance: Double = 0.27 // sigma ≈ 0.52 key pitches
+    private static let minTouchVariance: Double = 0.10   // sigma ≈ 0.32 key pitches
+    private static let maxTouchVariance: Double = 0.55   // sigma ≈ 0.74 key pitches
+    private static let variancePriorStrength: Double = 8.0
     private static let maxCalibratedNormOffsetX: Double = 0.25
     private static let maxCalibratedNormOffsetY: Double = 0.28
 
@@ -579,11 +614,18 @@ final class QwertyKeyboardView: UIView {
 
         let alpha = Self.calibrationEMAAlpha
         for sample in pendingTouchSamples {
-            var cur = keyCalibration[sample.key] ?? KeyOffsetEMA(muX: 0, muY: 0)
-            let nextX = cur.muX + alpha * (sample.normDX - cur.muX)
-            let nextY = cur.muY + alpha * (sample.normDY - cur.muY)
+            var cur = keyCalibration[sample.key] ?? KeyOffsetEMA()
+            let resX = sample.normDX - cur.muX
+            let resY = sample.normDY - cur.muY
+            let nextX = cur.muX + alpha * resX
+            let nextY = cur.muY + alpha * resY
             cur.muX = min(Self.maxCalibratedNormOffsetX, max(-Self.maxCalibratedNormOffsetX, nextX))
             cur.muY = min(Self.maxCalibratedNormOffsetY, max(-Self.maxCalibratedNormOffsetY, nextY))
+            let nextVarX = (1.0 - alpha) * cur.varX + alpha * (resX * resX)
+            let nextVarY = (1.0 - alpha) * cur.varY + alpha * (resY * resY)
+            cur.varX = min(Self.maxTouchVariance, max(Self.minTouchVariance, nextVarX))
+            cur.varY = min(Self.maxTouchVariance, max(Self.minTouchVariance, nextVarY))
+            cur.count = min(cur.count + 1, 10_000)
             keyCalibration[sample.key] = cur
         }
         commitsSinceCalibrationPersist += 1
@@ -685,42 +727,59 @@ final class QwertyKeyboardView: UIView {
 
     private func nearestKeyWithGravity(at point: CGPoint, maxRadius: CGFloat) -> KeyCapView? {
         var best: KeyCapView?
-        var bestScore = CGFloat.greatestFiniteMagnitude
+        var bestNLL = Double.greatestFiniteMagnitude
         let maxDistSq = maxRadius * maxRadius
 
         for cap in keyCaps {
+            let pitchX = max(cap.bounds.width, 24)
+            let pitchY = max(cap.bounds.height, 36)
             let center: CGPoint
+            let varXY: (varX: Double, varY: Double)
             if case .letter(let ch) = cap.spec.kind {
-                center = calibratedCenter(
-                    for: cap,
-                    key: ch,
-                    keyPitchX: max(cap.bounds.width, 24),
-                    keyPitchY: max(cap.bounds.height, 36)
-                )
+                center = calibratedCenter(for: cap, key: ch, keyPitchX: pitchX, keyPitchY: pitchY)
+                varXY = effectiveVariance(for: ch)
             } else {
                 center = cap.center
+                varXY = (Self.priorTouchVariance, Self.priorTouchVariance)
             }
-            let dx = point.x - center.x
-            let dy = point.y - center.y
-            let rawDistSq = dx * dx + dy * dy
+            let rawDX = point.x - center.x
+            let rawDY = point.y - center.y
+            let rawDistSq = rawDX * rawDX + rawDY * rawDY
             guard rawDistSq <= maxDistSq else { continue }
 
-            var score = rawDistSq
+            let normDX = Double(rawDX / pitchX)
+            let normDY = Double(rawDY / pitchY)
+            // Bayesian MAP score: negative log-likelihood minus phonotactic prior bonus.
+            var score = gaussianNLL(dx: normDX, dy: normDY, varX: varXY.varX, varY: varXY.varY)
             if case .letter(let ch) = cap.spec.kind, isValidNextLetter(ch) {
-                // ~15% effective radius pull toward valid next Pinyin letters on edge/gutter taps.
-                score *= 0.72
+                score -= 0.35
             }
-            if score < bestScore {
-                bestScore = score
+            if score < bestNLL {
+                bestNLL = score
                 best = cap
             }
         }
         return best
     }
 
-    /// Computes up to 2 nearest neighboring letter keys weighted by 2D Gaussian proximity from the
-    /// calibrated finger contact point (`DES-359 §4.2` + `DES-370` EMA calibration & phonotactic
-    /// `validNextKeyMask` prior bonus).
+    private func effectiveVariance(for key: String) -> (varX: Double, varY: Double) {
+        guard let cal = keyCalibration[key], cal.count > 0 else {
+            return (Self.priorTouchVariance, Self.priorTouchVariance)
+        }
+        let w = Double(cal.count) / (Double(cal.count) + Self.variancePriorStrength)
+        let vx = (1.0 - w) * Self.priorTouchVariance + w * cal.varX
+        let vy = (1.0 - w) * Self.priorTouchVariance + w * cal.varY
+        return (vx, vy)
+    }
+
+    /// True 2D anisotropic Gaussian negative log-likelihood up to an additive constant:
+    /// `0.5 * (dx^2 / varX + dy^2 / varY + ln(varX * varY))`.
+    private func gaussianNLL(dx: Double, dy: Double, varX: Double, varY: Double) -> Double {
+        0.5 * ((dx * dx) / varX + (dy * dy) / varY + log(varX * varY))
+    }
+
+    /// Computes up to 2 nearest neighboring letter keys weighted by personal 2D anisotropic Gaussian
+    /// log-likelihood ratio (`DES-359 §4.2` + Empirical Bayes per-key `(muX, muY, varX, varY)`).
     private func compute2DTouchNeighbors(for primary: KeyCapView, at touchPoint: CGPoint) -> [ChimeTouchNeighbor] {
         guard case .letter(let primaryChar) = primary.spec.kind else { return [] }
         let keyPitchX = max(primary.bounds.width, 24)
@@ -733,8 +792,8 @@ final class QwertyKeyboardView: UIView {
             keyPitchX: keyPitchX,
             keyPitchY: keyPitchY
         )
-        let pdx = (touchPoint.x - primaryCenter.x) / keyPitchX
-        let pdy = (touchPoint.y - primaryCenter.y) / keyPitchY
+        let pdx = Double((touchPoint.x - primaryCenter.x) / keyPitchX)
+        let pdy = Double((touchPoint.y - primaryCenter.y) / keyPitchY)
         let primaryDistSq = pdx * pdx + pdy * pdy
 
         // Center taps (< 0.37 key pitch from calibrated center) are unambiguous — emit zero neighbor overhead!
@@ -742,8 +801,8 @@ final class QwertyKeyboardView: UIView {
             return []
         }
 
-        // Gaussian sigma = 0.52 key pitches (`2 * sigma^2 ≈ 0.54`).
-        let twoSigmaSq: CGFloat = 0.54
+        let primaryVar = effectiveVariance(for: primaryChar)
+        let primaryNLL = gaussianNLL(dx: pdx, dy: pdy, varX: primaryVar.varX, varY: primaryVar.varY)
         var ranked: [(String, Float)] = []
 
         // Only apply validNextKeyMask discount when the primary key itself is NOT a valid next Pinyin key
@@ -764,13 +823,14 @@ final class QwertyKeyboardView: UIView {
                 keyPitchX: keyPitchX,
                 keyPitchY: keyPitchY
             )
-            let dx = (touchPoint.x - neighborCenter.x) / keyPitchX
-            let dy = (touchPoint.y - neighborCenter.y) / keyPitchY
+            let dx = Double((touchPoint.x - neighborCenter.x) / keyPitchX)
+            let dy = Double((touchPoint.y - neighborCenter.y) / keyPitchY)
             let distSq = dx * dx + dy * dy
             // Restrict to immediate adjacent border keys (<= 1.16 key pitches; never jumps rows like `m -> l`).
             guard distSq <= 1.35 else { continue }
-            let deltaSq = max(0.08, distSq - primaryDistSq)
-            var cost = Float(deltaSq / twoSigmaSq)
+            let neighborVar = effectiveVariance(for: ch)
+            let neighborNLL = gaussianNLL(dx: dx, dy: dy, varX: neighborVar.varX, varY: neighborVar.varY)
+            var cost = Float(max(0.08, neighborNLL - primaryNLL))
             if !primaryIsValidNext,
                validNextKeyMask != 0,
                let ascii = ch.utf8.first,

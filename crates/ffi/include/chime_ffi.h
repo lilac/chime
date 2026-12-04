@@ -156,6 +156,11 @@ int32_t chime_classify_selection_intent(
     const char *spoken_utterance,
     bool explicit_rewrite
 );
+char *chime_voice_polish_text(
+    const char *raw_text,
+    const char *output_style,
+    bool pangu_spacing
+);
 
 void chime_string_free(char *ptr);
 

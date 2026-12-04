@@ -80,6 +80,30 @@ english_terms:
   - surface: "MacBook"
     log_prob: -3.70
     tech: false
+  - surface: "Mac"
+    log_prob: -3.55
+    tech: true
+  - surface: "iCloud"
+    log_prob: -3.85
+    tech: false
+  - surface: "TestFlight"
+    log_prob: -3.90
+    tech: true
+  - surface: "Clade"
+    log_prob: -3.95
+    tech: true
+  - surface: "Kaggle"
+    log_prob: -3.90
+    tech: true
+  - surface: "BPE"
+    log_prob: -3.95
+    tech: true
+  - surface: "Qwen3"
+    log_prob: -3.65
+    tech: true
+  - surface: "Operon"
+    log_prob: -4.00
+    tech: true
   - surface: "AirPods"
     log_prob: -3.90
     tech: false

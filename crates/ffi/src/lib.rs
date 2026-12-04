@@ -1062,6 +1062,52 @@ pub unsafe extern "C" fn chime_classify_selection_intent(
     }
 }
 
+/// Applies Chime's canonical Rust offline voice transcript polishing pipeline (`postprocess` +
+/// `deliver_hygiene` + CJK/Latin spacing) so macOS and iOS share one single source of truth with
+/// zero duplicated regex logic.
+///
+/// Caller must free the returned pointer with [`chime_string_free`].
+///
+/// # Safety
+///
+/// `raw_text` and `output_style` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_polish_text(
+    raw_text: *const c_char,
+    output_style: *const c_char,
+    pangu_spacing: bool,
+) -> *mut c_char {
+    if raw_text.is_null() {
+        return to_c_string("");
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string when non-null.
+    let raw = unsafe { CStr::from_ptr(raw_text) }.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return to_c_string("");
+    }
+    let style_str = if output_style.is_null() {
+        "light_clean".to_string()
+    } else {
+        // SAFETY: Caller guarantees valid NUL-terminated UTF-8 string when non-null.
+        unsafe { CStr::from_ptr(output_style) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    #[cfg(feature = "voice-mlx")]
+    {
+        let style = chime_voice::VoiceOutputStyle::from_config_str(&style_str);
+        let final_text = chime_voice::polish_voice_transcript(trimmed, style, pangu_spacing);
+        to_c_string(&final_text)
+    }
+    #[cfg(not(feature = "voice-mlx"))]
+    {
+        let _ = (style_str, pangu_spacing);
+        to_c_string(trimmed)
+    }
+}
+
 /// Frees a C string returned by any `chime_*` FFI function.
 ///
 /// # Safety
