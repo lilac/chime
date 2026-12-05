@@ -42,6 +42,14 @@ cargo test -p chime-candle                         # the kit's tests, on the CPU
 CHIME_TEST_DEVICES=cpu cargo test -p chime-candle  # CPU only
 ```
 
+On aarch64 Linux a debug build fails in `gemm-common` (a dependency of candle-core) with `error:
+instruction requires: fullfp16` unless the dependencies are optimized: its inline assembly only
+assembles where it is inlined into its `fp16` functions. `tools/ci/fork-config.sh` writes
+`[profile.dev.package."*"] opt-level = 3` into `.cargo/config.local.toml` for that reason (and
+because the CPU kernels of candle are far too slow unoptimized for the kit's tests); a build with
+another configuration, a CI job on an arm64 Linux runner for instance, needs the same setting
+(or `--release`).
+
 The tests that need the model packs and goldens read `CHIME_MODELS`, `CHIME_GOLDEN_DIR` (and
 `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` for the voice crate) and skip without them, unless
 `CHIME_REQUIRE_FIXTURES=1`. On macOS the Metal kernels are compiled when the build runs, with
