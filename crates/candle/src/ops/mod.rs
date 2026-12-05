@@ -16,6 +16,9 @@
 //! | [`ragged_sdpa`] | `attn::sdpa_ragged` over the arena with a dense mask | one ragged decode attention kernel |
 //! | [`fused_attention`] | the two ops above | the whole attention of a beam step in one dispatch |
 //!
+//! The residual epilogue is fused only on a GPU with the neural accelerators
+//! ([`residual_fusion_allowed`]).
+//!
 //! [`FusionPolicy`] says which of the first three a [`Qwen3Block`](crate::block::Qwen3Block) uses
 //! ([`linear_gelu`] belongs to the feed-forward of the audio tower); it defaults to all of them
 //! (the ops are exact fallbacks on the CPU, for dense weights, for sizes the kernels do not cover,
@@ -182,9 +185,56 @@ fn fusable(x: &crate::device::Tensor) -> bool {
 use std::sync::OnceLock;
 
 use crate::{
-    device::{DType, Result, Tensor},
+    device::{DType, Device, Result, Tensor},
     quant::Linear,
 };
+
+/// Whether the residual add is fused into the product kernel on `device` ([`linear_residual`]).
+///
+/// It is on the GPUs with the neural accelerators (the M5: [`candle_metal_kernels::nax_supported`])
+/// and off on the others, which compute the product and the add as the composed code does, and
+/// MLX. The fused kernels round the sum once where MLX rounds the product to `f16` and then the
+/// sum, and the beam search of the Pinyin model is sensitive enough to that to take another path
+/// at a near tie. With the residual fused next to the fused gate/up product on the
+/// simdgroup-matrix kernels of the older GPUs (`CANDLE_METAL_DISABLE_NAX=1` on an M5), the
+/// `dev_suite` query `nashiyiduannanwangdehuiyi` of the parity gate (N.3) took another path:
+/// its candidates were 0.4 to 0.8 below MLX's, one of them past the tolerance (0.825 against
+/// 0.792; the composed code is within 0.003 of MLX on that query, each of the two fusions alone
+/// within 0.01). The same query moves with another pair on the accelerators, where no query of
+/// the four suites of the gate crosses the tolerance, and the fusion buys 1 to 3 % of a decode
+/// step there. No kernel is wrong: a fused epilogue that rounds like MLX would make the
+/// restriction unnecessary. A request in the environment (`CHIME_CANDLE_FUSION` set to anything)
+/// is taken literally on every GPU, for measurements.
+#[must_use]
+pub fn residual_fusion_allowed(device: &Device) -> bool {
+    residual_decision(explicit_fusion(), has_accelerators(device))
+}
+
+/// [`residual_fusion_allowed`] from its two answers: the environment named the fusions, and the GPU
+/// has the accelerators.
+const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
+    explicit || accelerators
+}
+
+/// Whether `CHIME_CANDLE_FUSION` is set (read once per process).
+fn explicit_fusion() -> bool {
+    static EXPLICIT: OnceLock<bool> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| std::env::var_os("CHIME_CANDLE_FUSION").is_some())
+}
+
+/// Whether `device` is a GPU that the kernels for the neural accelerators run on.
+#[cfg(target_vendor = "apple")]
+fn has_accelerators(device: &Device) -> bool {
+    device
+        .as_metal_device()
+        .is_ok_and(|metal| candle_metal_kernels::nax_supported(metal.device()))
+}
+
+/// Non-Apple builds have no GPU.
+#[cfg(not(target_vendor = "apple"))]
+fn has_accelerators(_device: &Device) -> bool {
+    false
+}
 
 /// The largest product of a decoded weight and a norm weight that a fused norm product may form in
 /// half precision: the accelerator kernels (up to one tile of 16 rows, [`FusedRows`]) multiply the
@@ -569,6 +619,18 @@ mod tests {
             let f32_weight = tensor(&vec![192.0; 128], &[128], DType::F32, &device).unwrap();
             assert!(norm_product_is_safe(&f32_weight, &lin).unwrap());
         }
+    }
+
+    /// The residual add is fused where the GPU has the accelerators or the environment asks for it
+    /// by name, and nowhere else (the CPU has no accelerators).
+    #[test]
+    fn the_residual_add_is_fused_on_the_accelerators_or_on_request() {
+        use super::{has_accelerators, residual_decision};
+        assert!(residual_decision(false, true));
+        assert!(residual_decision(true, false));
+        assert!(residual_decision(true, true));
+        assert!(!residual_decision(false, false));
+        assert!(!has_accelerators(&crate::device::Device::Cpu));
     }
 
     #[test]
