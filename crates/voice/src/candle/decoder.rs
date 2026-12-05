@@ -31,6 +31,21 @@
 //! wins ties, like MLX's `argmax`, so the greedy rule is the same function of the logits). A
 //! verification batch reads back one `u32` per verified row, once.
 //!
+//! What that readback costs, and what would remove it: reading token `t` waits for everything
+//! encoded so far (the fork's `to_cpu` commits the current command buffer and waits on it; there
+//! is no wait on one earlier buffer), so the host cannot encode step `t + 1` while it waits for
+//! token `t`. The reference engine builds step `t + 1` from the symbolic `argmax` of step `t` and
+//! `async_eval`s it before it reads token `t` (`ARCHITECTURE.md` section 7), which hides the round
+//! trip behind the encoding of the next step. The upper bound of a loop whose tokens never leave
+//! the device is the ignored test `bench_device_resident_steps`: on the 0.6B decoder at a cache of
+//! 215 positions it measured 2.09 ms per step against 2.40 ms with a readback per token (-13 %,
+//! `with-bench-lock`, load 5.5, p50 of 8 runs; about -8 % on the Pro pack, unlocked and therefore
+//! indicative only). A pipelined loop needs a non-blocking readback in the fork (a blit committed
+//! with the step that makes the token, and a wait on that buffer alone); reading back every few
+//! tokens instead wastes up to a chunk of steps at every end of sequence, which eats most of the
+//! gain on the short decodes of a streaming preview. `embed_device_ids` and `argmax_last_device`
+//! (test-only today) are the two pieces such a loop needs.
+//!
 //! # Speculative verification
 //!
 //! A verification pass runs `[anchor, draft..]` as one causal batch padded with token 0 to the
