@@ -52,6 +52,40 @@ use crate::{
     host_mel::host_log_mel,
 };
 
+/// How much idle GPU memory the voice engine is willing to keep after a dictation: the ceiling on
+/// the allocator cache of the process when the engine loads
+/// ([`chime_candle::device::cap_gpu_cache`]).
+///
+/// The convolutions of the audio tower run on the whole utterance as one batch, so the buffers of a
+/// call grow with the audio: about 35 MB per second (a 60 s clip peaks at about 2 GB). Those
+/// buffers return to the allocator's cache when the call ends, and the cache of the candle fork is
+/// bounded only by one eighth of the recommended working set (about 6 GB on a 64 GB Mac), so a long
+/// dictation left its peak behind for as long as the process lived: 2.0 GB of footprint after a 60
+/// s clip through `AsrEngine::transcribe` (0.6B pack, `tests/memory.rs`), unchanged by the second
+/// call (a cache that is reused, not a leak), given back by `clear_cache`.
+///
+/// What the cache is worth to a dictation depends on the cap (end to end `transcribe` of the 0.6B
+/// pack, p10 over 32 calls per cap in interleaved blocks, M5 Max, `with-bench-lock` acquired at a
+/// load of 20 to 30 so INDICATIVE, `bench_the_cache_cap`): a window of 22 s (the longest of the
+/// product, a peak of about 800 MB) takes 146.5 ms with no cap (the allocator's limit is 6 GB here,
+/// never reached), 148.6 ms with a
+/// cap of 1 GiB (+1.4 %), 156.5 ms with 512 MiB (+7 %), 166.7 ms with 256 MiB (+14 %), 168.5 ms
+/// with 64 MiB (+15 %) and 181.3 ms with no cache (+24 %); a 15 s window 122.8, 125.3, 123.3,
+/// 130.4, 133.6 and 140.7 ms; a 5 s window 37.9, 37.9, 37.4, 37.4, 40.4 and 43.6 ms. A cap of 1 GiB
+/// keeps every window of the product cached, and bounds what a longer one leaves behind (60 s: at
+/// most 1 GiB instead of 2 GB; the machines with less than 16 GB have a smaller limit of their
+/// own).
+pub(super) const CACHE_CAP: usize = 1024 << 20;
+
+/// [`CACHE_CAP`], or what `CHIME_CANDLE_VOICE_CACHE_CAP_MB` says (in MiB, `0` for no cache at all):
+/// a knob for measurements and for a machine that wants to spend more or less memory.
+pub(super) fn cache_cap() -> usize {
+    std::env::var("CHIME_CANDLE_VOICE_CACHE_CAP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(CACHE_CAP, |mb| mb.saturating_mul(1 << 20))
+}
+
 impl From<Decoded> for DecodeOut {
     fn from(out: Decoded) -> Self {
         Self {
@@ -84,6 +118,9 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        // The GPU memory that the engine keeps idle after a call is bounded (the cache of the
+        // allocator is shared by every engine of the process: a lower ceiling of another stays).
+        chime_candle::device::cap_gpu_cache(cache_cap());
         // The pipelines of the audio tower and of the decoder are created on background threads
         // while the weights load (best effort: the handles are dropped, a failed warm-up never
         // fails the load).

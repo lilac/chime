@@ -969,5 +969,6 @@ mod tagger {
 mod fixtures;
 mod gates;
 mod invariants;
+mod memory;
 mod synthetic;
 mod timing;

@@ -74,6 +74,9 @@ static GPU: OnceLock<Option<Device>> = OnceLock::new();
 /// default of 1/8 of the recommended working set, or `CANDLE_METAL_CACHE_LIMIT_MB`, applies).
 static CACHE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// The lowest ceiling that [`cap_gpu_cache`] was asked for (bytes); `usize::MAX` = none.
+static CACHE_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 /// Set by [`enable_pipeline_cache`]: the compiled pipelines of the GPU are kept in a file.
 static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
 
@@ -123,15 +126,21 @@ fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
     Some(device)
 }
 
-/// Applies the requested allocator cache cap to `device` (a Metal device; no-op for others and
-/// when no cap was requested).
+/// Applies the requested allocator cache limit and ceiling to `device` (a Metal device; no-op for
+/// others and when none was requested): the limit as it is, then the ceiling, which only ever
+/// lowers the limit that is in force (the allocator's own default included).
 #[cfg(target_vendor = "apple")]
 fn apply_cache_limit(device: &Device) {
+    let Ok(metal) = device.as_metal_device() else {
+        return;
+    };
     let limit = CACHE_LIMIT.load(Ordering::SeqCst);
-    if limit != usize::MAX
-        && let Ok(metal) = device.as_metal_device()
-    {
+    if limit != usize::MAX {
         metal.set_cache_limit(limit);
+    }
+    let cap = CACHE_CAP.load(Ordering::SeqCst);
+    if cap < metal.cache_limit() {
+        metal.set_cache_limit(cap);
     }
 }
 
@@ -407,6 +416,21 @@ pub mod manifests {
 /// when it does. A no-op on builds without a GPU.
 pub(crate) fn set_gpu_cache_limit(bytes: usize) {
     CACHE_LIMIT.store(bytes, Ordering::SeqCst);
+    if let Some(Some(device)) = GPU.get() {
+        apply_cache_limit(device);
+    }
+}
+
+/// Puts a ceiling of `bytes` on the idle-buffer cache of the GPU allocator: the cache is never
+/// larger than that, whatever [`CandleBackend::set_cache_limit`](crate::CandleBackend) asks for
+/// before or afterwards, and the allocator's own default (one eighth of the recommended working
+/// set) is lowered to it when it is larger. The ceilings add up by taking the lowest, so an engine
+/// can say how much it is willing to keep idle without raising what another engine of the
+/// process asked for (the GPU, and so its cache, is shared by every engine). Remembered when the
+/// GPU does not exist yet and applied when it is created, at once when it does. A no-op on builds
+/// without a GPU.
+pub fn cap_gpu_cache(bytes: usize) {
+    CACHE_CAP.fetch_min(bytes, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
         apply_cache_limit(device);
     }
@@ -790,6 +814,37 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_force_cpu(false);
         assert_eq!(default_device().is_cpu(), !gpu_available());
+    }
+
+    /// A ceiling on the allocator cache only ever lowers the cache, whatever order the limits come
+    /// in (apple targets with a GPU).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_cache_ceiling_never_raises_the_cache() {
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gpu_available() {
+            return;
+        }
+        let device = select(ComputeDevice::Gpu).unwrap();
+        let metal = device.as_metal_device().unwrap();
+        let limit = || metal.cache_limit();
+        cap_gpu_cache(900 << 20);
+        let first = limit();
+        assert!(first <= 900 << 20, "{first}");
+        // a higher ceiling changes nothing; a lower one lowers
+        cap_gpu_cache(2 << 30);
+        assert_eq!(limit(), first);
+        cap_gpu_cache(400 << 20);
+        assert!(limit() <= 400 << 20, "{}", limit());
+        // an explicit limit above the ceiling does not get past it, one below it does
+        set_gpu_cache_limit(3 << 30);
+        assert!(limit() <= 400 << 20, "{}", limit());
+        set_gpu_cache_limit(100 << 20);
+        assert_eq!(limit(), 100 << 20);
+        // (the ceiling stays for the rest of the process: the tests of this file need no more)
+        set_gpu_cache_limit(400 << 20);
     }
 
     /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest

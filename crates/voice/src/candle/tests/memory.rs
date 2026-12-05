@@ -1,0 +1,232 @@
+//! The memory a long utterance leaves behind (apple targets, on the GPU).
+//!
+//! The audio tower runs the convolutions of the whole utterance as one batch of its one-second
+//! chunks, so its buffers grow with the length of the audio: about 35 MB per second (a 60 s clip
+//! peaks at about 2 GB). That is transient; what stayed was the allocator's cache of idle buffers,
+//! which the candle fork bounds at one eighth of the device's recommended working set (about 6 GB
+//! on a 64 GB Mac): after a long dictation the process kept a few GB that nothing used. The device
+//! now caps the cache of its GPU when it loads, and this test is the check: it transcribes a 60 s
+//! clip twice through the engine and compares the footprint of the process (`footprint(1)`, which
+//! counts the buffers of the GPU too) before, after the first and after the second call.
+//!
+//! `CHIME_MEM_SECONDS` sets the length of the clip (default 60), `CHIME_MEM_PACK` the pack (`0.6b`,
+//! the default, or `pro`). The first line the test prints is how long the engine takes to load
+//! (`CandleAsrDevice::load_on`: the weights, the warm-up of the pipelines, a 1 s and a 12 s silence
+//! through the tower and the decoder), which is what a fresh process pays before its first
+//! dictation: run it on a fresh copy of the binary with `MTL_SHADER_CACHE_SIZE=0` for the cold
+//! start.
+
+#![cfg(target_vendor = "apple")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines,
+    clippy::print_stderr,
+    missing_docs
+)]
+
+use std::process::Command;
+
+use chime_candle::{CandleBackend, device::select};
+use chime_nn::{Backend, ComputeDevice};
+
+use super::{
+    super::asr::{CACHE_CAP, cache_cap},
+    fixtures::{Pack, asr_json, clip_pcm, device_name, engine, fixtures, serial, speech_clips},
+};
+
+/// The footprint of this process in bytes, as `footprint(1)` reports it (`phys_footprint`: the
+/// dirty memory of the process and the memory of its GPU allocations).
+fn footprint() -> u64 {
+    let out = Command::new("footprint")
+        .args([
+            "--noCategories",
+            "-f",
+            "bytes",
+            "-p",
+            &std::process::id().to_string(),
+        ])
+        .output()
+        .expect("footprint(1)");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("phys_footprint:"))
+        .and_then(|v| v.trim().trim_end_matches('B').trim().parse().ok())
+        .unwrap_or_else(|| panic!("no phys_footprint in the output of footprint(1):\n{text}"))
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1 << 20)
+}
+
+/// `seconds` of speech: the clips of the dumps one after the other.
+fn long_pcm(fx: &super::fixtures::Fixtures, seconds: usize, pack: Pack) -> Vec<f32> {
+    let clips = speech_clips(asr_json(fx, pack));
+    let mut pcm: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while pcm.len() < seconds * 16_000 {
+        pcm.extend(clip_pcm(fx, &clips[i % clips.len()]));
+        i += 1;
+    }
+    pcm.truncate(seconds * 16_000);
+    pcm
+}
+
+#[test]
+fn a_long_utterance_leaves_no_more_than_the_cache_cap_behind() {
+    let Some(fx) = fixtures() else { return };
+    let pack = match std::env::var("CHIME_MEM_PACK").as_deref() {
+        Ok("pro") => Pack::Pro,
+        _ => Pack::Base,
+    };
+    if !fx.has_pack(pack) {
+        eprintln!("SKIP: the {} pack", pack.tag());
+        return;
+    }
+    let Ok(gpu) = select(ComputeDevice::Gpu) else {
+        eprintln!("SKIP: no GPU");
+        return;
+    };
+    let _serial = serial();
+    let seconds: usize = std::env::var("CHIME_MEM_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let started = std::time::Instant::now();
+    let engine = engine(fx, pack, &gpu);
+    let loaded = started.elapsed();
+    let warmed = std::time::Instant::now();
+    engine.warmup();
+    eprintln!(
+        "MEMORY the {} pack loads in {:.0} ms, the engine's warm-up takes {:.0} ms more",
+        pack.tag(),
+        loaded.as_secs_f64() * 1e3,
+        warmed.elapsed().as_secs_f64() * 1e3
+    );
+    let pcm = long_pcm(fx, seconds, pack);
+    let before = footprint();
+    let first = engine.transcribe(&pcm, "", 384).unwrap();
+    let after_first = footprint();
+    let second = engine.transcribe(&pcm, "", 384).unwrap();
+    let after_second = footprint();
+    eprintln!(
+        "MEMORY {} {seconds} s clip, {} chars: before {:.0} MiB, after the first call {:.0} MiB \
+         ({:+.0}), after the second {:.0} MiB ({:+.0})",
+        device_name(&gpu),
+        first.chars().count(),
+        mib(before),
+        mib(after_first),
+        mib(after_first) - mib(before),
+        mib(after_second),
+        mib(after_second) - mib(after_first),
+    );
+    assert_eq!(first, second, "the same clip gives the same text twice");
+    // What a long dictation leaves behind is bounded by the cap of the allocator cache (not by the
+    // length of the clip), and the same clip again does not grow it. The slack is the host side:
+    // the samples, the mel, the token ids, the pipelines that the first long clip creates.
+    let slack = SLACK;
+    // (the bound of the product, or a lower one that the environment asked for: a higher one in the
+    // environment is exactly what this test is there to refuse)
+    let cap = CACHE_CAP.min(cache_cap());
+    assert!(
+        after_first <= before + cap as u64 + slack,
+        "{} MiB after the first call, {} MiB before, the cap of the cache is {} MiB",
+        after_first >> 20,
+        before >> 20,
+        cap >> 20
+    );
+    assert!(
+        after_second <= after_first + slack,
+        "{} MiB after the second call, {} MiB after the first",
+        after_second >> 20,
+        after_first >> 20
+    );
+    CandleBackend::clear_cache();
+    let cleared = footprint();
+    eprintln!(
+        "MEMORY after clear_cache: {:.0} MiB ({:+.0} against before)",
+        mib(cleared),
+        mib(cleared) - mib(before)
+    );
+}
+
+/// The host-side growth that the test allows besides the cache (see above).
+const SLACK: u64 = 128 << 20;
+
+/// What a cap of the allocator cache costs a dictation: `transcribe` of clips of 5, 15 and 22
+/// seconds (the windows of the product are at most 22 s) with several caps. What a call costs
+/// depends on what the call before it left in the cache, so every cap is measured in its own
+/// block of calls (three that fill the cache, then the measured ones), and the blocks of the caps
+/// follow each other in a different order in every round. A measurement, not a gate: run it in
+/// release mode under `with-bench-lock`:
+///
+/// ```text
+/// with-bench-lock <test binary> --ignored --exact candle::tests::memory::bench_the_cache_cap --nocapture
+/// ```
+///
+/// `CHIME_BENCH_ITERS` sets the measured calls per block, 8 by default (4 rounds).
+#[test]
+#[ignore = "a measurement (with-bench-lock, release build)"]
+fn bench_the_cache_cap() {
+    let Some(fx) = fixtures() else { return };
+    let Ok(gpu) = select(ComputeDevice::Gpu) else {
+        eprintln!("SKIP: no GPU");
+        return;
+    };
+    let _serial = serial();
+    let iters: usize = std::env::var("CHIME_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let engine = engine(fx, Pack::Base, &gpu);
+    engine.warmup();
+    // None = the allocator's own limit (one eighth of the working set)
+    let caps: [Option<usize>; 6] = [
+        None,
+        Some(1024 << 20),
+        Some(512 << 20),
+        Some(256 << 20),
+        Some(64 << 20),
+        Some(0),
+    ];
+    let label =
+        |cap: Option<usize>| cap.map_or("default".to_string(), |c| format!("{} MiB", c >> 20));
+    for seconds in [5usize, 15, 22] {
+        let pcm = long_pcm(fx, seconds, Pack::Base);
+        let mut samples: Vec<Vec<f64>> = vec![Vec::new(); caps.len()];
+        let mut footprints = vec![0u64; caps.len()];
+        for round in 0..4 {
+            for k in 0..caps.len() {
+                let i = (k + round * 2) % caps.len();
+                CandleBackend::set_cache_limit(caps[i].unwrap_or(usize::MAX >> 1));
+                for call in 0..3 + iters {
+                    let t = std::time::Instant::now();
+                    engine.transcribe(&pcm, "", 384).unwrap();
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    if call >= 3 {
+                        samples[i].push(ms);
+                    }
+                }
+                footprints[i] = footprints[i].max(footprint());
+            }
+        }
+        for (i, cap) in caps.iter().enumerate() {
+            let mut s = samples[i].clone();
+            s.sort_by(f64::total_cmp);
+            let q = |p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
+            eprintln!(
+                "BENCH {seconds:>2} s clip, cache cap {:>8}: p10 {:7.2} ms  p50 {:7.2} ms  p90 \
+                 {:7.2} ms  (footprint up to {:.0} MiB)",
+                label(*cap),
+                q(0.1),
+                q(0.5),
+                q(0.9),
+                mib(footprints[i])
+            );
+        }
+    }
+}
