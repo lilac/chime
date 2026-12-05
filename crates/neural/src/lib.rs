@@ -22,8 +22,8 @@ pub use crate::{
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
     },
     mlx_backend::{
-        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouting, MlxBeamKv, MlxLoraAdapter,
-        MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouterHead, LoraRouting, MlxBeamKv,
+        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
@@ -178,6 +178,7 @@ pub struct SafetensorsReranker {
     pinyin_index: Option<TokenPinyinIndex>,
     tier2: Option<Tier2Reranker>,
     smart_punct: Option<SmartPunctHead>,
+    lora_router: Option<LoraRouterHead>,
     eagle_ghost: Option<EagleGhostHead>,
     closure_token_ids: Vec<u32>,
     closure_weight: f32,
@@ -235,6 +236,12 @@ impl SafetensorsReranker {
         let smart_punct_path = model_dir.join("smart_punct_head_fp16.safetensors");
         let smart_punct = if smart_punct_path.is_file() {
             SmartPunctHead::load_safetensors(&smart_punct_path).ok()
+        } else {
+            None
+        };
+        let lora_router_path = model_dir.join("lora_router_head_fp16.safetensors");
+        let lora_router = if lora_router_path.is_file() {
+            LoraRouterHead::load_safetensors(&lora_router_path).ok()
         } else {
             None
         };
@@ -298,6 +305,7 @@ impl SafetensorsReranker {
             pinyin_index,
             tier2: None,
             smart_punct,
+            lora_router,
             eagle_ghost,
             closure_token_ids,
             closure_weight,
@@ -309,6 +317,64 @@ impl SafetensorsReranker {
     #[must_use]
     pub const fn has_smart_punct(&self) -> bool {
         self.smart_punct.is_some()
+    }
+
+    /// Returns `true` when the optional `LoraRouterHead` (`~257 KB` FP16) semantic domain router
+    /// sidecar is loaded.
+    #[must_use]
+    pub const fn has_lora_router(&self) -> bool {
+        self.lora_router.is_some()
+    }
+
+    /// Predicts `[p_general, p_classical, p_developer]` for `text` using the resident `BI-12L`
+    /// embedding table + [`LoraRouterHead`] (`< 0.05 ms` on Metal).
+    #[must_use]
+    pub fn predict_domain_probs(&self, text: &str) -> Option<[f32; 3]> {
+        let router = self.lora_router.as_ref()?;
+        let mut ids = self.vocab.encode(text, false);
+        ids.retain(|&id| id != self.vocab.unk_token);
+        if ids.is_empty() {
+            return None;
+        }
+        // Cap to the most recent 48 tokens so long left context stays O(1).
+        let start = ids.len().saturating_sub(48);
+        self.mlx_model
+            .predict_lora_domain_probs(router, &ids[start..])
+            .ok()
+    }
+
+    fn compute_active_lora_scales(
+        &self,
+        app_bundle_id: &str,
+        left_context: &str,
+        candidate_texts: &[String],
+    ) -> Vec<f32> {
+        if self.mlx_model.lora_count() == 0 {
+            return Vec::new();
+        }
+        let domain_probs = self.lora_router.as_ref().and_then(|_| {
+            let mut probe = String::new();
+            let tail_start = left_context
+                .char_indices()
+                .rev()
+                .nth(31)
+                .map_or(0, |(idx, _)| idx);
+            probe.push_str(&left_context[tail_start..]);
+            if let Some(top) = candidate_texts.first() {
+                probe.push_str(top);
+            }
+            if probe.trim().is_empty() {
+                None
+            } else {
+                self.predict_domain_probs(&probe)
+            }
+        });
+        self.mlx_model.compute_lora_scales_with_probs(
+            app_bundle_id,
+            left_context,
+            candidate_texts,
+            domain_probs,
+        )
     }
 
     /// Returns `true` when the optional `EagleGhostHead` (`~8.27 MB` 4-bit) sidecar is loaded.
@@ -608,9 +674,7 @@ impl SafetensorsReranker {
         }
         let is_pc = self.is_pinyin_conditioned();
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
-        let lora_scales = self
-            .mlx_model
-            .compute_lora_scales(app_bundle_id, left_context, &[]);
+        let lora_scales = self.compute_active_lora_scales(app_bundle_id, left_context, &[]);
 
         let eos_slice = [self.vocab.bos_token];
         let (eff_closure_ids, eff_closure_w): (&[u32], f32) = if is_pc {
@@ -996,8 +1060,7 @@ impl SafetensorsReranker {
         let prefix_ids = self.build_route_a_prefix_ids(left_context, raw_input, scheme);
 
         let lora_scales =
-            self.mlx_model
-                .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
+            self.compute_active_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         if self
             .mlx_model
@@ -1149,8 +1212,7 @@ impl SafetensorsReranker {
         }
 
         let lora_scales =
-            self.mlx_model
-                .compute_lora_scales(app_bundle_id, left_context, candidate_texts);
+            self.compute_active_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         // Candidate Longest Common Prefix (LCP) KV-Cache reuse: when all valid candidates share
         // the same character length and at least 1 common leading token (typical for long-sentence
@@ -1330,9 +1392,7 @@ impl SafetensorsReranker {
             return vec![None; candidate_texts.len()];
         }
 
-        let lora_scales = self
-            .mlx_model
-            .compute_lora_scales("", left_context, candidate_texts);
+        let lora_scales = self.compute_active_lora_scales("", left_context, candidate_texts);
         if self
             .mlx_model
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
@@ -1753,6 +1813,36 @@ mod tests {
             Some("出去玩"),
             "expected clean anti-repetition EAGLE-1L phrase, got {draft:?}"
         );
+
+        // 5. Phase 3A: Learned 257 KB semantic LoRA router replaces hardcoded classical wordlists
+        if model_dir
+            .join("lora_router_head_fp16.safetensors")
+            .is_file()
+        {
+            assert!(slm.has_lora_router());
+            let cls_probs = slm
+                .predict_domain_probs("沧海月明珠有泪，蓝田日暖玉生烟")
+                .unwrap_or_else(|| std::process::abort());
+            let gen_probs = slm
+                .predict_domain_probs("今天天气不错，咱们去吃火锅吧")
+                .unwrap_or_else(|| std::process::abort());
+            let dev_probs = slm
+                .predict_domain_probs("帮我 review 一下这个 Rust PR 的内存泄漏")
+                .unwrap_or_else(|| std::process::abort());
+            assert!(
+                cls_probs[1] > 0.80,
+                "expected high classical prob for archaic-particle-free Tang poem, got \
+                 {cls_probs:?}"
+            );
+            assert!(
+                gen_probs[1] < 0.35 && gen_probs[0] > 0.50,
+                "expected modern 5/7-char colloquial to stay general, got {gen_probs:?}"
+            );
+            assert!(
+                dev_probs[2] > 0.80,
+                "expected high developer prob for bilingual tech prose, got {dev_probs:?}"
+            );
+        }
     }
 
     #[test]
