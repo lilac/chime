@@ -20,12 +20,16 @@
 //! Composed from candle kernels a decode step of several rows costs 17 dispatches per layer
 //! (norm, fused QKV, q/k copy, q/k norm, q/k scale, q/k rotation, two KV appends, attention,
 //! `o_proj`, residual + norm, fused gate/up, silu, mul, `down_proj`, residual; 16 for a single
-//! row, which needs no copy). Every call site is a function of the kit (`norm`, `rope`, `kv`,
-//! `attn`, [`silu_mul`]) so that the fused kernels of WS-O replace them one by one; the fusion
-//! points the profile of the real engine asks for first are the q/k norm + rotation + KV append
-//! and the residual epilogues.
+//! row, which needs no copy). Through [`Qwen3Block::forward_layer`] with the layer handle of the
+//! KV owner (`step.layer(l, scale)`) the seven attention dispatches become two
+//! ([`crate::ops::qk_rope_append`] and [`crate::ops::ragged_sdpa`]) or, for the rows of a beam
+//! step, one ([`crate::ops::fused_attention`]); the rest of the fusion points of the profile of
+//! the real engine (norm + QKV, the gate/up epilogue, the residual epilogues) are the business
+//! of the other WS-O ops. Every call site is a function of the kit (`norm`, `rope`, `kv`,
+//! `attn`, [`silu_mul`]) so that the fused kernels replace the composed code one by one.
 
 use crate::{
+    attn::{LayerAttend, RawQkv},
     device::{Device, Error, Result, Tensor, is_empty},
     loader::{RawTensors, take},
     lora::{BlockLoras, LoraStack},
@@ -284,15 +288,36 @@ impl Qwen3Block {
     /// An input of no token or no row has nothing to compute: it is returned as it is and
     /// `attend` is not called.
     ///
+    /// This is [`Self::forward_layer`] with a closure, which never fuses the q / k norm, the
+    /// rotation and the cache write; pass the layer handle of the KV owner
+    /// (`step.layer(l, scale)`) to `forward_layer` for that.
+    ///
     /// # Errors
     ///
     /// Fails on a shape, dtype or device mismatch, when the positions do not match the batch, or
     /// with the error of `attend`.
-    #[allow(clippy::many_single_char_names)] // q, k, v, x, o, c: the names of the architecture
     pub fn forward<A>(&self, x: &Tensor, ctx: &StepCtx<'_>, attend: A) -> Result<Tensor>
     where
         A: FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     {
+        self.forward_layer(x, ctx, attend)
+    }
+
+    /// [`Self::forward`] for any [`LayerAttend`]: a closure, or the layer handle of a KV owner
+    /// ([`crate::kv::CachedStep::layer`], [`crate::kv::RaggedStep::layer`]), which can fuse the
+    /// q / k norm, the rotation, the cache write and the attention into fewer dispatches. The
+    /// result is the same up to rounding.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward`].
+    #[allow(clippy::many_single_char_names)] // q, k, v, x, o, c: the names of the architecture
+    pub fn forward_layer<A: LayerAttend>(
+        &self,
+        x: &Tensor,
+        ctx: &StepCtx<'_>,
+        attend: A,
+    ) -> Result<Tensor> {
         let (batch, seq, hidden) = x.dims3()?;
         let c = &self.cfg;
         let scales = ctx.lora_scales;
@@ -316,14 +341,36 @@ impl Qwen3Block {
         let adapters = [&self.loras.q, &self.loras.k, &self.loras.v]
             .into_iter()
             .any(|s| s.as_ref().is_some_and(|s| s.is_active(scales)));
-        let (q, k, v) = match &self.qk_norm {
-            Some((ones, weight)) if !adapters => {
-                self.qk_fused(&qkv, (ones, weight), ctx, (batch, seq))?
+        // The KV owner may take the raw projections and fuse everything up to the attention.
+        let mut fused = None;
+        let mut split = None;
+        if attend.fuses() {
+            let (q4, k4, v4) = self.split_qkv(&qkv, &normed, scales, (batch, seq))?;
+            fused = attend.attend_raw(&RawQkv {
+                q: &q4,
+                k: &k4,
+                v: &v4,
+                q_norm: self.q_norm.as_ref(),
+                k_norm: self.k_norm.as_ref(),
+                eps: c.rms_eps,
+                rope: ctx.rope,
+                positions: ctx.positions,
+            })?;
+            split = Some((q4, k4, v4));
+        }
+        let attn = match (fused, split) {
+            (Some(attn), _) => attn,
+            (None, split) => {
+                let (q, k, v) = match (&self.qk_norm, split) {
+                    (Some((ones, weight)), None) if !adapters => {
+                        self.qk_fused(&qkv, (ones, weight), ctx, (batch, seq))?
+                    }
+                    (_, None) => self.qk_separate(&qkv, &normed, ctx, (batch, seq))?,
+                    (_, Some(views)) => self.qk_separate_split(views, ctx)?,
+                };
+                attend.attend(&q, &k, &v)?
             }
-            _ => self.qk_separate(&qkv, &normed, ctx, (batch, seq))?,
         };
-
-        let attn = attend(&q, &k, &v)?;
         let flat = attn
             .transpose(1, 2)?
             .contiguous()?
@@ -389,8 +436,17 @@ impl Qwen3Block {
         ctx: &StepCtx<'_>,
         (batch, seq): (usize, usize),
     ) -> Result<(Tensor, Tensor, Tensor)> {
+        let views = self.split_qkv(qkv, normed, ctx.lora_scales, (batch, seq))?;
+        self.qk_separate_split(views, ctx)
+    }
+
+    /// [`Self::qk_separate`] from the already split `[b, t, heads, d]` projections.
+    fn qk_separate_split(
+        &self,
+        (q4, k4, v4): (Tensor, Tensor, Tensor),
+        ctx: &StepCtx<'_>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let c = &self.cfg;
-        let (q4, k4, v4) = self.split_qkv(qkv, normed, ctx.lora_scales, (batch, seq))?;
         // [b, t, h, d] -> [b, h, t, d]: one copy (a no-op for a single token of a single row),
         // then the per-head norm and the rotation work on contiguous rows.
         let mut q = q4.transpose(1, 2)?.contiguous()?;
@@ -956,27 +1012,34 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let mut arena = KvArena::new(shape, 4, &device).unwrap();
-            let mut got = Vec::new();
-            // prefill 5 tokens, extend by 1, then 2 (chunks of different lengths)
-            for (from, to) in [(0usize, 5usize), (5, 6), (6, 8)] {
-                let x = x_all.narrow(1, from, to - from).unwrap();
-                let step = arena.begin(to - from).unwrap();
-                let pos = rope.offset(from, 1).unwrap();
-                let ctx = StepCtx {
-                    rope: &rope,
-                    positions: &pos,
-                    lora_scales: &[],
-                };
-                let y = block
-                    .forward(&x, &ctx, |q, k, v| {
-                        step.attend(0, q, k, v, CFG.attn_scale())
-                    })
+            // the closure form (composed code) and the layer handle (fused q / k norm + rope +
+            // cache write on Metal)
+            for handle in [false, true] {
+                let mut arena = KvArena::new(shape, 4, &device).unwrap();
+                let mut got = Vec::new();
+                // prefill 5 tokens, extend by 1, then 2 (chunks of different lengths)
+                for (from, to) in [(0usize, 5usize), (5, 6), (6, 8)] {
+                    let x = x_all.narrow(1, from, to - from).unwrap();
+                    let step = arena.begin(to - from).unwrap();
+                    let pos = rope.offset(from, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let y = if handle {
+                        block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    } else {
+                        block.forward(&x, &ctx, |q, k, v| {
+                            step.attend(0, q, k, v, CFG.attn_scale())
+                        })
+                    }
                     .unwrap();
-                arena.commit(step).unwrap();
-                got.extend(to_f32(&y).unwrap());
+                    arena.commit(step).unwrap();
+                    got.extend(to_f32(&y).unwrap());
+                }
+                assert_close(&format!("cached decode (handle {handle})"), &got, &want);
             }
-            assert_close("cached decode", &got, &want);
         }
     }
 
@@ -1014,7 +1077,8 @@ mod tests {
             // Runs one step; returns the children and the full input sequence of every child.
             let run = |parents: &[&crate::kv::BeamKvHandle],
                        ctxs: &[Vec<Vec<f64>>],
-                       seed: u64|
+                       seed: u64,
+                       handle: bool|
              -> (Vec<crate::kv::BeamKvHandle>, Vec<Vec<Vec<f64>>>) {
                 let rows = parents.len();
                 let x = tensor(
@@ -1031,11 +1095,14 @@ mod tests {
                     positions: &pos,
                     lora_scales: &[],
                 };
-                let y = block
-                    .forward(&x, &ctx, |q, k, v| {
+                let y = if handle {
+                    block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                } else {
+                    block.forward(&x, &ctx, |q, k, v| {
                         step.attend(0, q, k, v, CFG.attn_scale())
                     })
-                    .unwrap();
+                }
+                .unwrap();
                 let (xh, yh) = (to_f32(&x).unwrap(), to_f32(&y).unwrap());
                 let mut seqs = Vec::new();
                 for r in 0..rows {
@@ -1057,24 +1124,95 @@ mod tests {
                 }
                 (step.finish(true).unwrap(), seqs)
             };
-            let (kids, first) = run(
-                &[&root, &root, &root],
-                &[
-                    prompt_rows.clone(),
-                    prompt_rows.clone(),
-                    prompt_rows.clone(),
-                ],
-                100,
-            );
-            let _ = run(
-                &[&kids[1], &root, &kids[0], &kids[1]],
-                &[
-                    first[1].clone(),
-                    prompt_rows.clone(),
-                    first[0].clone(),
-                    first[1].clone(),
-                ],
-                200,
+            // the closure form (composed code), then the layer handle (fused ops on Metal)
+            for handle in [false, true] {
+                let (kids, first) = run(
+                    &[&root, &root, &root],
+                    &[
+                        prompt_rows.clone(),
+                        prompt_rows.clone(),
+                        prompt_rows.clone(),
+                    ],
+                    100,
+                    handle,
+                );
+                let _ = run(
+                    &[&kids[1], &root, &kids[0], &kids[1]],
+                    &[
+                        first[1].clone(),
+                        prompt_rows.clone(),
+                        first[0].clone(),
+                        first[1].clone(),
+                    ],
+                    200,
+                    handle,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_candidate_pass_through_the_layer_handle_equals_the_closure_form() {
+        // Candidate rows extend each other (RowParent::Row): the fused one-dispatch attention must
+        // not be used for them, the two-dispatch ops (or the composed code) give the same result.
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 32, &device).unwrap();
+            let (x_prompt, _) = inputs(6, 9, &device);
+            let step = arena.begin(6).unwrap();
+            let pos = rope.offset(0, 1).unwrap();
+            let ctx = StepCtx {
+                rope: &rope,
+                positions: &pos,
+                lora_scales: &[],
+            };
+            block
+                .forward_layer(&x_prompt, &ctx, step.layer(0, CFG.attn_scale()))
+                .unwrap();
+            arena.commit(step).unwrap();
+            let root = arena.to_beam_kv();
+            let outputs: Vec<Vec<f32>> = [false, true]
+                .into_iter()
+                .map(|handle| {
+                    // two candidates of 3 and 2 tokens
+                    let step = RaggedStep::candidates(&root, &[3, 2]).unwrap();
+                    let rows = step.rows();
+                    let x = tensor(
+                        &noise(rows * CFG.hidden, 55, 1.5),
+                        &[rows, 1, CFG.hidden],
+                        DType::F16,
+                        &device,
+                    )
+                    .unwrap();
+                    let pos = rope.positions(step.positions()).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let y = if handle {
+                        block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    } else {
+                        block.forward(&x, &ctx, |q, k, v| {
+                            step.attend(0, q, k, v, CFG.attn_scale())
+                        })
+                    }
+                    .unwrap();
+                    to_f32(&y).unwrap()
+                })
+                .collect();
+            assert_close(
+                &format!("candidate pass on {}", crate::device::name(&device)),
+                &outputs[1],
+                &outputs[0],
             );
         }
     }
@@ -1158,23 +1296,40 @@ mod tests {
             };
             let rope_pos = rope.offset(0, 1).unwrap();
             let (x, rows) = inputs(4, 3, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
             for active in [&scales[..], &[0.0, 0.0][..]] {
                 let ctx = StepCtx {
                     rope: &rope,
                     positions: &rope_pos,
                     lora_scales: active,
                 };
-                let y = block
-                    .forward(&x, &ctx, |q, k, v| {
-                        sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
-                    })
-                    .unwrap();
                 let want = if active[0] == 0.0 {
                     flatten(&reference.forward(&rows, 0, false, &no_lora))
                 } else {
                     flatten(&reference.forward(&rows, 0, false, &lora))
                 };
+                let y = block
+                    .forward(&x, &ctx, |q, k, v| {
+                        sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                    })
+                    .unwrap();
                 assert_close(&format!("scales {active:?}"), &to_f32(&y).unwrap(), &want);
+                // the adapters on q and v reach the fused q / k norm + rope + cache write
+                let mut arena = KvArena::new(shape, 8, &device).unwrap();
+                let step = arena.begin(4).unwrap();
+                let y = block
+                    .forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    .unwrap();
+                assert_close(
+                    &format!("scales {active:?} through the layer handle"),
+                    &to_f32(&y).unwrap(),
+                    &want,
+                );
             }
             // moving the block keeps the adapters
             let moved = block.to_device(&device).unwrap();
