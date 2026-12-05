@@ -61,7 +61,13 @@ pub fn layer_norm(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>, eps: f32) 
 
 /// Residual add followed by RMS norm: returns `(sum, normed)` with `sum = residual + delta` (the
 /// new residual stream) and `normed = rms_norm(sum, weight, eps)`. The `post_attention_layernorm`
-/// of a block takes `(h, attn_out)`; WS-O can fuse the pair into one kernel.
+/// of a block takes `(h, attn_out)`.
+///
+/// This is the two generic operations on every device: on the CPU the vectorized addition of
+/// candle followed by the row kernel of the fork's `rms_norm` takes less time than a kernel that
+/// does both in one pass (measured at 1 to 12 rows of 1024: 1.2 to 7.0 microseconds against 1.8 to
+/// 11.3), the data being in the cache the pass over the memory that fusion saves costs nothing,
+/// and the conversions to and from `f32` that it needs more.
 ///
 /// # Errors
 ///
@@ -222,6 +228,33 @@ mod tests {
             assert!(max < 2e-3, "sum {max}");
             let want = to_f32(&rms_norm(&sum, &w, 1e-6).unwrap()).unwrap();
             assert_eq!(to_f32(&normed).unwrap(), want);
+        }
+    }
+
+    /// `add_rms_norm` is the two generic operations on every device and in every dtype: the same
+    /// bits as `broadcast_add` followed by `rms_norm`.
+    #[test]
+    fn add_rms_norm_is_the_two_generic_operations() {
+        for device in devices() {
+            for dtype in [DType::F16, DType::BF16, DType::F32] {
+                let (rows, n) = (5usize, 96usize);
+                let r = tensor(&noise(rows * n, 11, 3.0), &[rows, n], dtype, &device).unwrap();
+                let d = tensor(&noise(rows * n, 12, 1.0), &[rows, n], dtype, &device).unwrap();
+                let w = tensor(&noise(n, 13, 0.3), &[n], dtype, &device).unwrap();
+                let (sum, normed) = add_rms_norm(&r, &d, &w, 1e-6).unwrap();
+                let want_sum = r.broadcast_add(&d).unwrap();
+                let want = rms_norm(&want_sum, &w, 1e-6).unwrap();
+                assert_eq!(
+                    to_f32(&sum).unwrap(),
+                    to_f32(&want_sum).unwrap(),
+                    "{dtype:?}"
+                );
+                assert_eq!(
+                    to_f32(&normed).unwrap(),
+                    to_f32(&want).unwrap(),
+                    "{dtype:?}"
+                );
+            }
         }
     }
 }
