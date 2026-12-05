@@ -8,6 +8,7 @@ struct ChimeKeyInput {
     let keyCode: UInt16
     let flags: NSEvent.ModifierFlags
     let ascii: UInt8
+    let charactersIgnoringModifiers: String?
     let isControlPeriod: Bool
 
     /// `Command`-modified keydowns (e.g., `Cmd+W`, `Cmd+Q`, `Cmd+C`) always belong to the host
@@ -30,10 +31,12 @@ struct ChimeKeyInput {
         if type == .keyDown {
             let scalar = event.characters?.unicodeScalars.first
             ascii = scalar.flatMap { $0.isASCII ? UInt8($0.value) : nil } ?? 0
+            charactersIgnoringModifiers = event.charactersIgnoringModifiers
             isControlPeriod = flags.contains(.control) && flags.isDisjoint(with: [.command, .option])
-                && (keyCode == 0x2F || event.charactersIgnoringModifiers == ".")
+                && (keyCode == 0x2F || charactersIgnoringModifiers == ".")
         } else {
             ascii = 0
+            charactersIgnoringModifiers = nil
             isControlPeriod = false
         }
     }

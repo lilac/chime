@@ -17,10 +17,12 @@ final class ClientInputTests: XCTestCase {
         let modifier = try XCTUnwrap(ChimeKeyInput(ctrl))
         XCTAssertEqual(modifier.keyCode, 59)
         XCTAssertEqual(modifier.ascii, 0)
+        XCTAssertNil(modifier.charactersIgnoringModifiers)
         XCTAssertFalse(modifier.isControlPeriod)
         let n = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: 0, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45))
         XCTAssertEqual(ChimeKeyInput(n)?.ascii, 110)
+        XCTAssertEqual(ChimeKeyInput(n)?.charactersIgnoringModifiers, "n")
     }
 
     func testCommittingIsNotCancellingTheComposition() {
