@@ -1,7 +1,7 @@
 //! The warm-up manifests (`warmup/*.txt`) list pipelines that exist in the kernels the kit is built
 //! with: a stale manifest makes the warm-up skip kernels silently, this makes it loud.
 
-use chime_candle::device::{default_device, is_gpu, manifests, prewarm};
+use chime_candle::device::{PrewarmSummary, default_device, is_gpu, manifests, prewarm};
 
 fn lines(manifest: &str) -> usize {
     manifest
@@ -42,4 +42,35 @@ fn a_second_warm_up_creates_nothing() {
     let second = prewarm(&device, manifests::AUDIO_TOWER).wait();
     assert_eq!(first.requested, second.requested);
     assert_eq!(second.created, 0, "{first:?} {second:?}");
+}
+
+/// The engines start the warm-up when they load and drop its handle: whatever a manifest holds, it
+/// must neither panic nor fail nor block anything. A kernel that no longer exists is counted, the
+/// lines that cannot be read are skipped, an empty manifest has nothing to do, and with no GPU
+/// there is nothing to create.
+#[test]
+fn a_manifest_that_is_stale_unreadable_or_empty_does_no_harm() {
+    let device = default_device();
+    let stale = prewarm(
+        &device,
+        "# candle-metal pipelines v1\nUnary\tno_such_kernel_f16\t\t\n",
+    )
+    .wait();
+    let unreadable = prewarm(&device, "not a manifest\n\u{1}\t\t\tUnary\nUnary\n").wait();
+    let empty = prewarm(&device, "").wait();
+    if is_gpu(&device) {
+        assert_eq!(
+            (stale.requested, stale.created, stale.failed),
+            (1, 0, 1),
+            "{stale:?}"
+        );
+        assert_eq!(unreadable.requested, 0, "{unreadable:?}");
+        assert_eq!(empty.requested, 0, "{empty:?}");
+    } else {
+        for summary in [stale, unreadable, empty] {
+            assert_eq!(summary, PrewarmSummary::default());
+        }
+    }
+    // a handle that is dropped at once (what the engines do) leaves the thread to run to its end
+    drop(prewarm(&device, manifests::EDIT_TAGGER));
 }
