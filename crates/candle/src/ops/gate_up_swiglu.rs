@@ -107,8 +107,11 @@ mod tests {
             )
             .unwrap();
             let lin = linear(2 * inter, k, 8, false, &device);
-            for rows in [1usize, 4, 8, 16, 18, 24, 48, 100, 128] {
-                let x = activations_with_outliers(rows, k, 30 + rows as u64, 30000.0, &device);
+            for (rows, size) in [1usize, 4, 8, 16, 18, 24, 48, 100, 128]
+                .into_iter()
+                .flat_map(|rows| [(rows, 20000.0_f32), (rows, 30000.0)])
+            {
+                let x = activations_with_outliers(rows, k, 30 + rows as u64, size, &device);
                 let got = rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter).unwrap();
                 let want = composed(&x, &weight, 1e-6, &lin, inter).unwrap();
                 let gu = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
@@ -124,7 +127,8 @@ mod tests {
                 let (composed_max, _) = errors(&want, &truth);
                 assert!(
                     fused_max.is_finite() && fused_max <= 2.0 * composed_max + floor(&truth),
-                    "{device:?} rows={rows}: fused {fused_max} composed {composed_max}"
+                    "{device:?} rows={rows} outlier={size}: fused {fused_max} composed \
+                     {composed_max}"
                 );
             }
         }

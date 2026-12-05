@@ -139,18 +139,21 @@ mod tests {
             .unwrap();
             for bias in [false, true] {
                 let lin = linear(n, k, 5, bias, &device);
-                for rows in [1usize, 4, 8, 12, 16, 18] {
-                    let x = activations_with_outliers(rows, k, 10 + rows as u64, 30000.0, &device);
-                    let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
-                    let want = composed(&x, &weight, 1e-6, &lin).unwrap();
-                    let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
-                    let (fused_max, _) = errors(&got, &truth);
-                    let (composed_max, _) = errors(&want, &truth);
-                    assert!(
-                        fused_max.is_finite() && fused_max <= 2.0 * composed_max + floor(&truth),
-                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
-                         {composed_max}"
-                    );
+                for size in [20000.0_f32, 30000.0] {
+                    for rows in [1usize, 4, 8, 12, 16, 18] {
+                        let x = activations_with_outliers(rows, k, 10 + rows as u64, size, &device);
+                        let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                        let want = composed(&x, &weight, 1e-6, &lin).unwrap();
+                        let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                        let (fused_max, _) = errors(&got, &truth);
+                        let (composed_max, _) = errors(&want, &truth);
+                        assert!(
+                            fused_max.is_finite()
+                                && fused_max <= 2.0 * composed_max + floor(&truth),
+                            "{device:?} bias={bias} rows={rows} outlier={size}: fused {fused_max} \
+                             composed {composed_max}"
+                        );
+                    }
                 }
             }
         }

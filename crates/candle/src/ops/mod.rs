@@ -181,6 +181,53 @@ fn fusable(x: &crate::device::Tensor) -> bool {
 
 use std::sync::OnceLock;
 
+use crate::{
+    device::{DType, Result, Tensor},
+    quant::Linear,
+};
+
+/// The largest product of a decoded weight and a norm weight that a fused norm product may form in
+/// half precision: the accelerator kernels (up to one tile of 16 rows, [`FusedRows`]) multiply the
+/// decoded weights by the norm weight before the product, so the size of the activations does not
+/// matter, but a product beyond the range of `f16` (65504) would be infinite. A quarter of the
+/// range leaves room for the rounding of the products and for the bound being a bound.
+const NORM_PRODUCT_LIMIT: f64 = 16384.0;
+
+/// Whether a norm product with the weights of `linear` and the norm weight `norm_weight` is safe in
+/// `f16` on the fused kernels (see [`NORM_PRODUCT_LIMIT`]): the bound on the magnitude of a decoded
+/// weight (`|scale| * (2^bits - 1) + |bias|` of the largest group; no value of the matrix is
+/// larger) times the largest magnitude of the norm weight stays within the limit. A dense
+/// projection and a norm weight of another type than `f16` are not fused at all (the answer is
+/// `false`: the composed code runs); a bound that is not finite is no bound. This is a property of
+/// the parameters, read once when the layer loads: the f16 packs of Chime are 26 to 38 times inside
+/// the limit (largest bound times norm weight: 620 for the Pinyin pack, 548 and 430 for the
+/// decoders of the voice 0.6B and Pro packs; norm weights up to 192, decoded weights of a few
+/// units).
+///
+/// # Errors
+///
+/// Fails when the tensors cannot be read from the device.
+pub fn norm_product_is_safe(norm_weight: &Tensor, linear: &Linear) -> Result<bool> {
+    let Some(w) = linear.quantized() else {
+        return Ok(false);
+    };
+    // the largest magnitude of the values of `t`; a value that is not finite makes it infinite
+    let largest = |t: &Tensor| -> Result<f64> {
+        let values = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        Ok(if values.iter().all(|v| v.is_finite()) {
+            values
+                .iter()
+                .fold(0.0, |m, v| f64::max(m, f64::from(*v).abs()))
+        } else {
+            f64::INFINITY
+        })
+    };
+    let levels = f64::from((1u32 << w.bits().min(31)) - 1);
+    let weight_bound = largest(w.scales())? * levels + largest(w.biases())?;
+    // (an infinite bound times a zero is a NaN, which compares false)
+    Ok(weight_bound * largest(norm_weight)? <= NORM_PRODUCT_LIMIT)
+}
+
 pub use gate_up_swiglu::rms_norm_gate_up_swiglu;
 pub use linear_gelu::linear_gelu;
 pub use linear_residual::linear_residual;
@@ -395,7 +442,7 @@ pub(crate) mod testing {
 mod tests {
     use super::{
         FusedRows, FusionPolicy, Rows, gate_up_swiglu, linear_gelu, linear_residual,
-        rms_norm_gate_up_swiglu, rms_norm_linear, testing,
+        norm_product_is_safe, rms_norm_gate_up_swiglu, rms_norm_linear, testing,
     };
     use crate::device::{
         DType,
@@ -496,6 +543,32 @@ mod tests {
         assert!(
             !FusedRows::MEASURED.gate_up.contains(1) && FusedRows::MEASURED.gate_up.contains(1000)
         );
+    }
+
+    /// The bound of a fused norm product follows the parameters (the norm weight and the scales and
+    /// biases of the projection), is false for a dense projection, and a value that is not finite
+    /// is no bound.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_bound_of_a_norm_product_follows_the_parameters() {
+        for device in devices() {
+            let lin = testing::linear(64, 128, 5, false, &device);
+            let weight =
+                |value: f32| tensor(&vec![value; 128], &[128], DType::F16, &device).unwrap();
+            // the norm weights of the real packs reach 192, and the decoded weights are of a few
+            // units
+            assert!(norm_product_is_safe(&weight(1.0), &lin).unwrap());
+            assert!(norm_product_is_safe(&weight(192.0), &lin).unwrap());
+            // the decoded weights here are below 1.5 (a bound of the groups, not the largest value)
+            assert!(!norm_product_is_safe(&weight(30000.0), &lin).unwrap());
+            assert!(!norm_product_is_safe(&weight(f32::NAN), &lin).unwrap());
+            assert!(!norm_product_is_safe(&weight(f32::INFINITY), &lin).unwrap());
+            // dense projections are not fused at all
+            assert!(!norm_product_is_safe(&weight(1.0), &testing::dense(&lin, &device)).unwrap());
+            // a norm weight of another type is still bounded by its values
+            let f32_weight = tensor(&vec![192.0; 128], &[128], DType::F32, &device).unwrap();
+            assert!(norm_product_is_safe(&f32_weight, &lin).unwrap());
+        }
     }
 
     #[test]

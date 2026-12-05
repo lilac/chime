@@ -402,6 +402,15 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
     };
     for device in devices() {
         let model = Model::load(&dir, &device);
+        // the parameters of the shipped pack are inside the bound of the fused norm products: no
+        // layer falls back to the composed code (`Qwen3Block::effective_fusion`)
+        for (l, block) in model.blocks.iter().enumerate() {
+            assert_eq!(
+                block.effective_fusion(),
+                block.fusion(),
+                "layer {l}: a fused norm product is off for the shipped pack"
+            );
+        }
         for (label, build) in BUILDS {
             let Some(gold) = golden(build) else { return };
             let mut v = Verdicts::default();

@@ -37,7 +37,10 @@ use crate::{
     loader::{RawTensors, take},
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
-    ops::{FusionPolicy, linear_residual, rms_norm_gate_up_swiglu, rms_norm_linear},
+    ops::{
+        FusionPolicy, linear_residual, norm_product_is_safe, rms_norm_gate_up_swiglu,
+        rms_norm_linear,
+    },
     quant::{Linear, QuantSpec},
     rope::{RopeTables, RowPositions, rope_rows},
 };
@@ -147,6 +150,19 @@ pub struct Qwen3Block {
     down: Linear,
     loras: BlockLoras,
     fusion: FusionPolicy,
+    /// Which fused norm products the parameters of the layer allow (read once at load).
+    norm_safety: NormSafety,
+}
+
+/// Whether the parameters of a layer allow the fused norm products of [`crate::ops`]: the decoded
+/// weights times the norm weight must stay inside the range of `f16`
+/// ([`crate::ops::norm_product_is_safe`]); a layer that does not runs the composed code for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NormSafety {
+    /// The input norm with the QKV projection.
+    qkv: bool,
+    /// The post-attention norm with the gate/up projection.
+    gate_up: bool,
 }
 
 impl Qwen3Block {
@@ -196,10 +212,18 @@ impl Qwen3Block {
             down,
             loras: BlockLoras::default(),
             fusion: FusionPolicy::default(),
+            norm_safety: NormSafety {
+                qkv: false,
+                gate_up: false,
+            },
         };
         // The shapes are verified before anything is built from `cfg`: the fused norm below
         // broadcasts to `n_heads` rows, so a count that no weight backs must not reach it.
         block.check_shapes(prefix, widths)?;
+        block.norm_safety = NormSafety {
+            qkv: norm_product_is_safe(&block.input_norm, &block.qkv)?,
+            gate_up: norm_product_is_safe(&block.post_norm, &block.gate_up)?,
+        };
         block.qk_norm = match (&block.q_norm, &block.k_norm) {
             (Some(q_w), Some(k_w)) => Some(Self::fuse_qk_norm(&cfg, q_w, k_w)?),
             _ => None,
@@ -288,10 +312,23 @@ impl Qwen3Block {
         self.fusion = fusion;
     }
 
-    /// The fused operations the layer runs.
+    /// The fused operations the layer was asked to run (see [`Self::effective_fusion`]).
     #[must_use]
     pub const fn fusion(&self) -> FusionPolicy {
         self.fusion
+    }
+
+    /// The fused operations the layer runs: [`Self::fusion`] without the fused norm products whose
+    /// parameters are not safe in `f16` (the norm weight times the decoded weights of the
+    /// projection beyond the range of a half: [`crate::ops::norm_product_is_safe`]; never the case
+    /// for the shipped packs), which run the composed code.
+    #[must_use]
+    pub const fn effective_fusion(&self) -> FusionPolicy {
+        FusionPolicy {
+            norm_linear: self.fusion.norm_linear && self.norm_safety.qkv,
+            gate_up: self.fusion.gate_up && self.norm_safety.gate_up,
+            residual: self.fusion.residual,
+        }
     }
 
     /// Runs the layer on `x[batch, seq, hidden]`.
@@ -364,7 +401,7 @@ impl Qwen3Block {
         // o_proj and the residual connection; the post-attention norm follows (it runs inside the
         // gate/up product when that one is fused).
         let gate_up_fused =
-            self.fusion.gate_up && !active(&self.loras.gate) && !active(&self.loras.up);
+            self.effective_fusion().gate_up && !active(&self.loras.gate) && !active(&self.loras.up);
         let mut post = None;
         let resid = if self.fusion.residual && !active(&self.loras.o) {
             linear_residual(&flat, &self.o_proj, x)?
@@ -435,7 +472,7 @@ impl Qwen3Block {
         // Input norm and the fused QKV projection, split into per-head views [b, t, heads, d]. The
         // adapters of q, k and v read the normalized hidden state: with one active the norm runs
         // on its own.
-        let (qkv, normed) = if self.fusion.norm_linear && !adapters {
+        let (qkv, normed) = if self.effective_fusion().norm_linear && !adapters {
             (
                 rms_norm_linear(x, &self.input_norm, c.rms_eps, &self.qkv)?,
                 None,
@@ -615,6 +652,7 @@ impl Qwen3Block {
             down: self.down.to_device(device)?,
             loras: self.loras.to_device(device)?,
             fusion: self.fusion,
+            norm_safety: self.norm_safety,
         })
     }
 }
@@ -1114,6 +1152,170 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A residual stream with a massive activation (a value of 20000 in rows of values of unit
+    /// size: what the real model's carries) and norm weights of about 4, through the whole layer
+    /// with 4, 8 and 16 rows (the vector kernel of the accelerators, one tile) and with 17, 24 and
+    /// 48 (its first pass, and the other kernels): `x * norm_weight` is beyond the range of `f16`
+    /// (65504 for 20000 * 4 = 80000 would be 16 bits of it), the normalized value is not. Every
+    /// fusion on is finite and as close to the f64 reference as the composed code.
+    #[test]
+    fn massive_activations_stay_finite_and_accurate_through_the_fused_block() {
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            vector(
+                &mut raw,
+                "l.input_layernorm.weight",
+                CFG.hidden,
+                11,
+                4.0,
+                &device,
+            );
+            vector(
+                &mut raw,
+                "l.post_attention_layernorm.weight",
+                CFG.hidden,
+                12,
+                4.0,
+                &device,
+            );
+            let reference = Reference::from_raw("l", &raw);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            assert_eq!(block.effective_fusion(), FusionPolicy::all());
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            for rows in [4usize, 8, 16, 17, 24, 48] {
+                let mut values = noise(rows * CFG.hidden, 70 + rows as u64, 1.5);
+                for (r, row) in values.chunks_mut(CFG.hidden).enumerate() {
+                    row[(17 + 31 * r) % CFG.hidden] = if r % 2 == 0 { 20000.0 } else { -20000.0 };
+                }
+                let x = tensor(&values, &[1, rows, CFG.hidden], DType::F16, &device).unwrap();
+                // what the f16 tensor holds, as the rows of the reference
+                let host = to_f32(&x).unwrap();
+                let host_rows: Vec<Vec<f64>> = host
+                    .chunks(CFG.hidden)
+                    .map(|r| r.iter().map(|&v| f64::from(v)).collect())
+                    .collect();
+                let want = flatten(&reference.forward(&host_rows, 0, false, &no_lora));
+                let pos = rope.offset(0, 1).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                let mut got = Vec::new();
+                for policy in [FusionPolicy::all(), FusionPolicy::none()] {
+                    block.set_fusion(policy);
+                    let y = block
+                        .forward(&x, &ctx, |q, k, v| {
+                            sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                        })
+                        .unwrap();
+                    let y = to_f32(&y).unwrap();
+                    assert!(
+                        y.iter().all(|v| v.is_finite()),
+                        "{policy:?} rows={rows} on {}: infinite or NaN",
+                        crate::device::name(&device)
+                    );
+                    assert_close(
+                        &format!("{policy:?} rows={rows} on {}", crate::device::name(&device)),
+                        &y,
+                        &want,
+                    );
+                    got.push(y);
+                }
+                // the fused layer and the composed one agree with each other as well
+                assert_close(
+                    &format!("fused against composed, rows={rows}"),
+                    &got[0],
+                    &got[1],
+                );
+            }
+        }
+    }
+
+    /// The fused norm products are used only where the parameters of the layer are inside the
+    /// range of `f16`: a norm weight so large that the decoded weights times it can leave it runs
+    /// the composed code and says so (`effective_fusion`), and the other fusions are unaffected.
+    /// One channel of 20000 in the input norm is something the composed layer survives (the
+    /// normalized activation of a channel is of unit size, `x * weight` stays below 65504 where
+    /// it matters), so there the unsafe fused product, asked for, is the composed layer bit for
+    /// bit.
+    #[test]
+    fn a_norm_weight_beyond_the_bound_of_f16_runs_the_composed_norm_products() {
+        let one_large_channel = |raw: &mut RawTensors, name: &str, seed: u64, device: &Device| {
+            let mut v: Vec<f32> = noise(CFG.hidden, seed, 0.3)
+                .iter()
+                .map(|x| x + 1.0)
+                .collect();
+            v[5] = 20000.0;
+            raw.insert(
+                name.to_string(),
+                tensor(&v, &[CFG.hidden], DType::F16, device).unwrap(),
+            );
+        };
+        for device in devices() {
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let run = |block: &Qwen3Block, x: &Tensor| {
+                let pos = rope.offset(0, 1).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                to_f32(
+                    &block
+                        .forward(x, &ctx, |q, k, v| {
+                            sdpa(q, k, v, CFG.attn_scale(), Mask::Causal)
+                        })
+                        .unwrap(),
+                )
+                .unwrap()
+            };
+            let load = |raw: &mut RawTensors| {
+                Qwen3Block::load(raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap()
+            };
+            // parameters of the size of the shipped packs: every fusion on
+            let mut raw = layer_raw("l", false, &device);
+            assert_eq!(load(&mut raw).effective_fusion(), FusionPolicy::all());
+            // the input norm: the QKV product is not fused, the others are
+            let mut raw = layer_raw("l", false, &device);
+            one_large_channel(&mut raw, "l.input_layernorm.weight", 1, &device);
+            let mut block = load(&mut raw);
+            assert_eq!(
+                block.effective_fusion(),
+                FusionPolicy {
+                    norm_linear: false,
+                    ..FusionPolicy::all()
+                }
+            );
+            assert_eq!(block.fusion(), FusionPolicy::all(), "what was asked");
+            // asked for, the unsafe product is the composed one, bit for bit
+            let (x, _) = inputs(8, 5, &device);
+            block.set_fusion(FusionPolicy {
+                norm_linear: true,
+                ..FusionPolicy::none()
+            });
+            let asked = run(&block, &x);
+            block.set_fusion(FusionPolicy::none());
+            let composed = run(&block, &x);
+            assert!(composed.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                asked, composed,
+                "the unsafe fused product runs the composed code"
+            );
+            // the post-attention norm: the gate/up product is not fused
+            let mut raw = layer_raw("l", false, &device);
+            one_large_channel(&mut raw, "l.post_attention_layernorm.weight", 2, &device);
+            assert_eq!(
+                load(&mut raw).effective_fusion(),
+                FusionPolicy {
+                    gate_up: false,
+                    ..FusionPolicy::all()
+                }
+            );
         }
     }
 
