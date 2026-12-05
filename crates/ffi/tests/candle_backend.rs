@@ -118,11 +118,11 @@ fn voice_pack() -> Option<PathBuf> {
     .find(|d| d.join("model.safetensors").is_file() && d.join("voice_config.json").is_file())
 }
 
-/// The candle voice decoder is still being written: until it lands the engine says so and the C ABI
-/// answers with a null handle (never a crash, never another engine). Once it loads, the C ABI has
-/// to hand out a handle too. The test therefore reports "not yet" instead of failing.
+/// The candle voice engine loads the 0.6B pack, and the C ABI hands out a handle for it (and takes
+/// it back): the engine of `candle/v2` is in, so "not implemented yet" is a failure now, like any
+/// other.
 #[test]
-fn the_voice_engine_loads_or_says_it_is_not_there_yet() {
+fn the_voice_engine_loads_through_the_c_abi() {
     let Some(pack) = voice_pack() else {
         eprintln!(
             "SKIP: no voice pack (set CHIME_VOICE_PACK_DIR, or CHIME_MODELS with voice-0.6b)"
@@ -133,16 +133,9 @@ fn the_voice_engine_loads_or_says_it_is_not_there_yet() {
     let loaded = Qwen3AsrEngine::load_from_dir(&pack);
     // SAFETY: `c_dir` is a valid NUL-terminated string that outlives the call.
     let handle = unsafe { chime_voice_inprocess_create(c_dir.as_ptr()) };
-    match loaded {
-        Ok(_engine) => {
-            assert!(!handle.is_null(), "the engine loads, so the C ABI must too");
-            // SAFETY: `handle` came from `chime_voice_inprocess_create` and is freed once.
-            unsafe { chime_voice_inprocess_destroy(handle) };
-        }
-        Err(e) if e.to_string().contains("not implemented yet") => {
-            eprintln!("NOT YET: {e}");
-            assert!(handle.is_null(), "a failed load must be a null handle");
-        }
-        Err(e) => panic!("the voice pack failed to load for another reason: {e}"),
-    }
+    let engine = loaded.unwrap_or_else(|e| panic!("the voice pack failed to load: {e}"));
+    drop(engine);
+    assert!(!handle.is_null(), "the engine loads, so the C ABI must too");
+    // SAFETY: `handle` came from `chime_voice_inprocess_create` and is freed once.
+    unsafe { chime_voice_inprocess_destroy(handle) };
 }
