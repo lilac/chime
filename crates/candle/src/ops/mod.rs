@@ -21,9 +21,13 @@
 //! (`0` / `off` / `none`, or a comma separated list of `norm_linear`, `gate_up`, `residual`).
 //!
 //! Numerics: the kernels keep the normalized activations, the products and the activations in `f32`
-//! and round once; the composed code rounds to the activation dtype after every operation. The two
-//! agree up to that rounding (tests: `tests/fused_ops.rs`, and the model goldens of
-//! `tests/model_goldens.rs` run through the fused path).
+//! and round once (the neural-accelerator kernels of the M5 multiply in `f16`, like they do for a
+//! plain product); the composed code rounds to the activation dtype after every operation. The two
+//! agree up to that rounding, for activations of any size: no kernel computes `x * norm_weight` in
+//! `f16`, which leaves its range (65504) for the large values that a residual stream carries, where
+//! the normalized value does not (tests: the `tests` module of each op, among them
+//! `activations_beyond_the_range_of_f16_stay_finite_and_accurate`, and the model goldens of
+//! `tests/model_goldens.rs`, which run through the fused path).
 
 mod gate_up_swiglu;
 mod linear_gelu;
@@ -295,6 +299,23 @@ pub(crate) mod testing {
             device,
         )
         .unwrap()
+    }
+
+    /// Like [`activations`] with one value of `size` in every row (at a column that depends on the
+    /// row, the sign alternating): the residual stream of a model carries a few values 3 to 4
+    /// orders of magnitude above the rest of its row.
+    pub(crate) fn activations_with_outliers(
+        rows: usize,
+        k: usize,
+        seed: u64,
+        size: f32,
+        device: &Device,
+    ) -> Tensor {
+        let mut v = noise(rows * k, seed, 2.0);
+        for (row, values) in v.chunks_mut(k).enumerate() {
+            values[(17 + 131 * row) % k] = if row % 2 == 0 { size } else { -size };
+        }
+        tensor(&v, &[1, rows, k], DType::F16, device).unwrap()
     }
 
     /// f64 `rms_norm(x) * weight` rows.

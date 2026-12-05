@@ -82,11 +82,52 @@ mod tests {
             DType,
             testing::{devices, noise, tensor, to_f32},
         },
-        ops::testing::{activations, dense, errors, floor, linear, linear_truth, norm_truth},
+        ops::testing::{
+            activations, activations_with_outliers, dense, errors, floor, linear, linear_truth,
+            norm_truth,
+        },
     };
 
     fn silu(v: f64) -> f64 {
         v / (1.0 + (-v).exp())
+    }
+
+    /// Rows with a value of 30000 and a norm weight of about 4 (see the test of `rms_norm_linear`):
+    /// finite and as accurate as the composed code, from 1 row to 128 (the rows of the fused
+    /// kernels of both generations).
+    #[test]
+    fn activations_beyond_the_range_of_f16_stay_finite_and_accurate() {
+        for device in devices() {
+            let (k, inter) = (256usize, 192usize);
+            let weight = tensor(
+                &noise(k, 3, 1.0).iter().map(|v| 4.0 + v).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let lin = linear(2 * inter, k, 8, false, &device);
+            for rows in [1usize, 4, 8, 16, 18, 24, 48, 100, 128] {
+                let x = activations_with_outliers(rows, k, 30 + rows as u64, 30000.0, &device);
+                let got = rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter).unwrap();
+                let want = composed(&x, &weight, 1e-6, &lin, inter).unwrap();
+                let gu = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                let truth: Vec<f64> = gu
+                    .chunks(2 * inter)
+                    .flat_map(|row| {
+                        (0..inter)
+                            .map(|i| silu(row[i]) * row[inter + i])
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let (fused_max, _) = errors(&got, &truth);
+                let (composed_max, _) = errors(&want, &truth);
+                assert!(
+                    fused_max.is_finite() && fused_max <= 2.0 * composed_max + floor(&truth),
+                    "{device:?} rows={rows}: fused {fused_max} composed {composed_max}"
+                );
+            }
+        }
     }
 
     #[test]

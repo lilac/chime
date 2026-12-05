@@ -71,7 +71,10 @@ mod tests {
             DType,
             testing::{devices, noise, tensor, to_f32},
         },
-        ops::testing::{activations, dense, errors, floor, linear, linear_truth, norm_truth},
+        ops::testing::{
+            activations, activations_with_outliers, dense, errors, floor, linear, linear_truth,
+            norm_truth,
+        },
     };
 
     /// The fused op is as accurate as the composed code (against an f64 truth), exactly the
@@ -114,6 +117,40 @@ mod tests {
                     let a = rms_norm_linear(&x, &weight, 1e-6, &dense_lin).unwrap();
                     let b = composed(&x, &weight, 1e-6, &dense_lin).unwrap();
                     assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Rows with a value of 30000 and a norm weight of about 4: `x * weight` (120000) is beyond the
+    /// range of `f16` (65504), where the normalized product is not (the value is 32 times the
+    /// weight at most): the fused op is finite and as accurate as the composed code (a kernel that
+    /// rounds `x * weight` to `f16` first gives infinities).
+    #[test]
+    fn activations_beyond_the_range_of_f16_stay_finite_and_accurate() {
+        for device in devices() {
+            let (k, n) = (256usize, 512usize);
+            let weight = tensor(
+                &noise(k, 3, 1.0).iter().map(|v| 4.0 + v).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            for bias in [false, true] {
+                let lin = linear(n, k, 5, bias, &device);
+                for rows in [1usize, 4, 8, 12, 16, 18] {
+                    let x = activations_with_outliers(rows, k, 10 + rows as u64, 30000.0, &device);
+                    let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                    let want = composed(&x, &weight, 1e-6, &lin).unwrap();
+                    let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                    let (fused_max, _) = errors(&got, &truth);
+                    let (composed_max, _) = errors(&want, &truth);
+                    assert!(
+                        fused_max.is_finite() && fused_max <= 2.0 * composed_max + floor(&truth),
+                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
+                         {composed_max}"
+                    );
                 }
             }
         }
