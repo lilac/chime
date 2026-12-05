@@ -25,7 +25,9 @@ use std::path::Path;
 
 use chime_candle::{
     block::{BlockConfig, Qwen3Block},
-    device::{DType, Device, Error, Tensor, default_device, select, synchronize},
+    device::{
+        DType, Device, Error, Tensor, default_device, manifests, prewarm, select, synchronize,
+    },
     embedding::Embedding,
     loader::{RawTensors, load_raw_tensors, load_sharded, take},
     quant::{Linear, QuantSpec},
@@ -216,6 +218,13 @@ fn read(source: Source<'_>, device: &Device) -> Result<RawTensors, NeuralError> 
 pub(super) fn load_weights(cfg: &ModelConfig, source: Source<'_>) -> Result<Weights, NeuralError> {
     validate(cfg)?;
     let device = resolve_device()?;
+    // The Metal pipelines of a beam step are created on background threads while the weights are
+    // read, so the first query does not wait for the GPU compiler one kernel at a time. The
+    // handle is dropped on purpose: the warm-up is best effort (a manifest that is out of date,
+    // a failed pipeline or no GPU never fails a load), and it sits here and not in
+    // `resolve_device` because the heads and the judge resolve the device too and need other
+    // pipelines than the LM's.
+    drop(prewarm(&device, manifests::PINYIN_LM));
     let mut raw = read(source, &device)?;
     assemble(cfg, &mut raw, &device)
 }

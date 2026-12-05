@@ -84,6 +84,17 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        // The pipelines of the audio tower and of the decoder are created on background threads
+        // while the weights load (best effort: the handles are dropped, a failed warm-up never
+        // fails the load).
+        drop(chime_candle::device::prewarm(
+            device,
+            chime_candle::device::manifests::AUDIO_TOWER,
+        ));
+        drop(chime_candle::device::prewarm(
+            device,
+            chime_candle::device::manifests::ASR_DECODER,
+        ));
         let weights = dir.join("model.safetensors");
         let mut raw = load_raw_tensors(&weights, device).map_err(|e| {
             VoiceError::InvalidPack(format!("cannot load {}: {e}", weights.display()))

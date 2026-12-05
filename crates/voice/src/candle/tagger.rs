@@ -165,6 +165,9 @@ impl CandleTaggerNet {
         device: &Device,
         dtype: DType,
     ) -> Result<Self, VoiceError> {
+        // The pipelines of the encoder are created on background threads while the weights load
+        // (best effort: the handle is dropped, a failed warm-up never fails the load).
+        drop(device::prewarm(device, device::manifests::EDIT_TAGGER));
         let mut raw: RawTensors =
             load_raw_tensors(&pack_file(dir)?, device).map_err(fail("load safetensors"))?;
         let (layer_spec, embed_spec) = quant_specs(cfg)?;

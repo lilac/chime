@@ -115,6 +115,9 @@ impl CandleChatLm {
         cfg: &Qwen3Config,
         device: &Device,
     ) -> Result<Self, RewriteError> {
+        // The pipelines of the decoder are created on background threads while the weights load
+        // (best effort: the handle is dropped, a failed warm-up never fails the load).
+        drop(device::prewarm(device, device::manifests::REWRITE_LM));
         check_dimensions(cfg)?;
         let block = BlockConfig {
             hidden: cfg.hidden_size,
