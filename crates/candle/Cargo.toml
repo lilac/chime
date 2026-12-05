@@ -31,6 +31,8 @@ thiserror = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 candle-core = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }
 candle-nn = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }
+# `nax_supported` (which warm-up pipelines the GPU can use), the precompiled libraries of the build
+candle-metal-kernels = { workspace = true }
 
 [dev-dependencies]
 chime-golden = { workspace = true }

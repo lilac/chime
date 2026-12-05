@@ -307,6 +307,7 @@ name = "chime-candle"
 version = "0.27.0"
 dependencies = [
  "candle-core",
+ "candle-metal-kernels",
  "candle-nn",
  "chime-golden",
  "chime-nn",

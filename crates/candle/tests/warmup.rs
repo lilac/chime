@@ -1,15 +1,15 @@
 //! The warm-up manifests (`warmup/*.txt`) list pipelines that exist in the kernels the kit is built
 //! with: a stale manifest makes the warm-up skip kernels silently, this makes it loud.
 
-use chime_candle::device::{PrewarmSummary, default_device, is_gpu, manifests, prewarm};
+use chime_candle::device::{
+    PrewarmSummary, default_device, is_gpu,
+    manifests::{self, pipelines, select},
+    prewarm,
+};
 
-fn lines(manifest: &str) -> usize {
-    manifest
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .count()
-}
-
+/// Every manifest, warmed up on this machine: the parts for its kind of GPU exist (nothing failed,
+/// nothing was left out by the kernels), and the number of pipelines is what those parts list.
+/// (`warmup_parts.rs` runs the other kind of GPU as well.)
 #[test]
 fn the_manifests_list_pipelines_that_exist() {
     let device = default_device();
@@ -22,12 +22,16 @@ fn the_manifests_list_pipelines_that_exist() {
         assert!(summary.requested > 20, "{name}: {summary:?}");
         assert_eq!(
             summary.requested,
-            lines(manifest),
+            pipelines(&select(manifest, summary.nax)),
             "{name}: lines that cannot be read"
         );
         assert_eq!(
             summary.failed, 0,
             "{name}: pipelines that do not exist: re-record the manifest"
+        );
+        assert_eq!(
+            summary.skipped, 0,
+            "{name}: pipelines of the accelerator kernels on a GPU that has none"
         );
     }
 }

@@ -238,12 +238,19 @@ pub fn enable_pipeline_cache() {
 /// The result of a warm-up, see [`prewarm`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrewarmSummary {
-    /// Pipelines the manifest lists.
+    /// Pipelines the manifest lists for this GPU (the common part and the part for the GPU's kind,
+    /// see [`manifests`]).
     pub requested: usize,
     /// Pipelines that did not exist yet and were created.
     pub created: usize,
     /// Pipelines that could not be created (the manifest is out of date with the kernels).
     pub failed: usize,
+    /// Pipelines that the kernels left out because this GPU or system cannot use them (a part of
+    /// the manifest that is not for it; zero when the parts are chosen right).
+    pub skipped: usize,
+    /// Whether the part of the manifest for the neural accelerators was warmed up (and not the
+    /// part for the GPUs without them), see [`manifests`].
+    pub nax: bool,
     /// Wall time of the warm-up.
     pub elapsed: Duration,
 }
@@ -276,7 +283,10 @@ impl Prewarm {
 /// the pipelines of a beam step cost 440 ms when the first step creates them one by one with a
 /// cold system cache, and 90 ms when 8 threads create them at once; a pipeline that is not in the
 /// manifest is created when it is first used, as before, and a kernel that no longer exists is
-/// skipped. A no-op for the CPU, and with `CHIME_CANDLE_PREWARM=0`.
+/// skipped. Only the parts of the manifest that this GPU can use are created: the pipelines that
+/// exist only on the newest GPUs (the neural accelerators of the M5, macOS 26.2) are in a part of
+/// their own, and so are the ones that those GPUs do not need ([`manifests`]). A no-op for the
+/// CPU, and with `CHIME_CANDLE_PREWARM=0`.
 #[must_use]
 pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
     #[cfg(target_vendor = "apple")]
@@ -288,11 +298,15 @@ pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
         let handle = std::thread::Builder::new()
             .name("chime-candle-prewarm".to_string())
             .spawn(move || {
-                let report = metal.prewarm_kernels(manifest, threads);
+                let nax = candle_metal_kernels::nax_supported(metal.device());
+                let text = manifests::select(manifest, nax);
+                let report = metal.prewarm_kernels(&text, threads);
                 PrewarmSummary {
                     requested: report.requested,
                     created: report.created,
                     failed: report.failed,
+                    skipped: report.skipped,
+                    nax,
                     elapsed: report.elapsed,
                 }
             })
@@ -305,6 +319,16 @@ pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
 
 /// The manifests of the pipelines of the engines (recorded with
 /// `CANDLE_METAL_RECORD_PIPELINES`, see `warmup/README.md`), for [`prewarm`].
+///
+/// A manifest has up to three parts, told apart by a comment line that starts the part (the
+/// fork's tools read them as comments, so the whole file still serves them): the lines before any
+/// marker, which every GPU creates; `# [nax]`, the pipelines that only a GPU with the neural
+/// accelerators of the newest generation (the M5 with macOS 26.2, `nax_supported` of the kernels)
+/// creates: the kernels for them, and the ones that they replace on the other GPUs do not exist
+/// there; and `# [legacy]`, the pipelines of the kernels that those accelerators make unnecessary,
+/// which only the other GPUs create. A GPU is warmed up with the common part and the part for its
+/// kind ([`select`]), so that neither does the work of the other nor does a manifest recorded on
+/// an M5 count pipelines that do not exist on an M1 as failures.
 pub mod manifests {
     /// The Pinyin reranker: beam steps, prefix cache, candidate scoring, `LoRA`, heads.
     pub const PINYIN_LM: &str = include_str!("../warmup/pinyin_lm.txt");
@@ -327,6 +351,55 @@ pub mod manifests {
         ("rewrite_lm", REWRITE_LM),
         ("asr_decoder", ASR_DECODER),
     ];
+
+    /// The marker of the part for GPUs with the neural accelerators.
+    pub const NAX_MARKER: &str = "# [nax]";
+    /// The marker of the part for GPUs without them.
+    pub const LEGACY_MARKER: &str = "# [legacy]";
+    /// The marker of the common part (the part before any marker).
+    pub const COMMON_MARKER: &str = "# [common]";
+
+    /// Which part of a manifest a line belongs to.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Part {
+        Common,
+        Nax,
+        Legacy,
+    }
+
+    /// The text of `manifest` that a GPU creates: the common part, and the part for GPUs with the
+    /// neural accelerators when `nax` (the GPU has them and the system lets it use them), else the
+    /// part for those without. Comment lines are kept, so the result is a manifest too.
+    #[must_use]
+    pub fn select(manifest: &str, nax: bool) -> String {
+        let mut part = Part::Common;
+        let mut text = String::with_capacity(manifest.len());
+        for line in manifest.lines() {
+            match line.trim() {
+                COMMON_MARKER => part = Part::Common,
+                NAX_MARKER => part = Part::Nax,
+                LEGACY_MARKER => part = Part::Legacy,
+                _ => {}
+            }
+            if match part {
+                Part::Common => true,
+                Part::Nax => nax,
+                Part::Legacy => !nax,
+            } {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    /// The number of pipelines `text` lists: its lines that are neither empty nor comments.
+    #[must_use]
+    pub fn pipelines(text: &str) -> usize {
+        text.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .count()
+    }
 }
 
 /// Caps the idle-buffer cache of the GPU allocator at `bytes` (best effort, `0` disables caching).
@@ -717,6 +790,52 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_force_cpu(false);
         assert_eq!(default_device().is_cpu(), !gpu_available());
+    }
+
+    /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest
+    /// without markers is all common.
+    #[test]
+    fn a_manifest_is_cut_into_the_parts_of_the_gpu_that_uses_it() {
+        use manifests::{pipelines, select};
+        let text = "# candle-metal pipelines v1\nUnary\tcommon_a\t\t\nUnary\tcommon_b\t\t\n# \
+                    [nax]\nAffineQuantizedNax\tnax_a\t\t\nGemmNax\tnax_b\t\t\n# \
+                    [legacy]\nAffineQuantized\tlegacy_a\t\t\nAffineQuantized\tlegacy_b\t\t\\
+                    nAffineQuantized\tlegacy_c\t\t\n";
+        let on = select(text, true);
+        let off = select(text, false);
+        assert_eq!(
+            (pipelines(text), pipelines(&on), pipelines(&off)),
+            (7, 4, 5)
+        );
+        for name in ["common_a", "common_b", "nax_a", "nax_b"] {
+            assert!(on.contains(name) && text.contains(name), "{name}");
+        }
+        assert!(!on.contains("legacy"), "{on}");
+        for name in ["common_a", "common_b", "legacy_a", "legacy_b", "legacy_c"] {
+            assert!(off.contains(name), "{name}");
+        }
+        assert!(!off.contains("nax_"), "{off}");
+        // the result is a manifest of its own, with its comments (header, markers of the kept part)
+        assert!(on.starts_with("# candle-metal pipelines v1\n") && on.contains("# [nax]"));
+        assert!(!on.contains("# [legacy]") && !off.contains("# [nax]"));
+        // no markers: everything is common
+        let plain = "# candle-metal pipelines v1\nUnary\ta\t\t\nUnary\tb\t\t\n";
+        assert_eq!(select(plain, true), plain);
+        assert_eq!(select(plain, false), plain);
+        // an explicit common marker returns to the common part, the parts can come in any order
+        let reordered =
+            "# [legacy]\nUnary\tl\t\t\n# [common]\nUnary\tc\t\t\n# [nax]\nUnary\tn\t\t\n";
+        assert_eq!(pipelines(&select(reordered, true)), 2);
+        assert_eq!(pipelines(&select(reordered, false)), 2);
+        assert!(
+            select(reordered, true).contains("\tc\t") && select(reordered, true).contains("\tn\t")
+        );
+        assert!(
+            select(reordered, false).contains("\tc\t")
+                && select(reordered, false).contains("\tl\t")
+        );
+        assert_eq!(pipelines(""), 0);
+        assert_eq!(select("", true), "");
     }
 
     #[test]
