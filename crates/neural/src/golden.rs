@@ -1,5 +1,5 @@
 //! Real-model golden runner: drives the shared fixtures of the independent Python MLX oracle
-//! (`/Users/USER/chime-port/oracle/neural`, goldens in `golden/neural/`) through the **public
+//! (`oracle/neural` of the port workspace, goldens in `golden/neural/`) through the **public
 //! seam only** ([`CausalLm`] / [`PrefixCache`]) of any [`NeuralBackend`].
 //!
 //! Only groups whose inputs *and* outputs are host values can be exercised here; everything that

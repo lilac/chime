@@ -13,6 +13,7 @@
 //!
 //! ```text
 //! export CHIME_MODELS=$CHIME_PORT/models
+//! export CHIME_STEP_LOG=$CHIME_PORT/bench/results/determinism_real_engine/H1_hooks_fwd.steplog
 //! cargo build --release -p chime-candle --example beam_mix
 //! $CHIME_PORT/bin/with-bench-lock target/release/examples/beam_mix --variants base,fused --reps 3
 //! ```
@@ -20,7 +21,8 @@
 //! Variants are timed alternately search by search in ONE process (the machine is shared), the
 //! quiet gate (GPU round trip + CPU spin probe) runs before every block of searches, and each
 //! (variant, search) keeps its fastest repetition. `--searches N` limits the replay to the
-//! first `N` searches, `--out FILE` writes every step sample as JSON lines.
+//! first `N` searches, `--out FILE` writes every step sample as JSON lines, `--log FILE` names the
+//! step log (instead of `CHIME_STEP_LOG`).
 
 #![allow(
     clippy::unwrap_used,
@@ -51,6 +53,22 @@ use support::{
 
 /// How many children per length a search keeps as candidate parents.
 const POOL_CAP: usize = 24;
+
+/// The step log of the real engine: `--log FILE` or the environment variable `CHIME_STEP_LOG`.
+/// There is no default: the log is a measurement artifact of the real engine that this repository
+/// does not carry.
+fn step_log_path() -> PathBuf {
+    let from_flag = list_arg("--log").map(|v| PathBuf::from(&v[0]));
+    let Some(path) = from_flag.or_else(|| std::env::var_os("CHIME_STEP_LOG").map(PathBuf::from))
+    else {
+        eprintln!(
+            "beam_mix: the step log of the real engine is needed: --log FILE or CHIME_STEP_LOG \
+             (see the module documentation)"
+        );
+        std::process::exit(2);
+    };
+    path
+}
 
 fn pack() -> PathBuf {
     let root = std::env::var_os("CHIME_MODELS").expect("set CHIME_MODELS");
@@ -204,15 +222,7 @@ fn main() {
     let variants: Vec<String> = list_arg("--variants").unwrap_or_else(|| vec!["base".into()]);
     let reps: usize = list_arg("--reps").map_or(3, |v| v[0].parse().expect("--reps"));
     let limit: usize = list_arg("--searches").map_or(usize::MAX, |v| v[0].parse().expect("N"));
-    let log = list_arg("--log").map_or_else(
-        || {
-            PathBuf::from(
-                "/Users/USER/chime-port/bench/results/determinism_real_engine/H1_hooks_fwd.\
-                 steplog",
-            )
-        },
-        |v| PathBuf::from(&v[0]),
-    );
+    let log = step_log_path();
     let out = list_arg("--out").map(|v| PathBuf::from(&v[0]));
     let gate_on = !flag_arg("--no-gate");
     let mut searches = parse_step_log(&std::fs::read_to_string(&log).expect("step log"));
