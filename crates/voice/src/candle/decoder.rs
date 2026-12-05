@@ -16,11 +16,14 @@
 //! # One KV arena per call, appended in place
 //!
 //! A decode owns one [`KvArena`] of the kit: a single preallocated `[2 * 28, n_kv, capacity,
-//! head_dim]` buffer in which every layer appends its keys and values in place, so a token costs
-//! two small dispatches per layer and never a concatenation of the cache. The cache of a single
-//! sequence needs none of the kit's beam machinery: `begin` / `attend` / `commit` per step and
-//! `truncate` for the speculative rollback (an in-place offset change while the arena is
-//! unshared, as it always is here). The arena is leased from a one-slot pool, so a streaming
+//! head_dim]` buffer in which every layer appends its keys and values in place, so a token never
+//! costs a concatenation of the cache. The layers run through the kit's layer handle
+//! (`CachedStep::layer` given to `Qwen3Block::forward_layer`), which fuses the q / k norm, the
+//! rotation and the cache write into one dispatch where the device has the kernel (the closure form
+//! of `Qwen3Block::forward` runs the same math as separate ops). The cache of a single sequence
+//! needs none of the kit's beam machinery: `begin` / `layer` / `commit` per step and `truncate`
+//! for the speculative rollback (an in-place offset change while the arena is unshared, as it
+//! always is here). The arena is leased from a one-slot pool, so a streaming
 //! preview every 180 ms neither allocates nor zero-fills the 100 MB of a 1,000-position cache
 //! (28 layers x 2 x 8 heads x 128 x `f16` = 114 KiB per position).
 //!
@@ -512,7 +515,7 @@ impl Decoder {
         let step = arena.begin(seq)?;
         let mut hidden = x.clone();
         for (index, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &ctx, |q, k, v| step.attend(index, q, k, v, scale))?;
+            hidden = layer.forward_layer(&hidden, &ctx, step.layer(index, scale))?;
         }
         arena.commit(step)?;
         Ok(hidden)
