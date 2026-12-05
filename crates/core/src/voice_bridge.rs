@@ -286,8 +286,14 @@ impl ChimeEngine {
             sess.record_emitted_text(trimmed);
             sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
         }
-        // Persist high-information entities from spoken text into unified SQLite lifetime memory.
+        // Persist high-information entities from spoken text into unified SQLite lifetime memory,
+        // while refusing to auto-learn unverified lowercase ASCII OOV ASR hallucinations (such as
+        // `cineapps`, `cannap`, `cappies`, `safaray`) that would otherwise self-pollute `user_habits`!
+        let live_entities = self.active_live_entities();
         for ent in extract_surrounding_entities(&self.lexicon, trimmed, 6) {
+            if is_unverified_ascii_oov_voice_token(&self.lexicon, &live_entities, &ent) {
+                continue;
+            }
             if let Some(reading) = derive_entity_reading(&ent) {
                 self.user_store
                     .record_commit(&reading, &ent, &app_id, now_epoch_secs);
@@ -900,11 +906,150 @@ pub(crate) fn derive_entity_reading(surface: &str) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// Returns the misheard same-length span inside `voice_text` when `typed_word` (a 2..=6 char CJK
-/// word typed by keyboard or re-spoken shortly after a voice commit) phonetically matches a
-/// different span inside `voice_text` (e.g. `受精体` -> `瘦金体`, `机作字体` -> `基座`).
+/// Returns `true` when `ent` is an unverified ASCII OOV token from raw voice output (e.g.
+/// `cineapps`, `cannap`, `cappies`, `Phlour`, `Cilera`, `Ligan`, `safaray`) that is neither in
+/// `lexicon` nor in `live_entities` and lacks deliberate technical casing (ALLCAPS / CamelCase).
+/// Blocking these stops ASR hallucinations from self-polluting persistent `user_habits`.
+fn is_unverified_ascii_oov_voice_token(
+    lexicon: &Lexicon,
+    live_entities: &[String],
+    ent: &str,
+) -> bool {
+    if !ent.is_ascii() || !ent.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let upper_cnt = ent.bytes().filter(u8::is_ascii_uppercase).count();
+    let internal_upper = ent.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    if upper_cnt >= 2 || internal_upper {
+        return false;
+    }
+    if live_entities.iter().any(|l| l.eq_ignore_ascii_case(ent)) {
+        return false;
+    }
+    lexicon.lookup_english(&ent.to_ascii_lowercase()).is_none()
+}
+
+fn ascii_consonant_skeleton(word: &str) -> String {
+    let bytes: Vec<u8> = word
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    let mut out = String::with_capacity(bytes.len());
+    let mut push = |c: char| {
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+        if b == b'p' && next == b'h' {
+            push('f');
+            i += 2;
+            continue;
+        }
+        if matches!(b, b's' | b'c' | b'z') && next == b'h' {
+            push('x');
+            i += 2;
+            continue;
+        }
+        if b == b'c' && next == b'k' {
+            push('k');
+            i += 2;
+            continue;
+        }
+        match b {
+            b'a' | b'e' | b'i' | b'o' | b'u' | b'y' => {
+                if i == 0 {
+                    push(b as char);
+                }
+            }
+            b'h' => {
+                if i == 0 {
+                    push('h');
+                }
+            }
+            b'c' => push(if matches!(next, b'e' | b'i' | b'y') {
+                's'
+            } else {
+                'k'
+            }),
+            b'p' | b'b' => push('b'),
+            b't' | b'd' => push('t'),
+            b'k' | b'g' | b'q' => push('k'),
+            b'v' | b'f' => push('f'),
+            b'z' | b's' => push('s'),
+            other => push(other as char),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn ascii_levenshtein(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut cur = vec![0usize; bb.len() + 1];
+    for (i, &ac) in ab.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &bc) in bb.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bb.len()]
+}
+
+fn find_ascii_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option<String> {
+    let target_lower = typed_word.to_ascii_lowercase();
+    let target_skel = ascii_consonant_skeleton(&target_lower);
+    if target_skel.len() < 2 {
+        return None;
+    }
+    for tok in voice_text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| w.len() >= 4)
+    {
+        let tok_lower = tok.to_ascii_lowercase();
+        if tok_lower == target_lower {
+            continue;
+        }
+        let tok_skel = ascii_consonant_skeleton(&tok_lower);
+        if tok_skel.len() < 2 || tok_skel.as_bytes()[0] != target_skel.as_bytes()[0] {
+            continue;
+        }
+        let skel_dist = ascii_levenshtein(&tok_skel, &target_skel);
+        let char_dist = ascii_levenshtein(&tok_lower, &target_lower);
+        let exact_long_skel = skel_dist == 0
+            && target_skel.len() >= 3
+            && tok_lower.len().abs_diff(target_lower.len()) <= 2
+            && (target_skel.len() >= 4 || char_dist <= 4);
+        if exact_long_skel || (skel_dist == 0 && char_dist <= 3) || (skel_dist <= 1 && char_dist <= 2)
+        {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+/// Returns the misheard span inside `voice_text` when `typed_word` (either a 2..=6 char CJK word
+/// or a 4..=24 char ASCII technical entity typed by keyboard / re-spoken shortly after a voice
+/// commit) phonetically matches a different span inside `voice_text` (e.g. `受精体` -> `瘦金体`,
+/// `cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`, `Cilera`/`Celia` -> `Cilia`,
+/// `Ligan`/`Ligang` -> `ligand`).
 pub(crate) fn find_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option<String> {
-    let typed_chars: Vec<char> = typed_word.trim().chars().collect();
+    let trimmed = typed_word.trim();
+    if trimmed.is_ascii()
+        && (4..=24).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return find_ascii_phonetic_repair_span(voice_text, trimmed);
+    }
+    let typed_chars: Vec<char> = trimmed.chars().collect();
     let span_len = typed_chars.len();
     if !(2..=6).contains(&span_len)
         || !typed_chars

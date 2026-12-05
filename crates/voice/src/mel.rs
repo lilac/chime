@@ -249,7 +249,10 @@ pub fn compute_level(pcm: &[f32]) -> f32 {
 #[must_use]
 pub fn has_speech_energy(pcm: &[f32]) -> bool {
     const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
-    const RMS_THRESHOLD: f32 = 0.008;
+    // Calibrated so quiet 1-2s utterances (e.g. flight-recorder #755 `"或者"`, peak ~0.028,
+    // speech-frame RMS ~0.004-0.010) still reach Pass 1 while true microphone floor noise
+    // (< 0.0015 RMS) remains gated out.
+    const RMS_THRESHOLD: f32 = 0.003;
     const MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms of non-silence
 
     if pcm.len() < FRAME_SAMPLES * MIN_ACTIVE_FRAMES {

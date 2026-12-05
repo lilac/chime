@@ -1494,7 +1494,7 @@ impl ChimeEngine {
 
         self.sessions[idx].inline_english_mode = self.inline_english_mode;
         if self.inline_english_mode {
-            return self.handle_inline_english_key(idx, event);
+            return self.handle_inline_english_key(idx, event, now_epoch_secs);
         }
 
         let ch = event.ascii_char;
@@ -2579,7 +2579,7 @@ impl ChimeEngine {
         } else {
             Vec::new()
         };
-        overflow.truncate(6);
+        overflow.truncate(24);
         merged_full.extend(middle_partial);
         merged_full.extend(overflow);
         merged_full.extend(raw_fallback);
@@ -2699,7 +2699,7 @@ impl ChimeEngine {
             } else {
                 Vec::new()
             };
-            overflow.truncate(6);
+            overflow.truncate(24);
             full.extend(middle);
             full.extend(overflow);
             full.extend(raw);
@@ -3318,7 +3318,12 @@ impl ChimeEngine {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_inline_english_key(&mut self, idx: usize, event: KeyEvent) -> EngineResponse {
+    fn handle_inline_english_key(
+        &mut self,
+        idx: usize,
+        event: KeyEvent,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
         let ch = event.ascii_char;
         let base_unhandled = EngineResponse {
             handled: false,
@@ -3364,10 +3369,15 @@ impl ChimeEngine {
 
         // 2. Navigation / special keys clear token tracking.
         if ch == 0 {
-            self.sessions[idx].clear_en_tracking();
             if event.virtual_key() == VirtualKey::Return {
+                let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
+                let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
+                if !was_tainted && !typed_word.is_empty() {
+                    self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
+                }
                 self.sessions[idx].record_emitted_text("\n");
             }
+            self.sessions[idx].clear_en_tracking();
             return base_unhandled;
         }
 
@@ -3408,7 +3418,8 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check.
+        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check
+        //    and cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -3418,6 +3429,9 @@ impl ChimeEngine {
                     self.try_autocorrect_inline_english(idx, &typed_word, char::from(ch))
             {
                 return auto_resp;
+            }
+            if !was_tainted && !typed_word.is_empty() {
+                self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
             }
             self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
             return base_unhandled;
@@ -3447,6 +3461,50 @@ impl ChimeEngine {
             self.sessions[idx].record_emitted_text(&char::from(ch).to_string());
         }
         base_unhandled
+    }
+
+    /// Learns high-information technical/proper English words typed in inline English mode
+    /// (`Synapse`, `Capsid`, `Fluor`, `Cilia`, `ligand`, `Kubernetes`, `Chronos`) into persistent
+    /// `user_store` and RAM-only `live_context_entities`, and detects post-voice English phonetic
+    /// repairs (`cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`) within 60 seconds.
+    fn learn_inline_english_word(&mut self, idx: usize, typed_word: &str, now_epoch_secs: u64) {
+        let trimmed = typed_word.trim();
+        if !(3..=24).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return;
+        }
+        if !voice_bridge::is_high_information_entity(&self.lexicon, trimmed) {
+            return;
+        }
+        let Some(reading) = voice_bridge::derive_entity_reading(trimmed) else {
+            return;
+        };
+        let app_id = self.sessions[idx].app_bundle_id.clone();
+        self.user_store
+            .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+        let _ = self.promote_live_entity(trimmed);
+
+        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
+            && now_epoch_secs.saturating_sub(voice_ts) <= 60
+            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
+        {
+            self.user_store
+                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+            self.user_store
+                .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
+            self.user_store
+                .record_negative_feedback(&reading, &wrong_span, trimmed);
+            let now_ms = now_epoch_secs.saturating_mul(1000);
+            let last_voice_log_id = self.sessions[idx].last_voice_log_id;
+            self.user_store.record_timeline_event(
+                now_ms,
+                "keyboard_repair",
+                &app_id,
+                trimmed,
+                &wrong_span,
+                trimmed,
+                last_voice_log_id,
+            );
+        }
     }
 
     fn try_autocorrect_inline_english(
@@ -3743,8 +3801,8 @@ mod tests {
                 let resp = engine.process_key(sid, shifted, 100);
                 assert!(resp.handled);
                 assert_eq!(resp.committed_text, format!("你好{quote}"));
-                assert!(resp.preedit_text.is_empty());
-                assert!(resp.candidates.is_empty());
+                assert_eq!(resp.preedit_text, "");
+                assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
                 assert!(!resp.inline_english_mode);
             }
         }
@@ -3766,10 +3824,10 @@ mod tests {
             }
             let next = engine.process_key(sid, key(b']', 0x1E), 100);
             assert_eq!(next.page_index, 1);
-            assert!(next.committed_text.is_empty());
+            assert_eq!(next.committed_text, "");
             let prev = engine.process_key(sid, key(b'[', 0x21), 100);
             assert_eq!(prev.page_index, 0);
-            assert!(prev.committed_text.is_empty());
+            assert_eq!(prev.committed_text, "");
             let paged = engine.process_key(sid, key(b']', 0x1E), 100);
             assert_eq!(paged.page_index, 1);
             let selected = paged.candidates[paged.highlighted_index].text.clone();
@@ -3783,8 +3841,8 @@ mod tests {
             );
             assert!(resp.handled);
             assert_eq!(resp.committed_text, format!("{selected}{quote}"));
-            assert!(resp.preedit_text.is_empty());
-            assert!(resp.candidates.is_empty());
+            assert_eq!(resp.preedit_text, "");
+            assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
         }
     }
 
@@ -3800,7 +3858,7 @@ mod tests {
             };
             let resp = engine.process_key(sid, event, 100);
             assert!(!resp.handled);
-            assert!(resp.committed_text.is_empty());
+            assert_eq!(resp.committed_text, "");
         }
         assert!(engine.toggle_punctuation(sid).chinese_punctuation);
         assert!(engine.toggle_inline_english(sid).inline_english_mode);
@@ -3811,7 +3869,7 @@ mod tests {
             };
             let resp = engine.process_key(sid, event, 100);
             assert!(!resp.handled);
-            assert!(resp.committed_text.is_empty());
+            assert_eq!(resp.committed_text, "");
             assert!(resp.inline_english_mode);
         }
         assert!(!engine.toggle_inline_english(sid).inline_english_mode);
@@ -3832,7 +3890,7 @@ mod tests {
             ] {
                 let resp = engine.process_key(sid, bypass, 100);
                 assert!(!resp.handled);
-                assert!(resp.committed_text.is_empty());
+                assert_eq!(resp.committed_text, "");
             }
             let resp = engine.process_key(sid, event, 100);
             assert!(resp.handled);
@@ -4457,6 +4515,39 @@ mod tests {
         assert!(
             !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
             "discourse stopwords should not pollute prompt: {far_future_prompt}"
+        );
+
+        // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
+        // must NOT self-pollute `user_habits`, whereas typing `Synapse ` in inline English mode
+        // immediately learns `Synapse` AND detects the post-voice English phonetic repair!
+        engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
+        assert!(
+            !engine
+                .voice_bias_prompt(sid, 1_710_000_012)
+                .contains("cineapps"),
+            "unverified ASR OOV hallucination must not pollute personal memory"
+        );
+        assert!(is_phonetic_repair_of_voice(
+            "cineapps还有什么需要去做的事情呢？",
+            "Synapse"
+        ));
+        assert!(is_phonetic_repair_of_voice("在Ligang的下面", "ligand"));
+        assert!(is_phonetic_repair_of_voice(
+            "另外，Phlour应用还没有注册到Cilera里面。",
+            "Fluor"
+        ));
+        assert!(is_phonetic_repair_of_voice(
+            "另外，Phlour应用还没有注册到Cilera里面。",
+            "Cilia"
+        ));
+        engine.inline_english_mode = true;
+        for &b in b"Synapse " {
+            let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
+        }
+        let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
+        assert!(
+            after_en_type.contains("Synapse"),
+            "typed inline English entity `Synapse` must enter voice memory immediately: {after_en_type}"
         );
     }
 

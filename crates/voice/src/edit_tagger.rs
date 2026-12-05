@@ -1493,8 +1493,11 @@ fn push_punct_with_precedence<'a>(out: &mut Vec<&'a str>, punct: &'a str) {
 /// `tools/train_v29_bidir_edit_tagger.py::reconstruct_from_tags` bit-for-bit, upgraded with the
 /// universal punctuation precedence lattice so filler deletion can never create adjacent marks.
 /// Returns `true` when `atoms[i]` is the opening comma of a comma-wrapped hesitation filler
-/// (`，呃，` / `，嗯，`) whose flanking commas and filler atoms were all marked `ACT_DEL` with
-/// surviving content afterwards, so reconstruction can preserve one clause comma.
+/// (`，呃，` / `，嗯，`) whose flanking commas and filler atoms were all marked `ACT_DEL`, AND both
+/// flanking clauses are long independent clauses (`>= 8` non-punct atoms on the left AND `>= 8`
+/// non-punct atoms on the right). For short clauses (`那数字，呃，已经很好了。` ->
+/// `那数字已经很好了。`, `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`),
+/// dropping the filler drops BOTH flanking commas so no orphan comma remains (#818/#820).
 fn is_deleted_comma_wrapped_filler(atoms: &[String], actions: &[i32], i: usize) -> bool {
     let n = atoms.len();
     if !matches!(atoms[i].as_str(), "，" | ",") || i + 2 >= n {
@@ -1507,14 +1510,35 @@ fn is_deleted_comma_wrapped_filler(atoms: &[String], actions: &[i32], i: usize) 
     {
         j += 1;
     }
-    j > i + 1
+    if !(j > i + 1
         && j < n
         && matches!(atoms[j].as_str(), "，" | ",")
-        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL
-        && (j + 1..n).any(|k| {
+        && actions.get(j).copied().unwrap_or(ACT_KEEP) == ACT_DEL)
+    {
+        return false;
+    }
+    let left_clause_atoms = (0..i)
+        .rev()
+        .take_while(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+                || single_punct_char(&atoms[k]).is_none()
+        })
+        .filter(|&k| {
             actions.get(k).copied().unwrap_or(ACT_KEEP) != ACT_DEL
                 && single_punct_char(&atoms[k]).is_none()
         })
+        .count();
+    let right_clause_atoms = (j + 1..n)
+        .take_while(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) == ACT_DEL
+                || single_punct_char(&atoms[k]).is_none()
+        })
+        .filter(|&k| {
+            actions.get(k).copied().unwrap_or(ACT_KEEP) != ACT_DEL
+                && single_punct_char(&atoms[k]).is_none()
+        })
+        .count();
+    left_clause_atoms >= 8 && right_clause_atoms >= 8
 }
 
 /// Deterministic reconstruction matching
@@ -2038,9 +2062,10 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
         }
     }
 
-    // Guard 2: ultra-short utterance (`<= 4` non-punct atoms, no internal punct in draft) must not
-    // have internal commas injected between adjacent characters (e.g. `"继续吧。"` ->
-    // `"继，续，吧。"`).
+    // Guard 2: short utterance (`<= 12` non-punct atoms) whose Pass-1 draft had no internal clause
+    // commas (ignoring any leading filler like `呃，`) must NOT have internal commas injected
+    // between adjacent words/characters (e.g. `"继续吧。"` -> `"继，续，吧。"`, or #813
+    // `"呃，只能说有些场景还是不对。"` -> `"只能说有些场景还是不，对。"`).
     let content_atoms = atoms
         .iter()
         .filter(|a| !(a.chars().count() == 1 && a.chars().next().is_some_and(is_punct_char)))
@@ -2048,8 +2073,9 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
     let draft_body = draft_terminal.map_or(draft_trim, |t| {
         draft_trim.strip_suffix(t).unwrap_or(draft_trim)
     });
-    let draft_has_internal_punct = draft_body.chars().any(is_punct_char);
-    if content_atoms <= 4 && !draft_has_internal_punct {
+    let draft_body_no_lead_filler = strip_leading_hesitation_prefix(draft_body);
+    let draft_has_internal_punct = draft_body_no_lead_filler.chars().any(is_punct_char);
+    if content_atoms <= 12 && !draft_has_internal_punct {
         let mut cleaned = String::with_capacity(text.len());
         let chars: Vec<char> = text.chars().collect();
         for (idx, &ch) in chars.iter().enumerate() {
@@ -2062,7 +2088,108 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
         text = cleaned;
     }
 
+    // Guard 3: prune filler-induced orphan commas (`那数字，呃，已经很好了。` -> `那数字已经很好了。`,
+    // `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`), 1-char trailing comma
+    // splits (`...还是不，对。` -> `...还是不对。`), and pause commas immediately after short
+    // sentence-initial discourse connectors (`就是，尤其是...` -> `就是尤其是...`).
+    text = prune_short_filler_and_orphan_commas(draft_trim, &text);
+
     normalize_script_punctuation_and_spacing(&text)
+}
+
+fn strip_leading_hesitation_prefix(s: &str) -> &str {
+    let mut cur = s.trim_start();
+    for p in ["呃，", "嗯，", "啊，", "哦，", "额，", "呃,", "嗯,"] {
+        if let Some(rest) = cur.strip_prefix(p) {
+            cur = rest.trim_start();
+        }
+    }
+    cur
+}
+
+fn prune_short_filler_and_orphan_commas(draft: &str, text: &str) -> String {
+    let mut cur = text.to_string();
+
+    // 1. If `draft` had `X，呃，` / `X，嗯，` and `text` deleted the filler but kept `X，` while
+    //    either flanking clause is short (`<= 6` chars), remove that filler-artifact comma!
+    for filler in ["呃", "嗯", "额", "啊"] {
+        let pat_fullwidth = format!("，{filler}，");
+        let pat_ascii = format!(",{filler},");
+        for pat in [&pat_fullwidth, &pat_ascii] {
+            let mut search_from = 0usize;
+            while let Some(rel) = draft[search_from..].find(pat.as_str()) {
+                let pos = search_from + rel;
+                let left_tail: String = draft[..pos]
+                    .chars()
+                    .rev()
+                    .take_while(|&c| !is_punct_char(c))
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let right_head: String = draft[pos + pat.len()..]
+                    .chars()
+                    .take_while(|&c| !is_punct_char(c))
+                    .take(4)
+                    .collect();
+                let left_clause_len = draft[..pos]
+                    .chars()
+                    .rev()
+                    .take_while(|&c| !is_punct_char(c))
+                    .count();
+                let right_clause_len = draft[pos + pat.len()..]
+                    .chars()
+                    .take_while(|&c| !is_punct_char(c))
+                    .count();
+                if !left_tail.is_empty()
+                    && !right_head.is_empty()
+                    && (left_clause_len <= 6 || right_clause_len <= 6)
+                {
+                    let needle = format!("{left_tail}，{right_head}");
+                    let repl = format!("{left_tail}{right_head}");
+                    if cur.contains(&needle) {
+                        cur = cur.replacen(&needle, &repl, 1);
+                    }
+                }
+                search_from = pos + pat.len();
+            }
+        }
+    }
+
+    // 2. Remove mid-word comma leaving a 1-char CJK tail before sentence end (`不，对。` -> `不对。`)
+    //    and pause comma after sentence-initial `就是，` (`就是，尤其是...` -> `就是尤其是...`).
+    let chars: Vec<char> = cur.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(cur.len());
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '，' {
+            // 1-char CJK tail right before terminal punctuation (`不，对。`).
+            if i >= 1
+                && i + 2 < n
+                && is_cjk(chars[i - 1])
+                && is_cjk(chars[i + 1])
+                && is_sentence_boundary(chars[i + 2])
+            {
+                i += 1;
+                continue;
+            }
+            // Sentence-initial `就是，` / `但是，` before a short clause (`就是，尤其是...`,
+            // `但是，很短的...`): strip the comma when `就是` is at sentence start!
+            let at_sent_start_2 = i >= 2
+                && (i == 2 || is_sentence_boundary(chars[i - 3]))
+                && matches!(chars[i - 2], '就' | '但')
+                && chars[i - 1] == '是';
+            if at_sent_start_2 && i + 1 < n && is_cjk(chars[i + 1]) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2129,6 +2256,37 @@ mod tests {
         assert_eq!(
             apply_structural_post_invariants(draft2, &atoms2, "比如这，个，"),
             "比如这个。"
+        );
+        // Flight-recorder #813/#818/#820: no mid-word commas (`不，对。`), no orphan commas left
+        // after deleting short-clause fillers (`那数字，呃，已经很好了。` -> `那数字已经很好了。`,
+        // `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`), and no
+        // sentence-initial `就是，` / `但是，` pause commas.
+        let draft813 = "呃，只能说有些场景还是不对。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft813,
+                &split_edit_atoms(draft813),
+                "只能说有些场景还是不，对。"
+            ),
+            "只能说有些场景还是不对。"
+        );
+        let draft818 = "那数字，呃，已经很好了。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft818,
+                &split_edit_atoms(draft818),
+                "那数字，已经很好了。"
+            ),
+            "那数字已经很好了。"
+        );
+        let draft820 = "就是，尤其是很短的那种句子里的逗号，嗯，不应该存在。但是，很短的中间加个语气助词。";
+        assert_eq!(
+            apply_structural_post_invariants(
+                draft820,
+                &split_edit_atoms(draft820),
+                "就是，尤其是很短的那种句子里的逗号，不应该存在。但是，很短的中间加个语气助词。"
+            ),
+            "就是尤其是很短的那种句子里的逗号不应该存在。但是很短的中间加个语气助词。"
         );
 
         let draft3 = "我在输一些短字的时候，它会加太多的标点。";

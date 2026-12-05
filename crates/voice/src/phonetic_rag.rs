@@ -250,9 +250,11 @@ impl PhoneticMemoryIndex {
                 }
             }
         }
-        // 1-dropped-syllable subsequence match for 4..=6 char personal entities: catches unstressed
-        // syllable elision in fast Mandarin speech (`地性原理` [4] -> `第一性原理` [5]).
-        if (3..=5).contains(&span_len)
+        // 1-dropped-syllable subsequence match for 5..=6 char personal entities (`span_len >= 4`):
+        // catches unstressed syllable elision in fast Mandarin speech (`地性原理` [4] -> `第一性原理`
+        // [5]) while requiring >= 2 exact matching Hanzi characters so ordinary 3-char phrases
+        // (`种问题` in `这种问题`) can never falsely collide with 4-char entities (`中文字体`, #762).
+        if (4..=5).contains(&span_len)
             && let Some(longer_cands) = self.by_len.get(&(span_len + 1))
         {
             for &eidx in longer_cands {
@@ -260,18 +262,20 @@ impl PhoneticMemoryIndex {
                     continue;
                 }
                 let entry = &self.entries[eidx];
-                if is_one_dropped_syllable_match(&span_primary, &entry.fuzzy_syls) {
+                if is_one_dropped_syllable_match(&span_primary, &entry.fuzzy_syls)
+                    && shared_hanzi_count(span_str, &entry.surface) >= 2
+                {
                     best_match.insert(eidx, (1, entry.rank));
                 }
             }
         }
     }
 
-    /// Deterministically repairs unambiguous 1-dropped-syllable personal entity slips on 4..=6 char
+    /// Deterministically repairs unambiguous 1-dropped-syllable personal entity slips on 5..=6 char
     /// CJK entities (e.g. `地性原理` -> `第一性原理`) when Pass 2 leaves them uncorrected.
     #[must_use]
     pub fn apply_dropped_syllable_entity_repairs(&self, text: &str) -> String {
-        if self.entries.is_empty() || text.chars().count() < 3 {
+        if self.entries.is_empty() || text.chars().count() < 4 {
             return text.to_string();
         }
         let chars: Vec<char> = text.chars().collect();
@@ -292,7 +296,7 @@ impl PhoneticMemoryIndex {
         let mut changed = false;
         while i < n {
             let mut matched: Option<(usize, &str)> = None;
-            for span_len in (3..=5).rev() {
+            for span_len in (4..=5).rev() {
                 if i + span_len > n {
                     continue;
                 }
@@ -302,6 +306,7 @@ impl PhoneticMemoryIndex {
                 let Some(longer_cands) = self.by_len.get(&(span_len + 1)) else {
                     continue;
                 };
+                let span_str: String = chars[i..i + span_len].iter().collect();
                 let span_primary: Vec<&str> = char_opts[i..i + span_len]
                     .iter()
                     .map(|v| v[0].as_str())
@@ -310,6 +315,7 @@ impl PhoneticMemoryIndex {
                 for &eidx in longer_cands {
                     let entry = &self.entries[eidx];
                     if is_one_dropped_syllable_match(&span_primary, &entry.fuzzy_syls)
+                        && shared_hanzi_count(&span_str, &entry.surface) >= 2
                         && best.is_none_or(|(r, _)| entry.rank < r)
                     {
                         best = Some((entry.rank, entry.surface.as_str()));
@@ -335,6 +341,427 @@ impl PhoneticMemoryIndex {
         }
         if changed { out } else { text.to_string() }
     }
+
+    /// Deterministically repairs out-of-vocabulary (OOV) ASCII ASR slips — including multi-word
+    /// ASR splits (`C NAPS`/`Z Maps` -> `Synapse`, `To B F M`/`To be FM` -> `ToBFM`) as well as
+    /// single-token slips (`Ligan`/`Ligang` -> `ligand`, `Phlour` -> `Fluor`, `Cilera`/`Celia` ->
+    /// `Cilia`, `Cinaps`/`cineapps` -> `Synapse`, `cappies` -> `Capsid`) — on the fast
+    /// `EditTagger` path without ever touching real common English words present in `en_dict`.
+    #[must_use]
+    pub fn apply_english_oov_entity_repairs(
+        &self,
+        text: &str,
+        en_dict: Option<&CompiledDict>,
+    ) -> String {
+        if self.bilingual_entries.is_empty() {
+            return text.to_string();
+        }
+        let cjk_translit_fixed = self.apply_cjk_translit_entity_repairs(text);
+        if !cjk_translit_fixed.bytes().any(|b| b.is_ascii_alphabetic()) {
+            return cjk_translit_fixed;
+        }
+        let split_fixed = self.apply_split_ascii_entity_repairs(&cjk_translit_fixed);
+        let bytes = split_fixed.as_bytes();
+        let n = bytes.len();
+        let mut out = String::with_capacity(n + 8);
+        let mut i = 0usize;
+        let mut changed = split_fixed != text;
+
+        while i < n {
+            if !bytes[i].is_ascii_alphabetic() {
+                let ch = split_fixed[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+                i += 1;
+            }
+            let tok = &split_fixed[start..i];
+            if tok.len() >= 4 && tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let lower = tok.to_ascii_lowercase();
+                let left_cjk = split_fixed[..start]
+                    .trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_cjk_han);
+                let right_cjk = split_fixed[i..]
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(is_cjk_han);
+                let cjk_embedded = left_cjk || right_cjk;
+                let en_lp = en_dict
+                    .and_then(|dict| dict.lookup_english(&lower))
+                    .map(|e| e.log_prob);
+                // OOV words (`en_lp.is_none() || lp < -11.5`) qualify anywhere; rare non-common
+                // English words (`lp < -8.5`, e.g. `Flare` / `Celia`) qualify ONLY when embedded
+                // directly inside Chinese speech and matching an exact consonant skeleton (`skel_dist
+                // == 0`, `char_dist <= 2`) of a personal entity (`Fluor`, `Cilia`).
+                let is_oov = en_lp.is_none_or(|lp| lp < -11.5);
+                let is_cjk_embedded_rare = cjk_embedded && en_lp.is_some_and(|lp| lp < -8.5);
+                if (is_oov || is_cjk_embedded_rare)
+                    && let Some(replacement) =
+                        self.find_best_english_oov_entity(&lower, !is_oov)
+                    && replacement != tok
+                {
+                    out.push_str(replacement);
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push_str(tok);
+        }
+        if changed { out } else { text.to_string() }
+    }
+
+    /// Repairs multi-word space-split ASR renderings of single personal English entities:
+    /// - Exact compact matches (`To B F M` -> `ToBFM`, `work tree` -> `worktree`),
+    /// - Single-letter orphan splits (`C NAPS` / `C Naps` / `Z Maps` -> `Synapse`), excluding real
+    ///   English pronouns/articles `a` and `I`,
+    /// - Acronym-ending splits (`To be FM` -> `ToBFM`).
+    fn apply_split_ascii_entity_repairs(&self, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut words: Vec<(usize, usize, &str)> = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i].is_ascii_alphanumeric() {
+                let s = i;
+                while i < n && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                words.push((s, i, &text[s..i]));
+            } else {
+                i += 1;
+            }
+        }
+        if words.len() < 2 {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(n);
+        let mut last_byte = 0usize;
+        let mut widx = 0usize;
+        let mut changed = false;
+
+        while widx < words.len() {
+            let mut matched: Option<(usize, &str)> = None;
+            for span_len in (2..=4).rev() {
+                if widx + span_len > words.len() {
+                    continue;
+                }
+                let contiguous_spaces = (0..span_len - 1)
+                    .all(|k| &text[words[widx + k].1..words[widx + k + 1].0] == " ");
+                if !contiguous_spaces {
+                    continue;
+                }
+                let slice = &words[widx..widx + span_len];
+                if !slice
+                    .iter()
+                    .all(|(_, _, w)| w.bytes().all(|b| b.is_ascii_alphanumeric()))
+                {
+                    continue;
+                }
+                let mut joined = String::new();
+                for (_, _, w) in slice {
+                    joined.push_str(&w.to_ascii_lowercase());
+                }
+                if joined.len() < 4 {
+                    continue;
+                }
+                // 1. Exact compact match (`To B F M` -> `ToBFM`, `work tree` -> `worktree`).
+                if let Some(be) = self
+                    .bilingual_entries
+                    .iter()
+                    .find(|be| be.compact_lower == joined && be.compact_lower.len() >= 4)
+                {
+                    matched = Some((span_len, be.surface.as_str()));
+                    break;
+                }
+                // 2. Single-letter orphan split (`C NAPS` / `C Naps` / `Z Maps` -> `Synapse`).
+                let first_w = slice[0].2;
+                let second_w = slice[1].2;
+                if span_len == 2
+                    && first_w.len() == 1
+                    && !matches!(first_w.as_bytes()[0].to_ascii_lowercase(), b'a' | b'i')
+                    && second_w.len() >= 3
+                    && joined.bytes().all(|b| b.is_ascii_alphabetic())
+                    && let Some(surf) = self.find_best_orphan_split_entity(&joined)
+                {
+                    matched = Some((span_len, surf));
+                    break;
+                }
+                // 3. Acronym-ending split (`To be FM` -> `ToBFM`).
+                let last_w = slice[span_len - 1].2;
+                let ends_with_acronym = last_w.len() >= 2
+                    && last_w.bytes().all(|b| b.is_ascii_uppercase());
+                if ends_with_acronym
+                    && joined.bytes().all(|b| b.is_ascii_alphabetic())
+                    && let Some(surf) = self.find_best_english_oov_entity(&joined, true)
+                {
+                    matched = Some((span_len, surf));
+                    break;
+                }
+            }
+            if let Some((consume, replacement)) = matched {
+                let byte_start = words[widx].0;
+                let byte_end = words[widx + consume - 1].1;
+                out.push_str(&text[last_byte..byte_start]);
+                out.push_str(replacement);
+                last_byte = byte_end;
+                widx += consume;
+                changed = true;
+            } else {
+                widx += 1;
+            }
+        }
+        if !changed {
+            return text.to_string();
+        }
+        out.push_str(&text[last_byte..]);
+        out
+    }
+
+    fn find_best_orphan_split_entity(&self, joined_lower: &str) -> Option<&str> {
+        // Note: in `C NAPS` (`cnaps`), leading `c` before `n` is pronounced soft `'s'` because the
+        // speaker said `sy-napse` and ASR emitted letter `"C"` (`see`) + `"NAPS"`. Treat leading
+        // single-letter `"c"` as soft `'s'` when computing the split skeleton!
+        let mut norm_for_skel = joined_lower.to_string();
+        if norm_for_skel.starts_with('c') {
+            norm_for_skel.replace_range(0..1, "s");
+        }
+        let tok_skel = cross_lingual_voicing_fold(&english_phonetic_key(&norm_for_skel));
+        if tok_skel.len() < 3 {
+            return None;
+        }
+        let tok_lead = tok_skel.as_bytes()[0];
+        let mut best: Option<(usize, usize, usize, &str)> = None;
+        for be in &self.bilingual_entries {
+            if !be.digit_syls.is_empty()
+                || be.alpha_raw.len() < 5
+                || !be.surface.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            let target_skel = cross_lingual_voicing_fold(&be.alpha_skel);
+            if target_skel.len() < 3 || target_skel.as_bytes()[0] != tok_lead {
+                continue;
+            }
+            let skel_dist = ascii_edit_distance(&tok_skel, &target_skel);
+            if skel_dist > 1 {
+                continue;
+            }
+            let len_diff = joined_lower.len().abs_diff(be.alpha_raw.len());
+            let char_dist = ascii_edit_distance(&norm_for_skel, &be.alpha_raw);
+            let ok = if skel_dist == 0 {
+                len_diff <= 2
+            } else {
+                target_skel.len() >= 4 && len_diff <= 2 && char_dist <= 4
+            };
+            if !ok {
+                continue;
+            }
+            let key = (skel_dist, char_dist, be.rank, be.surface.as_str());
+            if best.is_none_or(|cur| (key.0, key.1, key.2) < (cur.0, cur.1, cur.2)) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, _, s)| s)
+    }
+
+    /// Repairs Mandarin phonetic transliterations of personal ASCII entities (`西利亚` -> `Cilia`,
+    /// `xi|li|ya` -> `silia` == `cilia`) across 3..=5 char CJK spans with zero stopword chars and
+    /// exact or distance-1 transliteration parity (zero hardcoded word tables).
+    fn apply_cjk_translit_entity_repairs(&self, text: &str) -> String {
+        const STOP_CHARS: &[char] = &[
+            '的', '了', '是', '在', '我', '你', '他', '她', '不', '要', '这', '那', '有', '没',
+            '也', '都', '就', '说', '把', '被', '让', '给', '和', '与', '很', '会', '能', '可',
+            '一', '个', '人', '现', '时', '候', '什', '么', '样',
+        ];
+        if !text.chars().any(is_cjk_han) {
+            return text.to_string();
+        }
+        let targets: Vec<(String, &str)> = self
+            .bilingual_entries
+            .iter()
+            .filter(|be| {
+                be.digit_syls.is_empty()
+                    && be.alpha_raw.len() >= 5
+                    && be.surface.bytes().all(|b| b.is_ascii_alphabetic())
+            })
+            .map(|be| (normalize_en_for_translit(&be.alpha_raw), be.surface.as_str()))
+            .collect();
+        if targets.is_empty() {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let char_py: Vec<Option<String>> = chars
+            .iter()
+            .map(|&c| {
+                if is_cjk_han(c) && !STOP_CHARS.contains(&c) {
+                    c.to_pinyin_multi()
+                        .and_then(|m| m.into_iter().next())
+                        .map(|py| py.plain().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < n {
+            let mut matched: Option<(usize, &str)> = None;
+            for span_len in (3..=5).rev() {
+                if i + span_len > n {
+                    continue;
+                }
+                if (i..i + span_len).any(|k| char_py[k].is_none()) {
+                    continue;
+                }
+                let mut norm_py = String::new();
+                for syl in char_py.iter().skip(i).take(span_len).flatten() {
+                    let piece = normalize_pinyin_syl_for_translit(syl);
+                    for ch in piece.chars() {
+                        if !norm_py.ends_with(ch) {
+                            norm_py.push(ch);
+                        }
+                    }
+                }
+                if norm_py.len() < 4 {
+                    continue;
+                }
+                for (en_norm, surf) in &targets {
+                    if en_norm == &norm_py
+                        || (en_norm.len() >= 6
+                            && en_norm.as_bytes()[0] == norm_py.as_bytes()[0]
+                            && ascii_edit_distance(en_norm, &norm_py) <= 1)
+                    {
+                        matched = Some((span_len, *surf));
+                        break;
+                    }
+                }
+                if matched.is_some() {
+                    break;
+                }
+            }
+            if let Some((consume, surf)) = matched {
+                out.push_str(surf);
+                i += consume;
+                changed = true;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        if changed { out } else { text.to_string() }
+    }
+
+    fn find_best_english_oov_entity(
+        &self,
+        lower_oov: &str,
+        strict_exact_skel: bool,
+    ) -> Option<&str> {
+        // Invalid English onset `c` + consonant (`cnaps` from ASR rendering `sy-napse` as `C` +
+        // `naps`) is pronounced soft `'s'`, not hard `'k'` (#808).
+        let mut skel_input = lower_oov.to_string();
+        if let Some(b1) = lower_oov.as_bytes().get(1).copied()
+            && lower_oov.starts_with('c')
+            && !matches!(b1, b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h' | b'k' | b'l' | b'r')
+        {
+            skel_input.replace_range(0..1, "s");
+        }
+        let tok_skel = cross_lingual_voicing_fold(&english_phonetic_key(&skel_input));
+        if tok_skel.len() < 2 {
+            return None;
+        }
+        let tok_lead = tok_skel.as_bytes()[0];
+        let mut best: Option<(usize, usize, usize, &str)> = None;
+
+        for be in &self.bilingual_entries {
+            if !be.digit_syls.is_empty()
+                || be.alpha_raw.len() < 4
+                || !be.surface.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            // Exact case-insensitive match to a personal OOV entity -> restore canonical casing.
+            if be.alpha_raw == lower_oov {
+                return Some(be.surface.as_str());
+            }
+            let target_skel = cross_lingual_voicing_fold(&be.alpha_skel);
+            if target_skel.len() < 2 {
+                continue;
+            }
+            if target_skel.as_bytes()[0] != tok_lead {
+                continue;
+            }
+            let skel_dist = ascii_edit_distance(&tok_skel, &target_skel);
+            if strict_exact_skel {
+                if skel_dist != 0 {
+                    continue;
+                }
+            } else if skel_dist > 1 {
+                continue;
+            }
+            let char_dist = ascii_edit_distance(lower_oov, &be.alpha_raw);
+            let min_len = lower_oov.len().min(be.alpha_raw.len());
+            let max_char_dist = if strict_exact_skel {
+                2
+            } else if skel_dist == 0 {
+                if target_skel.len() >= 4 && lower_oov.len().abs_diff(be.alpha_raw.len()) <= 2 {
+                    usize::MAX
+                } else if min_len >= 5 {
+                    3
+                } else {
+                    2
+                }
+            } else if min_len >= 5 {
+                2
+            } else {
+                1
+            };
+            if char_dist > max_char_dist {
+                continue;
+            }
+            let key = (skel_dist, char_dist, be.rank, be.surface.as_str());
+            if best.is_none_or(|cur| (key.0, key.1, key.2) < (cur.0, cur.1, cur.2)) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, _, s)| s)
+    }
+}
+
+fn shared_hanzi_count(a: &str, b: &str) -> usize {
+    a.chars().filter(|&ch| b.contains(ch)).count()
+}
+
+/// Normalizes an English entity spelling into a simplified phonetic form for cross-lingual
+/// Mandarin transliteration matching (`Cilia` -> `silia`, `Sy...` -> `si...`, `ph` -> `f`).
+fn normalize_en_for_translit(lower: &str) -> String {
+    let mut s = lower.replace("ph", "f");
+    if s.starts_with("ci") || s.starts_with("ce") || s.starts_with("cy") {
+        s.replace_range(0..1, "s");
+    }
+    s.chars()
+        .map(|c| if c == 'y' { 'i' } else { c })
+        .collect()
+}
+
+/// Normalizes a plain Mandarin Pinyin syllable for cross-lingual English transliteration
+/// (`xi` -> `si`, `ya` -> `ia`, `yu` -> `iu`, `ye` -> `ie`, preserving exact `l` vs `n`).
+fn normalize_pinyin_syl_for_translit(plain_syl: &str) -> String {
+    let mut s = plain_syl.to_string();
+    if s.starts_with("xi") {
+        s.replace_range(0..1, "s");
+    } else if s.starts_with('y') && s.len() >= 2 {
+        s.replace_range(0..1, "i");
+    }
+    s
 }
 
 /// Returns `true` when `short_syls` (length `k >= 3`) matches `long_syls` (length `k + 1`) as an
@@ -711,7 +1138,11 @@ impl DraftBilingualContext {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn match_tier(&self, entry: &BilingualEntry) -> Option<u8> {
+        const TAIL_STOP_CHARS: &[char] = &[
+            '的', '了', '是', '在', '我', '你', '他', '不', '要', '这', '那', '也', '都', '就',
+        ];
         // 1. Exact/normalized lexical match (`work tree` -> `worktree`, `qwen 3` -> `Qwen3`,
         //    `gemini` -> `Gemini`, `4 bit` -> `4-bit`).
         if entry.compact_lower.len() >= 3 && self.compact.contains(&entry.compact_lower) {
@@ -727,7 +1158,9 @@ impl DraftBilingualContext {
         }
 
         // 2. General cross-lingual digit + phonetic consonant alignment (`四比特 -> 4-bit`, `八比特
-        //    -> 8-bit`, `三核 -> 3-core`), zero word-specific rules.
+        //    -> 8-bit`, `三核 -> 3-core`), zero word-specific rules. Require the leading digit
+        //    positions to be actual Mandarin/ASCII numerals and reject CJK function stopwords in
+        //    the tail so ordinary prose (`识别的` -> `si|b|t`) never falsely triggers `4-bit` (#754).
         if !entry.digit_syls.is_empty() && entry.alpha_skel.len() >= 2 {
             if self.lower.contains(&entry.alpha_raw) {
                 return Some(0);
@@ -741,9 +1174,21 @@ impl DraftBilingualContext {
                     if (0..total).any(|k| self.spoken_syls[start + k].0.is_empty()) {
                         continue;
                     }
-                    let digits_match =
-                        (0..dlen).all(|k| self.spoken_syls[start + k].0 == entry.digit_syls[k]);
+                    let digits_match = (0..dlen).all(|k| {
+                        let (ref syl, _, orig) = self.spoken_syls[start + k];
+                        syl == entry.digit_syls[k]
+                            && orig.is_some_and(|c| {
+                                c.is_ascii_digit() || is_mandarin_numeral_char(c)
+                            })
+                    });
                     if !digits_match {
+                        continue;
+                    }
+                    if (0..tlen).any(|k| {
+                        self.spoken_syls[start + dlen + k]
+                            .2
+                            .is_some_and(|c| TAIL_STOP_CHARS.contains(&c))
+                    }) {
                         continue;
                     }
                     let tail_skel: String = (0..tlen)
@@ -813,7 +1258,8 @@ impl DraftBilingualContext {
         // 4. Short 1-2 letter key/code token (`Fn`, `A100`, `L4`, `G4`, `M5`): when the entity
         //    carries digits (`A100`, `G5`, `M4`), require the matched draft token to also carry
         //    digits so bare English articles (`a`, `g`) never falsely trigger GPU/chip names;
-        //    pure-alpha 2-letter keys (`Fn`) still match `F1 -> Fn`.
+        //    pure-alpha 2-letter keys (`Fn`) only match exact `fn` or a digit-bearing 2-char slip
+        //    like `F1 -> Fn`, never ordinary English words (`at -> AI`, `let -> LE`, `protocol -> PR`).
         if !entry.alpha_raw.is_empty() && entry.alpha_raw.len() <= 2 {
             let lead = entry.alpha_raw.as_bytes()[0] as char;
             let has_digits = !entry.digit_syls.is_empty();
@@ -826,8 +1272,8 @@ impl DraftBilingualContext {
                     {
                         return Some(1);
                     }
-                } else if w.starts_with(&entry.alpha_raw)
-                    || (w.len() <= 3 && w.starts_with(lead) && (w_has_digit || w.len() <= 2))
+                } else if w == &entry.compact_lower
+                    || (w_has_digit && w.len() <= 3 && w.starts_with(lead))
                 {
                     return Some(1);
                 }
@@ -1777,7 +2223,7 @@ mod tests {
 
         // Flight-recorder #689: 1-dropped-syllable subsequence match & deterministic repair
         // (`地性原理` -> `第一性原理`).
-        let principle_idx = PhoneticMemoryIndex::from_terms(["第一性原理"]);
+        let principle_idx = PhoneticMemoryIndex::from_terms(["第一性原理", "中文字体"]);
         assert_eq!(
             principle_idx.retrieve_for_draft("从地性原理来重新设计", 4),
             vec!["第一性原理".to_string()]
@@ -1785,6 +2231,79 @@ mod tests {
         assert_eq!(
             principle_idx.apply_dropped_syllable_entity_repairs("从地性原理来重新设计"),
             "从第一性原理来重新设计"
+        );
+        // Flight-recorder #762: ordinary 3-char slice `种问题` in `这种问题` must NEVER be
+        // corrupted into 4-char `中文字体`!
+        assert_eq!(
+            principle_idx.apply_dropped_syllable_entity_repairs("像这种问题的话该怎么处理呢？"),
+            "像这种问题的话该怎么处理呢？"
+        );
+
+        // Flight-recorder #754 / #760: `识别的` (`si|b|t`) must NOT recall `4-bit`, and ordinary
+        // English words (`at`, `let's`, `p.m.`, `protocol`) must NOT recall 2-letter acronyms.
+        let strict_idx =
+            PhoneticMemoryIndex::from_terms(["4-bit", "AI", "PR", "LE", "ML", "PM", "PT"]);
+        assert_eq!(
+            strict_idx.retrieve_for_draft("识别的时候总是cannap。", 6),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            strict_idx.retrieve_for_draft("let's have a meeting tomorrow afternoon at 4 p.m.", 6),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            strict_idx.retrieve_for_draft("另外我想challenge一下现在的这个protocol", 6),
+            Vec::<String>::new()
+        );
+
+        // Flight-recorder #734 / #736 / #752 / #773 / #784 / #785: deterministic Pass 2 English
+        // OOV & multi-word split entity repair (`C NAPS`/`Z Maps`/`Cinaps` -> `Synapse`,
+        // `To B F M`/`To be FM` -> `ToBFM`, `Ligang`/`Ligan` -> `ligand`, `Phlour` -> `Fluor`,
+        // `Cilera`/`Celia` -> `Cilia`).
+        let tech_idx = PhoneticMemoryIndex::from_terms([
+            "Synapse", "Capsid", "Fluor", "Cilia", "ligand", "ToBFM",
+        ]);
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("Cinaps还有什么需要去做的事情呢？", None),
+            "Synapse还有什么需要去做的事情呢？"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs(
+                "我现在自己的C NAPS和CILA，它的处理怎么样？",
+                None
+            ),
+            "我现在自己的Synapse和Cilia，它的处理怎么样？"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("Z Maps还是没有被正确的处理。", None),
+            "Synapse还是没有被正确的处理。"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("我说To be FM，你看To B F M怎么样？", None),
+            "我说ToBFM，你看ToBFM怎么样？"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("我们想做到Cnaps里面去。", None),
+            "我们想做到Synapse里面去。"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("西利亚现在是个什么样的状态？", None),
+            "Cilia现在是个什么样的状态？"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("在Ligang的下面", None),
+            "在ligand的下面"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs("在Ligan的下面", None),
+            "在ligand的下面"
+        );
+        assert_eq!(
+            tech_idx.apply_english_oov_entity_repairs(
+                "另外，Phlour应用还没有注册到Cilera里面。",
+                None
+            ),
+            "另外，Fluor应用还没有注册到Cilia里面。"
         );
     }
 }

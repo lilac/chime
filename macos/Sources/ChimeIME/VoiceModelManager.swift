@@ -201,8 +201,13 @@ public struct VoiceModelPack: Sendable {
     private struct PartialVoiceConfig: Decodable {
         struct TextConfig: Decodable {
             let hidden_size: Int?
+            let vocab_size: Int?
+        }
+        struct QuantConfig: Decodable {
+            let decoder_bits: Int?
         }
         let text: TextConfig?
+        let quantization: QuantConfig?
     }
 
     public var isInstalled: Bool {
@@ -241,6 +246,15 @@ public struct VoiceModelPack: Sendable {
             return .pro
         }
         return .standard
+    }
+
+    public var installedDecoderBits: Int? {
+        guard isInstalled else { return nil }
+        let cfgURL = packDirectory.appendingPathComponent("voice_config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let cfg = try? JSONDecoder().decode(PartialVoiceConfig.self, from: data)
+        else { return nil }
+        return cfg.quantization?.decoder_bits
     }
 
     public func writeInstalledVersion(_ version: String, tier: VoiceModelTier = .standard) {
@@ -953,6 +967,11 @@ public final class VoiceModelManager: ObservableObject {
     /// winner) into an installed `Pro 1.7B` voice pack without re-downloading the `850 MB` base.
     public func syncProAcousticLoraIfNeeded(force: Bool = false) async {
         guard pack.isInstalled, pack.installedTier == .pro else { return }
+        // `acoustic_enc_r24` was trained strictly for the 3-bit 51K `Pro S2.2` checkpoint
+        // (`decoder_bits == 3`). Never mount it onto a 4-bit full-vocab pack.
+        if (pack.installedDecoderBits ?? 3) != 3 {
+            return
+        }
 
         if ChimeUpdateManager.shared.latestManifest == nil {
             await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)

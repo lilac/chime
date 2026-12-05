@@ -20,6 +20,14 @@ import urllib.request
 
 KEYCHAIN_SERVICE = os.environ.get("ASC_KEYCHAIN_SERVICE", "app.iostream.axon.asc-key")
 BUNDLE_ID = os.environ.get("IOS_BUNDLE_ID", "app.tyrchen.chime")
+MACOS_BUNDLE_ID = os.environ.get("MACOS_BUNDLE_ID", "app.tyrchen.inputmethod.Chime")
+ICLOUD_CONTAINER = os.environ.get("CHIME_ICLOUD_CONTAINER", "iCloud.app.tyrchen.chime")
+MACOS_PROFILE_PATH = os.path.expanduser(
+    os.environ.get(
+        "MACOS_PROVISION_PROFILE",
+        "~/Library/Developer/Xcode/UserData/Provisioning Profiles/Chime-macOS-DeveloperID.provisionprofile",
+    )
+)
 EXTENSION_SUFFIXES = os.environ.get("IOS_EXTENSION_SUFFIXES", "keyboard").split()
 API = "https://api.appstoreconnect.apple.com"
 
@@ -183,6 +191,107 @@ def ensure_profiles(force_refresh: bool = False) -> None:
         print(f"{name}: {uuid} ({'installed' if active else 'created and installed'})")
 
 
+def ensure_macos_profile(force_refresh: bool = False) -> None:
+    certs = call("GET", query("/v1/certificates", **{"filter[certificateType]": "DEVELOPER_ID_APPLICATION"}))["data"]
+    if not certs:
+        sys.exit("No Developer ID Application certificate found on team.")
+
+    bundles = [
+        b
+        for b in call("GET", query("/v1/bundleIds", **{"filter[identifier]": MACOS_BUNDLE_ID}))["data"]
+        if b["attributes"]["identifier"] == MACOS_BUNDLE_ID
+    ]
+    if bundles:
+        bundle = bundles[0]
+    else:
+        bundle = call(
+            "POST",
+            "/v1/bundleIds",
+            {
+                "data": {
+                    "type": "bundleIds",
+                    "attributes": {
+                        "identifier": MACOS_BUNDLE_ID,
+                        "name": "Chime macOS Input Method",
+                        "platform": "MAC_OS",
+                    },
+                }
+            },
+        )["data"]
+        print(f"{MACOS_BUNDLE_ID}: registered macOS App ID ({bundle['id']})")
+
+    caps = {
+        c["attributes"]["capabilityType"]
+        for c in call("GET", f"/v1/bundleIds/{bundle['id']}/bundleIdCapabilities")["data"]
+    }
+    if "ICLOUD" not in caps:
+        call(
+            "POST",
+            "/v1/bundleIdCapabilities",
+            {
+                "data": {
+                    "type": "bundleIdCapabilities",
+                    "attributes": {
+                        "capabilityType": "ICLOUD",
+                        "settings": [
+                            {
+                                "key": "ICLOUD_VERSION",
+                                "options": [{"key": "XCODE_6", "enabled": True}],
+                            }
+                        ],
+                    },
+                    "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bundle["id"]}}},
+                }
+            },
+        )
+        print(f"{MACOS_BUNDLE_ID}: enabled ICLOUD capability")
+
+    name = f"{MACOS_BUNDLE_ID} Developer ID"
+    named = call("GET", query("/v1/profiles", **{"filter[name]": name, "filter[profileType]": "MAC_APP_DIRECT"}))["data"]
+    active = [] if force_refresh else [p for p in named if p["attributes"]["profileState"] == "ACTIVE"]
+    for stale in named:
+        if stale not in active:
+            call("DELETE", f"/v1/profiles/{stale['id']}")
+
+    profile = (
+        active[0]
+        if active
+        else call(
+            "POST",
+            "/v1/profiles",
+            {
+                "data": {
+                    "type": "profiles",
+                    "attributes": {"name": name, "profileType": "MAC_APP_DIRECT"},
+                    "relationships": {
+                        "bundleId": {"data": {"type": "bundleIds", "id": bundle["id"]}},
+                        "certificates": {"data": [{"type": "certificates", "id": c["id"]} for c in certs]},
+                    },
+                }
+            },
+        )["data"]
+    )
+    content = base64.b64decode(profile["attributes"]["profileContent"])
+    decoded = subprocess.run(["security", "cms", "-D"], input=content, capture_output=True, check=True).stdout
+    pl = plistlib.loads(decoded)
+    uuid = pl["UUID"]
+    ents = pl.get("Entitlements", {})
+    containers = ents.get("com.apple.developer.icloud-container-identifiers") or []
+
+    os.makedirs(os.path.dirname(MACOS_PROFILE_PATH), exist_ok=True)
+    with open(MACOS_PROFILE_PATH, "wb") as f:
+        f.write(content)
+    print(f"{name}: {uuid} -> {MACOS_PROFILE_PATH} ({'installed' if active else 'created and installed'})")
+    if ICLOUD_CONTAINER in containers:
+        print(f"iCloud container {ICLOUD_CONTAINER}: AUTHORIZED in profile!")
+    else:
+        print(
+            f"NOTE: {ICLOUD_CONTAINER} is NOT yet assigned to {MACOS_BUNDLE_ID} (found: {containers}).\n"
+            f"Bind {ICLOUD_CONTAINER} in Apple Developer Portal -> Identifiers -> {MACOS_BUNDLE_ID} -> iCloud -> Configure, "
+            f"then re-run `make macos-profile-refresh && make install-macos`."
+        )
+
+
 def list_builds() -> None:
     apps = call("GET", query("/v1/apps", **{"filter[bundleId]": BUNDLE_ID}))["data"]
     if not apps:
@@ -202,7 +311,9 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "profiles":
         ensure_profiles(force_refresh=("--refresh" in sys.argv[2:]))
+    elif cmd == "macos-profile":
+        ensure_macos_profile(force_refresh=("--refresh" in sys.argv[2:]))
     elif cmd == "builds":
         list_builds()
     else:
-        sys.exit("Usage: asc_ios.py [profiles [--refresh]|builds]")
+        sys.exit("Usage: asc_ios.py [profiles [--refresh]|macos-profile [--refresh]|builds]")

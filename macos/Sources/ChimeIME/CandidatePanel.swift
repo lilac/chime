@@ -404,8 +404,11 @@ public final class CandidatePanel: NSPanel {
         }
         let dy = abs(incomingCaret.minY - locked.minY)
         let dx = abs(incomingCaret.minX - locked.minX)
-        // True line wrap or focus jump (> 16pt vertically or > 260pt horizontally): re-anchor smoothly.
+        // True line wrap or focus jump (> 16pt vertically or > 260pt horizontally — including
+        // Google Docs moving its hidden composition iframe from browser top-left onto the canvas
+        // caret, GitHub #45): re-anchor smoothly and recompute above/below placement.
         if dy > 16.0 || dx > 260.0 {
+            sessionPlacedAbove = nil
             return incomingCaret
         }
         // Same composition line: keep locked vertical baseline (`minY` & `height`) rock-steady and

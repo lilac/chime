@@ -21,7 +21,6 @@ let package = Package(
             path: "Sources/ChimeIME",
             linkerSettings: [
                 .linkedLibrary("chime_ffi"),
-                .linkedLibrary("sqlite3"),
                 .linkedLibrary("c++"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),

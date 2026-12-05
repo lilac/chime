@@ -829,19 +829,16 @@ impl Qwen3RewriteModel {
         &self,
         draft: &str,
         prev_commit: Option<&str>,
-        rag_hits: &[String],
+        _rag_hits: &[String],
     ) -> Result<(VoiceRepairDecision, u64, u64), RewriteError> {
-        let instruction = if rag_hits.is_empty() {
-            crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
-        } else {
-            format!(
-                "{}\nPreferred domain spellings if relevant: {}",
-                crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION,
-                rag_hits.join(", ")
-            )
-        };
+        // Keep the system prompt byte-identical to `VOICE_SELF_REPAIR_INSTRUCTION` so:
+        // 1. `Rewrite-LoRA` stays strictly in-distribution (flight-recorder #760 proved appending
+        //    untrained `Preferred domain spellings:` lines corrupted English time repair), and
+        // 2. The system-prompt KV prefix cache stays 100% warm across consecutive utterances.
+        // Entity spelling grounding runs deterministically in `PhoneticMemoryIndex` / `PackDictRag`.
+        let instruction = crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION;
         let payload = crate::prompt::format_voice_self_repair_input(draft, prev_commit);
-        let prompt = build_qwen3_chatml_prompt(&payload, &instruction, &[]);
+        let prompt = build_qwen3_chatml_prompt(&payload, instruction, &[]);
         let prompt_ids = self.tokenizer.encode_chatml(&prompt);
         if prompt_ids.is_empty() {
             return Ok((VoiceRepairDecision::Keep, 0, 0));

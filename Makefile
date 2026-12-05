@@ -32,6 +32,7 @@ JIEBA_DICT := $(shell ls -1 $(HOME)/.cargo/registry/src/*/jieba-rs-*/src/data/di
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 APP_SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
 INSTALLER_SIGN_IDENTITY ?= $(shell security find-identity -v -p basic 2>/dev/null | sed -n 's/.*"\(Developer ID Installer: .*\)"/\1/p' | head -1)
+MACOS_PROVISION_PROFILE ?= $(HOME)/Library/Developer/Xcode/UserData/Provisioning Profiles/Chime-macOS-DeveloperID.provisionprofile
 ASC_KEYCHAIN_SERVICE ?= chime-asc-key
 NOTARY_PROFILE ?=
 
@@ -197,9 +198,15 @@ macos-bundle: build-core-dict build-icons swift-build
 	@! otool -L "$(APP_BUNDLE)/Contents/MacOS/Chime" | grep -q "libswift_stdio" || { echo "FATAL: Chime still links macOS 26+/15.4+ only libswift_stdio.dylib"; exit 1; }
 	@! strings "$(APP_BUNDLE)/Contents/Resources/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: bundled mlx.metallib targets macOS > 14.0!"; exit 1; }
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
-		echo "Signing $(APP_BUNDLE) with $(APP_SIGN_IDENTITY) (Hardened Runtime + Timestamp)..."; \
-		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)/Contents/MacOS/Chime"; \
-		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
+		ENTS="macos/Resources/Chime.entitlements"; \
+		if [ -f "$(MACOS_PROVISION_PROFILE)" ] && security cms -D -i "$(MACOS_PROVISION_PROFILE)" 2>/dev/null | grep -q "iCloud.app.tyrchen.chime"; then \
+			cp "$(MACOS_PROVISION_PROFILE)" "$(APP_BUNDLE)/Contents/embedded.provisionprofile"; \
+			ENTS="macos/Resources/Chime.icloud.entitlements"; \
+			echo "Embedding macOS Developer ID provisioning profile (iCloud.app.tyrchen.chime enabled)"; \
+		fi; \
+		echo "Signing $(APP_BUNDLE) with $(APP_SIGN_IDENTITY) (Hardened Runtime + Timestamp, $$ENTS)..."; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)/Contents/MacOS/Chime"; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
 		codesign --verify --deep --strict --verbose=2 "$(APP_BUNDLE)"; \
 		! codesign -d --entitlements - "$(APP_BUNDLE)" 2>/dev/null | grep -q get-task-allow || { echo "Refusing get-task-allow entitlement in Developer ID bundle"; exit 1; }; \
 	else \
@@ -214,9 +221,13 @@ macos-lite-bundle: macos-bundle
 	@rm -rf "$(APP_LITE_BUNDLE)/Contents/Resources/neural"
 	@xattr -cr "$(APP_LITE_BUNDLE)"
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
-		echo "Signing lightweight $(APP_LITE_BUNDLE) (omits Resources/neural) with $(APP_SIGN_IDENTITY)..."; \
-		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)/Contents/MacOS/Chime"; \
-		codesign --force --options runtime --timestamp --entitlements macos/Resources/Chime.entitlements --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)"; \
+		ENTS="macos/Resources/Chime.entitlements"; \
+		if [ -f "$(APP_LITE_BUNDLE)/Contents/embedded.provisionprofile" ]; then \
+			ENTS="macos/Resources/Chime.icloud.entitlements"; \
+		fi; \
+		echo "Signing lightweight $(APP_LITE_BUNDLE) (omits Resources/neural, $$ENTS) with $(APP_SIGN_IDENTITY)..."; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)/Contents/MacOS/Chime"; \
+		codesign --force --options runtime --timestamp --entitlements "$$ENTS" --sign "$(APP_SIGN_IDENTITY)" "$(APP_LITE_BUNDLE)"; \
 		codesign --verify --deep --strict --verbose=2 "$(APP_LITE_BUNDLE)"; \
 	else \
 		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(APP_LITE_BUNDLE)"; \
@@ -426,6 +437,12 @@ dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; umask 077; \
 security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" -w | base64 -D > "$$dir/AuthKey_$$key_id.p8"; \
 $(1)
 endef
+
+macos-profile:
+	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py macos-profile
+
+macos-profile-refresh:
+	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py macos-profile --refresh
 
 ios-profiles:
 	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py profiles

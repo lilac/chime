@@ -716,6 +716,389 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
     out
 }
 
+/// First-principles bilingual technical Inverse Text Normalization (ITN) for Pass 2 (`< 0.1 ms`):
+/// 1. Spoken Chinese decimals & percentages (`零点六B` -> `0.6B`, `百分之九十八点八` -> `98.8%`).
+/// 2. Spoken Chinese integers immediately preceding explicit ASCII technical units (`六十四GB` ->
+///    `64GB`, `三bit` -> `3-bit`, `五十一K` -> `51K`, `一百五十一K` -> `151K`, `四K` -> `4K`),
+///    inserting a clean space when adjacent to a preceding ASCII alphanumeric token (`M5 Pro 64GB`,
+///    `3-bit 51K 4-bit`), while NEVER touching idiomatic/prose Chinese numbers (`这两句`,
+///    `明天下午五点`, `第一性原理`, `三言两语`).
+/// 3. Spoken English integers immediately preceding clock/unit suffixes (`four p.m.` -> `4 p.m.`,
+///    `five a.m.` -> `5 a.m.`, `ten percent` -> `10%`, `sixty four GB` -> `64 GB`), while
+///    leaving ordinary English prose (`one of them`, `two people`) completely untouched.
+#[must_use]
+pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
+    let dotted = normalize_spoken_dotted_numbers(input);
+    let pct = normalize_spoken_chinese_percents(&dotted);
+    let zh_tech = normalize_chinese_int_before_ascii_unit(&pct);
+    normalize_english_int_before_clock_or_unit(&zh_tech)
+}
+
+fn parse_zh_int_value(chars: &[char], start: usize) -> Option<(u64, usize)> {
+    let digit_val = |c: char| -> Option<u64> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' | '幺' => Some(1),
+            '二' | '两' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    let unit_val = |c: char| -> Option<u64> {
+        match c {
+            '十' => Some(10),
+            '百' => Some(100),
+            '千' => Some(1000),
+            '万' => Some(10_000),
+            _ => None,
+        }
+    };
+    let mut end = start;
+    while end < chars.len() && (digit_val(chars[end]).is_some() || unit_val(chars[end]).is_some()) {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let slice = &chars[start..end];
+    let has_unit = slice.iter().any(|&c| unit_val(c).is_some());
+    if !has_unit {
+        // Reject single `两` only when followed by non-unit? Here caller already requires an ASCII
+        // tech unit right after `end`, so `两GB -> 2GB`, `六十四GB -> 64GB`, `五十一K -> 51K` work.
+        let mut acc = 0u64;
+        for &c in slice {
+            let d = digit_val(c)?;
+            acc = acc.checked_mul(10)?.checked_add(d)?;
+        }
+        return Some((acc, end));
+    }
+    let mut section = 0u64;
+    let mut total = 0u64;
+    let mut cur: Option<u64> = None;
+    for &c in slice {
+        if let Some(d) = digit_val(c) {
+            cur = Some(d);
+        } else if let Some(u) = unit_val(c) {
+            if u == 10_000 {
+                section = section.checked_add(cur.unwrap_or(0))?;
+                let mult = if section == 0 { 1 } else { section };
+                total = total.checked_add(mult.checked_mul(10_000)?)?;
+                section = 0;
+                cur = None;
+            } else {
+                let mult = cur.unwrap_or(1);
+                section = section.checked_add(mult.checked_mul(u)?)?;
+                cur = None;
+            }
+        }
+    }
+    if let Some(rem) = cur {
+        section = section.checked_add(rem)?;
+    }
+    Some((total.checked_add(section)?, end))
+}
+
+fn normalize_spoken_chinese_percents(input: &str) -> String {
+    if !input.contains("百分之") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        if i + 3 < n && chars[i] == '百' && chars[i + 1] == '分' && chars[i + 2] == '之' {
+            let num_start = i + 3;
+            if chars[num_start].is_ascii_digit() {
+                let mut end = num_start;
+                while end < n && (chars[end].is_ascii_digit() || chars[end] == '.') {
+                    end += 1;
+                }
+                for &c in &chars[num_start..end] {
+                    out.push(c);
+                }
+                out.push('%');
+                i = end;
+                continue;
+            }
+            if let Some((val, end)) = parse_zh_int_value(&chars, num_start) {
+                out.push_str(&val.to_string());
+                out.push('%');
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Matches an explicit ASCII technical unit starting at `chars[pos]` (allowing optional single
+/// space before the unit) and returns `(canonical_unit, next_char_idx, hyphenate_bit)`.
+fn match_ascii_tech_unit(chars: &[char], pos: usize) -> Option<(String, usize, bool)> {
+    let mut ustart = pos;
+    if chars.get(ustart) == Some(&' ') {
+        ustart += 1;
+    }
+    if ustart >= chars.len() || !chars[ustart].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut uend = ustart;
+    while uend < chars.len() && chars[uend].is_ascii_alphabetic() {
+        uend += 1;
+    }
+    // Require non-alphanumeric boundary after the unit (never match `bitter` or `Kind`).
+    if chars
+        .get(uend)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        return None;
+    }
+    let raw: String = chars[ustart..uend].iter().collect();
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bit" | "bits") {
+        return Some((lower, uend, true));
+    }
+    // Multi-letter case-insensitive tech units (`GB`, `MB`, `KB`, `TB`, `Hz`, `ms`, `fps`, `dB`, ...).
+    let canonical = match lower.as_str() {
+        "gb" => Some("GB"),
+        "mb" => Some("MB"),
+        "kb" => Some("KB"),
+        "tb" => Some("TB"),
+        "pb" => Some("PB"),
+        "gib" => Some("GiB"),
+        "mib" => Some("MiB"),
+        "kib" => Some("KiB"),
+        "hz" => Some("Hz"),
+        "khz" => Some("kHz"),
+        "mhz" => Some("MHz"),
+        "ghz" => Some("GHz"),
+        "ms" => Some("ms"),
+        "us" => Some("us"),
+        "ns" => Some("ns"),
+        "fps" => Some("fps"),
+        "px" => Some("px"),
+        "pt" => Some("pt"),
+        "db" => Some("dB"),
+        "cu" => Some("CU"),
+        "nm" => Some("nm"),
+        "mm" => Some("mm"),
+        "cm" => Some("cm"),
+        "km" => Some("km"),
+        "kg" => Some("kg"),
+        _ => None,
+    };
+    if let Some(c) = canonical {
+        return Some((c.to_string(), uend, false));
+    }
+    // Single uppercase scale/metric units (`K`, `M`, `G`, `T`, `B`, `W`, `V`, `A`) only when
+    // strictly uppercase so lowercase English words (`a`, `m`) never trigger.
+    if matches!(raw.as_str(), "K" | "M" | "G" | "T" | "B" | "W" | "V" | "A") {
+        return Some((raw, uend, false));
+    }
+    None
+}
+
+fn normalize_chinese_int_before_ascii_unit(input: &str) -> String {
+    if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut i = 0usize;
+    while i < n {
+        // Never convert ordinal prefixes (`第一A`, `第三B`).
+        let prev_is_ordinal = i > 0 && chars[i - 1] == '第';
+        if !prev_is_ordinal
+            && let Some((val, num_end)) = parse_zh_int_value(&chars, i)
+            && let Some((unit, unit_end, hyphen_bit)) = match_ascii_tech_unit(&chars, num_end)
+        {
+            if out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                out.push(' ');
+            }
+            out.push_str(&val.to_string());
+            if hyphen_bit {
+                out.push('-');
+            }
+            out.push_str(&unit);
+            i = unit_end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_en_number_word(lower: &str) -> Option<u64> {
+    match lower {
+        "zero" => Some(0),
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn normalize_english_int_before_clock_or_unit(input: &str) -> String {
+    if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        if !bytes[i].is_ascii_alphabetic() {
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let w1_start = i;
+        while i < n && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let w1 = &input[w1_start..i];
+        let w1_low = w1.to_ascii_lowercase();
+        let prev_is_word = w1_start > 0
+            && (bytes[w1_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[w1_start - 1], b'-' | b'\''));
+        if !prev_is_word && let Some(v1) = parse_en_number_word(&w1_low) {
+            let mut val = v1;
+            let mut num_end = i;
+            // Optional compound tens + ones (`sixty four`, `twenty-five`).
+            if v1 >= 20
+                && v1 % 10 == 0
+                && num_end + 1 < n
+                && matches!(bytes[num_end], b' ' | b'-')
+            {
+                let w2_start = num_end + 1;
+                let mut w2_end = w2_start;
+                while w2_end < n && bytes[w2_end].is_ascii_alphabetic() {
+                    w2_end += 1;
+                }
+                if w2_end > w2_start {
+                    let w2_low = input[w2_start..w2_end].to_ascii_lowercase();
+                    if let Some(v2) = parse_en_number_word(&w2_low)
+                        && (1..=9).contains(&v2)
+                    {
+                        val += v2;
+                        num_end = w2_end;
+                    }
+                }
+            }
+            // Check explicit clock/unit right after a single space (`p.m.`, `a.m.`, `pm`, `am`,
+            // `percent`, `%`, `GB`, `MB`, `KB`, `TB`, `ms`, `Hz`, `fps`, `bit`, `bits`).
+            if num_end < n && bytes[num_end] == b' ' {
+                let tail = &input[num_end + 1..];
+                let tail_low = tail.to_ascii_lowercase();
+                let clock_match = ["p.m.", "a.m.", "pm", "am"].iter().find_map(|&m| {
+                    if tail_low.starts_with(m) {
+                        let after = tail.as_bytes().get(m.len()).copied();
+                        if after.is_none_or(|b| !b.is_ascii_alphanumeric()) {
+                            return Some((&tail[..m.len()], num_end + 1 + m.len()));
+                        }
+                    }
+                    None
+                });
+                if let Some((clk, after_clk)) = clock_match {
+                    out.push_str(&val.to_string());
+                    out.push(' ');
+                    out.push_str(clk);
+                    i = after_clk;
+                    continue;
+                }
+                if tail_low.starts_with("percent")
+                    && tail
+                        .as_bytes()
+                        .get(7)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+                {
+                    out.push_str(&val.to_string());
+                    out.push('%');
+                    i = num_end + 1 + 7;
+                    continue;
+                }
+                let unit_match = ["gb", "mb", "kb", "tb", "ms", "hz", "khz", "mhz", "ghz", "fps"]
+                    .iter()
+                    .find_map(|&u| {
+                        if tail_low.starts_with(u)
+                            && tail
+                                .as_bytes()
+                                .get(u.len())
+                                .is_none_or(|b| !b.is_ascii_alphanumeric())
+                        {
+                            return Some((&tail[..u.len()], num_end + 1 + u.len()));
+                        }
+                        None
+                    });
+                if let Some((u_orig, after_u)) = unit_match {
+                    out.push_str(&val.to_string());
+                    out.push(' ');
+                    out.push_str(u_orig);
+                    i = after_u;
+                    continue;
+                }
+                if (tail_low.starts_with("bits")
+                    && tail
+                        .as_bytes()
+                        .get(4)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric()))
+                    || (tail_low.starts_with("bit")
+                        && tail
+                            .as_bytes()
+                            .get(3)
+                            .is_none_or(|b| !b.is_ascii_alphanumeric()))
+                {
+                    let ulen = if tail_low.starts_with("bits") { 4 } else { 3 };
+                    out.push_str(&val.to_string());
+                    out.push('-');
+                    out.push_str(&tail_low[..ulen]);
+                    i = num_end + 1 + ulen;
+                    continue;
+                }
+            }
+        }
+        out.push_str(w1);
+    }
+    out
+}
+
 /// Repairs obvious ASR pause-induced mid-clause periods (`但是。这个` -> `但是，这个`,
 /// `改输入法的。一些` -> `改输入法的一些`, `去掉很多。口语化的` -> `去掉很多口语化的`),
 /// repeated spoken stutters (`那个那个` -> `那个`, `输输出` -> `输出`, `古籍，古籍字` -> `古籍字`),
@@ -1198,5 +1581,30 @@ mod tests {
         assert_eq!(clean_transcript("是吗？。"), "是吗？");
         assert_eq!(clean_transcript("真的吗！？"), "真的吗！");
         assert_eq!(clean_transcript("等等...好吧。"), "等等...好吧。");
+    }
+
+    #[test]
+    fn bilingual_technical_itn_normalizes_specs_and_preserves_prose() {
+        assert_eq!(
+            super::normalize_bilingual_technical_itn(
+                "底层语音模型升级，M5 Pro六十四GB释放实力，三bit五十一K四bit完整一百五十一K词表。"
+            ),
+            "底层语音模型升级，M5 Pro 64GB释放实力，3-bit 51K 4-bit完整151K词表。"
+        );
+        assert_eq!(
+            super::normalize_bilingual_technical_itn("Let's have a meeting, four p.m. tomorrow."),
+            "Let's have a meeting, 4 p.m. tomorrow."
+        );
+        assert_eq!(
+            super::normalize_bilingual_technical_itn("古希腊的都可以生成四K，准确率百分之九十八点八。"),
+            "古希腊的都可以生成4K，准确率98.8%。"
+        );
+        // Natural prose & idiomatic Chinese/English numbers must stay untouched.
+        assert_eq!(
+            super::normalize_bilingual_technical_itn(
+                "我们明天下午五点开个小会，看看这两句，从第一性原理出发，one of two people。"
+            ),
+            "我们明天下午五点开个小会，看看这两句，从第一性原理出发，one of two people。"
+        );
     }
 }

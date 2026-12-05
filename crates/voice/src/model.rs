@@ -154,6 +154,12 @@ struct LoraAdapterConfig {
     scale: Option<f32>,
     alpha: Option<f32>,
     rank: Option<usize>,
+    /// Expected base-pack quantization signature (e.g. `"a4e6d3-g64"`). When present, the adapter
+    /// is skipped on any base pack whose quantization parity differs so a `LoRA` trained for one
+    /// checkpoint (`Pro S2.2 3-bit`) can never corrupt another (`Stock 1.7B 4-bit 151K`).
+    quant_parity: Option<String>,
+    /// Optional expected vocabulary size of the target base pack.
+    vocab_size: Option<usize>,
 }
 
 /// Linear projection backed by shared [`chime_mlx::Linear`] plus optional bias and static FP16
@@ -223,7 +229,11 @@ type LoraOverlayMap = HashMap<String, Vec<LoraOverlay>>;
 /// sorted `dir/adapters/*.safetensors`, e.g. accent packs, domain packs, and personal on-device
 /// MLX `LoRA`) without modifying the base quantized `model.safetensors`.
 #[allow(clippy::too_many_lines)]
-fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), VoiceError> {
+fn load_lora_overlays(
+    dir: &Path,
+    base_quant_parity: &str,
+    base_vocab_size: usize,
+) -> Result<(LoraOverlayMap, Vec<String>), VoiceError> {
     let mut adapter_files: Vec<std::path::PathBuf> = Vec::new();
     let single = dir.join("lora.safetensors");
     if single.is_file() {
@@ -263,6 +273,17 @@ fn load_lora_overlays(dir: &Path) -> Result<(LoraOverlayMap, Vec<String>), Voice
         } else {
             LoraAdapterConfig::default()
         };
+        if let Some(ref expected_qp) = cfg.quant_parity
+            && !expected_qp.trim().is_empty()
+            && !expected_qp.trim().eq_ignore_ascii_case(base_quant_parity)
+        {
+            continue;
+        }
+        if let Some(expected_vocab) = cfg.vocab_size
+            && expected_vocab != base_vocab_size
+        {
+            continue;
+        }
 
         let tensors = Array::load_safetensors(&path)
             .map_err(|e| VoiceError::Mlx(format!("failed loading LoRA {}: {e}", path.display())))?;
@@ -488,6 +509,7 @@ impl Qwen3AsrEngine {
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
         configure_metallib(dir);
+        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
 
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
@@ -509,14 +531,15 @@ impl Qwen3AsrEngine {
 
         let mut raw = Array::load_safetensors(&st_path)
             .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
-        let (mut lora_map, lora_names) = load_lora_overlays(dir)?;
-        let active_lora_count = lora_names.len();
-        let model_version = resolve_model_version(dir, &lora_names);
-
         let gs = cfg.quantization.group_size;
         let abits = cfg.quantization.audio_bits;
         let ebits = cfg.quantization.embed_bits;
         let dbits = cfg.quantization.decoder_bits;
+        let base_quant_parity = format!("a{abits}e{ebits}d{dbits}-g{gs}");
+        let (mut lora_map, lora_names) =
+            load_lora_overlays(dir, &base_quant_parity, cfg.text.vocab_size)?;
+        let active_lora_count = lora_names.len();
+        let model_version = resolve_model_version(dir, &lora_names);
 
         let conv_w = [
             take_tensor(&mut raw, "audio_tower.conv2d1.weight")?,

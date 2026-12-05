@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(st.map_punctuation(b'"', None), Some("”"));
         assert_eq!(st.map_punctuation(b'\'', None), Some("’"));
         assert_eq!(st.map_punctuation(b'.', Some('3')), Some("."));
-        for b in [b'[', b']', b'{', b'}'] {
+        for b in *b"[]{}" {
             assert!(PunctuationState::triggers_preedit_commit(b));
         }
     }

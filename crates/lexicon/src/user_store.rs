@@ -725,11 +725,16 @@ impl UserStore {
             for (rej, pref, count) in entries {
                 if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
                     #[allow(clippy::cast_precision_loss)]
-                    let strength = 2.10 + ((*count).min(8) as f32) * 1.25;
+                    let pref_bonus = 1.45 + ((*count).min(6) as f32) * 0.75;
+                    // Keep the negative penalty bounded so a single rejection demotes the
+                    // rejected word below the preferred choice without banishing it off every
+                    // candidate page (GitHub #49).
+                    #[allow(clippy::cast_precision_loss)]
+                    let rej_penalty = (0.75 + ((*count).min(4) as f32) * 0.35).min(2.15);
                     if surface == pref {
-                        delta += strength;
+                        delta += pref_bonus;
                     } else if surface == rej {
-                        delta -= strength;
+                        delta -= rej_penalty;
                     }
                 }
             }
