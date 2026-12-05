@@ -97,6 +97,7 @@ use chime_candle::{
     loader::RawTensors,
     lora::{LoraOverlay, apply_loras},
     norm::layer_norm,
+    ops::{linear_gelu, linear_residual},
     quant::{Linear, QuantSpec},
 };
 
@@ -183,6 +184,10 @@ struct AudioLinear {
     loras: Vec<LoraOverlay>,
     /// The factor of every overlay: 1 (the scale is part of the matrices).
     ones: Vec<f32>,
+    /// The projection with its bias, for the fused products (`ops::linear_gelu`,
+    /// `ops::linear_residual`: bias, GELU or residual inside the product kernel), when no overlay
+    /// is mounted.
+    fused: Option<Linear>,
 }
 
 impl AudioLinear {
@@ -216,12 +221,38 @@ impl AudioLinear {
             }
         }
         let ones = vec![1.0; loras.len()];
+        let fused = match (&base, loras.is_empty()) {
+            (Linear::Affine { w, bias: None }, true) => Some(Linear::Affine {
+                w: w.clone(),
+                bias: bias.clone(),
+            }),
+            _ => None,
+        };
         Ok(Self {
             base,
             bias,
             loras,
             ones,
+            fused,
         })
+    }
+
+    /// `gelu(self.forward(x))`, with the bias and the GELU inside the product kernel where there is
+    /// one.
+    fn forward_gelu(&self, x: &Tensor) -> DeviceResult<Tensor> {
+        match &self.fused {
+            Some(fused) => linear_gelu(x, fused),
+            None => gelu(&self.forward(x)?),
+        }
+    }
+
+    /// `residual + self.forward(x)`, with the bias and the residual inside the product kernel where
+    /// there is one.
+    fn forward_residual(&self, x: &Tensor, residual: &Tensor) -> DeviceResult<Tensor> {
+        match &self.fused {
+            Some(fused) => linear_residual(x, fused, residual),
+            None => residual.add(&self.forward(x)?),
+        }
     }
 
     fn forward(&self, x: &Tensor) -> DeviceResult<Tensor> {
@@ -637,15 +668,16 @@ impl EncoderLayer {
         let attn = sdpa(&query, &key, &value, scale, mask)?
             .transpose(1, 2)?
             .reshape((batch, seq, dim))?;
-        let h_attn = x.add(&self.out.forward(&attn)?)?;
+        let h_attn = self.out.forward_residual(&attn, x)?;
         let hn = layer_norm(
             &h_attn,
             &self.final_ln_w,
             Some(&self.final_ln_b),
             LAYER_NORM_EPS,
         )?;
-        let ff = self.fc2.forward(&gelu(&self.fc1.forward(&hn)?)?)?;
-        let h_out = h_attn.add(&ff)?;
+        let h_out = self
+            .fc2
+            .forward_residual(&self.fc1.forward_gelu(&hn)?, &h_attn)?;
         Ok((h_attn, h_out))
     }
 }
@@ -3540,6 +3572,7 @@ mod tests {
                             bias: bias.as_ref().map(|b| b.narrow(0, i * dim, dim).unwrap()),
                             loras: Vec::new(),
                             ones: Vec::new(),
+                            fused: None,
                         }
                     });
                     layer.qkv = QkvProjections::Split(Box::new(parts));
