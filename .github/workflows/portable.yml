@@ -33,7 +33,7 @@ name: Portable backends (manual)
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a
 # writable volume because cargo rewrites Cargo.lock; while the candle fork is consumed through the
-# untracked `.cargo/config.toml` patch, mount the fork at the path that file names, read-only:
+# untracked `.cargo/config.local.toml` patch, mount the fork at the path that file names, read-only:
 #   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
 #     -v /path/to/candle-fork:/path/to/candle-fork:ro docker.io/library/rust:1.100.0-bookworm bash -c '
 #       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
