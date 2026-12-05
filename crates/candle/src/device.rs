@@ -139,12 +139,44 @@ fn apply_cache_limit(device: &Device) {
 #[cfg(not(target_vendor = "apple"))]
 fn apply_cache_limit(_device: &Device) {}
 
+/// The environment variables that turn on Metal's validation layers: the API validation, which
+/// wraps the device in a debug device (`METAL_DEVICE_WRAPPER_TYPE` is its older name), and the
+/// shader validation, which instruments the kernels.
+#[cfg(target_vendor = "apple")]
+const VALIDATION_LAYER_ENV: [&str; 3] = [
+    "MTL_DEBUG_LAYER",
+    "METAL_DEVICE_WRAPPER_TYPE",
+    "MTL_SHADER_VALIDATION",
+];
+
+/// Whether a validation layer is on, given the environment as `var`: any of
+/// [`VALIDATION_LAYER_ENV`] set to something other than nothing, `0`, `off`, `false` or `no`.
+#[cfg(target_vendor = "apple")]
+fn validation_layers_on(var: impl Fn(&str) -> Option<String>) -> bool {
+    VALIDATION_LAYER_ENV.iter().any(|name| {
+        var(name).is_some_and(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
 /// Turns on the file of compiled pipelines of `device` when [`enable_pipeline_cache`] asked for it
 /// (`CANDLE_METAL_PIPELINE_CACHE=off` says no). Best effort: without the file the pipelines are
 /// compiled as usual.
+///
+/// Not under Metal's validation layers (`MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`): the debug
+/// device crashes (SIGSEGV inside `-[_MTLBinaryArchive loadFromURL:error:]`) when it loads a file
+/// that a process without the layers wrote, which is the file of every normal run, and a file that
+/// was written under the layers gives no hit to a process without them. A debugging session
+/// compiles the pipelines as usual and leaves the file alone.
 #[cfg(target_vendor = "apple")]
 fn apply_pipeline_cache(device: &Device) {
-    if !PIPELINE_CACHE.load(Ordering::SeqCst) {
+    if !PIPELINE_CACHE.load(Ordering::SeqCst)
+        || validation_layers_on(|name| std::env::var(name).ok())
+    {
         return;
     }
     if let Ok(metal) = device.as_metal_device() {
@@ -598,6 +630,33 @@ mod tests {
         CandleBackend::set_cache_limit(256 << 20);
         CandleBackend::clear_cache();
         CandleBackend::configure(std::path::Path::new("."));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_validation_layers_are_recognised_by_their_environment_variables() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert!(!validation_layers_on(env(&[])));
+        for name in VALIDATION_LAYER_ENV {
+            let on: &'static [(&'static str, &'static str)] = match name {
+                "MTL_DEBUG_LAYER" => &[("MTL_DEBUG_LAYER", "1")],
+                "METAL_DEVICE_WRAPPER_TYPE" => &[("METAL_DEVICE_WRAPPER_TYPE", "1")],
+                _ => &[("MTL_SHADER_VALIDATION", "1")],
+            };
+            assert!(validation_layers_on(env(on)), "{name}=1 is on");
+        }
+        assert!(validation_layers_on(env(&[("MTL_DEBUG_LAYER", " TRUE ")])));
+        for off in ["", "0", "off", "False", " no "] {
+            let var = move |name: &str| (name == "MTL_DEBUG_LAYER").then(|| off.to_string());
+            assert!(!validation_layers_on(var), "`{off}` is off");
+        }
     }
 
     #[test]
