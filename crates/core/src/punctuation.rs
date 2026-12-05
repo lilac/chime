@@ -35,6 +35,8 @@ impl PunctuationState {
             b')' => Some("）"),
             b'[' => Some("【"),
             b']' => Some("】"),
+            b'{' => Some("「"),
+            b'}' => Some("」"),
             b'<' => Some("《"),
             b'>' => Some("》"),
             b'^' => Some("……"),
@@ -75,6 +77,8 @@ impl PunctuationState {
                 | b')'
                 | b'['
                 | b']'
+                | b'{'
+                | b'}'
                 | b'<'
                 | b'>'
                 | b'"'
@@ -93,5 +97,26 @@ mod tests {
         assert_eq!(st.map_punctuation(b'"', None), Some("”"));
         assert_eq!(st.map_punctuation(b'.', Some('3')), Some("."));
         assert_eq!(st.map_punctuation(b'.', Some('好')), Some("。"));
+    }
+
+    #[test]
+    fn test_corner_quotes_preserve_brackets_and_smart_quote_state() {
+        let mut st = PunctuationState::default();
+        assert_eq!(st.map_punctuation(b'"', None), Some("“"));
+        assert_eq!(st.map_punctuation(b'\'', None), Some("‘"));
+        for prev in [None, Some('中'), Some('3')] {
+            assert_eq!(st.map_punctuation(b'{', prev), Some("「"));
+            assert_eq!(st.map_punctuation(b'{', prev), Some("「"));
+            assert_eq!(st.map_punctuation(b'}', prev), Some("」"));
+            assert_eq!(st.map_punctuation(b'}', prev), Some("」"));
+        }
+        assert_eq!(st.map_punctuation(b'[', None), Some("【"));
+        assert_eq!(st.map_punctuation(b']', None), Some("】"));
+        assert_eq!(st.map_punctuation(b'"', None), Some("”"));
+        assert_eq!(st.map_punctuation(b'\'', None), Some("’"));
+        assert_eq!(st.map_punctuation(b'.', Some('3')), Some("."));
+        for b in [b'[', b']', b'{', b'}'] {
+            assert!(PunctuationState::triggers_preedit_commit(b));
+        }
     }
 }

@@ -3718,6 +3718,129 @@ mod tests {
     }
 
     #[test]
+    fn test_corner_quotes_commit_preedit_with_or_without_bracket_paging() {
+        for paging in [false, true] {
+            for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+                let mut engine = ChimeEngine::default();
+                let mut cfg = engine.config().clone();
+                cfg.bracket_paging = paging;
+                engine
+                    .update_config(cfg)
+                    .unwrap_or_else(|_| std::process::abort());
+                let sid = engine.create_session("md.obsidian");
+                let shifted = KeyEvent {
+                    shift: true,
+                    ..key(ascii, code)
+                };
+                let idle = engine.process_key(sid, shifted, 100);
+                assert!(idle.handled);
+                assert_eq!(idle.committed_text, quote);
+                assert!(!idle.inline_english_mode);
+                engine.reset_session(sid);
+                for b in *b"nihao" {
+                    let _ = engine.process_key(sid, key(b, 0), 100);
+                }
+                let resp = engine.process_key(sid, shifted, 100);
+                assert!(resp.handled);
+                assert_eq!(resp.committed_text, format!("你好{quote}"));
+                assert!(resp.preedit_text.is_empty());
+                assert!(resp.candidates.is_empty());
+                assert!(!resp.inline_english_mode);
+            }
+        }
+    }
+
+    #[test]
+    fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
+        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+            let mut engine = ChimeEngine::default();
+            let mut cfg = engine.config().clone();
+            cfg.bracket_paging = true;
+            cfg.pangu_spacing = false;
+            engine
+                .update_config(cfg)
+                .unwrap_or_else(|_| std::process::abort());
+            let sid = engine.create_session("md.obsidian");
+            for b in *b"shi" {
+                let _ = engine.process_key(sid, key(b, 0), 100);
+            }
+            let next = engine.process_key(sid, key(b']', 0x1E), 100);
+            assert_eq!(next.page_index, 1);
+            assert!(next.committed_text.is_empty());
+            let prev = engine.process_key(sid, key(b'[', 0x21), 100);
+            assert_eq!(prev.page_index, 0);
+            assert!(prev.committed_text.is_empty());
+            let paged = engine.process_key(sid, key(b']', 0x1E), 100);
+            assert_eq!(paged.page_index, 1);
+            let selected = paged.candidates[paged.highlighted_index].text.clone();
+            let resp = engine.process_key(
+                sid,
+                KeyEvent {
+                    shift: true,
+                    ..key(ascii, code)
+                },
+                100,
+            );
+            assert!(resp.handled);
+            assert_eq!(resp.committed_text, format!("{selected}{quote}"));
+            assert!(resp.preedit_text.is_empty());
+            assert!(resp.candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_corner_quotes_respect_punctuation_and_english_modes() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("md.obsidian");
+        assert!(!engine.toggle_punctuation(sid).chinese_punctuation);
+        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            let resp = engine.process_key(sid, event, 100);
+            assert!(!resp.handled);
+            assert!(resp.committed_text.is_empty());
+        }
+        assert!(engine.toggle_punctuation(sid).chinese_punctuation);
+        assert!(engine.toggle_inline_english(sid).inline_english_mode);
+        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            let resp = engine.process_key(sid, event, 100);
+            assert!(!resp.handled);
+            assert!(resp.committed_text.is_empty());
+            assert!(resp.inline_english_mode);
+        }
+        assert!(!engine.toggle_inline_english(sid).inline_english_mode);
+        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
+            let event = KeyEvent {
+                shift: true,
+                ..key(ascii, code)
+            };
+            for bypass in [
+                KeyEvent {
+                    has_command_or_ctrl: true,
+                    ..event
+                },
+                KeyEvent {
+                    secure_input: true,
+                    ..event
+                },
+            ] {
+                let resp = engine.process_key(sid, bypass, 100);
+                assert!(!resp.handled);
+                assert!(resp.committed_text.is_empty());
+            }
+            let resp = engine.process_key(sid, event, 100);
+            assert!(resp.handled);
+            assert_eq!(resp.committed_text, quote);
+        }
+    }
+
+    #[test]
     fn test_should_rollback_typo_correction_on_tab_and_support_step_by_step_prefix() {
         let mut engine = ChimeEngine::default();
         let sid = engine.create_session("md.obsidian");
