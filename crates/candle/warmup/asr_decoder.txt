@@ -5,17 +5,16 @@ AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0	#define AFFINE_BITS 8\n#define AFFI
 Gemm	gemm_nt_f16_f16_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:1,300=b:0	
 AffineQuantized	affine_gather_dequantize		#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 Reduce	rmsnorm_f16		
-Binary	bmul_f16_rstrided		
-Reduce	rope_rows_f16_f32		
-Indexing	kv_append_rows_w16		
+QkNormRope	qk_norm_rope_kv_append_float16_128	40=b:1,41=b:1	
 Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:0,201=b:0,300=b:0,301=b:1	
 Unary	silu_f16_strided		
+Binary	bmul_f16_rstrided		
 AffineQuantized	affine_qmv1_r2_s2	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 Reduce	fast_argmax_f16		
 AffineQuantized	affine_qmv1_r1_s2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
-Binary	bmul_f16		
 Sdpa	sdpa_vector_float16_t_128	20=b:0,22=b:0	
 Unary	silu_f16		
+Binary	bmul_f16		
 Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:0,201=b:1,300=b:0,301=b:1	
 Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:1,201=b:1,300=b:0,301=b:1	
 AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n

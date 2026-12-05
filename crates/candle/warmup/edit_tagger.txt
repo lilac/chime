@@ -1,9 +1,9 @@
 # candle-metal pipelines v1
 Cast	cast_bf16_f32		
-Unary	copy2d_f32		
-Unary	const_set_f32		
 Unary	copy2d_u32		
 Unary	copy2d_bf16		
+Unary	copy2d_f32		
+Unary	const_set_f32		
 Binary	badd_f32		
 AffineQuantized	affine_gather_dequantize		#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S float\n
 Reduce	rmsnorm_f32		
@@ -31,3 +31,4 @@ Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1
 Sdpa	steel_attention_float32_bq32_bk16_bd128_wm4_wn1_maskfloat32	200=b:1,201=b:1,300=b:0,301=b:0	
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
 AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_wide_6	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n

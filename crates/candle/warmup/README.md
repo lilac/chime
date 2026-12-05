@@ -14,10 +14,10 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 
 | manifest | engine | pipelines |
 |---|---|---:|
-| `pinyin_lm.txt` | Pinyin reranker: beam steps, prefix cache, candidate scoring, LoRA, heads | 75 |
-| `edit_tagger.txt` | edit tagger, F32 and BF16 backbones | 32 |
+| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 33 |
 | `audio_tower.txt` | audio tower of the ASR engine | 27 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs: what the engine creates besides the audio tower's pipelines | 51 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append: what the engine creates besides the audio tower's pipelines | 50 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder | 37 |
 
 ## What the three layers do (cold start of the Metal kernels)
@@ -122,19 +122,30 @@ the variable through `env`:
 
 ```sh
 export CHIME_MODELS=$CHIME_PORT/models CHIME_GOLDEN_DIR=$CHIME_PORT/golden/neural
+# The warm-up itself must be off while recording: otherwise the pipelines of the manifests that are
+# being replaced are created by it and recorded again, whether the engine uses them or not.
+export CHIME_CANDLE_PREWARM=0
 rec() { file=$1; shift; env CANDLE_METAL_RECORD_PIPELINES=$file "$@"; }
+D=$CHIME_MODELS/app/Chime.app/Contents/Resources/core.imedict N=$CHIME_MODELS/base/neural
 
-# pinyin_lm: 200 queries of dev_suite through the Route-A beam search, the real goldens of the
-# engine (prefix cache, LoRA, heads), the kit's own step benchmark
-rec pinyin_cli.txt chime bench dev200.tsv --route-a --beam-width 8 --backend candle \
-    --dict $CHIME_MODELS/app/Chime.app/Contents/Resources/core.imedict --neural $CHIME_MODELS/base/neural
+# pinyin_lm: queries of dev_suite and test_holdout through the Route-A beam search, whole sentences
+# and keystroke by keystroke (--incremental), the contextual suite and a suite of left contexts of 60 to
+# 700 characters (the long single row of the attention), the real goldens of the engine (prefix cache,
+# LoRA) and of the heads (SmartPunct and the EAGLE ghost run in f32), the kit's own step benchmark
+rec pinyin_cli.txt chime bench dev200.tsv --route-a --beam-width 8 --backend candle --dict $D --neural $N
+rec pinyin_incr.txt chime bench dev60.tsv --route-a --beam-width 8 --incremental --backend candle --dict $D --neural $N
+#   (likewise holdout200.tsv, contextual_open_suite.tsv and long.tsv, whole and with --incremental)
 rec pinyin_goldens.txt <chime-neural test binary> --exact candle::tests::candle_reproduces_the_shared_real_goldens
+rec pinyin_heads1.txt <chime-neural test binary> --exact candle::heads::tests::the_heads_on_the_real_backbone_reproduce_the_ghost_e2e_goldens
+#   (likewise the_punct_head_reproduces_the_smart_punct_goldens and the_candle_reranker_reproduces_the_ghost_texts_of_the_oracle)
 rec pinyin_kit.txt kit_bench cold
 
-# edit_tagger: both backbone dtypes
-rec tagger_lat.txt env CHIME_TIMING_ITERS=1 CHIME_TIMING_ARMS=metal-f32,metal-bf16 <chime-voice test binary> \
+# edit_tagger: the F32 backbone, which is what the engine computes in on every device (default_dtype); the
+# bf16 and f16 arms of the tagger tests are comparisons, not product paths, and their libraries are not
+# precompiled: do not record them
+rec tagger_lat.txt env CHIME_TIMING_ITERS=3 CHIME_TIMING_ARMS=metal-f32 <chime-voice test binary> \
     --ignored --exact candle::tests::tagger::tagger_latency_per_tag_call
-rec tagger_gate.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_tensors_match_the_real_engine_on_cpu_and_metal
+rec tagger_dec.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_decisions_equal_the_real_engine_dump
 
 # audio_tower
 rec audio_bench.txt <chime-voice test binary> --ignored --exact candle::audio_tower::tests::bench_audio_tower_on_the_15s_clip
@@ -145,9 +156,9 @@ rec rewrite_nolora.txt <chime-rewrite test binary> --ignored --exact candle::tes
 rec rewrite_lora.txt <chime-rewrite test binary> --ignored --exact candle::tests::latency::candle_lora
 rec rewrite_gold.txt <chime-rewrite test binary> --exact candle::tests::golden::r2_the_three_greedy_rewrites_with_lora_equal_mlx
 
-# asr_decoder (the ASR engine of the WS-V2 branch: the pipelines of its whole run on both packs, 0.6B and
-# Pro, minus the ones that audio_tower.txt has already): the gates that run PCM -> mel -> audio tower ->
-# decoder on the real packs and the streaming and verification invariants, GPU only
+# asr_decoder (the ASR engine: the pipelines of its whole run on both packs, 0.6B and Pro, minus the
+# ones that audio_tower.txt has already): the gates that run PCM -> mel -> audio tower -> decoder on the
+# real packs and the streaming and verification invariants, GPU only
 export CHIME_VOICE_GOLDEN_DIR=$CHIME_PORT/golden/voice CHIME_AUDIO_DIR=$CHIME_PORT/audio CHIME_REQUIRE_FIXTURES=1 CHIME_TEST_DEVICES=gpu
 for t in gates::v2_2_greedy_ids_0_6b gates::v2_2_greedy_ids_pro gates::v2_1_decoder_rows_0_6b gates::v2_1_decoder_rows_pro \
          invariants::v2_3_deliver_speculative_equals_greedy_{0_6b,pro} invariants::v2_3_preview_verification_equals_cold_greedy_{0_6b,pro} \
@@ -155,6 +166,11 @@ for t in gates::v2_2_greedy_ids_0_6b gates::v2_2_greedy_ids_pro gates::v2_1_deco
   rec asr_${t##*::}.txt <chime-voice test binary> --exact candle::tests::$t
 done
 
-pipeline_manifest merge pinyin_cli.txt pinyin_goldens.txt pinyin_kit.txt > pinyin_lm.txt   # likewise the others
+pipeline_manifest merge pinyin_*.txt > pinyin_lm.txt   # likewise the others
 pipeline_manifest merge asr_*.txt > asr_all.txt   # and asr_decoder.txt is asr_all.txt without the lines of audio_tower.txt
 ```
+
+A manifest is complete when a workload that was not used for recording creates no pipeline after the
+warm-up: record the pipelines of such a run with the warm-up on and compare them with the manifest
+(`comm -13 <(grep -v '^#' manifest | sort) <(grep -v '^#' run | sort)` must be empty).
+
