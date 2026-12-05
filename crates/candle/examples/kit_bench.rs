@@ -11,9 +11,14 @@
 //! target/release/examples/kit_bench clone
 //! target/release/examples/kit_bench cold --prewarm     # the warm-up of the cold-start policy
 //! target/release/examples/kit_bench digest             # hash of the bits of a forward pass
+//! $CHIME_PORT/bin/with-bench-lock target/release/examples/kit_bench ab --kv 4,16 --cases same:8
 //! ```
 //!
-//! Without the `metal-aot` build (see the kit's Cargo.toml) Metal compiles every kernel library
+//! `ab` times the same step with several [`FusionPolicy`] settings in turn (one policy per
+//! iteration, round robin, in one process) behind a quiet gate (a GPU round-trip probe), the way
+//! to compare the fused ops with the composed code.
+//!
+//! Without the ahead-of-time build (see the kit's Cargo.toml) Metal compiles every kernel library
 //! from source at first use and the system caches the result per source and compile options.
 //! `CANDLE_METAL_ENABLE_FAST_MATH=0` changes the compile options, so its first run is a guaranteed
 //! cache miss and its second run a hit. A cache miss of every compile without touching the other
@@ -40,6 +45,7 @@ use std::{path::PathBuf, time::Instant};
 use chime_candle::{
     device::{DType, Device, Tensor, default_device, name, synchronize},
     kv::{BeamKvHandle, KvArena, RaggedStep},
+    ops::FusionPolicy,
 };
 use model::{CFG, Model};
 
@@ -363,6 +369,157 @@ fn steps() {
     }
 }
 
+/// Median of 40 GPU round trips of a tiny command buffer, in microseconds.
+fn probe(device: &Device) -> f64 {
+    let x = Tensor::zeros((8, 8), DType::F16, device).expect("probe tensor");
+    let mut v: Vec<f64> = (0..40)
+        .map(|_| {
+            let t = Instant::now();
+            let y = x.affine(1.0, 0.0).expect("probe op");
+            synchronize(device).expect("sync");
+            std::hint::black_box(&y);
+            t.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Waits (at most 10 s) until a probe is within 1.3x of the best seen; returns (probe us, quiet).
+fn quiet_gate(device: &Device, best: &mut f64) -> (f64, bool) {
+    let t = Instant::now();
+    loop {
+        let p = probe(device);
+        *best = best.min(p).max(80.0);
+        if p <= 1.3 * *best || t.elapsed().as_secs() >= 10 {
+            return (p, p <= 1.3 * *best);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Turns the kernels for the neural accelerators of the M5 on (`Some(true)`), off (`Some(false)`)
+/// or back to the environment (`None`) for the steps that follow.
+#[cfg(target_vendor = "apple")]
+fn set_accelerators(on: Option<bool>) {
+    candle_nn::affine::set_nax_override(on);
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_accelerators(_: Option<bool>) {}
+
+/// `ab [--kv ..] [--cases ..] [--policies all,none,..] [--iters N]`: the step with several fusion
+/// policies, one iteration of each in turn (the p10 / p50 of every policy and its ratio to the
+/// first). A policy `nax0:all` runs `all` with the kernels for the neural accelerators off and
+/// `nax1:all` with them on (the others follow `CANDLE_METAL_DISABLE_NAX`), so that those kernels
+/// are compared in the same process, one step after the other.
+fn ab() {
+    let kvs: Vec<usize> = list_arg("--kv").map_or_else(
+        || vec![4, 16, 64],
+        |l| l.iter().map(|v| v.parse().expect("--kv")).collect(),
+    );
+    let cases: Vec<(String, usize)> = list_arg("--cases").map_or_else(
+        || {
+            [
+                ("single", 1usize),
+                ("same", 4),
+                ("same", 6),
+                ("same", 8),
+                ("concat", 8),
+                ("hetero", 8),
+                ("concat", 12),
+                ("hetero", 18),
+            ]
+            .iter()
+            .map(|&(k, b)| (k.to_string(), b))
+            .collect()
+        },
+        |l| {
+            l.iter()
+                .map(|c| {
+                    let (k, b) = c.split_once(':').expect("--cases kind:B");
+                    (k.to_string(), b.parse().expect("B"))
+                })
+                .collect()
+        },
+    );
+    let policies: Vec<(String, FusionPolicy, Option<bool>)> = list_arg("--policies")
+        .unwrap_or_else(|| vec!["none".into(), "all".into()])
+        .into_iter()
+        .map(|p| {
+            let (accelerators, fusion) = match p.split_once(':') {
+                Some(("nax0", rest)) => (Some(false), rest),
+                Some(("nax1", rest)) => (Some(true), rest),
+                _ => (None, p.as_str()),
+            };
+            let policy = FusionPolicy::parse(fusion);
+            (p.clone(), policy, accelerators)
+        })
+        .collect();
+    let iters: usize = list_arg("--iters").map_or(400, |v| v[0].parse().expect("--iters"));
+    let device = default_device();
+    println!(
+        "device {}; model-API step (plan + 12 layers + SNLM head over 32 ids + readback), {iters} \
+         iterations after 40 warm-up,          policies timed in turn; ms; load average at start \
+         {}",
+        name(&device),
+        std::fs::read_to_string("/proc/loadavg")
+            .unwrap_or_default()
+            .trim()
+    );
+    let mut model = Model::load(&pack(), &device);
+    let ids = allowed(32);
+    let mut best_probe = f64::INFINITY;
+    println!(
+        "{:<8} {:>3} {:>5} {:<14} {:>8} {:>8} {:>8} {:>7}  {:>9} quiet",
+        "kind", "B", "KV", "policy", "p10", "p50", "p95", "ratio", "probe us"
+    );
+    for (kind, b) in cases.iter().map(|(k, b)| (k.as_str(), *b)) {
+        for &kv in &kvs {
+            let tokens = prompt(kv);
+            let mut arena: KvArena = model.prefill(&tokens).2;
+            let root = arena.to_beam_kv();
+            let parents = parents_for(&model, &root, kind, b, &ids);
+            let refs: Vec<&BeamKvHandle> = parents.iter().collect();
+            let toks = prompt(refs.len());
+            let (p, quiet) = quiet_gate(&device, &mut best_probe);
+            let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); policies.len()];
+            for i in 0..iters + 40 {
+                for (pi, (_, policy, accelerators)) in policies.iter().enumerate() {
+                    for block in &mut model.blocks {
+                        block.set_fusion(*policy);
+                    }
+                    set_accelerators(*accelerators);
+                    let t = Instant::now();
+                    let (scores, _) = model.step_beams(&refs, &toks, &ids, false);
+                    std::hint::black_box(scores);
+                    if i >= 40 {
+                        samples[pi].push(ms(t.elapsed()));
+                    }
+                }
+            }
+            let base = {
+                let mut s = samples[0].clone();
+                s.sort_by(f64::total_cmp);
+                percentile(&s, 0.5)
+            };
+            set_accelerators(None);
+            for ((name, _, _), s) in policies.iter().zip(&mut samples) {
+                s.sort_by(f64::total_cmp);
+                println!(
+                    "{kind:<8} {b:>3} {kv:>5} {name:<14} {:>8.3} {:>8.3} {:>8.3} {:>7.3}  \
+                     {p:>9.1} {quiet}",
+                    percentile(s, 0.10),
+                    percentile(s, 0.5),
+                    percentile(s, 0.95),
+                    percentile(s, 0.5) / base
+                );
+            }
+            drop(arena.reset());
+        }
+    }
+}
+
 /// `loop KIND B KV ITERS`: runs one scenario for a profiler (`xctrace`), printing nothing per step.
 fn looped(args: &[String]) {
     let device = default_device();
@@ -418,6 +575,9 @@ fn main() {
         Some("steps") => steps(),
         Some("clone") => clone_cost(),
         Some("loop") => looped(&std::env::args().skip(2).collect::<Vec<_>>()),
-        _ => eprintln!("usage: kit_bench cold [--prewarm]|digest|steps|clone|loop KIND B KV ITERS"),
+        Some("ab") => ab(),
+        _ => eprintln!(
+            "usage: kit_bench cold [--prewarm]|digest|steps|ab|clone|loop KIND B KV ITERS"
+        ),
     }
 }

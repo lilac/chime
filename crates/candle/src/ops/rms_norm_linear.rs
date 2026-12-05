@@ -1,0 +1,172 @@
+//! `Linear::forward(rms_norm(x))`: the input norm and the fused QKV projection of a layer.
+
+use candle_nn::affine::Fusion;
+
+use crate::{
+    device::{Result, Tensor},
+    norm::rms_norm,
+    quant::Linear,
+};
+
+/// `linear.forward(&rms_norm(x, norm_weight, eps))`, with the norm done inside the product kernel
+/// (the activations are read once and the normalized ones never written) when the projection is
+/// an affine-quantized one on Metal that the kernel covers (K a multiple of 128, 1 to 48 rows, or
+/// up to 128 on a GPU with neural accelerators, the norm weight in the dtype of `x`); every other
+/// case is the composed code.
+///
+/// The projection's own bias is fused too.
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn rms_norm_linear(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    linear: &Linear,
+) -> Result<Tensor> {
+    if let Linear::Affine { w, bias } = linear
+        && norm_weight.dtype() == x.dtype()
+        && super::fusable(x)
+        && super::fused_rows().norm_linear.contains(super::rows_of(x))
+    {
+        let fusion = Fusion::new().rms_norm(norm_weight, eps);
+        let fusion = match bias {
+            Some(b) if b.dtype() == x.dtype() => fusion.bias(b),
+            Some(_) => return composed(x, norm_weight, eps, linear),
+            None => fusion,
+        };
+        if w.fused_kernel_available(x, &fusion) {
+            return w.matmul_t_fused(x, &fusion);
+        }
+    }
+    composed(x, norm_weight, eps, linear)
+}
+
+/// The kit code that the fused kernel replaces.
+pub(super) fn composed(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    linear: &Linear,
+) -> Result<Tensor> {
+    linear.forward(&rms_norm(x, norm_weight, eps)?)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::float_cmp
+)]
+mod tests {
+    use super::*;
+    use crate::{
+        device::{
+            DType,
+            testing::{devices, noise, tensor, to_f32},
+        },
+        ops::testing::{
+            activations, activations_with_outliers, dense, errors, floor, linear, linear_truth,
+            norm_truth,
+        },
+    };
+
+    /// The fused op is as accurate as the composed code (against an f64 truth), exactly the
+    /// composed code on the CPU and for dense weights, with and without the projection's bias.
+    #[test]
+    fn matches_the_composed_code() {
+        for device in devices() {
+            let (k, n) = (256usize, 512usize);
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            for bias in [false, true] {
+                let lin = linear(n, k, 5, bias, &device);
+                let dense_lin = dense(&lin, &device);
+                for rows in [1usize, 2, 5, 8, 12, 18, 24, 48, 49] {
+                    let x = activations(rows, k, 10 + rows as u64, &device);
+                    let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                    let want = composed(&x, &weight, 1e-6, &lin).unwrap();
+                    assert_eq!((got.dims(), got.dtype()), (&[1, rows, n][..], DType::F16));
+                    if device.is_cpu() {
+                        assert_eq!(
+                            to_f32(&got).unwrap(),
+                            to_f32(&want).unwrap(),
+                            "cpu rows={rows}"
+                        );
+                    }
+                    let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                    let (fused_max, _) = errors(&got, &truth);
+                    let (composed_max, _) = errors(&want, &truth);
+                    assert!(
+                        fused_max <= 1.3 * composed_max + floor(&truth),
+                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
+                         {composed_max}"
+                    );
+                    // dense weights run the composed code
+                    let a = rms_norm_linear(&x, &weight, 1e-6, &dense_lin).unwrap();
+                    let b = composed(&x, &weight, 1e-6, &dense_lin).unwrap();
+                    assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Rows with a value of 30000 and a norm weight of about 4: `x * weight` (120000) is beyond the
+    /// range of `f16` (65504), where the normalized product is not (the value is 32 times the
+    /// weight at most): the fused op is finite and as accurate as the composed code (a kernel that
+    /// rounds `x * weight` to `f16` first gives infinities).
+    #[test]
+    fn activations_beyond_the_range_of_f16_stay_finite_and_accurate() {
+        for device in devices() {
+            let (k, n) = (256usize, 512usize);
+            let weight = tensor(
+                &noise(k, 3, 1.0).iter().map(|v| 4.0 + v).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            for bias in [false, true] {
+                let lin = linear(n, k, 5, bias, &device);
+                for rows in [1usize, 4, 8, 12, 16, 18] {
+                    let x = activations_with_outliers(rows, k, 10 + rows as u64, 30000.0, &device);
+                    let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                    let want = composed(&x, &weight, 1e-6, &lin).unwrap();
+                    let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
+                    let (fused_max, _) = errors(&got, &truth);
+                    let (composed_max, _) = errors(&want, &truth);
+                    assert!(
+                        fused_max.is_finite() && fused_max <= 2.0 * composed_max + floor(&truth),
+                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
+                         {composed_max}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A norm weight of another dtype is not fused (and still gives the composed result).
+    #[test]
+    fn another_weight_dtype_runs_the_composed_code() {
+        for device in devices() {
+            let (k, n) = (128usize, 256usize);
+            let lin = linear(n, k, 6, false, &device);
+            let weight = tensor(&noise(k, 4, 0.3), &[k], DType::F32, &device).unwrap();
+            let x = activations(8, k, 20, &device);
+            let a = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+            let b = composed(&x, &weight, 1e-6, &lin).unwrap();
+            assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
+        }
+    }
+}
