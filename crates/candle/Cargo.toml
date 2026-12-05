@@ -24,8 +24,10 @@ thiserror = { workspace = true }
 # `metal-aot`: the Metal kernels are compiled when the build runs (with the Metal compiler of Xcode),
 # not by every process when it first uses them (3 to 6 s for the libraries of one engine, again in
 # every freshly built binary). Without the compiler the build only prints a warning and the kernels are
-# compiled at run time as before. Product builds choose what is compiled with CANDLE_METAL_AOT_AFFINE
-# and CANDLE_METAL_AOT_SOURCES (see candle-metal-kernels' build.rs) and CANDLE_METAL_AOT=require.
+# compiled at run time as before. What is compiled is chosen by CANDLE_METAL_AOT_AFFINE (the quantized
+# formats of the shipped packs), which `.cargo/config.toml` sets for every build of the workspace;
+# release builds also set CANDLE_METAL_AOT=require. `warmup/README.md` has the settings, and
+# `tests/aot_coverage.rs` fails when a pack needs a format that is not compiled.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 candle-core = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }
 candle-nn = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }

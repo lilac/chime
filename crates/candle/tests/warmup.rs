@@ -17,12 +17,7 @@ fn the_manifests_list_pipelines_that_exist() {
         eprintln!("SKIP: no GPU");
         return;
     }
-    for (name, manifest) in [
-        ("pinyin_lm", manifests::PINYIN_LM),
-        ("edit_tagger", manifests::EDIT_TAGGER),
-        ("audio_tower", manifests::AUDIO_TOWER),
-        ("rewrite_lm", manifests::REWRITE_LM),
-    ] {
+    for (name, manifest) in manifests::ALL {
         let summary = prewarm(&device, manifest).wait();
         assert!(summary.requested > 20, "{name}: {summary:?}");
         assert_eq!(

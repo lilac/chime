@@ -173,6 +173,10 @@ fn apply_pipeline_cache(_device: &Device) {}
 /// Applied when the GPU is created, at once if it exists (the pipelines created before are not in
 /// the file). `CANDLE_METAL_PIPELINE_CACHE=off` turns it off again, a path chooses the directory.
 /// A no-op without a GPU.
+///
+/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and the cache that
+/// is open is kept (its counters and the pipelines it has not written yet are not lost, no thread
+/// is started), see `Kernels::enable_pipeline_cache` in the candle fork.
 pub fn enable_pipeline_cache() {
     PIPELINE_CACHE.store(true, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
@@ -259,6 +263,19 @@ pub mod manifests {
     pub const AUDIO_TOWER: &str = include_str!("../warmup/audio_tower.txt");
     /// The Qwen3 rewrite decoder.
     pub const REWRITE_LM: &str = include_str!("../warmup/rewrite_lm.txt");
+    /// The text decoder of the ASR engine (3, 4, 6 and 8 bit f16 formats of the 0.6B and Pro
+    /// packs): what the engine creates besides the audio tower's pipelines, which are in
+    /// [`AUDIO_TOWER`].
+    pub const ASR_DECODER: &str = include_str!("../warmup/asr_decoder.txt");
+
+    /// Every manifest with its name (the file name in `warmup/` without the extension).
+    pub const ALL: [(&str, &str); 5] = [
+        ("pinyin_lm", PINYIN_LM),
+        ("edit_tagger", EDIT_TAGGER),
+        ("audio_tower", AUDIO_TOWER),
+        ("rewrite_lm", REWRITE_LM),
+        ("asr_decoder", ASR_DECODER),
+    ];
 }
 
 /// Caps the idle-buffer cache of the GPU allocator at `bytes` (best effort, `0` disables caching).

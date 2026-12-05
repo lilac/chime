@@ -1,0 +1,21 @@
+# Cargo settings of every build of this repository. Nothing here names a path of a machine: a
+# checkout that needs settings of its own (for instance `[patch.crates-io]` pointing at a local
+# checkout of candle) puts them in `.cargo/config.local.toml`, which is not tracked.
+include = [{ path = "config.local.toml", optional = true }]
+
+[env]
+# The Metal kernels of the candle backend are compiled when the build runs, with the Metal compiler
+# of Xcode (`xcrun metal`), instead of by every process that uses them for the first time (3 to
+# 6 s for the libraries of an engine, again in every freshly built binary). The affine quantized
+# kernels are one library per format; this is the list of what the packs that Chime ships use, as
+# `bits:group_size:activation[:scales]` (the scales have the type of the activations when it is left
+# out). It must have every format of every pack: `cargo test -p chime-candle --test aot_coverage`
+# fails when it does not (`crates/candle/warmup/README.md` has the reasoning and the other
+# settings of a release build: DEVELOPER_DIR, CANDLE_METAL_AOT=require).
+#   f16 activations over f16 scales: Pinyin reranker and EAGLE heads (4 and 8 bit), voice 0.6B
+#     (4 bit decoder, 8 bit audio tower and embedding), voice Pro 1.7B (3 bit decoder, 4 bit audio
+#     tower, 6 bit embedding)
+#   f32 or bf16 activations over bf16 scales: edit tagger and rewrite model (4 bit); the tagger also
+#     converts the scales of its embedding to f32
+# A variable that is set in the environment of the build wins over this one.
+CANDLE_METAL_AOT_AFFINE = "3:64:f16,4:64:f16,6:64:f16,8:64:f16,4:64:bf16,4:64:f32:bf16,4:64:f32"
