@@ -40,6 +40,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         var cancelEpoch: UInt64 = 0
         var memoryCooldownUntil: Date = .distantPast
         var filesPresent: Bool = false
+        var isModelWarm: Bool = false
     }
 
     private let customModelDirectory: URL?
@@ -87,11 +88,21 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         return true
     }
 
+    /// Returns `true` when the compiled ANE model and vocabulary are already resident on
+    /// `workerQueue`, guaranteeing `scoreBatchSync` executes in ~1–3 ms with zero cold load.
+    public var isModelWarm: Bool {
+        guard isAvailable else {
+            return false
+        }
+        return stateLock.withLock { $0.isModelWarm }
+    }
+
     /// Immediately cancels all in-flight rescore tasks and drops loaded model/vocab/KV references.
     public func handleMemoryWarning() {
         stateLock.withLock { state in
             state.cancelEpoch &+= 1
             state.memoryCooldownUntil = Date().addingTimeInterval(30.0)
+            state.isModelWarm = false
         }
         workerQueue.async { [weak self] in
             self?.unloadLockedOnWorkerQueue()
@@ -111,6 +122,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         stateLock.withLock { state in
             state.cancelEpoch &+= 1
             state.memoryCooldownUntil = .distantPast
+            state.isModelWarm = false
         }
         refreshFilePresenceFlag()
         workerQueue.async { [weak self] in
@@ -519,12 +531,14 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
 
         self.model = loadedModel
         self.vocab = loadedVocab
+        stateLock.withLock { $0.isModelWarm = true }
         return true
     }
 
     private func unloadLockedOnWorkerQueue() {
         model = nil
         vocab = nil
+        stateLock.withLock { $0.isModelWarm = false }
     }
 
     // MARK: - Fast Logit Sum Helper

@@ -670,8 +670,48 @@ final class KeyboardViewController: UIInputViewController {
         let texts = snapshotCandidates.prefix(topK).map(\.text)
         let scores = snapshotCandidates.prefix(topK).map(\.score)
 
-        // Strictly asynchronous off-main-thread ANE rescore (zero synchronous `workerQueue.sync`
-        // stalls on `@MainActor` so rapid two-thumb typing stays instantaneously responsive!).
+        // When the ANE Micro-SNLM is already warm in memory and the user is composing a multi-char
+        // phrase (`>= 4` raw keys), run debounced Rust `rescoreGuided` for mid-sentence open-prefix
+        // beam guidance + `{的,地,得}` grammatical polish (~1.5–3 ms total, zero cold load on main).
+        if resp.preeditText.count >= 4, CoreMLMicroReranker.shared.isModelWarm {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.microRerankGen == gen,
+                      !self.isGridExpanded,
+                      !self.isSecureTextField,
+                      !self.userLockedCandidateBar,
+                      (CACurrentMediaTime() - self.candidatesPresentedAt) <= 0.14,
+                      CoreMLMicroReranker.shared.isModelWarm,
+                      let bridge = self.engineBridge
+                else { return }
+
+                guard let guided = bridge.rescoreGuided(
+                    generationID: resp.generationID,
+                    scorer: { left, batch in
+                        CoreMLMicroReranker.shared.scoreBatchSync(
+                            leftContext: left,
+                            candidates: batch
+                        )
+                    }
+                ), !guided.candidates.isEmpty else {
+                    return
+                }
+
+                let sameOrder = guided.candidates.count == snapshotCandidates.count
+                    && zip(guided.candidates, snapshotCandidates).allSatisfy { $0.text == $1.text }
+                if sameOrder { return }
+
+                self.lastResponse = guided
+                self.microRerankedEngineIndices = nil
+                self.refreshUI()
+            }
+            microRerankWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(26), execute: work)
+            return
+        }
+
+        // Cold-load or short single-word (`2–3` keys) path: strictly asynchronous off-main-thread
+        // ANE rescore so cold model compilation never stalls `@MainActor` during rapid typing.
         let work = DispatchWorkItem { [weak self] in
             guard let strongSelf = self else { return }
 

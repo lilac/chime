@@ -98,11 +98,12 @@ pub fn clean_transcript_with_style(raw: &str, style: VoiceOutputStyle) -> String
     };
     let repaired = repair_pause_periods_and_stutters(&base);
     let with_dotted = normalize_spoken_dotted_numbers(&repaired);
-    let with_codes = normalize_alphanumeric_codes(&with_dotted);
+    let with_codes =
+        crate::deliver_hygiene::normalize_context_free_alphanumeric_codes(&with_dotted);
     if style == VoiceOutputStyle::WrittenPolish {
         polish_spoken_clauses(&with_codes)
     } else {
-        with_codes
+        with_codes.into_owned()
     }
 }
 
@@ -437,7 +438,7 @@ fn has_meaningful_content(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !is_any_punct(c))
 }
 
-fn zh_digit_value(c: char) -> Option<u32> {
+pub(crate) const fn zh_digit_value(c: char) -> Option<u32> {
     match c {
         '零' | '〇' => Some(0),
         '一' => Some(1),
@@ -709,60 +710,6 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
         }
 
         out.push(chars[i]);
-        i += 1;
-    }
-
-    out
-}
-
-/// Converts spoken ASCII-letter + Chinese-numeral technical codes (`P零` -> `P0`, `P二` -> `P2`,
-/// `G四` -> `G4`, `A一百` -> `A100`, `H一百` -> `H100`, `M五` -> `M5`) into Arabic numerals while
-/// strictly preserving natural Chinese collocations (`AI一般`, `UI一个`, `GPU一直`, `API一下`).
-fn normalize_alphanumeric_codes(input: &str) -> String {
-    const SINGLE_YI_COLLOCATIONS: &[char] = &[
-        '个', '下', '点', '般', '直', '起', '样', '种', '次', '些', '遍', '段', '句', '条', '张',
-        '步', '层', '边', '会', '定', '套', '版', '轮', '波', '批', '堆', '群', '排', '串', '组',
-        '块', '片', '份', '页', '行', '列', '位', '名', '人', '年', '月', '日', '天', '周', '秒',
-        '分', '时', '倍', '半', '成', '共', '统', '齐', '并', '再', '度', '致', '贯', '律', '体',
-        '览', '键', '站', '刀', '手', '旁', '侧', '头', '端', '角',
-    ];
-
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        // Match a single uppercase ASCII code prefix (not preceded by another ASCII letter/digit,
-        // e.g. `P`, `G`, `A`, `H`, `L`, `T`, `M`, `V`, `Q`, `B`, `K`, `S`, `R`, `C`, `D`, `E`,
-        // `F`, `N`, `X`) followed directly by a Chinese numeral run.
-        let is_single_code_letter = ch.is_ascii_uppercase()
-            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
-            && chars
-                .get(i + 1)
-                .is_some_and(|&n| zh_digit_value(n).is_some() || n == '十' || n == '百');
-
-        if is_single_code_letter
-            && let Some((num_str, end_idx)) = parse_number_segment(&chars, i + 1, false)
-        {
-            let raw_num_len = end_idx - (i + 1);
-            let is_single_yi = raw_num_len == 1 && chars[i + 1] == '一';
-            let followed_by_yi_collocation = is_single_yi
-                && chars
-                    .get(end_idx)
-                    .is_some_and(|c| SINGLE_YI_COLLOCATIONS.contains(c));
-            // Also avoid converting `X一点`/`X二点` when followed by `点` (leave to time/decimal).
-            let followed_by_dot = chars.get(end_idx) == Some(&'点');
-
-            if !followed_by_yi_collocation && !followed_by_dot {
-                out.push(ch);
-                out.push_str(&num_str);
-                i = end_idx;
-                continue;
-            }
-        }
-
-        out.push(ch);
         i += 1;
     }
 

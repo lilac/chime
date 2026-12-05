@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+use crate::postprocess::zh_digit_value;
+
 /// A single composable text transform in the Pass 2 deliver hygiene pipeline.
 type TextStep = fn(&str) -> Cow<'_, str>;
 
@@ -96,24 +98,17 @@ pub fn strip_rolling_chunk_mid_phrase_period(text: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parses a short Chinese cardinal numeral (`零`..`九千九百九十九`) into its ASCII decimal value.
+/// Parses a short Chinese cardinal numeral (`零`..`九千九百九十九`) into its ASCII decimal value,
+/// sharing [`zh_digit_value`] with `postprocess`.
 fn parse_zh_cardinal_int(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
     let digit_val = |c: char| -> Option<u32> {
-        match c {
-            '零' | '〇' => Some(0),
-            '一' => Some(1),
-            '二' | '两' => Some(2),
-            '三' => Some(3),
-            '四' => Some(4),
-            '五' => Some(5),
-            '六' => Some(6),
-            '七' => Some(7),
-            '八' => Some(8),
-            '九' => Some(9),
-            _ => None,
+        if c == '两' {
+            Some(2)
+        } else {
+            zh_digit_value(c)
         }
     };
     // Spoken digit-by-digit sequence (`四零九零` -> `4090`, `二零二六` -> `2026`).
@@ -152,16 +147,21 @@ fn parse_zh_cardinal_int(s: &str) -> Option<u32> {
 }
 
 const ZH_NUM_CHARS: &str = "零〇一二两三四五六七八九十百千";
-const CLASSIFIERS_AFTER_ONE: &[char] = &[
-    '个', '下', '次', '点', '些', '种', '条', '句', '遍', '样', '直', '起', '定', '般', '切', '共',
-    '致', '步', '套', '份', '张', '台', '把', '层',
+/// Classifiers / idiomatic collocations that follow natural Chinese `一` (`AI一般`, `UI一个`,
+/// `GPU一直`, `API一下`, `A一个`) and must NOT be converted to Arabic digit `1`.
+const SINGLE_YI_COLLOCATIONS: &[char] = &[
+    '个', '下', '点', '般', '直', '起', '样', '种', '次', '些', '遍', '段', '句', '条', '张', '步',
+    '层', '边', '会', '定', '套', '版', '轮', '波', '批', '堆', '群', '排', '串', '组', '块', '片',
+    '份', '页', '行', '列', '位', '名', '人', '年', '月', '日', '天', '周', '秒', '分', '时', '倍',
+    '半', '成', '共', '统', '齐', '并', '再', '度', '致', '贯', '律', '体', '览', '键', '站', '刀',
+    '手', '旁', '侧', '头', '端', '角', '台', '把', '切',
 ];
 
 /// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode M2]`
-/// Deterministically normalizes context-free alphanumeric hardware/model/version codes
-/// (`G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `Wave九 -> Wave 9`, `Qwen三 -> Qwen3`)
-/// when Pass 2 leaves Chinese numerals attached to ASCII prefixes.
-fn normalize_context_free_alphanumeric_codes(text: &str) -> Cow<'_, str> {
+/// Single source of truth for context-free alphanumeric hardware/model/version codes
+/// (`P零 -> P0`, `G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `Wave九 -> Wave 9`,
+/// `Qwen三 -> Qwen3`), shared across `postprocess` and `deliver_hygiene`.
+pub(crate) fn normalize_context_free_alphanumeric_codes(text: &str) -> Cow<'_, str> {
     if !text.bytes().any(|b| b.is_ascii_alphabetic())
         || !text.chars().any(|c| ZH_NUM_CHARS.contains(c))
     {
@@ -217,8 +217,9 @@ fn normalize_named_prefix_codes(text: &str) -> Cow<'_, str> {
             {
                 let next_ch = rest[num_len..].chars().next();
                 let skip_one_cls = &rest[..num_len] == "一"
-                    && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
-                if !skip_one_cls {
+                    && next_ch.is_some_and(|c| SINGLE_YI_COLLOCATIONS.contains(&c));
+                let followed_by_dot = next_ch == Some('点');
+                if !skip_one_cls && !followed_by_dot {
                     if !step_changed {
                         rebuilt.reserve(cur.len());
                         step_changed = true;
@@ -261,8 +262,12 @@ fn normalize_single_letter_codes(text: &str) -> Cow<'_, str> {
                 let zh_num: String = chars[i + 1..j].iter().collect();
                 let next_ch = chars.get(j).copied();
                 let skip_one_cls =
-                    zh_num == "一" && next_ch.is_some_and(|c| CLASSIFIERS_AFTER_ONE.contains(&c));
-                if !skip_one_cls && let Some(val) = parse_zh_cardinal_int(&zh_num) {
+                    zh_num == "一" && next_ch.is_some_and(|c| SINGLE_YI_COLLOCATIONS.contains(&c));
+                let followed_by_dot = next_ch == Some('点');
+                if !skip_one_cls
+                    && !followed_by_dot
+                    && let Some(val) = parse_zh_cardinal_int(&zh_num)
+                {
                     out.push(ch);
                     out.push_str(&val.to_string());
                     i = j;
@@ -521,50 +526,62 @@ fn fix_dangling_conjunction_and_leading_fillers(text: &str) -> Cow<'_, str> {
     cur
 }
 
-/// Collapses impossible adjacent CJK punctuation pairs (`，？` -> `？`, `，。` -> `。`, `。，` ->
-/// `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`, etc.) while preserving valid idioms like
-/// `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).
-fn collapse_impossible_double_punctuation(text: &str) -> Cow<'_, str> {
-    const DOUBLE_PUNCTS: &[(&str, &str)] = &[
-        ("，？", "？"),
-        ("，！", "！"),
-        ("，。", "。"),
-        ("，；", "；"),
-        ("。，", "。"),
-        ("？，", "？"),
-        ("！，", "！"),
-        ("？。", "？"),
-        ("！。", "！"),
-        ("。？", "？"),
-        ("。！", "！"),
-        ("；。", "。"),
-        ("；，", "；"),
-        ("、。", "。"),
-        ("、，", "，"),
-        ("、？", "？"),
-        ("、！", "！"),
-        ("，，", "，"),
-        ("。。", "。"),
-        ("、、", "、"),
-        ("；；", "；"),
-    ];
-    if !DOUBLE_PUNCTS.iter().any(|(pat, _)| text.contains(pat)) {
-        return Cow::Borrowed(text);
+/// Algebraic precedence tier for CJK sentence/clause punctuation used by
+/// [`collapse_impossible_double_punctuation`].
+///
+/// Strictly stronger marks override weaker neighbors (`、` < `，` < `；` < `。` < `？`/`！`);
+/// equal-tier duplicates collapse to the first mark except the valid expressive pairs `？！` and
+/// `！？`. Valid idioms (`……`, `——`, `”。`, `”？`) have tier `0` and pass through untouched.
+#[inline]
+const fn cjk_punct_collapse_tier(c: char) -> u8 {
+    match c {
+        '？' | '！' => 5,
+        '。' => 4,
+        '；' => 3,
+        '，' => 2,
+        '、' => 1,
+        _ => 0,
     }
-    let mut out = text.to_string();
-    loop {
-        let mut changed = false;
-        for &(pat, rep) in DOUBLE_PUNCTS {
-            if out.contains(pat) {
-                out = out.replace(pat, rep);
-                changed = true;
-            }
-        }
-        if !changed {
+}
+
+/// Single-pass `O(n)` algebraic collapse of impossible adjacent CJK punctuation pairs
+/// (`，？` -> `？`, `，。` -> `。`, `。，` -> `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`,
+/// etc.) while preserving `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).
+fn collapse_impossible_double_punctuation(text: &str) -> Cow<'_, str> {
+    let mut prev_tier = 0u8;
+    let mut prev_ch = '\0';
+    let mut needs_fix = false;
+    for ch in text.chars() {
+        let tier = cjk_punct_collapse_tier(ch);
+        if tier > 0 && prev_tier > 0 && !matches!((prev_ch, ch), ('？', '！') | ('！', '？')) {
+            needs_fix = true;
             break;
         }
+        prev_tier = tier;
+        prev_ch = ch;
     }
-    Cow::Owned(out)
+    if !needs_fix {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let tier = cjk_punct_collapse_tier(ch);
+        if tier > 0
+            && let Some(&prev) = out.last()
+        {
+            let p_tier = cjk_punct_collapse_tier(prev);
+            if p_tier > 0 && !matches!((prev, ch), ('？', '！') | ('！', '？')) {
+                if tier > p_tier {
+                    out.pop();
+                    out.push(ch);
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    Cow::Owned(out.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -590,5 +607,22 @@ mod tests {
             clean_deliver_residual_artifacts("发一版吧，呃，备用"),
             "发一版吧，备用"
         );
+    }
+
+    #[test]
+    fn algebraic_double_punct_collapse_preserves_expressive_pairs() {
+        assert_eq!(clean_deliver_residual_artifacts("真的吗，？"), "真的吗？");
+        assert_eq!(clean_deliver_residual_artifacts("真的吗。？"), "真的吗？");
+        assert_eq!(clean_deliver_residual_artifacts("真的吗？。"), "真的吗？");
+        assert_eq!(clean_deliver_residual_artifacts("真的吗？！"), "真的吗？！");
+        assert_eq!(clean_deliver_residual_artifacts("真的吗！？"), "真的吗！？");
+        assert_eq!(clean_deliver_residual_artifacts("好了，。"), "好了。");
+        assert_eq!(clean_deliver_residual_artifacts("好了。，"), "好了。");
+        assert_eq!(clean_deliver_residual_artifacts("甲、，乙"), "甲，乙");
+        assert_eq!(
+            clean_deliver_residual_artifacts("等等……好吧——行。"),
+            "等等……好吧——行。"
+        );
+        assert_eq!(clean_deliver_residual_artifacts("他说“行”。"), "他说“行”。");
     }
 }
