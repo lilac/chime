@@ -17,12 +17,20 @@
 //!   updated;
 //! * the formats of the pipelines in the warm-up manifests are needed as well;
 //! * every format that is needed must be in `candle_nn::affine::precompiled_metal_formats()`, and a
-//!   product of each, on a device of its own, compiles no kernel library from source.
+//!   product of each, on a device of its own, compiles no kernel library from source;
+//! * the kernels for the neural accelerators of the M5 (the sources `affine_quantized_nax` and
+//!   `gemm_nax`, Metal 4) are compiled ahead of time into a second table of libraries, which exists
+//!   only when the build had Xcode 26 or later (`CANDLE_METAL_AOT_NAX=off` leaves it out): every
+//!   pipeline of the manifests, the NAX ones included, must have its library in a table, every
+//!   source of the fork must have one, and on a machine with the accelerators the products that
+//!   reach them compile nothing from source either.
 //!
 //! A build without precompiled kernels (no Xcode or no Metal toolchain at build time: the build
 //! only warns) has nothing to check: the tests print `SKIP` and pass, unless `CHIME_REQUIRE_AOT=1`
 //! (what a release build and CI should set, next to `CANDLE_METAL_AOT=require`), which turns the
-//! skip into a failure. `CHIME_REQUIRE_FIXTURES=1` does the same for the missing packs.
+//! skip into a failure. The same goes for the second table (Xcode 26 or later), unless the build
+//! was told to leave it out (`CANDLE_METAL_AOT_NAX=off`). `CHIME_REQUIRE_FIXTURES=1` does the same
+//! for the missing packs.
 
 #![allow(
     clippy::unwrap_used,
@@ -39,8 +47,14 @@ use std::{
 };
 
 #[cfg(target_vendor = "apple")]
+use candle_metal_kernels::{
+    aot::{is_precompiled, precompiled_libraries, precompiled_metal4_libraries},
+    nax_supported, parse_manifest,
+    source::Source,
+};
+#[cfg(target_vendor = "apple")]
 use candle_nn::affine::AffineQTensor;
-use candle_nn::affine::precompiled_metal_formats;
+use candle_nn::affine::{precompiled_metal_formats, precompiled_metal_nax_formats};
 #[cfg(target_vendor = "apple")]
 use chime_candle::device::{Device, Tensor};
 use chime_candle::{
@@ -157,10 +171,15 @@ fn table_formats() -> HashSet<Format> {
 
 /// `(bits, group, activation, scale type)` of a pipeline of a manifest that is an affine kernel.
 fn manifest_formats(manifest: &str) -> HashSet<Format> {
+    manifest_formats_of(manifest, "AffineQuantized")
+}
+
+/// Like [`manifest_formats`] for the lines of another affine source (`AffineQuantizedNax`).
+fn manifest_formats_of(manifest: &str, source: &str) -> HashSet<Format> {
     let mut formats = HashSet::new();
     for line in manifest.lines().filter(|l| !l.starts_with('#')) {
         let mut fields = line.split('\t');
-        if fields.next() != Some("AffineQuantized") {
+        if fields.next() != Some(source) {
             continue;
         }
         let defines = fields.nth(2).unwrap_or_default().replace("\\n", "\n");
@@ -195,13 +214,25 @@ fn describe(format: Format) -> String {
 
 /// The product of a tensor of `format` with one row, on `device`.
 #[cfg(target_vendor = "apple")]
-fn product(device: &Device, (bits, group, dtype, scale_dtype): Format) {
-    let w = Tensor::randn(0f32, 1f32, (8, group), device)
+fn product(device: &Device, format: Format) {
+    product_of(device, format, 1, (8, format.1));
+}
+
+/// The product of a matrix `[n, k]` of `format` with `rows` rows, on `device`.
+#[cfg(target_vendor = "apple")]
+#[allow(clippy::many_single_char_names)]
+fn product_of(
+    device: &Device,
+    (bits, group, dtype, scale_dtype): Format,
+    rows: usize,
+    (n, k): (usize, usize),
+) {
+    let w = Tensor::randn(0f32, 1f32, (n, k), device)
         .unwrap()
         .to_dtype(scale_dtype)
         .unwrap();
     let q = AffineQTensor::quantize(&w, bits, group).unwrap();
-    let x = Tensor::randn(0f32, 1f32, (1, group), device)
+    let x = Tensor::randn(0f32, 1f32, (rows, k), device)
         .unwrap()
         .to_dtype(dtype)
         .unwrap();
@@ -375,4 +406,231 @@ fn a_product_of_every_needed_format_compiles_no_kernel_library() {
         );
         assert!(stats.aot_libraries >= 1, "{}: {stats:?}", describe(format));
     }
+}
+
+/// The libraries of the sources for the neural accelerators are in a second table that only a build
+/// with Xcode 26 or later has. `None` (and a `SKIP` line) when this build has none, which is a
+/// failure with `CHIME_REQUIRE_AOT` unless the build was told to leave the table out
+/// (`CANDLE_METAL_AOT_NAX=off`, the way to build with `CANDLE_METAL_AOT=require` on an older
+/// Xcode).
+#[cfg(target_vendor = "apple")]
+fn second_table() -> Option<usize> {
+    compiled()?;
+    let libraries = precompiled_metal4_libraries().count();
+    if libraries > 0 {
+        return Some(libraries);
+    }
+    let left_out = option_env!("CANDLE_METAL_AOT_NAX")
+        .is_some_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no"));
+    assert!(
+        left_out || !require_aot(),
+        "CHIME_REQUIRE_AOT is set, but this build has no second table of precompiled libraries \
+         (the kernels for the neural accelerators of the M5): build with Xcode 26 or later, or \
+         say CANDLE_METAL_AOT_NAX=off to leave them out"
+    );
+    eprintln!("SKIP: this build has no precompiled kernels for the neural accelerators");
+    None
+}
+
+/// The kernels for the accelerators are not in the first table, whatever the build.
+#[cfg(target_vendor = "apple")]
+fn is_nax(source: Source) -> bool {
+    source.file_stem().ends_with("_nax")
+}
+
+/// Every pipeline of every manifest has its library in this build: in the first table, or, for the
+/// sources of the accelerators, in the second.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn every_pipeline_of_the_manifests_has_its_library_compiled_ahead_of_time() {
+    if compiled().is_none() {
+        return;
+    }
+    let nax_table = second_table();
+    let mut checked = 0;
+    for (name, manifest) in MANIFESTS {
+        let (specs, unreadable) = parse_manifest(manifest);
+        assert!(unreadable.is_empty(), "warmup/{name}.txt: {unreadable:?}");
+        for spec in specs {
+            if is_nax(spec.source) && nax_table.is_none() {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                is_precompiled(spec.source, spec.defines.as_deref()),
+                "warmup/{name}.txt: the library of `{spec}` is not compiled ahead of time in this \
+                 build: add its format to CANDLE_METAL_AOT_AFFINE in .cargo/config.toml (or, for \
+                 a kernel of the accelerators, to CANDLE_METAL_AOT_AFFINE_NAX)"
+            );
+        }
+    }
+    assert!(checked > 100, "{checked} pipelines checked");
+}
+
+/// Every source of the kernels has a precompiled library in this build (a source that the fork
+/// adds, and that the build does not compile, is found here and not by a slow first dictation).
+#[cfg(target_vendor = "apple")]
+#[test]
+fn every_kernel_source_has_a_precompiled_library() {
+    if compiled().is_none() {
+        return;
+    }
+    let nax_table = second_table();
+    let first: BTreeSet<&str> = precompiled_libraries().map(|(stem, _)| stem).collect();
+    let second: BTreeSet<&str> = precompiled_metal4_libraries()
+        .map(|(stem, _)| stem)
+        .collect();
+    assert!(
+        first.iter().all(|stem| !stem.ends_with("_nax")),
+        "a source for the accelerators in the first table: {first:?}"
+    );
+    for source in Source::ALL {
+        if is_nax(source) {
+            if nax_table.is_some() {
+                assert!(
+                    second.contains(source.file_stem()),
+                    "{source:?} (`{}`) is not in the second table: {second:?}",
+                    source.file_stem()
+                );
+            }
+        } else {
+            assert!(
+                first.contains(source.file_stem()),
+                "{source:?} (`{}`) has no precompiled library: {first:?}",
+                source.file_stem()
+            );
+        }
+    }
+}
+
+/// The formats of the accelerator kernels that the packs reach (the activations are `f16`: `bf16`
+/// never reaches them and `f32` only with TF32, which the engines leave off) are in the second
+/// table; the table that the build derives from `CANDLE_METAL_AOT_AFFINE` has them.
+#[test]
+fn the_formats_the_accelerators_serve_are_compiled_for_them() {
+    #[cfg(target_vendor = "apple")]
+    if second_table().is_none() {
+        return;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    if precompiled_metal_nax_formats().is_empty() {
+        eprintln!("SKIP: not an Apple target");
+        return;
+    }
+    let have = precompiled_metal_nax_formats();
+    let mut needed: HashSet<Format> = HashSet::new();
+    for pack in PACKS {
+        for &bits in pack.bits {
+            if pack.activations.contains(&DType::F16) {
+                needed.insert((bits, GROUP, DType::F16, pack.scales));
+            }
+        }
+    }
+    for (_, manifest) in MANIFESTS {
+        // the manifests of the accelerators' GPUs: the lines of the part for them
+        for format in manifest_formats_of(
+            &chime_candle::device::manifests::select(manifest, true),
+            "AffineQuantizedNax",
+        ) {
+            needed.insert(format);
+        }
+    }
+    let mut missing: Vec<String> = needed
+        .iter()
+        .filter(|f| !have.contains(f))
+        .map(|f| describe(*f))
+        .collect();
+    missing.sort();
+    assert!(
+        missing.is_empty(),
+        "not compiled for the accelerators: {missing:?}. Compiled: {:?}. Add them to \
+         CANDLE_METAL_AOT_AFFINE_NAX (or to CANDLE_METAL_AOT_AFFINE, which it follows)",
+        have.iter().map(|f| describe(*f)).collect::<Vec<_>>()
+    );
+}
+
+/// On a machine with the accelerators the products that reach them compile no library from source
+/// either: every format of the second table, a few rows (the matrix-vector kernel), many rows (the
+/// tile kernel), and the dense product of the convolutions of the audio tower (`gemm_nax`).
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_product_on_the_accelerators_compiles_no_kernel_library() {
+    if second_table().is_none() {
+        return;
+    }
+    if std::env::var("CANDLE_METAL_ENABLE_AOT").is_ok_and(|v| v == "0")
+        || std::env::var("CANDLE_METAL_DISABLE_NAX").is_ok_and(|v| !v.is_empty() && v != "0")
+        || std::env::var("CANDLE_METAL_NAX_FAIL_BUILD").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        eprintln!(
+            "SKIP: precompiled libraries or the accelerators are switched off in the environment"
+        );
+        return;
+    }
+    let mut formats = precompiled_metal_nax_formats();
+    formats.retain(|&(_, _, dtype, _)| dtype == DType::F16);
+    assert!(!formats.is_empty(), "no f16 format in the second table");
+    formats.sort_by_key(|f| describe(*f));
+    for format in formats {
+        for rows in [8usize, 96] {
+            let Ok(device) = Device::new_metal(0) else {
+                eprintln!("SKIP: no Metal device");
+                return;
+            };
+            let metal = device.as_metal_device().unwrap();
+            if !nax_supported(metal.device()) {
+                eprintln!("SKIP: this GPU or system has no neural accelerators");
+                return;
+            }
+            product_of(&device, format, rows, (256, 256));
+            assert!(
+                metal.kernels_manifest().contains("AffineQuantizedNax"),
+                "{} with {rows} rows did not reach the kernels of the accelerators:\n{}",
+                describe(format),
+                metal.kernels_manifest()
+            );
+            let stats = metal.kernel_stats();
+            assert_eq!(
+                stats.source_libraries,
+                0,
+                "{} with {rows} rows: {} libraries were compiled from source, {} came from the \
+                 build: {stats:?}",
+                describe(format),
+                stats.source_libraries,
+                stats.aot_libraries
+            );
+            assert!(stats.aot_libraries >= 1, "{}: {stats:?}", describe(format));
+        }
+    }
+    // the dense products (f16 and bf16 activations) of the convolutions
+    let Ok(device) = Device::new_metal(0) else {
+        return;
+    };
+    for dtype in [DType::F16, DType::BF16] {
+        let a = Tensor::randn(0f32, 1f32, (160, 256), &device)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        // the weights as `[n, k]`, used transposed (`x @ w^T`, the layout of the products of the
+        // tower)
+        let w = Tensor::randn(0f32, 1f32, (192, 256), &device)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        a.matmul(&w.t().unwrap())
+            .unwrap()
+            .to_device(&Device::Cpu)
+            .unwrap();
+    }
+    let metal = device.as_metal_device().unwrap();
+    assert!(
+        metal.kernels_manifest().contains("GemmNax"),
+        "the dense products did not reach gemm_nax:\n{}",
+        metal.kernels_manifest()
+    );
+    let stats = metal.kernel_stats();
+    assert_eq!(
+        stats.source_libraries, 0,
+        "the dense products compiled a library from source: {stats:?}"
+    );
 }
