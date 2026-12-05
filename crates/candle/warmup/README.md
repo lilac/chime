@@ -114,10 +114,13 @@ kernel library from source.
   libraries from source when it is not (`CANDLE_METAL_ENABLE_AOT=0`, medians of 3): a format that the list lacks costs
   about 0.2 s the first time it is used. The voice Pro pack would have paid it twice (3 and 6 bit), the tagger and the
   rewrite engine three times (f32 over bf16 scales, bf16, and the tagger's f32 lookup);
-* the ASR engine (the gate test that loads a pack and decodes the clips of the dumps, debug build of the test, medians of
-  3 and wide scatter): 0.6B 3.9 s, Pro 5.4 s with the precompiled libraries and 12.5 s and 13.1 s with
-  `CANDLE_METAL_ENABLE_AOT=0`; the call of `device::prewarm` with the tower's and the decoder's manifests, in the patch of
-  `bench/o5_cold/engine_wiring_scratch.patch`, made no difference that the scatter (2.7 to 7.8 s) lets one see;
+* the load of the ASR engine (`CandleAsrDevice::load_on`, three loads of a fresh copy of the release test binary with no
+  GPU-code file, `with-bench-lock` acquired at a load of 31, so indicative): 0.6B 0.55 to 0.97 s and Pro 0.80 to 0.82 s with
+  the precompiled libraries and the prewarm of the tower's and the decoder's manifests (the warm-up that ends the load
+  adds 0.10 to 0.15 s), 1.2 to 1.5 s for the 0.6B with `CHIME_CANDLE_PREWARM=0` (the warm-up then creates the pipelines and
+  takes 0.39 to 0.45 s), 5.1 to 7.8 s with `CANDLE_METAL_ENABLE_AOT=0`. Before the prewarm was wired into the engines
+  (a debug build of the gate test, medians of 3 and wide scatter): 3.9 s and 5.4 s with the precompiled libraries, 12.5 s
+  and 13.1 s without;
 * the Pinyin model's first forward passes, final build against the previous revision, interleaved, 4 repetitions:
   `aot` 400 ms (495 before), + prewarm 129 (126), + file 126 (135), + both 25.6 (29.1).
 

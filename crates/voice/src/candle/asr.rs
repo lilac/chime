@@ -22,9 +22,17 @@
 //! `AsrLoadInfo::lora_names` lists every adapter that attached at least one overlay, once, in mount
 //! order, exactly like the reference device. The tokenizer assets are loaded by the shared engine.
 //! The load ends with a warm-up (`warm_up`: a 1 s and a 12 s silence through the tower and the
-//! decoder), so that the first dictation does not compile Metal kernels: a binary that the system
-//! shader cache has not seen yet spends 8 to 16 s there (measured: 8.6 s and 16.5 s of `load` on
-//! this machine, 0.2 s with a warm cache), the MLX engine's own load takes 0.45 s.
+//! decoder), so that the first dictation does not create Metal pipelines. The libraries of the
+//! kernels come precompiled with the build, and the pipelines of the manifests
+//! (`crates/candle/warmup`) are created on background threads while the weights load. What a
+//! load of the 0.6B pack costs in a fresh process with the system shader cache off
+//! (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees; three
+//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31,
+//! so INDICATIVE): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build
+//! (the Pro pack 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
+//! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to
+//! 0.10 s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build
+//! without the Metal compiler does). The MLX engine's own load takes 0.45 s.
 //!
 //! # Provenance
 //!
@@ -68,13 +76,12 @@ use crate::{
 /// pack, p10 over 32 calls per cap in interleaved blocks, M5 Max, `with-bench-lock` acquired at a
 /// load of 20 to 30 so INDICATIVE, `bench_the_cache_cap`): a window of 22 s (the longest of the
 /// product, a peak of about 800 MB) takes 146.5 ms with no cap (the allocator's limit is 6 GB here,
-/// never reached), 148.6 ms with a
-/// cap of 1 GiB (+1.4 %), 156.5 ms with 512 MiB (+7 %), 166.7 ms with 256 MiB (+14 %), 168.5 ms
-/// with 64 MiB (+15 %) and 181.3 ms with no cache (+24 %); a 15 s window 122.8, 125.3, 123.3,
-/// 130.4, 133.6 and 140.7 ms; a 5 s window 37.9, 37.9, 37.4, 37.4, 40.4 and 43.6 ms. A cap of 1 GiB
-/// keeps every window of the product cached, and bounds what a longer one leaves behind (60 s: at
-/// most 1 GiB instead of 2 GB; the machines with less than 16 GB have a smaller limit of their
-/// own).
+/// never reached), 148.6 ms with a cap of 1 GiB (+1.4 %), 156.5 ms with 512 MiB (+7 %), 166.7 ms
+/// with 256 MiB (+14 %), 168.5 ms with 64 MiB (+15 %) and 181.3 ms with no cache (+24 %); a 15 s
+/// window 122.8, 125.3, 123.3, 130.4, 133.6 and 140.7 ms; a 5 s window 37.9, 37.9, 37.4, 37.4,
+/// 40.4 and 43.6 ms. A cap of 1 GiB keeps every window of the product cached, and bounds what a
+/// longer one leaves behind (60 s: at most 1 GiB instead of 2 GB; the machines with less than
+/// 16 GB have a smaller limit of their own).
 pub(super) const CACHE_CAP: usize = 1024 << 20;
 
 /// [`CACHE_CAP`], or what `CHIME_CANDLE_VOICE_CACHE_CAP_MB` says (in MiB, `0` for no cache at all):
