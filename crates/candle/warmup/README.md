@@ -12,13 +12,38 @@ when it is first used, a listed one that no longer exists is skipped), but it is
 `cargo test -p chime-candle --test warmup` fails when a manifest names a kernel that is gone, so
 re-record them when a kernel is renamed, added to a hot path or removed.
 
-| manifest | engine | pipelines |
-|---|---|---:|
-| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 37 |
-| `audio_tower.txt` | audio tower of the ASR engine | 27 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 57 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder | 37 |
+| manifest | engine | common | `[nax]` | `[legacy]` |
+|---|---|---:|---:|---:|
+| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 80 | 14 | 22 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 65 | 0 | 0 |
+| `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 24 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 41 | 38 | 63 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder | 46 | 0 | 0 |
+
+## The parts of a manifest: GPUs with and without the neural accelerators
+
+The M5 (GPU generation 17, macOS 26.2 and later) has neural accelerators, and the kernels for them
+(`affine_quantized_nax`, `gemm_nax`, the pipelines whose names end in `_nax`) replace the
+simdgroup-matrix kernels for 4 or more rows and the dense GEMM. The same engine therefore creates
+different pipelines on an M5 and on every other Mac. A manifest has three parts, told apart by a
+comment line that starts the part (the tools of the fork read it as a comment, so the file still
+serves them):
+
+* the lines before any marker: pipelines that both kinds of GPU create (the elementwise kernels,
+  the attention, the matrix-vector kernels for one to three rows, ...);
+* `# [nax]`: the pipelines that only a GPU with the accelerators creates (the `_nax` kernels, and
+  the fused variants that only they reach);
+* `# [legacy]`: the pipelines that the accelerators make unnecessary (the simdgroup-matrix and
+  split-K quantized kernels, the dense GEMM), which only the other GPUs create.
+
+`prewarm` warms up the common part and the part for the GPU it runs on, chosen with the fork's
+`nax_supported` (so also `CANDLE_METAL_DISABLE_NAX=1` and a build failure of the accelerator kernels
+select the other part): an M5 does not create the 63 legacy pipelines of the ASR decoder, an M4 does
+not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5 serves every Mac.
+`PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
+M5 (the accelerators switched off with the process-wide override). The tagger and the rewrite model
+compute in `f32`, which reaches the accelerators only with TF32 (`CANDLE_METAL_ALLOW_TF32`, off in
+every engine): their manifests have one part.
 
 ## What the three layers do (cold start of the Metal kernels)
 
@@ -116,70 +141,99 @@ kernel library from source.
 ## Recording
 
 `CANDLE_METAL_RECORD_PIPELINES=<file>` appends a line for every pipeline a process creates;
-`pipeline_manifest merge` (an example of the candle fork, `candle-metal-kernels/examples`) makes one
-manifest of several runs, every pipeline once, and `pipeline_manifest check` creates all the
-pipelines of a manifest on the GPU. The files here were recorded with the commands of the tests and
-benchmarks that exercise each engine on the real packs (`$CHIME_PORT` is the port workspace); pass
-the variable through `env`:
+`tools/candle_warmup_manifest.py` turns the recordings of the two kinds of GPU into one manifest with
+its parts (and `pipeline_manifest check`, an example of the candle fork, creates all the pipelines of
+a manifest on the GPU; `cargo test -p chime-candle --test warmup --test warmup_parts` does the same
+through `prewarm`, for both kinds of GPU on an M5). Every workload is recorded **twice**, on an M5
+with macOS 26.2 or later: as it is (`rec-on`) and with `CANDLE_METAL_DISABLE_NAX=1` (`rec-off`, what
+every other Mac does), the warm-up itself switched off while recording (otherwise the pipelines of
+the manifests that are being replaced are created by it and recorded again, whether the engine uses
+them or not). The files here were recorded with the commands of the tests and benchmarks that
+exercise each engine on the real packs (`$CHIME_PORT` is the port workspace); pass the variable
+through `env`:
 
 ```sh
 export CHIME_MODELS=$CHIME_PORT/models CHIME_GOLDEN_DIR=$CHIME_PORT/golden/neural
-# The warm-up itself must be off while recording: otherwise the pipelines of the manifests that are
-# being replaced are created by it and recorded again, whether the engine uses them or not.
 export CHIME_CANDLE_PREWARM=0
-rec() { file=$1; shift; env CANDLE_METAL_RECORD_PIPELINES=$file "$@"; }
 D=$CHIME_MODELS/app/Chime.app/Contents/Resources/core.imedict N=$CHIME_MODELS/base/neural
+for mode in on off; do
+  mkdir -p rec-$mode; R=rec-$mode
+  [ $mode = off ] && export CANDLE_METAL_DISABLE_NAX=1
+  rec() { file=$1; shift; env CANDLE_METAL_RECORD_PIPELINES=$R/$file "$@"; }
 
-# pinyin_lm: queries of dev_suite and test_holdout through the Route-A beam search, whole sentences
-# and keystroke by keystroke (--incremental), the contextual suite and a suite of left contexts of 60 to
-# 700 characters (the long single row of the attention), the real goldens of the engine (prefix cache,
-# LoRA) and of the heads (SmartPunct and the EAGLE ghost run in f32), the kit's own step benchmark
-rec pinyin_cli.txt chime bench dev200.tsv --route-a --beam-width 8 --backend candle --dict $D --neural $N
-rec pinyin_incr.txt chime bench dev60.tsv --route-a --beam-width 8 --incremental --backend candle --dict $D --neural $N
-#   (likewise holdout200.tsv, contextual_open_suite.tsv and long.tsv, whole and with --incremental)
-rec pinyin_goldens.txt <chime-neural test binary> --exact candle::tests::candle_reproduces_the_shared_real_goldens
-rec pinyin_heads1.txt <chime-neural test binary> --exact candle::heads::tests::the_heads_on_the_real_backbone_reproduce_the_ghost_e2e_goldens
-#   (likewise the_punct_head_reproduces_the_smart_punct_goldens and the_candle_reranker_reproduces_the_ghost_texts_of_the_oracle)
-rec pinyin_kit.txt kit_bench cold
+  # pinyin: queries of dev_suite and test_holdout through the Route-A beam search, whole sentences and
+  # keystroke by keystroke (--incremental), the contextual suite and a suite of left contexts of 60 to
+  # 700 characters (the long single row of the attention), the real goldens of the engine (prefix
+  # cache, LoRA) and of the heads (SmartPunct and the EAGLE ghost run in f32), the kit's step benchmark
+  rec pinyin_cli.txt chime bench dev200.tsv --route-a --beam-width 8 --backend candle --dict $D --neural $N
+  rec pinyin_incr.txt chime bench dev60.tsv --route-a --beam-width 8 --incremental --backend candle --dict $D --neural $N
+  #   (likewise holdout200.tsv, contextual_open_suite.tsv and long.tsv, whole and with --incremental)
+  rec pinyin_goldens.txt <chime-neural test binary> --exact candle::tests::candle_reproduces_the_shared_real_goldens
+  rec pinyin_heads1.txt <chime-neural test binary> --exact candle::heads::tests::the_heads_on_the_real_backbone_reproduce_the_ghost_e2e_goldens
+  #   (likewise the_punct_head_reproduces_the_smart_punct_goldens and the_candle_reranker_reproduces_the_ghost_texts_of_the_oracle)
+  rec pinyin_kit.txt kit_bench cold
 
-# edit_tagger: the F32 backbone, which is what the engine computes in on every device (default_dtype); the
-# bf16 and f16 arms of the tagger tests are comparisons, not product paths, and their libraries are not
-# precompiled: do not record them
-rec tagger_lat.txt env CHIME_TIMING_ITERS=3 CHIME_TIMING_ARMS=metal-f32 <chime-voice test binary> \
-    --ignored --exact candle::tests::tagger::tagger_latency_per_tag_call
-rec tagger_dec.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_decisions_equal_the_real_engine_dump
+  # edit_tagger: the F32 backbone, which is what the engine computes in on every device (default_dtype);
+  # the bf16 and f16 arms of the tagger tests are comparisons, not product paths, and their libraries are
+  # not precompiled: do not record them (not tagger_gate)
+  rec tagger_lat.txt env CHIME_TIMING_ITERS=3 CHIME_TIMING_ARMS=metal-f32 <chime-voice test binary> \
+      --ignored --exact candle::tests::tagger::tagger_latency_per_tag_call
+  rec tagger_dec.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_decisions_equal_the_real_engine_dump
 
-# audio_tower
-rec audio_bench.txt <chime-voice test binary> --ignored --exact candle::audio_tower::tests::bench_audio_tower_on_the_15s_clip
-rec audio_real.txt <chime-voice test binary> --exact candle::audio_tower::tests::real_clips_match_the_real_engine_from_the_samples
+  # audio_tower
+  rec audio_bench.txt <chime-voice test binary> --ignored --exact candle::audio_tower::tests::bench_audio_tower_on_the_15s_clip
+  rec audio_real.txt <chime-voice test binary> --exact candle::audio_tower::tests::real_clips_match_the_real_engine_from_the_samples
 
-# rewrite_lm
-rec rewrite_nolora.txt <chime-rewrite test binary> --ignored --exact candle::tests::latency::candle_nolora
-rec rewrite_lora.txt <chime-rewrite test binary> --ignored --exact candle::tests::latency::candle_lora
-rec rewrite_gold.txt <chime-rewrite test binary> --exact candle::tests::golden::r2_the_three_greedy_rewrites_with_lora_equal_mlx
+  # rewrite_lm
+  rec rewrite_nolora.txt <chime-rewrite test binary> --ignored --exact candle::tests::latency::candle_nolora
+  rec rewrite_lora.txt <chime-rewrite test binary> --ignored --exact candle::tests::latency::candle_lora
+  rec rewrite_gold.txt <chime-rewrite test binary> --exact candle::tests::golden::r2_the_three_greedy_rewrites_with_lora_equal_mlx
 
-# asr_decoder (the ASR engine: the pipelines of its whole run on both packs, 0.6B and Pro, minus the
-# ones that audio_tower.txt has already): the gates that run PCM -> mel -> audio tower -> decoder on the
-# real packs and the streaming and verification invariants, GPU only
-export CHIME_VOICE_GOLDEN_DIR=$CHIME_PORT/golden/voice CHIME_AUDIO_DIR=$CHIME_PORT/audio CHIME_REQUIRE_FIXTURES=1 CHIME_TEST_DEVICES=gpu
-for t in gates::v2_2_greedy_ids_0_6b gates::v2_2_greedy_ids_pro gates::v2_1_decoder_rows_0_6b gates::v2_1_decoder_rows_pro \
-         invariants::v2_3_deliver_speculative_equals_greedy_{0_6b,pro} invariants::v2_3_preview_verification_equals_cold_greedy_{0_6b,pro} \
-         invariants::v2_5_streaming_ticks_equal_the_dump_{0_6b,pro}; do
-  rec asr_${t##*::}.txt <chime-voice test binary> --exact candle::tests::$t
+  # asr_decoder (the ASR engine: the pipelines of its whole run on the three packs, 0.6B, Pro and
+  # Pro+LoRA, minus the ones that audio_tower.txt has already): the gates that run PCM -> mel -> audio
+  # tower -> decoder on the real packs, the streaming and verification invariants and the edge inputs
+  # (a clip of a few samples), GPU only
+  export CHIME_VOICE_GOLDEN_DIR=$CHIME_PORT/golden/voice CHIME_AUDIO_DIR=$CHIME_PORT/audio CHIME_REQUIRE_FIXTURES=1 CHIME_TEST_DEVICES=gpu
+  for t in gates::v2_2_greedy_ids_{0_6b,pro,pro_lora} gates::v2_1_decoder_rows_{0_6b,pro,pro_lora} \
+           invariants::v2_3_deliver_speculative_equals_greedy_{0_6b,pro} \
+           invariants::v2_3_preview_verification_equals_cold_greedy_{0_6b,pro,pro_lora} \
+           invariants::v2_5_streaming_ticks_equal_the_dump_{0_6b,pro} gates::v2_edge_inputs_are_errors_or_answers_never_panics; do
+    rec asr_${t##*::}.txt <chime-voice test binary> --exact candle::tests::$t
+  done
 done
 
-pipeline_manifest merge pinyin_*.txt > pinyin_lm.txt   # likewise the others
-pipeline_manifest merge asr_*.txt > asr_all.txt   # and asr_decoder.txt is asr_all.txt without the lines of audio_tower.txt
+T=tools/candle_warmup_manifest.py
+$T --on rec-on/pinyin_*.txt  --off rec-off/pinyin_*.txt  > crates/candle/warmup/pinyin_lm.txt     # likewise tagger_* (edit_tagger.txt),
+$T --on rec-on/audio_*.txt   --off rec-off/audio_*.txt   > crates/candle/warmup/audio_tower.txt   # rewrite_* (rewrite_lm.txt)
+$T --on rec-on/asr_*.txt --off rec-off/asr_*.txt --skip-on rec-on/audio_*.txt --skip-off rec-off/audio_*.txt \
+   > crates/candle/warmup/asr_decoder.txt
 ```
 
+The script also **enumerates** the alignment variants of the dense matrix products (`Gemm`, function
+constants 200, 201, 202: whether M, N and K are multiples of the tile) and of the tiled attention
+(`steel_attention_*`, constants 200 and 201: the lengths of the queries and the keys) for every kernel
+that was recorded with one of them, because a recording never has them all: the number of rows and
+the alignment of the dimensions decide the kernel, and a held-out workload finds the combination the
+recording lacked (the Pinyin manifest had been recorded without
+`steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16` with an aligned query and an unaligned
+key, which a range of dev_suite_10k then created at its first use). Creating one costs about a
+millisecond from the precompiled library.
+
 A manifest is complete when a workload that was not used for recording creates no pipeline after the
-warm-up: record the pipelines of such a run with the warm-up on and compare them with the manifest
-(`comm -13 <(grep -v '^#' manifest | sort) <(grep -v '^#' run | sort)` must be empty). The quantized matrix
-product, the dense GEMM and the attention pick another kernel by the number of rows (and by the alignment of
-the dimensions), so a recording never has all of them: the held-out runs of the merge that re-recorded these
-files (the 17 tagger decisions, the Pro+LoRA gates, the worker's product replay of the three packs) found 11
-more variants, which were added (4 to `edit_tagger.txt`, 7 to `asr_decoder.txt`); the Pinyin engine's four
-held-out query ranges (dev_suite, test_holdout, v27 whole sentences, test_holdout per keystroke) and the
-rewrite engine's three held-out tests created nothing beyond `pinyin_lm.txt` and `rewrite_lm.txt`. What a
-manifest lacks is created when it is first used (a few milliseconds from the GPU-code file or the system
-cache, tens when neither has it): never an error.
+warm-up: record the pipelines of such a run with the warm-up on and compare them with the part of the
+manifest that the kind of GPU warms up (`comm -13 <(<the lines of the common part and of the part for
+the kind of GPU> | sort) <(grep -v '^#' run | sort)` must be empty). The held-out runs of the merge that
+recorded these files (the second recording of both kinds of GPU, on an M5 with the accelerators on and
+off) were: the Pinyin engine's six query ranges (dev_suite 700-900, test_holdout 400-600 and
+v27_stress_1000 400-600 as whole sentences, test_holdout 300-340 and test_holdout_10k 7001-7150 per
+keystroke, dev_suite_10k 5001-5300), the 17 tagger decisions of the pristine real engine, the rewrite
+engine's three held-out tests, and the CER gates of the three ASR packs and the random draft stress:
+complete in both modes (every pipeline that a run created was in the part of the manifest that the
+GPU warms up; a run creates exactly the pipelines of the manifest and nothing else for the Pinyin,
+tagger and rewrite engines, which is what the warm-up does when it finishes before the first
+use). The first recording lacked two things that held-out runs found, and that are in the recording
+now: the Pro+LoRA gates (variants of the dense GEMM tile `gemm_nn_f16_f16_32_32_16_2_2` with an
+unaligned K or N) and the edge-input test (a clip of a few samples: a one-row `gemv` and
+simdgroup-matrix variants of the decoder).
+What a manifest lacks is created when it is first used (a few milliseconds from the GPU-code file or
+the system cache, tens when neither has it): never an error.
