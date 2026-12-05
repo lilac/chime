@@ -32,3 +32,7 @@ Sdpa	steel_attention_float32_bq32_bk16_bd128_wm4_wn1_maskfloat32	200=b:1,201=b:1
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
 AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 AffineQuantized	affine_qmv_wide_6	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+Sdpa	sdpa_vector_float_128	20=b:0,22=b:0	

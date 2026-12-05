@@ -15,9 +15,9 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | manifest | engine | pipelines |
 |---|---|---:|
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 33 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 37 |
 | `audio_tower.txt` | audio tower of the ASR engine | 27 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append: what the engine creates besides the audio tower's pipelines | 50 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 57 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder | 37 |
 
 ## What the three layers do (cold start of the Metal kernels)
@@ -172,5 +172,13 @@ pipeline_manifest merge asr_*.txt > asr_all.txt   # and asr_decoder.txt is asr_a
 
 A manifest is complete when a workload that was not used for recording creates no pipeline after the
 warm-up: record the pipelines of such a run with the warm-up on and compare them with the manifest
-(`comm -13 <(grep -v '^#' manifest | sort) <(grep -v '^#' run | sort)` must be empty).
+(`comm -13 <(grep -v '^#' manifest | sort) <(grep -v '^#' run | sort)` must be empty). The quantized matrix
+product, the dense GEMM and the attention pick another kernel by the number of rows (and by the alignment of
+the dimensions), so a recording never has all of them: the held-out runs of the merge that re-recorded these
+files (the 17 tagger decisions, the Pro+LoRA gates, the worker's product replay of the three packs) found 11
+more variants, which were added (4 to `edit_tagger.txt`, 7 to `asr_decoder.txt`); the Pinyin engine's four
+held-out query ranges (dev_suite, test_holdout, v27 whole sentences, test_holdout per keystroke) and the
+rewrite engine's three held-out tests created nothing beyond `pinyin_lm.txt` and `rewrite_lm.txt`. What a
+manifest lacks is created when it is first used (a few milliseconds from the GPU-code file or the system
+cache, tens when neither has it): never an error.
 

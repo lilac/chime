@@ -49,3 +49,10 @@ AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GR
 AffineQuantized	affine_qmv_mma_wk8_tm5	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 Sdpa	steel_attention_float16_bq32_bk32_bd64_wm4_wn1_maskfloat16	200=b:1,201=b:1,300=b:0,301=b:0	
 AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_3	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_6	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_6	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Gemm	gemm_nn_f16_f16_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
+Gemm	gemm_nn_f16_f16_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:0,300=b:0	
+Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:1,300=b:0	
+Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:1,300=b:0	
