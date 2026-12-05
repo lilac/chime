@@ -17,11 +17,14 @@ name: Portable backends (manual)
 #                   `bundled` feature) and a C toolchain (preinstalled on the hosted images). No GPU, no
 #                   Apple SDK: candle runs on its CPU kernels there.
 #   * macos / ab-neural: macos-15 on Apple Silicon with Xcode selected per command through DEVELOPER_DIR
-#                   (never `xcode-select -s`). The MLX leg needs the Xcode Metal toolchain; the candle leg
-#                   needs neither. Whether a hosted runner exposes a Metal GPU was not verified: candle
-#                   falls back to its CPU device when there is none, while the MLX tests that run Metal
-#                   kernels need one (release.yml already runs `cargo test --workspace --all-features`
-#                   on macos-15).
+#                   (never `xcode-select -s`). Both legs need Xcode's Metal toolchain: MLX compiles its
+#                   metallib with it, and the candle engine compiles its Metal kernels AHEAD OF TIME with
+#                   it (`make BACKEND=candle` says CANDLE_METAL_AOT=require and, for the tests,
+#                   CHIME_REQUIRE_AOT=1, see the Makefile and crates/candle/warmup/README.md); the candle
+#                   legs install the component when the runner's Xcode does not have it. Whether a hosted
+#                   runner exposes a Metal GPU was not verified: candle falls back to its CPU device when
+#                   there is none, while the MLX tests that run Metal kernels need one (release.yml
+#                   already runs `cargo test --workspace --all-features` on macos-15).
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a
@@ -158,6 +161,12 @@ jobs:
           rustup toolchain install
           rustup toolchain install nightly --profile minimal --component rustfmt
 
+      # Xcode 26 ships the Metal compiler as a separate component. The candle engine compiles its
+      # kernels ahead of time with it (a build without it is an error, see the Makefile).
+      - name: Metal toolchain (candle, the kernels are compiled when the build runs)
+        if: ${{ matrix.backend == 'candle' }}
+        run: xcrun --sdk macosx -f metal > /dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
       - name: Lint (fmt and clippy, -D warnings)
         run: make lint BACKEND=${{ matrix.backend }}
 
@@ -172,12 +181,17 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
+      # the candle engine of the binary compiles its Metal kernels ahead of time (a missing compiler is an error)
+      CANDLE_METAL_AOT: require
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --profile minimal
+
+      - name: Metal toolchain (the candle kernels are compiled when the build runs)
+        run: xcrun --sdk macosx -f metal > /dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
       # The shipped dictionary and the base reranker pack, from the public release assets the site manifest
       # points at, verified against its digests.

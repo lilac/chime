@@ -71,7 +71,8 @@ BACKEND ?= mlx
 CANDLE_ENGINE_FEATURES := chime-neural/candle,chime-voice/candle,chime-rewrite/candle,chime-core/backend-candle,chime-cli/candle,chime-ffi/neural-candle,chime-ffi/voice-candle,chime-ffi/rewrite-candle
 CANDLE_WORKSPACE := --workspace --exclude chime-mlx --no-default-features
 ifeq ($(BACKEND),mlx)
-CARGO_MLX_ENV := MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)"
+CARGO_BACKEND_ENV := MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)"
+CARGO_BACKEND_TEST_ENV := $(CARGO_BACKEND_ENV)
 CARGO_WS_BUILD := --workspace
 CARGO_WS_TEST := --workspace --all-features
 CARGO_WS_LINT := --workspace --all-targets --all-features
@@ -79,7 +80,37 @@ CARGO_CLI := -p chime-cli
 CARGO_FFI := -p chime-ffi
 BENCH_TAG_SUFFIX :=
 else ifeq ($(BACKEND),candle)
-CARGO_MLX_ENV :=
+CARGO_BACKEND_ENV :=
+CARGO_BACKEND_TEST_ENV :=
+# On macOS the Metal kernels of the candle engine are compiled AHEAD OF TIME, when the build runs, with
+# Xcode's Metal compiler (crates/candle/warmup/README.md): a build without the compiler leaves every
+# process to compile them when it first runs them (3 to 6 s per engine, 6 to 12 s for a cold start), so
+# every cargo call of a candle recipe says CANDLE_METAL_AOT=require (a missing compiler, or a library that
+# does not compile, is a build error instead of a warning) and the test call also says CHIME_REQUIRE_AOT=1
+# (the AOT coverage tests fail instead of skipping when the build has no precompiled kernels).
+# `make BACKEND=candle CANDLE_AOT=off ...` is the opt-out for a development machine without the Metal
+# toolchain; never for a release. The compiler is taken from Xcode without changing the global selection:
+# DEVELOPER_DIR of the environment wins, else /Applications/Xcode.app is used when the selected developer
+# directory (for instance the Command Line Tools) has no Metal compiler. Other hosts have no Metal.
+ifeq ($(shell uname -s),Darwin)
+CANDLE_AOT ?= require
+ifneq ($(filter $(CANDLE_AOT),require off),$(CANDLE_AOT))
+$(error Unsupported CANDLE_AOT '$(CANDLE_AOT)': use require (default) or off)
+endif
+CARGO_BACKEND_ENV := CANDLE_METAL_AOT=$(CANDLE_AOT)
+ifeq ($(CANDLE_AOT),require)
+CARGO_BACKEND_TEST_ENV := $(CARGO_BACKEND_ENV) CHIME_REQUIRE_AOT=1
+else
+CARGO_BACKEND_TEST_ENV := $(CARGO_BACKEND_ENV)
+endif
+ifeq ($(origin DEVELOPER_DIR),undefined)
+ifeq ($(shell xcrun --sdk macosx --find metal 2>/dev/null),)
+ifneq ($(wildcard /Applications/Xcode.app/Contents/Developer),)
+export DEVELOPER_DIR := /Applications/Xcode.app/Contents/Developer
+endif
+endif
+endif
+endif
 CARGO_WS_BUILD := $(CANDLE_WORKSPACE) --features $(CANDLE_ENGINE_FEATURES)
 CARGO_WS_TEST := $(CANDLE_WORKSPACE) --features $(CANDLE_ENGINE_FEATURES),chime-neural/conformance
 CARGO_WS_LINT := $(CANDLE_WORKSPACE) --all-targets --features $(CANDLE_ENGINE_FEATURES),chime-neural/conformance
@@ -95,14 +126,14 @@ export CHIME_BACKEND := $(BACKEND)
 .PHONY: build test lint fmt gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean test-portable graph-guard linux-check
 
 build:
-	@$(CARGO_MLX_ENV) cargo build $(CARGO_WS_BUILD) --all-targets
+	@$(CARGO_BACKEND_ENV) cargo build $(CARGO_WS_BUILD) --all-targets
 
 test:
-	@$(CARGO_MLX_ENV) cargo test $(CARGO_WS_TEST)
+	@$(CARGO_BACKEND_TEST_ENV) cargo test $(CARGO_WS_TEST)
 
 lint:
 	@cargo +nightly fmt --all -- --check
-	@$(CARGO_MLX_ENV) cargo clippy $(CARGO_WS_LINT) -- -D warnings
+	@$(CARGO_BACKEND_ENV) cargo clippy $(CARGO_WS_LINT) -- -D warnings
 
 fmt:
 	@cargo +nightly fmt --all
@@ -123,7 +154,7 @@ verify-manifest:
 	@python3 tools/verify_release_manifest.py
 
 swift-test:
-	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 $(CARGO_MLX_ENV) cargo build --release $(CARGO_FFI)
+	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 $(CARGO_BACKEND_ENV) cargo build --release $(CARGO_FFI)
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift test -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
 build-models:
@@ -149,9 +180,9 @@ build-core-dict: build-models build-classics-corpus
 		[c_lines.append(f"{p[0]}\t{p[1]}\t{(float(p[2]) - 1.25 if len(p[0]) <= 4 else float(p[2])):.4f}") for ln in (d/"classics_core_lexicon.tsv").read_text("utf-8").splitlines() if "\t" in ln for p in [ln.split("\t")] if len(p) >= 3 and len(p[0]) >= 2]; \
 		(d/"merged_core_lexicon.tsv").write_text(m + ("\n" if not m.endswith("\n") else "") + "\n".join(c_lines) + "\n", "utf-8")'; \
 		if [ -n "$(JIEBA_DICT)" ] && [ -f "$(JIEBA_DICT)" ]; then \
-			$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- dict-build-base -o "$(CORE_DICT)" --jieba-dict "$(JIEBA_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)" --min-freq 15; \
+			$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- dict-build-base -o "$(CORE_DICT)" --jieba-dict "$(JIEBA_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)" --min-freq 15; \
 		else \
-			$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- dict-build-base -o "$(CORE_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)"; \
+			$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- dict-build-base -o "$(CORE_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)"; \
 		fi; \
 	fi
 
@@ -180,19 +211,19 @@ build-voice-pack:
 	@shasum -a 256 "$(RELEASE_DIR)/chime-voice-$(VOICE_PACK_ID).zip"
 
 eval: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
+	@$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
 
 bench-dev: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev$(BENCH_TAG_SUFFIX)"
+	@$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev$(BENCH_TAG_SUFFIX)"
 
 bench-test: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout$(BENCH_TAG_SUFFIX)"
+	@$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout$(BENCH_TAG_SUFFIX)"
 
 bench-dev-10k: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k$(BENCH_TAG_SUFFIX)"
+	@$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k$(BENCH_TAG_SUFFIX)"
 
 bench-test-10k: build-core-dict
-	@$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k$(BENCH_TAG_SUFFIX)"
+	@$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k$(BENCH_TAG_SUFFIX)"
 
 bench: bench-dev bench-test
 
@@ -205,7 +236,7 @@ ifeq ($(BACKEND),mlx)
 		cargo clean --release -p mlx-sys; \
 	fi
 endif
-	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 $(CARGO_MLX_ENV) RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release $(CARGO_FFI)
+	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 $(CARGO_BACKEND_ENV) RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release $(CARGO_FFI)
 ifeq ($(BACKEND),mlx)
 	@test -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" || { echo "Missing $(MLX_METAL_OUT_DIR)/mlx.metallib after chime-ffi build"; exit 1; }
 	@! strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: mlx.metallib targets macOS > 14.0; refusing to ship incompatible Metal AIR"; exit 1; }
@@ -296,7 +327,7 @@ build-public-packs: build-classics-corpus
 				python -I tools/prepare_pack_corpora.py --dist-dir "$(DIST_DIR)"; \
 		fi; \
 		rm -rf "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(PACKS_BUILD_DIR)/tech-developer.imepack"; \
-		$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
+		$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
 			--id classics-poetry \
 			--name "古典诗词曲赋与成语全库" \
 			--description "收录唐诗、宋词、元曲、诗经、楚辞、四书、古文名篇及新华成语歇后语共 26.6 万词条与 23.1 万条全篇 Tab 续写链，含 12L SNLM 锚定 Rank-8 古汉语 LoRA" \
@@ -306,7 +337,7 @@ build-public-packs: build-classics-corpus
 			--tsv "$(DIST_DIR)/classics_pack_lexicon.tsv" \
 			--continuations "$(DIST_DIR)/classics_pack_continuations.tsv" \
 			$(if $(wildcard $(DIST_DIR)/classics_lora.safetensors),--lora "$(DIST_DIR)/classics_lora.safetensors",); \
-		$(CARGO_MLX_ENV) cargo run --release $(CARGO_CLI) -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
+		$(CARGO_BACKEND_ENV) cargo run --release $(CARGO_CLI) -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
 			--id tech-developer \
 			--name "开发者中英技术双语包" \
 			--description "面向系统编程、Rust/Swift、端侧 AI 与云原生的中英双语术语库及 12L SNLM 锚定 Rank-8 技术语境 LoRA，在终端与 IDE 中自动满权激活" \

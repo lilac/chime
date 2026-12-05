@@ -48,11 +48,14 @@ environment. Where each one is set:
 | `CHIME_REQUIRE_AOT=1` | CI and release test runs | `tests/aot_coverage.rs` fails instead of printing SKIP when the build has no precompiled kernels |
 | `.cargo/config.local.toml` | each checkout, **untracked** (`.gitignore`) | settings of a checkout, `[patch.crates-io]` to a local candle fork for example; `.cargo/config.toml` includes it when it exists |
 
-(The `Makefile` and the workflows are owned by another workstream and are not edited here; the two
-lines they need are `CANDLE_METAL_AOT=require` in the environment of the cargo calls of the release
-targets and `CHIME_REQUIRE_AOT=1` in the one of the test targets. A release build on a machine whose
-selected developer directory is the Command Line Tools, like the ones of this port, fails the
-`build.rs` check until `DEVELOPER_DIR` is exported.)
+(`make BACKEND=candle <target>` sets them on macOS: every cargo call of a candle recipe says
+`CANDLE_METAL_AOT=require`, the test call also `CHIME_REQUIRE_AOT=1`, and `DEVELOPER_DIR` is exported
+(`/Applications/Xcode.app`) when the environment has none and the selected developer directory has no
+Metal compiler, the Command Line Tools for instance. `make BACKEND=candle CANDLE_AOT=off ...` is the
+opt-out of a development machine without the Metal toolchain. `.github/workflows/portable.yml` installs
+the Metal toolchain component for its candle legs. A cargo call outside the Makefile on a machine whose
+selected developer directory is the Command Line Tools still fails the release-profile `build.rs`
+check until `DEVELOPER_DIR` is exported.)
 
 ### What the packs need
 
