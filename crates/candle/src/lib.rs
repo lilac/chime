@@ -6,28 +6,57 @@
 //! `chime-mlx` counterparts so engine files read the same on both backends. It knows no domain
 //! types and none of the seam traits (`NeuralBackend`, `VoiceBackend`, `RewriteBackend`): the
 //! engines live in the domain crates under `src/candle/` and use this crate for tensors. The only
-//! seam-facing item is the [`CandleBackend`] marker.
+//! seam-facing item is the `CandleBackend` marker.
 //!
-//! This is the landing skeleton: [`CandleBackend`] and one empty, documented module per kit area,
+//! This is the landing skeleton: `CandleBackend` and one empty, documented module per kit area,
 //! so that each workstream adds file contents without editing `lib.rs` or any file it does not own.
+//!
+//! # Without the candle fork this crate is empty
+//!
+//! The kit uses APIs that the crates.io release of candle does not have (`candle_nn::affine`, the
+//! ragged attention, `rope_rows`, ...), so it compiles only against the fork that the repository's
+//! local cargo configuration patches in (`tools/ci/fork-config.sh`, `README.md` of this crate).
+//! The build script decides, from the `Cargo.lock`, whether that is the case and sets
+//! `cfg(chime_fork)`; where it is not, every module below is left out, so that the workspace-wide
+//! commands of the default (MLX) build still work on a checkout that has no fork. The engine crates
+//! need the kit only with their `candle` feature, and then need the fork.
 
+#[cfg(chime_fork)]
 pub mod attn;
+#[cfg(chime_fork)]
 mod backend;
+#[cfg(chime_fork)]
 pub mod bidir;
+#[cfg(chime_fork)]
 pub mod block;
+#[cfg(chime_fork)]
 pub mod conv;
+#[cfg(chime_fork)]
 pub mod device;
+#[cfg(chime_fork)]
 pub mod eagle;
+#[cfg(chime_fork)]
 pub mod embedding;
+#[cfg(chime_fork)]
 pub mod kv;
+#[cfg(chime_fork)]
 pub mod loader;
+#[cfg(chime_fork)]
 pub mod lora;
+#[cfg(chime_fork)]
 pub mod norm;
+#[cfg(chime_fork)]
 pub mod ops;
+#[cfg(chime_fork)]
 pub mod quant;
+#[cfg(chime_fork)]
 pub mod rope;
 
+#[cfg(chime_fork)]
 pub use backend::CandleBackend;
-// Referenced until the first kit module uses `candle-nn`: the dependency is declared now so
-// that the `metal` and `accelerate` features of the Apple target table resolve from the start.
+// Referenced although the modules above use them (or are left out, see the module
+// documentation) so that the dependencies stay declared, and cargo does not report them as
+// unused, in both cases; the `metal` and `accelerate` features of the Apple target table
+// resolve from the start.
 use candle_nn as _;
+use chime_nn as _;
