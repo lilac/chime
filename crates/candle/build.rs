@@ -18,8 +18,9 @@
 //!
 //! # Ahead-of-time Metal kernels
 //!
-//! The kernels are compiled by the build script of `candle-metal-kernels` (feature `metal-aot`,
-//! enabled in this crate's Cargo.toml) with Xcode's Metal compiler, which takes the list of
+//! The kernels are compiled by the build script of `candle-metal-kernels` (asked for by
+//! `CANDLE_METAL_AOT` in the environment of the build, which the tracked `.cargo/config.toml` sets to
+//! `on`; no cargo feature is named in any manifest) with Xcode's Metal compiler, which takes the list of
 //! quantized formats from `CANDLE_METAL_AOT_AFFINE` (set for the whole workspace in
 //! `.cargo/config.toml`). Without the compiler that build only warns, and every process that then
 //! uses the GPU compiles the kernels at its first use: 3 to 6 s for the libraries of an engine, 6

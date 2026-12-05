@@ -4,19 +4,19 @@ name: Portable backends (manual)
 # started by hand (Actions > "Portable backends (manual)" > Run workflow, choose the jobs). To run it on
 # every pull request that can change the dependency graph, uncomment the `pull_request` trigger below.
 #
-# Prerequisite shared by every job, graph-guard included: the candle fork. `chime-candle` needs
-# `candle_nn::affine`, the q_seq == 1 attention-mask fix, `rope_rows`, `kv_append_rows` and the ragged
-# attention, which are not in the crates.io release (0.11.1), and it asks for the fork-only cargo feature
-# `metal-aot` of candle-core and candle-nn (the Metal kernels are compiled when the build runs), so a clean
-# checkout does not even resolve: `cargo` stops with "`candle-core` does not have the feature `metal-aot`".
-# (Before the kit asked for that feature, graph-guard needed only crates.io's candle and was the one job that
-# passed on a clean checkout; with the fork consumed it passes 20 of 20.) Until the fork is vendored under
+# Prerequisite of every job but graph-guard: the candle fork. `chime-candle` needs `candle_nn::affine`, the
+# q_seq == 1 attention-mask fix, `rope_rows`, `kv_append_rows` and the ragged attention, which are not in the
+# crates.io release (0.11.1), so a candle job needs the fork consumed (`tools/ci/fork-config.sh`). A clean
+# checkout without it still resolves (no manifest names a feature that only the fork has: the ahead-of-time
+# Metal libraries are asked for by `CANDLE_METAL_AOT` in the `[env]` of `.cargo/config.toml`, which crates
+# without a build script for it ignore), the default (MLX) build compiles, and graph-guard passes 20 of 20,
+# because `chime-candle` is an empty crate there (crates/candle/README.md). Until the fork is vendored under
 # `vendor/candle` with a root `[patch.crates-io]` (or referenced as a git dependency and allowed in
-# deny.toml), no job of this workflow can succeed on a clean checkout. How the fork is consumed is the
+# deny.toml), the other jobs cannot succeed on a clean checkout. How the fork is consumed is the
 # maintainer's decision.
 #
 # Runner requirements
-#   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), with the fork consumed.
+#   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation); the fork is not needed.
 #   * linux:        ubuntu-latest (x86_64) and ubuntu-24.04-arm (arm64), `libsqlite3-dev` (rusqlite has no
 #                   `bundled` feature) and a C toolchain (preinstalled on the hosted images). No GPU, no
 #                   Apple SDK: candle runs on its CPU kernels there.

@@ -51,7 +51,8 @@ with it fused on the simdgroup-matrix kernels), so the pipelines of the fused pr
 
 ## What the three layers do (cold start of the Metal kernels)
 
-1. **Precompiled libraries** (`metal-aot`, enabled in this crate's Cargo.toml): the build compiles the
+1. **Precompiled libraries** (`CANDLE_METAL_AOT=on` in the `[env]` of the tracked `.cargo/config.toml`, no cargo
+   feature): the build compiles the
    Metal sources with Xcode's compiler and embeds the libraries, so a process creates them from data in
    about a millisecond instead of compiling them for 3 to 6 s at first use. Without the compiler the
    build only warns and everything compiles at run time as before: that is for development, a product
@@ -73,6 +74,7 @@ environment. Where each one is set:
 
 | setting | where | what it does |
 |---|---|---|
+| `CANDLE_METAL_AOT=on` | **`.cargo/config.toml` `[env]` of the repository** (tracked), so every build of the workspace has it | asks `candle-metal-kernels` to compile the libraries when the build runs, where the Metal compiler is (a warning and the run time compile where it is not). It is the environment that asks and no cargo feature of `candle-core` / `candle-nn`: the crates.io release of candle has none, so a manifest that names one does not resolve without the fork; crates that do not know the variable ignore it |
 | `CANDLE_METAL_AOT_AFFINE` | **`.cargo/config.toml` `[env]` of the repository** (tracked, no local paths), so every build of the workspace has it, and a variable in the shell wins | the quantized formats that are compiled ahead of time, one library of 0.2 MB each: the formats of the shipped packs, below. A format that is not in the list compiles its kernels at run time, at the first product that uses it (0.1 to 0.5 s each) |
 | `CANDLE_METAL_AOT=require` | **release builds**: this crate's `build.rs` stops a release build (and any build with `CHIME_CANDLE_AOT=require`) when the Metal compiler is not found, with the steps to take; `CHIME_CANDLE_AOT=off` (or `CANDLE_METAL_AOT=off`) skips the check for a release build that is only used to measure something. Development builds are not checked and still build on machines without Xcode's Metal toolchain | a missing compiler is a build error instead of a warning and a cold start that costs 6 to 12 s. The check only sees that the compiler exists: a compile that fails after that, in the build of any crate that uses candle, is an error only with `CANDLE_METAL_AOT=require` in the environment, which the `Makefile` and workflows should set for their release cargo calls |
 | Xcode and its Metal toolchain | the build machine: `xcodebuild -downloadComponent MetalToolchain` once, and Xcode selected with `xcode-select -s` or, per shell, `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (the machines of this port keep the global selection on the Command Line Tools on purpose) | the compiler (`xcrun metal`, `xcrun metallib`). Cargo does not rerun a build script when a toolchain is installed or selected: `cargo clean -p candle-metal-kernels` after that |

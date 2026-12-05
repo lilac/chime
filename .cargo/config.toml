@@ -4,6 +4,14 @@
 include = [{ path = "config.local.toml", optional = true }]
 
 [env]
+# The libraries are asked for by this variable and not by a cargo feature of candle-core / candle-nn: the
+# crates.io release of candle has no such feature, and a manifest that names one does not resolve without
+# the candle fork. `on`: compile them when the Metal compiler is there (a warning and the run time
+# compile when it is not); the `Makefile` says `require` for the candle recipes, which makes a missing
+# compiler or a failed compile a build error. Crates that do not know the variable ignore it. A variable
+# that is set in the environment of the build wins over this one.
+CANDLE_METAL_AOT = "on"
+
 # The Metal kernels of the candle backend are compiled when the build runs, with the Metal compiler
 # of Xcode (`xcrun metal`), instead of by every process that uses them for the first time (3 to
 # 6 s for the libraries of an engine, again in every freshly built binary). The affine quantized
