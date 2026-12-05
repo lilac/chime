@@ -79,6 +79,7 @@ CARGO_WS_LINT := --workspace --all-targets --all-features
 CARGO_CLI := -p chime-cli
 CARGO_FFI := -p chime-ffi
 BENCH_TAG_SUFFIX :=
+CANDLE_FORK_CHECK :=
 else ifeq ($(BACKEND),candle)
 CARGO_BACKEND_ENV :=
 CARGO_BACKEND_TEST_ENV :=
@@ -117,6 +118,9 @@ CARGO_WS_LINT := $(CANDLE_WORKSPACE) --all-targets --features $(CANDLE_ENGINE_FE
 CARGO_CLI := -p chime-cli --no-default-features --features candle
 CARGO_FFI := -p chime-ffi --no-default-features --features neural-candle,voice-candle,rewrite-candle
 BENCH_TAG_SUFFIX := -candle
+# The kit needs the candle fork (crates/candle/README.md, tools/ci/fork-config.sh): a recipe that builds
+# or runs cargo for it depends on this check, which says so before cargo fails inside the kit.
+CANDLE_FORK_CHECK := candle-fork-check
 else
 $(error Unsupported BACKEND '$(BACKEND)': use BACKEND=mlx (default) or BACKEND=candle)
 endif
@@ -125,13 +129,13 @@ export CHIME_BACKEND := $(BACKEND)
 
 .PHONY: build test lint fmt gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean test-portable graph-guard linux-check
 
-build:
+build: $(CANDLE_FORK_CHECK)
 	@$(CARGO_BACKEND_ENV) cargo build $(CARGO_WS_BUILD) --all-targets
 
-test:
+test: $(CANDLE_FORK_CHECK)
 	@$(CARGO_BACKEND_TEST_ENV) cargo test $(CARGO_WS_TEST)
 
-lint:
+lint: $(CANDLE_FORK_CHECK)
 	@cargo +nightly fmt --all -- --check
 	@$(CARGO_BACKEND_ENV) cargo clippy $(CARGO_WS_LINT) -- -D warnings
 
@@ -153,7 +157,7 @@ freeze-golden-voice:
 verify-manifest:
 	@python3 tools/verify_release_manifest.py
 
-swift-test:
+swift-test: $(CANDLE_FORK_CHECK)
 	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 $(CARGO_BACKEND_ENV) cargo build --release $(CARGO_FFI)
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift test -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
@@ -169,7 +173,7 @@ build-classics-corpus:
 			python -I tools/build_classics_corpus.py --dist-dir "$(DIST_DIR)"; \
 	fi
 
-build-core-dict: build-models build-classics-corpus
+build-core-dict: build-models build-classics-corpus $(CANDLE_FORK_CHECK)
 	@mkdir -p "$(DIST_DIR)"
 	@if [ ! -f "$(MULTI_LEX_TSV)" ] || [ tools/calibrate_modern_lexicon.py -nt "$(MULTI_LEX_TSV)" ] || [ crates/lexicon/data/polyphones.yaml -nt "$(MULTI_LEX_TSV)" ]; then \
 		uv run --python 3.12 --no-project --with torch --with transformers --with safetensors --with wordfreq --with pypinyin \
@@ -227,7 +231,7 @@ bench-test-10k: build-core-dict
 
 bench: bench-dev bench-test
 
-swift-build:
+swift-build: $(CANDLE_FORK_CHECK)
 ifeq ($(BACKEND),mlx)
 	@mkdir -p "$(MLX_METAL_OUT_DIR)"
 	@if [ ! -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" ] || strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])'; then \
@@ -317,7 +321,7 @@ build-base-model-archive: build-models
 		rm -rf "$(DIST_DIR)/base-model-stage"; \
 	fi
 
-build-public-packs: build-classics-corpus
+build-public-packs: build-classics-corpus $(CANDLE_FORK_CHECK)
 	@mkdir -p "$(PACKS_BUILD_DIR)" "$(RELEASE_DIR)"
 	@if [ "$(PACKS_RELEASE_TAG)" != "v$(VERSION)" ] && [ -f "$(RELEASE_DIR)/classics-poetry.imepack.zip" ] && [ -f "$(RELEASE_DIR)/tech-developer.imepack.zip" ]; then \
 		echo "Reusing existing official packs for $(PACKS_RELEASE_TAG) (v$(PACKS_VERSION)) to preserve exact published SHA-256"; \
@@ -583,6 +587,11 @@ graph-guard:
 # needed). See tools/ci/linux-check.sh for the toolchain this needs.
 linux-check:
 	@tools/ci/linux-check.sh
+
+# `make BACKEND=candle <target>`: is the candle fork consumed? (tools/ci/fork-config.sh --check)
+.PHONY: candle-fork-check
+candle-fork-check:
+	@tools/ci/fork-config.sh --check
 
 clean:
 	@cargo clean

@@ -1,0 +1,62 @@
+# chime-candle: the candle kit of the portable engines
+
+The tensor kit that the candle engines of Chime (`crates/neural`, `crates/voice`, `crates/rewrite`,
+`src/candle/` in each) are built from: affine-quantized `Linear` and `Embedding`, KV arenas, norms,
+RoPE, attention, multi-LoRA, the Qwen3 block, the fused ops of `src/ops/`. It is the analogue of
+`crates/mlx` for the candle backend (CPU everywhere, Metal and Accelerate on Apple). The reasoning
+is in the design of the port (`design/FINAL.md` of the port workspace), the Metal kernels and their
+cold start in `warmup/README.md`.
+
+## The candle fork
+
+The kit uses APIs that the crates.io release of candle (0.11.1) does not have: `candle_nn::affine`
+(matrices in the MLX affine quantization), the ragged attention, `rope_rows`, `kv_append_rows`, the
+neural-accelerator kernels of the M5, the ahead-of-time Metal libraries. They are in a fork of
+candle that is consumed through `[patch.crates-io]`. Until the fork is vendored or released, every
+checkout that builds the candle backend points at a local checkout of it:
+
+```sh
+tools/ci/fork-config.sh /path/to/candle-fork     # writes .cargo/config.local.toml
+tools/ci/fork-config.sh --check                  # is it consumed? (make BACKEND=candle runs this first)
+```
+
+* `.cargo/config.local.toml` is **not tracked** (`.gitignore`): it names a path of the machine, and
+  `.cargo/config.toml`, which is tracked and has the settings of every build (`[env]`), includes it
+  when it exists. Never write the patch into `.cargo/config.toml`: a tracked file is replaced by
+  `git merge` and checked in by `git commit -a`.
+* While the patch is active cargo rewrites `Cargo.lock` (the three candle crates lose their registry
+  source). Never commit that lock: `git checkout Cargo.lock` before a commit.
+* Without the fork nothing else breaks. The default (MLX) build resolves and compiles from a clean
+  checkout, `cargo clippy --workspace --lib --bins` and `cargo test --workspace --lib` included,
+  because this crate is **empty** there: the build script sets `cfg(chime_fork)` when `Cargo.lock`
+  resolves `candle-nn` from somewhere other than the registry (`CHIME_CANDLE_FORK=on` / `off`
+  overrides it), and the modules are compiled only with it. The engines need the kit only with their
+  `candle` feature, and then need the fork: without it they fail with unresolved imports of
+  `chime_candle`. Integration tests and examples of this crate need the fork too.
+
+## Build and test
+
+```sh
+make BACKEND=candle build | test | lint            # the whole candle-only workspace (macOS: Metal kernels compiled ahead of time)
+cargo test -p chime-candle                         # the kit's tests, on the CPU and, where there is one, the GPU
+CHIME_TEST_DEVICES=cpu cargo test -p chime-candle  # CPU only
+```
+
+The tests that need the model packs and goldens read `CHIME_MODELS`, `CHIME_GOLDEN_DIR` (and
+`CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` for the voice crate) and skip without them, unless
+`CHIME_REQUIRE_FIXTURES=1`. On macOS the Metal kernels are compiled when the build runs, with
+Xcode's Metal compiler (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for a shell, the
+Makefile does it): `warmup/README.md` has the settings and what each one buys.
+
+## Environment variables of the kit
+
+| variable | meaning |
+|---|---|
+| `CHIME_CANDLE_FORK` | `on` / `off`: force `cfg(chime_fork)` (build time; the default reads `Cargo.lock`) |
+| `CHIME_CANDLE_AOT` | `require` / `off`: the build check for the Metal compiler (release builds check by default) |
+| `CHIME_CANDLE_PREWARM` | `0`: no warm-up of the Metal pipelines when an engine loads |
+| `CHIME_CANDLE_PIPELINE_CACHE_DIR` | where the file of compiled GPU code goes (default: `~/Library/Caches/candle-metal`; cargo-started processes of this repository use `target/candle-metal`) |
+| `CHIME_CANDLE_FUSION`, `CHIME_CANDLE_FUSION_ROWS` | the fused block ops and the row counts they are used for (`src/ops/mod.rs`) |
+| `CHIME_CANDLE_QK_ROPE`, `CHIME_CANDLE_RAGGED_SDPA`, `CHIME_CANDLE_FUSED_ATTENTION` | `0`: the composed code instead of the fused attention ops |
+| `CHIME_CANDLE_DEVICE` | `cpu` / `gpu`: the device of the Pinyin (neural) engine, per process (a developer knob) |
+| `CHIME_TEST_DEVICES`, `CHIME_REQUIRE_AOT`, `CHIME_REQUIRE_FIXTURES` | test selection and strictness (see the tests) |
