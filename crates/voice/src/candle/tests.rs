@@ -1,7 +1,24 @@
-//! Candle arms of the shared voice test suites (ownership: WS-V2). Empty in the landing skeleton.
+//! Candle arms of the shared voice test suites (ownership: WS-V2; the `tagger` arm below is
+//! WS-E's).
 //!
-//! Candle arms start `#[ignore = "candle engine not landed"]`; each owner removes the attribute as
-//! its gate goes green, so `cargo test -- --ignored` is the progress board.
+//! The ASR device arms (gates V2.1 - V2.6) are the modules `fixtures`, `gates`, `invariants`,
+//! `synthetic` and `timing` at the end of this file. With the fixtures of the port workspace they
+//! judge the device against the dumps of the real engine on the CPU and on Metal; without them
+//! the fixture tests print SKIP and pass (`CHIME_REQUIRE_FIXTURES=1` turns a skip into a failure)
+//! and only the `synthetic` arm, which needs no fixture, runs:
+//!
+//! ```text
+//! CHIME_REQUIRE_FIXTURES=1 CHIME_VOICE_GOLDEN_DIR=$CHIME_PORT/golden/voice \
+//!   CHIME_MODELS=$CHIME_PORT/models CHIME_AUDIO_DIR=$CHIME_PORT/audio \
+//!   CHIME_CPU_CLIPS=all CHIME_CPU_STREAMING=1 \
+//!   cargo test -p chime-voice --no-default-features --features candle --lib candle::tests
+//! ```
+//!
+//! `CHIME_CPU_CLIPS=all` and `CHIME_CPU_STREAMING=1` extend the CPU arms to every clip and to the
+//! streaming replay (a subset otherwise: the CPU has no half-precision kernels and is slow), and
+//! `CHIME_TEST_DEVICES=cpu|gpu` restricts the devices. The `#[ignore]`d tests are measurements and
+//! a stress run, not gates: `timing` (under `with-bench-lock`, in release mode), the random-draft
+//! stress and the verification-row measurement of `invariants`.
 
 /// WS-E: the edit tagger arm (gate E.2). These tests are live (no `#[ignore]`); they need the
 /// fixtures below and skip (print SKIP, pass) without them, so run them with
@@ -943,3 +960,14 @@ mod tagger {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// WS-V2: the ASR device arms (gates V2.1 - V2.6). The files live in `tests/`; the fixtures and the
+// environment variables are documented in `tests/fixtures.rs`.
+// ------------------------------------------------------------------------------------------------
+
+mod fixtures;
+mod gates;
+mod invariants;
+mod synthetic;
+mod timing;
