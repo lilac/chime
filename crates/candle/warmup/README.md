@@ -33,7 +33,9 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 3. **A file of GPU code** (`device::enable_pipeline_cache`, called by `CandleBackend::configure`): the
    second launch of a build looks its pipelines up in `~/Library/Caches/candle-metal` instead of having
    the system compile them. `CANDLE_METAL_PIPELINE_CACHE=off` turns it off. Calling it again, as every
-   engine does when it loads, keeps the cache that is open.
+   engine does when it loads, keeps the cache that is open. It is not used under Metal's validation
+   layers (`MTL_DEBUG_LAYER`, `MTL_SHADER_VALIDATION`, `METAL_DEVICE_WRAPPER_TYPE`): the debug device
+   crashes when it loads a file that a process without the layers wrote.
 
 ## Settings of a product build
 
