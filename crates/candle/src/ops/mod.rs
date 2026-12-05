@@ -15,8 +15,8 @@
 //!
 //! [`FusionPolicy`] says which of them a [`Qwen3Block`](crate::block::Qwen3Block) uses; it
 //! defaults to all of them (the ops are exact fallbacks on the CPU, for dense weights, for sizes
-//! the kernels do not cover, for numbers of rows where fusing does not pay ([`FusedRows`]) and, in
-//! the block, whenever an adapter is active on a fused projection)
+//! the kernels do not cover, for numbers of rows where fusing does not pay ([`FusedRows`]), for
+//! `bf16` activations and, in the block, whenever an adapter is active on a fused projection)
 //! and can be turned off for an A/B comparison with the environment variable `CHIME_CANDLE_FUSION`
 //! (`0` / `off` / `none`, or a comma separated list of `norm_linear`, `gate_up`, `residual`).
 //!
@@ -147,6 +147,19 @@ fn rows_of(x: &crate::device::Tensor) -> usize {
     x.dims()
         .split_last()
         .map_or(0, |(_, lead)| lead.iter().product())
+}
+
+/// Whether activations like `x` are fused at all: not `bf16`. The fused kernels keep the normalized
+/// activations, the products and the activations in `f32` and round once, where the composed code
+/// (and the CPU) rounds to the activation dtype after every operation; with the 8 bits of a `bf16`
+/// the two differ by more than the CPU / GPU agreement that the tagger's gate asks of a two-layer
+/// `bf16` network (4 % of the peak: a maximum of 18 % against 14.6 % allowed with the fused
+/// products, measured on an M5 Max with every one of the three block fusions alone). No engine of
+/// the port runs `bf16` activations with quantized weights (the Pinyin model and the audio tower
+/// compute in `f16`, the rewrite layer and the tagger in `f32`), so the composed code costs nothing
+/// there.
+fn fusable(x: &crate::device::Tensor) -> bool {
+    x.dtype() != crate::device::DType::BF16
 }
 
 use std::sync::OnceLock;
@@ -346,7 +359,75 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{FusedRows, FusionPolicy, Rows};
+    use super::{
+        FusedRows, FusionPolicy, Rows, gate_up_swiglu, linear_gelu, linear_residual,
+        rms_norm_gate_up_swiglu, rms_norm_linear, testing,
+    };
+    use crate::device::{
+        DType,
+        testing::{devices, noise, tensor, to_f32},
+    };
+
+    /// `bf16` activations run the composed code on every device: bit for bit what the composed
+    /// expression gives, where the fused kernels (which round once) would differ (see
+    /// [`super::fusable`]).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    fn bf16_activations_run_the_composed_code() {
+        let (k, n, inter, eps) = (256usize, 512usize, 256usize, 1e-6_f32);
+        for device in devices() {
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::BF16,
+                &device,
+            )
+            .unwrap();
+            let qkv = testing::linear(n, k, 5, false, &device);
+            let gate_up = testing::linear(2 * inter, k, 6, false, &device);
+            let down = testing::linear(k, inter, 7, false, &device);
+            let wide = testing::linear(n, k, 8, false, &device);
+            for rows in [4usize, 8, 16] {
+                let x = testing::activations(rows, k, 40 + rows as u64, &device)
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                let act = testing::activations(rows, inter, 50 + rows as u64, &device)
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                let residual = testing::activations(rows, k, 60 + rows as u64, &device)
+                    .to_dtype(DType::BF16)
+                    .unwrap();
+                let same = |what: &str, a: &crate::device::Tensor, b: &crate::device::Tensor| {
+                    assert_eq!(a.dtype(), DType::BF16, "{what}");
+                    assert_eq!(
+                        to_f32(a).unwrap(),
+                        to_f32(b).unwrap(),
+                        "{what}: {device:?} rows={rows}"
+                    );
+                };
+                same(
+                    "rms_norm_linear",
+                    &rms_norm_linear(&x, &weight, eps, &qkv).unwrap(),
+                    &rms_norm_linear::composed(&x, &weight, eps, &qkv).unwrap(),
+                );
+                same(
+                    "rms_norm_gate_up_swiglu",
+                    &rms_norm_gate_up_swiglu(&x, &weight, eps, &gate_up, inter).unwrap(),
+                    &gate_up_swiglu::composed(&x, &weight, eps, &gate_up, inter).unwrap(),
+                );
+                same(
+                    "linear_residual",
+                    &linear_residual(&act, &down, &residual).unwrap(),
+                    &linear_residual::composed(&act, &down, &residual).unwrap(),
+                );
+                same(
+                    "linear_gelu",
+                    &linear_gelu(&x, &wide).unwrap(),
+                    &linear_gelu::composed(&x, &wide).unwrap(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_row_ranges_parse_the_environment_value() {

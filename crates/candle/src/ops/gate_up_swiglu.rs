@@ -35,6 +35,7 @@ pub fn rms_norm_gate_up_swiglu(
     }
     if let Linear::Affine { w, bias: None } = gate_up
         && norm_weight.dtype() == x.dtype()
+        && super::fusable(x)
         && super::fused_rows().gate_up.contains(super::rows_of(x))
     {
         let fusion = Fusion::new()
@@ -48,7 +49,7 @@ pub fn rms_norm_gate_up_swiglu(
 }
 
 /// The kit code that the fused kernel replaces: norm, projection, two slices, `silu_mul`.
-fn composed(
+pub(super) fn composed(
     x: &Tensor,
     norm_weight: &Tensor,
     eps: f32,

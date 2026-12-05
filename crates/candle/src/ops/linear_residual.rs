@@ -19,6 +19,7 @@ use crate::{
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
+        && super::fusable(x)
         && super::fused_rows().residual.contains(super::rows_of(x))
         && residual.dims().last() == Some(&w.dims().0)
     {
@@ -38,7 +39,7 @@ pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result
 }
 
 /// The kit code that the fused kernel replaces.
-fn composed(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+pub(super) fn composed(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
     linear.forward(x)?.broadcast_add(residual)
 }
 

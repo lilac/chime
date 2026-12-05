@@ -19,6 +19,7 @@ use crate::{
 /// Fails on a shape, dtype or device mismatch.
 pub fn linear_gelu(x: &Tensor, linear: &Linear) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
+        && super::fusable(x)
         && super::fused_rows().gelu.contains(super::rows_of(x))
     {
         let fusion = Fusion::new().activation(Activation::GeluErf);
@@ -37,7 +38,7 @@ pub fn linear_gelu(x: &Tensor, linear: &Linear) -> Result<Tensor> {
 }
 
 /// The kit code that the fused kernel replaces.
-fn composed(x: &Tensor, linear: &Linear) -> Result<Tensor> {
+pub(super) fn composed(x: &Tensor, linear: &Linear) -> Result<Tensor> {
     gelu(&linear.forward(x)?)
 }
 

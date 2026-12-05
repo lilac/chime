@@ -27,6 +27,7 @@ pub fn rms_norm_linear(
 ) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && norm_weight.dtype() == x.dtype()
+        && super::fusable(x)
         && super::fused_rows().norm_linear.contains(super::rows_of(x))
     {
         let fusion = Fusion::new().rms_norm(norm_weight, eps);
@@ -43,7 +44,12 @@ pub fn rms_norm_linear(
 }
 
 /// The kit code that the fused kernel replaces.
-fn composed(x: &Tensor, norm_weight: &Tensor, eps: f32, linear: &Linear) -> Result<Tensor> {
+pub(super) fn composed(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    linear: &Linear,
+) -> Result<Tensor> {
     linear.forward(&rms_norm(x, norm_weight, eps)?)
 }
 
