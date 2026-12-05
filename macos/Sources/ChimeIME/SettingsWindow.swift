@@ -207,6 +207,18 @@ struct ChimeSettingsView: View {
                     }
                 }
                 Toggle("自动检查更新（每 24 小时仅只读拉取静态版本号，零设备指纹与按键上传）", isOn: $config.auto_check_updates)
+                TextField(
+                    "下载与更新代理（可选）",
+                    text: $config.network_proxy,
+                    prompt: Text("留空跟随系统代理，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+                )
+                if !config.network_proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && ChimeNetworkProxy.proxyDictionary(from: config.network_proxy) == nil
+                {
+                    Text("代理格式无效：请填写 http://host:port 或 socks5://host:port。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let frac = updater.downloadFraction, updater.isUpdatingApp {
                     ProgressView(value: frac)
                         .progressViewStyle(.linear)
@@ -226,6 +238,7 @@ struct ChimeSettingsView: View {
             Section("智能排版与标点") {
                 Toggle("中英文与数字前后自动插入半角空格（如：我有 100 个、使用 Rust 开发）", isOn: $config.pangu_spacing)
                 Toggle("中文状态下使用全角标点（自动豁免 3.14 小数点与 12:30 时间冒号，Ctrl+. 快速切换）", isOn: $config.chinese_punctuation)
+                Toggle("日期与时间快捷展开（输入 rq/riqi/date、sj/shijian/time、xq/week 在候选栏直出，绝不抢占首选）", isOn: $config.date_time_shortcuts)
             }
 
             Section("表情与颜文字联想（100% 离线 · 绝不抢占首选）") {
@@ -257,7 +270,7 @@ struct ChimeSettingsView: View {
                                     ZStack {
                                         Circle()
                                             .fill(
-                                                palette == .system
+                                                (palette == .system || palette == .appleNative)
                                                     ? Color(nsColor: .windowBackgroundColor)
                                                     : Color(nsColor: palette.panelTint)
                                             )
@@ -306,16 +319,17 @@ struct ChimeSettingsView: View {
 
                     // Live miniature preview of the selected candidate bar palette.
                     let activePalette = CandidateThemePalette.resolve(config.candidate_theme)
+                    let previewFont = CGFloat(min(22, max(13, config.candidate_font_size)))
                     let previewItems = ["清风", "轻风", "清丰", "青峰", "晴风"]
                     HStack(spacing: 6) {
                         ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
                             HStack(spacing: 3) {
                                 Text("\(idx + 1).")
-                                    .font(.system(size: max(11, CGFloat(config.candidate_font_size) - 2), weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.accentColor : activePalette.secondaryText))
+                                    .font(.system(size: max(11, round(previewFont * 0.82)), weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedIndexText : activePalette.secondaryText))
                                 Text(word)
-                                    .font(.system(size: CGFloat(config.candidate_font_size), weight: idx == 0 ? .semibold : .regular))
-                                    .foregroundStyle(Color(nsColor: activePalette.primaryText))
+                                    .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
+                                    .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 4)
@@ -330,7 +344,7 @@ struct ChimeSettingsView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 10)
                             .fill(
-                                activePalette == .system
+                                (activePalette == .system || activePalette == .appleNative)
                                     ? Color(nsColor: .windowBackgroundColor).opacity(0.92)
                                     : Color(nsColor: activePalette.panelTint)
                             )
@@ -348,11 +362,18 @@ struct ChimeSettingsView: View {
                     Text("竖排列表").tag("vertical")
                 }
                 Stepper("每页候选词数量：\(config.page_size) 个", value: $config.page_size, in: 3...9)
-                Picker("候选词字体大小", selection: $config.candidate_font_size) {
-                    Text("紧凑 (14 pt)").tag(14)
-                    Text("标准 (15 pt，默认)").tag(15)
-                    Text("舒适大号 (17 pt)").tag(17)
-                    Text("特大字号 (19 pt)").tag(19)
+                HStack(spacing: 12) {
+                    Picker("候选词字号预设", selection: $config.candidate_font_size) {
+                        Text("紧凑 (14 pt)").tag(14)
+                        Text("标准 (15 pt，默认)").tag(15)
+                        Text("舒适 (17 pt)").tag(17)
+                        Text("大号 (19 pt)").tag(19)
+                        Text("特大 (22 pt)").tag(22)
+                        Text("超大 (24 pt)").tag(24)
+                        Text("巨幕 (28 pt)").tag(28)
+                    }
+                    Stepper("\(config.candidate_font_size) pt", value: $config.candidate_font_size, in: 13...28)
+                        .fixedSize()
                 }
             }
         }
@@ -749,6 +770,7 @@ struct ChimeSettingsView: View {
 
                 Toggle("边说边流式出字（录音时实时预览，松键输出完整标点稿）", isOn: $config.voice.live_preview)
                 Toggle("个人词库与语境偏置（注入本地常用实体与近期上下文，提升专名识别）", isOn: $config.voice.context_biasing)
+                Toggle("无焦点输入框时仍允许语音输入并自动复制到剪贴板（适合远程桌面 / 串流 / 画布应用）", isOn: $config.voice.allow_clipboard_fallback)
                 Toggle("Debug 飞行记录模式（本地留存最近 200 条 WAV 与转写全链路日志，用于打分与微调）", isOn: $config.voice.debug_mode)
 
                 Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")

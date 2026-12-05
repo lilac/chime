@@ -493,6 +493,11 @@ public final class ChimeVoiceController {
 
     private var armedTarget: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?
     private var target: (key: ObjectIdentifier, client: IMKTextInput)?
+    /// Active clipboard-fallback dictation session (no focused text input; copies result to pasteboard, #23).
+    private var activeClipboardMode = false
+    /// Active session initiated via local DistributedNotification / CLI IPC (`--voice-start`, #36).
+    private var activeIpcDriven = false
+    private var ipcObservers: [NSObjectProtocol] = []
     private var hasMarkedText = false
     private var lastText = ""
     private var lastReplacePrev = false
@@ -524,8 +529,68 @@ public final class ChimeVoiceController {
     /// so users can recover text in 1 click if a third-party app ever ignores `insertText`.
     public private(set) var lastCompletedTranscript = ""
 
+    public static let ipcStartNotification = Notification.Name("app.tyrchen.inputmethod.Chime.voice.start")
+    public static let ipcStopNotification = Notification.Name("app.tyrchen.inputmethod.Chime.voice.stop")
+    public static let ipcCancelNotification = Notification.Name("app.tyrchen.inputmethod.Chime.voice.cancel")
+
     private init() {
         handle = chime_voice_new()
+        registerLocalVoiceIpc()
+    }
+
+    /// Registers official local IPC triggers (`--voice-start` / `--voice-stop` / `--voice-cancel`)
+    /// so mouse side-button tools (Karabiner / Logi / Keychron / BetterTouchTool) can drive Chime
+    /// voice dictation directly with zero modifier-key conflict (GitHub #36).
+    private func registerLocalVoiceIpc() {
+        let dnc = DistributedNotificationCenter.default()
+        ipcObservers.append(
+            dnc.addObserver(forName: Self.ipcStartNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIpcStart()
+                }
+            }
+        )
+        ipcObservers.append(
+            dnc.addObserver(forName: Self.ipcStopNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIpcStop()
+                }
+            }
+        )
+        ipcObservers.append(
+            dnc.addObserver(forName: Self.ipcCancelNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIpcCancel()
+                }
+            }
+        )
+    }
+
+    public func handleIpcStart() {
+        let voice = ChimeEngineBridge.shared.currentConfig.voice
+        guard voice.enabled, !IsSecureEventInputEnabled() else { return }
+        guard phase == .idle || phase == .arming else { return }
+        cancelArming()
+        activeIpcDriven = true
+        let spec = VoiceHotkeySpec.spec(for: voice.hotkey)
+        startRecording(spec, ipcDriven: true)
+    }
+
+    public func handleIpcStop() {
+        switch phase {
+        case .recording:
+            finishRecording(reason: "ipc_stop")
+        case .arming:
+            cancelArming()
+        case .idle, .finishing:
+            break
+        }
+    }
+
+    public func handleIpcCancel() {
+        if phase != .idle {
+            cancelSession()
+        }
     }
 
     /// Classifies `(selectedText, utterance)` via the shared Rust deterministic router.
@@ -812,25 +877,19 @@ public final class ChimeVoiceController {
     // MARK: - Session lifecycle
 
     private func beginArming(_ spec: VoiceHotkeySpec) {
-        guard ChimeEngineBridge.isChimeSelectedInTIS() else {
-            voiceLog.notice("arm skipped: Chime not selected in TIS")
-            return
-        }
-        let check = ChimeEngineBridge.shared.editableVoiceClient()
-        guard let active = check.target else {
-            voiceLog.notice("arm skipped: non-editable target (\(check.blockReason ?? "unknown", privacy: .public))")
-            return
-        }
+        let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
         guard !IsSecureEventInputEnabled() else {
             voiceLog.notice("arm blocked: secure event input active")
             return
         }
-        armedTarget = (active.key, active.client, active.caret)
-        phase = .arming
-        voiceLog.notice("arming hold-to-talk for \(spec.label, privacy: .public)")
+        if !voiceCfg.allow_clipboard_fallback && !ChimeEngineBridge.isChimeSelectedInTIS() {
+            voiceLog.notice("arm skipped: Chime not selected in TIS")
+            return
+        }
 
-        // Pre-roll microphone capture asynchronously at t=0 ms so CoreAudio HAL spin-up overlaps
-        // with the 80 ms hold threshold with zero `@MainActor` blocking!
+        // Start microphone pre-roll IMMEDIATELY at t=0 ms (BEFORE cross-process IMK/AX focus
+        // probing!) so slow Electron/Codex caret checks never delay capture or clip the first
+        // syllable (GitHub #36).
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
             if !VoiceModelManager.shared.installed {
                 VoiceModelManager.shared.refresh()
@@ -839,6 +898,23 @@ public final class ChimeVoiceController {
                 capture.startPreRoll()
             }
         }
+
+        let check = ChimeEngineBridge.shared.editableVoiceClient()
+        if let active = check.target {
+            armedTarget = (active.key, active.client, active.caret)
+        } else if voiceCfg.allow_clipboard_fallback || check.blockReason == "no_live_caret" {
+            // Defer final target verification until threshold expiry: gives newly clicked
+            // Electron/WebView editors 80–160 ms to publish a live caret without losing audio
+            // (#36), or falls back cleanly to clipboard dictation when enabled (#23).
+            armedTarget = nil
+        } else {
+            capture.stop()
+            voiceLog.notice("arm skipped: non-editable target (\(check.blockReason ?? "unknown", privacy: .public))")
+            return
+        }
+
+        phase = .arming
+        voiceLog.notice("arming hold-to-talk for \(spec.label, privacy: .public)")
 
         let threshold = spec.flag == .function ? Self.fnHoldThreshold : Self.modifierHoldThreshold
         armTask = Task { @MainActor [weak self] in
@@ -864,7 +940,7 @@ public final class ChimeVoiceController {
                 }
                 return
             }
-            self.startRecording(spec)
+            self.startRecording(spec, ipcDriven: false)
         }
     }
 
@@ -878,37 +954,46 @@ public final class ChimeVoiceController {
         }
     }
 
-    private func startRecording(_ spec: VoiceHotkeySpec) {
-        let active: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)
+    private func startRecording(_ spec: VoiceHotkeySpec, ipcDriven: Bool = false) {
+        let config = ChimeEngineBridge.shared.currentConfig.voice
+        let active: (key: ObjectIdentifier, client: IMKTextInput, caret: NSRect)?
         if let cached = armedTarget {
             active = cached
             armedTarget = nil
         } else {
             let check = ChimeEngineBridge.shared.editableVoiceClient()
-            guard let fresh = check.target else {
+            if let fresh = check.target {
+                active = (fresh.key, fresh.client, fresh.caret)
+            } else if config.allow_clipboard_fallback {
+                active = nil
+            } else {
                 voiceLog.notice("startRecording skipped: \(check.blockReason ?? "guard_failed", privacy: .public)")
                 capture.stop()
+                activeIpcDriven = false
                 phase = .idle
                 return
             }
-            active = (fresh.key, fresh.client, fresh.caret)
         }
         guard !IsSecureEventInputEnabled(),
-              ChimeEngineBridge.shared.currentConfig.voice.enabled,
+              config.enabled,
               let handle
         else {
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             return
         }
-        holdDisarmed = true
+        holdDisarmed = !ipcDriven
 
-        let caret = active.caret
+        let isClipboard = (active == nil)
+        let mouse = NSEvent.mouseLocation
+        let caret = active?.caret ?? NSRect(x: mouse.x, y: mouse.y - 18, width: 1, height: 18)
         if !VoiceModelManager.shared.installed {
             VoiceModelManager.shared.refresh()
         }
         guard VoiceModelManager.shared.installed else {
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "请先在「偏好设置 → 语音输入」下载离线语音模型",
@@ -923,6 +1008,7 @@ public final class ChimeVoiceController {
             break
         case .notDetermined:
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "首次语音输入需要麦克风权限，授权后再次按住 \(spec.label) 说话",
@@ -933,6 +1019,7 @@ public final class ChimeVoiceController {
             return
         default:
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             VoiceInputPanel.shared.flash(
                 message: "麦克风权限已关闭：请在「系统设置 › 隐私与安全性 › 麦克风」中允许 Chime",
@@ -944,10 +1031,10 @@ public final class ChimeVoiceController {
 
         guard let exePath = Bundle.main.executableURL?.path else {
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             return
         }
-        let config = ChimeEngineBridge.shared.currentConfig.voice
         let modelDir = VoiceModelManager.shared.pack.packDirectory.path
 
         // Single-shot pre-speech context inspection at hotkey down (zero per-keystroke cost):
@@ -956,34 +1043,43 @@ public final class ChimeVoiceController {
         //    for both Selection-as-Replace (<= 80 chars) and offline Voice Rewrite (`DES-370 §2.2`).
         // 3. Verify whether the immediately preceding voice commit (<= 25s) is still intact right
         //    before the caret to enable pure-voice `[REPLACE]` in-place repair.
-        let selRange = active.client.selectedRange()
-        let surroundingText = Self.readSurroundingContext(client: active.client, selection: selRange)
-        let selectedText: String? = if selRange.location != NSNotFound && selRange.length > 0 && selRange.length <= 4_000 {
-            active.client.attributedSubstring(from: selRange)?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let surroundingText: String
+        let selectedText: String?
+        let eligiblePrev: RecentVoiceCommit?
+        if let active {
+            let selRange = active.client.selectedRange()
+            surroundingText = Self.readSurroundingContext(client: active.client, selection: selRange)
+            selectedText = if selRange.location != NSNotFound && selRange.length > 0 && selRange.length <= 4_000 {
+                active.client.attributedSubstring(from: selRange)?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                nil
+            }
+            activeSelectedRange = (selRange.location != NSNotFound && selRange.length > 0) ? selRange : nil
+            eligiblePrev = if selectedText?.isEmpty != false,
+                let recent = lastVoiceCommit,
+                recent.controllerKey == active.key,
+                Date().timeIntervalSince(recent.committedAt) <= 25.0,
+                recent.utf16Length > 0,
+                recent.utf16Length <= 160,
+                Self.verifyPreviousCommitIntact(client: active.client, selection: selRange, recent: recent)
+            {
+                recent
+            } else {
+                nil
+            }
         } else {
-            nil
+            surroundingText = ""
+            selectedText = nil
+            activeSelectedRange = nil
+            eligiblePrev = nil
         }
-        activeSelectedRange = (selRange.location != NSNotFound && selRange.length > 0) ? selRange : nil
-        activeCaretRect = active.caret
-        activeExplicitRewrite = rewriteFollowUpArmed
-            || NSEvent.modifierFlags.contains(.shift)
-        let eligiblePrev: RecentVoiceCommit? = if selectedText?.isEmpty != false,
-            let recent = lastVoiceCommit,
-            recent.controllerKey == active.key,
-            Date().timeIntervalSince(recent.committedAt) <= 25.0,
-            recent.utf16Length > 0,
-            recent.utf16Length <= 160,
-            Self.verifyPreviousCommitIntact(client: active.client, selection: selRange, recent: recent)
-        {
-            recent
-        } else {
-            nil
-        }
+        activeCaretRect = caret
+        activeExplicitRewrite = !isClipboard && (rewriteFollowUpArmed || NSEvent.modifierFlags.contains(.shift))
         let prevCommitStr = eligiblePrev?.text ?? ""
 
         let biasPrompt = config.context_biasing
             ? ChimeEngineBridge.shared.voiceBiasPrompt(
-                controllerKey: active.key,
+                controllerKey: active?.key,
                 surroundingText: surroundingText
             )
             : ""
@@ -1013,16 +1109,23 @@ public final class ChimeVoiceController {
             chime_string_free(errPtr)
             voiceLog.error("chime_voice_start failed: \(msg, privacy: .public)")
             capture.stop()
+            activeIpcDriven = false
             phase = .idle
             VoiceInputPanel.shared.flash(message: "语音启动失败：\(msg)", anchor: caret, isError: true)
             return
         }
 
-        ChimeEngineBridge.shared.discardCompositionForVoice(controllerKey: active.key)
+        if let active {
+            ChimeEngineBridge.shared.discardCompositionForVoice(controllerKey: active.key)
+            target = (active.key, active.client)
+        } else {
+            target = nil
+        }
         CandidatePanel.shared.hide()
         StatusToastPanel.shared.hide()
 
-        target = (active.key, active.client)
+        activeClipboardMode = isClipboard
+        activeIpcDriven = ipcDriven
         activeSpec = spec
         activeSelectedText = (selectedText?.isEmpty == false) ? selectedText : nil
         // Pre-warm the shared `--rewrite-worker` Unix socket while the user is speaking so both
@@ -1036,9 +1139,10 @@ public final class ChimeVoiceController {
         lastReplacePrev = false
         sessionCommittedText = ""
         phase = .recording
-        voiceLog.info("voice dictation recording started")
+        voiceLog.info("voice dictation recording started (clipboard=\(isClipboard, privacy: .public), ipc=\(ipcDriven, privacy: .public))")
         // Present the HUD immediately at ~80 ms while CoreAudio promotes on `audioQueue`.
-        VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: spec.label)
+        let hudLabel = isClipboard ? "剪贴板模式" : (ipcDriven ? "本机触发" : spec.label)
+        VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: hudLabel)
         startPolling()
 
         capture.promoteOrStart(handle: handle) { [weak self] errMsg in
@@ -1168,12 +1272,12 @@ public final class ChimeVoiceController {
     }
 
     private func commitRollingChunks(_ chunks: [String]) {
-        guard let target else { return }
+        guard target != nil || activeClipboardMode else { return }
         let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
         for rawChunk in chunks where !rawChunk.isEmpty {
             let polished: String = if voiceCfg.output_style != "raw" {
                 ChimeEngineBridge.shared.polishVoiceTranscript(
-                    controllerKey: target.key,
+                    controllerKey: target?.key,
                     transcript: rawChunk,
                     nativeWritten: activeNativeWritten
                 )
@@ -1181,11 +1285,13 @@ public final class ChimeVoiceController {
                 rawChunk
             }
             guard !polished.isEmpty else { continue }
-            let needsLeadingSpace = !sessionCommittedText.isEmpty
-                && sessionCommittedText.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
-                && polished.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
-            let toInsert = needsLeadingSpace ? " \(polished)" : polished
-            insertTextSafely(toInsert, into: target.client)
+            if let target {
+                let needsLeadingSpace = !sessionCommittedText.isEmpty
+                    && sessionCommittedText.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+                    && polished.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } == true
+                let toInsert = needsLeadingSpace ? " \(polished)" : polished
+                insertTextSafely(toInsert, into: target.client)
+            }
             sessionCommittedText = joinSegment(sessionCommittedText, polished)
             lastCompletedTranscript = sessionCommittedText
         }
@@ -1272,6 +1378,7 @@ public final class ChimeVoiceController {
         let caretBefore = activeCaretRect
         let explicitRewrite = activeExplicitRewrite
         let nativeWritten = activeNativeWritten
+        let wasClipboardMode = activeClipboardMode
         let pendingSpec = pendingReArmSpec
         let finishStart = finishStartedAt
         let stopReason = limitReached ? "limit_reached" : (error != nil ? "audio_error" : (noop ? "noop" : currentStopReason))
@@ -1280,6 +1387,8 @@ public final class ChimeVoiceController {
         missedHoldPollCount = 0
         currentStopReason = "fn_up"
         target = nil
+        activeClipboardMode = false
+        activeIpcDriven = false
         activeSpec = nil
         activePrevCommit = nil
         activeSelectedText = nil
@@ -1520,6 +1629,14 @@ public final class ChimeVoiceController {
         }
 
         let fullTranscript = isInPlaceReplace ? committed : joinSegment(priorCommitted, committed)
+        var copiedToClipboard = false
+        if wasClipboardMode && client == nil && !fullTranscript.isEmpty {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(fullTranscript, forType: .string)
+            ChimeEngineBridge.shared.recordVoiceCommit(controllerKey: nil, committed: fullTranscript)
+            copiedToClipboard = true
+        }
         if !fullTranscript.isEmpty {
             lastCompletedTranscript = fullTranscript
         }
@@ -1531,6 +1648,12 @@ public final class ChimeVoiceController {
         if let error {
             let suffix = fullTranscript.isEmpty ? "" : "（已识别内容已自动保留）"
             VoiceInputPanel.shared.flash(message: "语音识别出错：\(error)\(suffix)", anchor: nil, isError: true)
+        } else if copiedToClipboard {
+            VoiceInputPanel.shared.flash(
+                message: "已复制到剪贴板（\(fullTranscript.count) 字）",
+                anchor: caretBefore,
+                isError: false
+            )
         } else if limitReached {
             VoiceInputPanel.shared.flash(
                 message: fullTranscript.isEmpty ? "已达单次录音上限" : "已达单次录音上限，全部内容已自动上屏",
@@ -1590,7 +1713,7 @@ public final class ChimeVoiceController {
         // Safety net if key-up event was missed by client app — require 3 consecutive missed
         // 33 ms polls (~100 ms) so a single macOS `Fn`/Globe modifier flag flicker never cuts off
         // recording mid-sentence while the user is still holding `Fn`.
-        if phase == .recording, let spec = activeSpec {
+        if phase == .recording, !activeIpcDriven, let spec = activeSpec {
             let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
             let held = NSEvent.ModifierFlags(rawValue: cgRaw)
             if spec.isDown(keyCode: 0, flags: held, hardwareRawFlags: cgRaw, previousDown: true) {
@@ -1658,11 +1781,12 @@ public final class ChimeVoiceController {
         } else {
             joinSegment(sessionCommittedText, snap.text)
         }
+        let activeHudLabel = activeClipboardMode ? "剪贴板模式" : (activeIpcDriven ? "本机触发" : (activeSpec?.label ?? "右 ⌥"))
         VoiceInputPanel.shared.update(
             text: hudText,
             level: snap.level,
             elapsedMs: snap.elapsed_ms,
-            hotkeyLabel: activeSpec?.label ?? "右 ⌥",
+            hotkeyLabel: activeHudLabel,
             errorMessage: snap.error.map { "⚠︎ \($0)" },
             listening: phase == .recording
         )

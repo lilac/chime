@@ -203,6 +203,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public var output_style: String
     public var custom_fillers: String
     public var debug_mode: Bool
+    public var allow_clipboard_fallback: Bool
 
     public static let `default` = ChimeVoiceConfigDTO(
         enabled: false,
@@ -212,7 +213,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         max_record_secs: 600,
         output_style: "light_clean",
         custom_fillers: "",
-        debug_mode: false
+        debug_mode: false,
+        allow_clipboard_fallback: false
     )
 
     public init(
@@ -223,7 +225,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         max_record_secs: UInt64 = 600,
         output_style: String = "light_clean",
         custom_fillers: String = "",
-        debug_mode: Bool = false
+        debug_mode: Bool = false,
+        allow_clipboard_fallback: Bool = false
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
@@ -233,6 +236,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.output_style = output_style
         self.custom_fillers = custom_fillers
         self.debug_mode = debug_mode
+        self.allow_clipboard_fallback = allow_clipboard_fallback
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +250,7 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.output_style = try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
         self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
         self.debug_mode = try c.decodeIfPresent(Bool.self, forKey: .debug_mode) ?? d.debug_mode
+        self.allow_clipboard_fallback = try c.decodeIfPresent(Bool.self, forKey: .allow_clipboard_fallback) ?? d.allow_clipboard_fallback
     }
 }
 
@@ -271,6 +276,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
     public var candidate_layout: String
     public var candidate_theme: String
     public var auto_check_updates: Bool
+    public var network_proxy: String
+    public var date_time_shortcuts: Bool
     public var emoji_suggestions: Bool
     public var kaomoji_suggestions: Bool
     public var suppress_emoji_in_ide: Bool
@@ -303,6 +310,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_layout: "horizontal",
         candidate_theme: "system",
         auto_check_updates: true,
+        network_proxy: "",
+        date_time_shortcuts: true,
         emoji_suggestions: true,
         kaomoji_suggestions: true,
         suppress_emoji_in_ide: false,
@@ -336,6 +345,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         candidate_layout: String,
         candidate_theme: String = "system",
         auto_check_updates: Bool,
+        network_proxy: String = "",
+        date_time_shortcuts: Bool = true,
         emoji_suggestions: Bool,
         kaomoji_suggestions: Bool,
         suppress_emoji_in_ide: Bool,
@@ -367,6 +378,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_layout = candidate_layout
         self.candidate_theme = candidate_theme
         self.auto_check_updates = auto_check_updates
+        self.network_proxy = network_proxy
+        self.date_time_shortcuts = date_time_shortcuts
         self.emoji_suggestions = emoji_suggestions
         self.kaomoji_suggestions = kaomoji_suggestions
         self.suppress_emoji_in_ide = suppress_emoji_in_ide
@@ -401,6 +414,8 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
         self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
         self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
+        self.network_proxy = try c.decodeIfPresent(String.self, forKey: .network_proxy) ?? ""
+        self.date_time_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
         self.emoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true
         self.kaomoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .kaomoji_suggestions) ?? true
         self.suppress_emoji_in_ide = try c.decodeIfPresent(Bool.self, forKey: .suppress_emoji_in_ide) ?? false
@@ -483,6 +498,7 @@ public final class ChimeEngineBridge {
         }
         if let cfg = self.getConfig() {
             self.cachedConfig = cfg
+            ChimeNetworkProxy.setProxyURL(cfg.network_proxy)
             CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
         }
@@ -973,10 +989,10 @@ public final class ChimeEngineBridge {
 
     /// Read-only personal entity + focused document surrounding context + recent rolling context
     /// bias prompt for offline `Qwen3-ASR-0.6B`.
-    public func voiceBiasPrompt(controllerKey: ObjectIdentifier, surroundingText: String = "") -> String {
+    public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "") -> String {
         guard let handle else { return "" }
         refreshLiveContext(secureInput: false, force: true)
-        let sid = slots[controllerKey]?.sessionId ?? 0
+        let sid = controllerKey.flatMap { slots[$0]?.sessionId } ?? 0
         let ptr: UnsafeMutablePointer<CChar>? = surroundingText.withCString { ctxC in
             chime_voice_bias_prompt(handle, sid, ctxC)
         }
@@ -1417,6 +1433,7 @@ public final class ChimeEngineBridge {
         }
         if ok {
             cachedConfig = config
+            ChimeNetworkProxy.setProxyURL(config.network_proxy)
             CandidatePanel.shared.applyTheme(id: config.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: config.candidate_theme)
         }
@@ -1449,6 +1466,7 @@ public final class ChimeEngineBridge {
         chime_reload_assets(handle)
         if let cfg = getConfig() {
             cachedConfig = cfg
+            ChimeNetworkProxy.setProxyURL(cfg.network_proxy)
             CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
         }

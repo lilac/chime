@@ -731,7 +731,58 @@ pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
     let dotted = normalize_spoken_dotted_numbers(input);
     let pct = normalize_spoken_chinese_percents(&dotted);
     let zh_tech = normalize_chinese_int_before_ascii_unit(&pct);
-    normalize_english_int_before_clock_or_unit(&zh_tech)
+    let ascii_pref = normalize_ascii_prefix_zh_digits(&zh_tech);
+    normalize_english_int_before_clock_or_unit(&ascii_pref)
+}
+
+/// Converts single-letter uppercase/version ASCII technical designators followed by spoken Chinese
+/// numerals into canonical alphanumeric identifiers (`P零、P一` -> `P0、P1`, `L二` -> `L2`,
+/// `V三` -> `V3`, `M五 Pro` -> `M5 Pro`, `T四` -> `T4`, `H一百` -> `H100`), while strictly
+/// protecting ordinary Chinese collocations (`A一下`, `B一个`, `C一点`, `A和B一起`, `X一般`).
+fn normalize_ascii_prefix_zh_digits(input: &str) -> String {
+    if !input.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+        let prev_is_ascii_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        let is_tech_prefix = !prev_is_ascii_alnum
+            && (ch.is_ascii_uppercase() || ch == 'v')
+            && i + 1 < n
+            && !chars[i + 1].is_ascii_alphanumeric();
+        if is_tech_prefix && let Some((val, end)) = parse_zh_int_value(&chars, i + 1) {
+            let single_ambiguous_yi_liang =
+                end == i + 2 && matches!(chars[i + 1], '一' | '两');
+            let next_blocks_coll = chars.get(end).is_some_and(|&nc| {
+                matches!(
+                    nc,
+                    '下' | '个' | '次' | '点' | '起' | '种' | '般' | '直' | '样' | '些' | '定'
+                        | '边' | '会' | '遍' | '块' | '步' | '句' | '段' | '天' | '年' | '月'
+                        | '周' | '分' | '秒' | '倍' | '半' | '套' | '份' | '条' | '张' | '把'
+                        | '位' | '名' | '只' | '件' | '家' | '所' | '台' | '部' | '颗'
+                )
+            });
+            // Guard `一` / `两` against Chinese classifiers/collocations (`A一下`, `B一个`,
+            // `C一点`), and require `val <= 999` so prose like `X万` is never rewritten.
+            if val <= 999
+                && !(single_ambiguous_yi_liang && next_blocks_coll)
+                && !(chars[i + 1] == '两' && end == i + 2)
+            {
+                out.push(ch);
+                out.push_str(&val.to_string());
+                i = end;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 fn parse_zh_int_value(chars: &[char], start: usize) -> Option<(u64, usize)> {
@@ -1598,6 +1649,12 @@ mod tests {
         assert_eq!(
             super::normalize_bilingual_technical_itn("古希腊的都可以生成四K，准确率百分之九十八点八。"),
             "古希腊的都可以生成4K，准确率98.8%。"
+        );
+        // Single-letter technical designators + Chinese digits (`P零、P一` -> `P0、P1`, `M五 Pro` ->
+        // `M5 Pro`, `H一百` -> `H100`, `L二` -> `L2`) while preserving `A一下` / `B一个` prose.
+        assert_eq!(
+            super::normalize_bilingual_technical_itn("P零、P一都可以做，M五 Pro和H一百也行，A一下B一个不动。"),
+            "P0、P1都可以做，M5 Pro和H100也行，A一下B一个不动。"
         );
         // Natural prose & idiomatic Chinese/English numbers must stay untouched.
         assert_eq!(

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod datetime;
 pub mod emoji;
 pub mod key;
 pub mod personalize;
@@ -1187,6 +1188,15 @@ impl ChimeEngine {
                 apply_anti_jitter_freeze_window(&displayed, full_part, res.elapsed_ms, freeze_ms);
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
             let raw_buf = sess.raw_buffer.clone();
+            let now_dt_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            datetime::inject_date_time_candidates(
+                &mut sess.all_candidates,
+                &raw_buf,
+                now_dt_secs,
+                self.config.date_time_shortcuts,
+            );
             emoji::inject_emoji_and_kaomoji(
                 &mut sess.all_candidates,
                 &raw_buf,
@@ -2246,6 +2256,15 @@ impl ChimeEngine {
     fn apply_emoji_suggestions(&mut self, idx: usize) {
         let raw = self.sessions[idx].raw_buffer.clone();
         let is_dev = UserStore::is_developer_app(&self.sessions[idx].app_bundle_id);
+        let now_dt_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        datetime::inject_date_time_candidates(
+            &mut self.sessions[idx].all_candidates,
+            &raw,
+            now_dt_secs,
+            self.config.date_time_shortcuts,
+        );
         emoji::inject_emoji_and_kaomoji(
             &mut self.sessions[idx].all_candidates,
             &raw,
@@ -2912,39 +2931,44 @@ impl ChimeEngine {
         final_text.push_str(&chosen.text);
         let app_id = self.sessions[idx].app_bundle_id.clone();
 
-        if global_idx > 0
-            && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
-            && top_rejected.consumed_bytes == chosen.consumed_bytes
-        {
-            self.user_store.record_negative_feedback(
-                &tail_reading,
-                &top_rejected.text,
-                &chosen.text,
-            );
-            // 1-correction instant cross-modal promotion: when the user explicitly selects a
-            // non-#1 high-information entity on keyboard, immediately promote it to the shared
-            // live entity bus so BOTH Keyboard and Voice recall it on the very next turn (`0 ms`).
-            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                let _ = self.promote_live_entity(&final_text);
-            }
-        } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-            && *prev_reading == full_keys
-            && *prev_word != final_text
-        {
-            self.user_store
-                .record_negative_feedback(&full_keys, prev_word, &final_text);
-            if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                let _ = self.promote_live_entity(&final_text);
-            }
-        }
-
         let learn_key = if full_keys.is_empty() {
             &tail_reading
         } else {
             &full_keys
         };
-        self.user_store
-            .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+        let is_ephemeral_dt =
+            datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
+        if !is_ephemeral_dt {
+            if global_idx > 0
+                && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
+                && top_rejected.consumed_bytes == chosen.consumed_bytes
+            {
+                self.user_store.record_negative_feedback(
+                    &tail_reading,
+                    &top_rejected.text,
+                    &chosen.text,
+                );
+                // 1-correction instant cross-modal promotion: when the user explicitly selects a
+                // non-#1 high-information entity on keyboard, immediately promote it to the shared
+                // live entity bus so BOTH Keyboard and Voice recall it on the very next turn
+                // (`0 ms`).
+                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                    let _ = self.promote_live_entity(&final_text);
+                }
+            } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
+                && *prev_reading == full_keys
+                && *prev_word != final_text
+            {
+                self.user_store
+                    .record_negative_feedback(&full_keys, prev_word, &final_text);
+                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
+                    let _ = self.promote_live_entity(&final_text);
+                }
+            }
+
+            self.user_store
+                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+        }
 
         // Implicit post-voice keyboard correction feedback: if within 60s of a voice commit the
         // user types a phonetically matching replacement word (`受精体` -> Backspace + `瘦金体`),

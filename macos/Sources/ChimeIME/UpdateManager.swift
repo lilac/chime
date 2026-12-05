@@ -836,6 +836,7 @@ public final class ChimeUpdateManager: ObservableObject {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 180
+        ChimeNetworkProxy.apply(to: cfg)
         return URLSession(configuration: cfg)
     }
 

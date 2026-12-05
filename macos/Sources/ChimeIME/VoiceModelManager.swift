@@ -38,6 +38,7 @@ final class ChimeProgressDownloader: NSObject, URLSessionDownloadDelegate, @unch
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = timeoutSeconds
+        ChimeNetworkProxy.apply(to: cfg)
 
         let expected = fallbackTotalBytes.map { Int64(min($0, UInt64(Int64.max))) } ?? 0
         let delegate = ChimeProgressDownloader(

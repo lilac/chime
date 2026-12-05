@@ -5,6 +5,7 @@ import QuartzCore
 /// each adapting smoothly to both macOS Light Mode and Dark Mode.
 public enum CandidateThemePalette: String, CaseIterable, Sendable {
     case system = "system"
+    case appleNative = "apple_native"
     case mistBlue = "mist_blue"
     case celadon = "celadon"
     case ricePaper = "rice_paper"
@@ -18,6 +19,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .system: return "跟随系统"
+        case .appleNative: return "苹果原生"
         case .mistBlue: return "雾蓝晴空"
         case .celadon: return "淡青玉竹"
         case .ricePaper: return "宣纸暖白"
@@ -29,6 +31,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
     public var subtitle: String {
         switch self {
         case .system: return "原生毛玻璃"
+        case .appleNative: return "蓝底白字 · 原生"
         case .mistBlue: return "清透浅蓝"
         case .celadon: return "素雅青绿"
         case .ricePaper: return "温润米白"
@@ -48,7 +51,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
     /// Subtle translucent tint drawn over `NSVisualEffectView` (`.clear` for native system look).
     public var panelTint: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return .clear
         case .mistBlue:
             return Self.dynamic(light: (0.945, 0.969, 0.992, 0.84), dark: (0.102, 0.137, 0.184, 0.84))
@@ -67,6 +70,8 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         switch self {
         case .system:
             return NSColor.separatorColor.withAlphaComponent(0.35)
+        case .appleNative:
+            return NSColor.separatorColor.withAlphaComponent(0.28)
         case .mistBlue:
             return Self.dynamic(light: (0.690, 0.800, 0.902, 0.65), dark: (0.310, 0.455, 0.608, 0.50))
         case .celadon:
@@ -82,7 +87,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
 
     public var accentColor: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return NSColor.controlAccentColor
         case .mistBlue:
             return Self.dynamic(light: (0.220, 0.482, 0.745, 1.0), dark: (0.478, 0.725, 0.957, 1.0))
@@ -101,6 +106,8 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         switch self {
         case .system:
             return NSColor.controlAccentColor.withAlphaComponent(0.20)
+        case .appleNative:
+            return NSColor.controlAccentColor
         default:
             return accentColor.withAlphaComponent(0.17)
         }
@@ -110,6 +117,8 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         switch self {
         case .system:
             return NSColor.controlAccentColor.withAlphaComponent(0.28)
+        case .appleNative:
+            return NSColor.controlAccentColor.blended(withFraction: 0.12, of: .black) ?? NSColor.controlAccentColor
         default:
             return accentColor.withAlphaComponent(0.25)
         }
@@ -119,6 +128,8 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         switch self {
         case .system:
             return NSColor.quaternaryLabelColor.withAlphaComponent(0.05)
+        case .appleNative:
+            return .clear
         default:
             return accentColor.withAlphaComponent(0.04)
         }
@@ -126,7 +137,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
 
     public var normalHoverBackground: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return NSColor.quaternaryLabelColor.withAlphaComponent(0.16)
         default:
             return accentColor.withAlphaComponent(0.11)
@@ -135,7 +146,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
 
     public var primaryText: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return NSColor.labelColor
         case .ricePaper:
             return Self.dynamic(light: (0.196, 0.165, 0.133, 1.0), dark: (0.941, 0.914, 0.867, 1.0))
@@ -144,9 +155,27 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         }
     }
 
+    public var selectedPrimaryText: NSColor {
+        switch self {
+        case .appleNative:
+            return .white
+        default:
+            return primaryText
+        }
+    }
+
+    public var selectedIndexText: NSColor {
+        switch self {
+        case .appleNative:
+            return NSColor.white.withAlphaComponent(0.86)
+        default:
+            return accentColor
+        }
+    }
+
     public var secondaryText: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return NSColor.secondaryLabelColor
         default:
             return primaryText.withAlphaComponent(0.62)
@@ -155,7 +184,7 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
 
     public var tertiaryText: NSColor {
         switch self {
-        case .system:
+        case .system, .appleNative:
             return NSColor.tertiaryLabelColor
         default:
             return primaryText.withAlphaComponent(0.45)
@@ -315,8 +344,8 @@ public final class CandidatePanel: NSPanel {
 
         refreshChromeColors()
         rootStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let fontSize = CGFloat(max(13, min(20, response.candidate_font_size)))
-        let lockedCellHeight = ceil(fontSize * 1.45) + 8.0
+        let fontSize = CGFloat(max(13, min(28, response.candidate_font_size)))
+        let lockedCellHeight = ceil(fontSize * 1.48) + 8.0
 
         if candidates.isEmpty && !response.ghost_text.isEmpty {
             rootStack.addArrangedSubview(
@@ -503,7 +532,7 @@ public final class CandidatePanel: NSPanel {
         header.spacing = 8
 
         let preeditLabel = NSTextField(labelWithString: response.preedit_text)
-        preeditLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        preeditLabel.font = NSFont.monospacedSystemFont(ofSize: min(16, max(12, fontSize - 3)), weight: .medium)
         preeditLabel.textColor = theme.secondaryText
         header.addArrangedSubview(preeditLabel)
 
@@ -548,6 +577,7 @@ public final class CandidatePanel: NSPanel {
         let candidates = response.candidates
         let activeRow = response.highlighted_index / 5
         let totalRows = (candidates.count + 4) / 5
+        let gridCellMinWidth = max(96.0, ceil(fontSize * 6.0))
 
         for r in 0..<min(5, totalRows) {
             let rowStack = NSStackView()
@@ -567,7 +597,7 @@ public final class CandidatePanel: NSPanel {
                         item: candidates[idx],
                         isSelected: isSelected,
                         fontSize: fontSize,
-                        fixedWidth: 96,
+                        fixedWidth: gridCellMinWidth,
                         fixedHeight: cellHeight
                     )
                     rowStack.addArrangedSubview(cell)
@@ -575,7 +605,7 @@ public final class CandidatePanel: NSPanel {
                     let empty = NSView()
                     empty.translatesAutoresizingMaskIntoConstraints = false
                     NSLayoutConstraint.activate([
-                        empty.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
+                        empty.widthAnchor.constraint(greaterThanOrEqualToConstant: gridCellMinWidth),
                         empty.heightAnchor.constraint(equalToConstant: cellHeight)
                     ])
                     rowStack.addArrangedSubview(empty)
@@ -623,10 +653,11 @@ public final class CandidatePanel: NSPanel {
         label.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(label)
 
+        let horizontalInset = max(7.0, round(fontSize * 0.45))
         var constraints = [
             container.heightAnchor.constraint(equalToConstant: fixedHeight),
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -7),
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: horizontalInset),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalInset),
             label.centerYAnchor.constraint(equalTo: container.centerYAnchor)
         ]
         if let fixedWidth {
@@ -643,18 +674,18 @@ public final class CandidatePanel: NSPanel {
         fontSize: CGFloat
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        let idxSize = max(11, fontSize - 2)
+        let idxSize = max(11, round(fontSize * 0.82))
         if let num = displayNumber {
             let indexAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: idxSize, weight: .medium),
-                .foregroundColor: isSelected ? theme.accentColor : theme.secondaryText
+                .foregroundColor: isSelected ? theme.selectedIndexText : theme.secondaryText
             ]
             result.append(NSAttributedString(string: "\(num). ", attributes: indexAttrs))
         }
 
         var wordAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .regular),
-            .foregroundColor: theme.primaryText
+            .foregroundColor: isSelected ? theme.selectedPrimaryText : theme.primaryText
         ]
         if item.kind == "TypoCorrected" {
             wordAttrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
@@ -664,8 +695,8 @@ public final class CandidatePanel: NSPanel {
 
         if item.kind == "Completion" {
             let tabAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-                .foregroundColor: theme.accentColor
+                .font: NSFont.systemFont(ofSize: max(11, round(fontSize * 0.72)), weight: .medium),
+                .foregroundColor: isSelected ? theme.selectedIndexText : theme.accentColor
             ]
             result.append(NSAttributedString(string: " ⇥", attributes: tabAttrs))
         }

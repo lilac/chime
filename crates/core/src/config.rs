@@ -36,9 +36,11 @@ pub enum CandidateLayout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateTheme {
-    /// Native macOS translucent vibrancy + system accent color (default).
+    /// Native macOS translucent vibrancy + soft tinted accent (default).
     #[default]
     System,
+    /// Apple Pinyin-style frosted popover with solid accent-blue selected pill & white text (`#27`).
+    AppleNative,
     /// Soft misty sky-blue (`雾蓝晴空`).
     MistBlue,
     /// Pale Song celadon / bamboo sage (`淡青玉竹`).
@@ -109,6 +111,9 @@ pub struct VoiceConfig {
     /// Local flight-recorder debug mode: persists per-utterance 16 kHz WAV audio + full Pass 1 /
     /// RAG / Pass 2 traces in local SQLite (`user_store.db`) for offline scoring and fine-tuning.
     pub debug_mode: bool,
+    /// Allow triggering voice dictation even when no editable text field is focused, copying the
+    /// final transcript to the system clipboard instead (opt-in, default `false`, GitHub #23).
+    pub allow_clipboard_fallback: bool,
 }
 
 impl Default for VoiceConfig {
@@ -122,6 +127,7 @@ impl Default for VoiceConfig {
             output_style: "light_clean".to_string(),
             custom_fillers: String::new(),
             debug_mode: false,
+            allow_clipboard_fallback: false,
         }
     }
 }
@@ -180,20 +186,29 @@ pub struct ChimeConfig {
     /// Number of candidates displayed per page (`3..=9`).
     #[serde(default = "default_page_size")]
     pub page_size: usize,
-    /// Candidate font size in points (`13..=20`, default `15`).
+    /// Candidate font size in points (`13..=28`, default `15`, GitHub #28).
     #[serde(default = "default_candidate_font_size")]
     pub candidate_font_size: u32,
     /// Candidate window layout orientation.
     #[serde(default)]
     pub candidate_layout: CandidateLayout,
-    /// Subtle candidate panel color palette (`system`, `mist_blue`, `celadon`, `rice_paper`,
-    /// `sakura_mist`, `ink_slate`).
+    /// Subtle candidate panel color palette (`system`, `apple_native`, `mist_blue`, `celadon`,
+    /// `rice_paper`, `sakura_mist`, `ink_slate`).
     #[serde(default)]
     pub candidate_theme: CandidateTheme,
     /// Automatically check static `releases-manifest.json` once every 24h for app/pack updates
     /// (read-only HTTPS GET, zero telemetry or device identifiers).
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Optional HTTP/HTTPS/SOCKS5 proxy URL for update checks and model/pack downloads (e.g.
+    /// `http://127.0.0.1:7890` or `socks5://127.0.0.1:7890`; empty inherits macOS system proxy,
+    /// GitHub #42).
+    #[serde(default)]
+    pub network_proxy: String,
+    /// Expand offline date/time shortcuts (`rq`/`riqi`/`date`, `sj`/`shijian`/`time`,
+    /// `xq`/`xingqi`/`week`) into candidate slots `#2..#4` (default `true`, GitHub #41).
+    #[serde(default = "default_true")]
+    pub date_time_shortcuts: bool,
     /// Surface offline Unicode Emoji suggestions in the candidate bar.
     #[serde(default = "default_true")]
     pub emoji_suggestions: bool,
@@ -276,6 +291,8 @@ impl Default for ChimeConfig {
             candidate_layout: CandidateLayout::Horizontal,
             candidate_theme: CandidateTheme::System,
             auto_check_updates: true,
+            network_proxy: String::new(),
+            date_time_shortcuts: true,
             emoji_suggestions: true,
             kaomoji_suggestions: true,
             suppress_emoji_in_ide: false,
@@ -299,7 +316,8 @@ impl ChimeConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = toml::from_str(raw)?;
         cfg.page_size = cfg.page_size.clamp(3, 9);
-        cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 20);
+        cfg.candidate_font_size = cfg.candidate_font_size.clamp(13, 28);
+        cfg.network_proxy = cfg.network_proxy.trim().to_string();
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
         cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 1800);
@@ -335,7 +353,8 @@ impl ChimeConfig {
         }
         let mut clean = self.clone();
         clean.page_size = clean.page_size.clamp(3, 9);
-        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 20);
+        clean.candidate_font_size = clean.candidate_font_size.clamp(13, 28);
+        clean.network_proxy = clean.network_proxy.trim().to_string();
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);

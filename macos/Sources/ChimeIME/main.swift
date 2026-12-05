@@ -300,11 +300,38 @@ enum ChimeBootstrap {
             _ = ChimeInputSourceRegistrar.registerBlockingCLI(bundleURL: url, selectMode: true)
             exit(0)
         }
+        if args.contains("--voice-start") {
+            DistributedNotificationCenter.default().postNotificationName(
+                ChimeVoiceController.ipcStartNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            exit(0)
+        }
+        if args.contains("--voice-stop") {
+            DistributedNotificationCenter.default().postNotificationName(
+                ChimeVoiceController.ipcStopNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            exit(0)
+        }
+        if args.contains("--voice-cancel") {
+            DistributedNotificationCenter.default().postNotificationName(
+                ChimeVoiceController.ipcCancelNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            exit(0)
+        }
         // Refuse unrecognized `--*` CLI flags so ad-hoc CLI invocations (e.g. `Chime --help`)
         // never spawn a duplicate IMKServer and clobber the live XPC endpoint (`clade:PM-14`).
         let knownFlags: Set<String> = ["--activate-on-install"]
         if args.dropFirst().contains(where: { $0.hasPrefix("--") && !knownFlags.contains($0) }) {
-            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker, --rewrite-worker\n", stderr)
+            fputs("Chime is a macOS InputMethodKit daemon. Supported flags: --register, --reregister, --activate-on-install, --voice-worker, --rewrite-worker, --voice-start, --voice-stop, --voice-cancel\n", stderr)
             exit(2)
         }
 
@@ -339,6 +366,9 @@ enum ChimeBootstrap {
         // overlays (`LoRA v5/v6+`) sync automatically in the background after app upgrades without
         // requiring the user to open Settings first.
         _ = RewriteManager.shared
+        // Eagerly initialize ChimeVoiceController so local IPC triggers (`--voice-start` /
+        // `--voice-stop` / `--voice-cancel`, #36) are live immediately after daemon login.
+        _ = ChimeVoiceController.shared
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(

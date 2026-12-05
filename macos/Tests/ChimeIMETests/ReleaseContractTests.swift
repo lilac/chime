@@ -38,9 +38,14 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertFalse(cfg.fuzzy.en_eng)
         XCTAssertEqual(cfg.candidate_theme, "system")
 
-        // 2. Round-trip config mutation back into Rust
-        cfg.candidate_theme = "celadon"
+        // 2. Round-trip config mutation back into Rust (including v0.31.0 fields: 28pt font,
+        // apple_native theme, network_proxy, date_time_shortcuts, allow_clipboard_fallback)
+        cfg.candidate_theme = "apple_native"
+        cfg.candidate_font_size = 28
         cfg.page_size = 7
+        cfg.network_proxy = "http://127.0.0.1:7890"
+        cfg.date_time_shortcuts = false
+        cfg.voice.allow_clipboard_fallback = true
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
         let setOk = encodedStr.withCString { chime_set_config_json(engine, $0) }
@@ -52,8 +57,12 @@ final class ReleaseContractTests: XCTestCase {
             ChimeConfigDTO.self,
             from: try XCTUnwrap(String(cString: cfgPtr2).data(using: .utf8))
         )
-        XCTAssertEqual(cfg2.candidate_theme, "celadon")
+        XCTAssertEqual(cfg2.candidate_theme, "apple_native")
+        XCTAssertEqual(cfg2.candidate_font_size, 28)
         XCTAssertEqual(cfg2.page_size, 7)
+        XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
+        XCTAssertFalse(cfg2.date_time_shortcuts)
+        XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO
         let statusPtr = try XCTUnwrap(chime_get_status_json(engine))
@@ -107,11 +116,31 @@ final class ReleaseContractTests: XCTestCase {
         chime_clear_live_context(engine)
     }
 
-    func testAllSixCandidateThemesResolveDistinctlyAndFallbackSafely() {
-        let ids = ["system", "mist_blue", "celadon", "rice_paper", "sakura_mist", "ink_slate"]
+    func testAllCandidateThemesResolveDistinctlyAndFallbackSafely() {
+        let ids = ["system", "apple_native", "mist_blue", "celadon", "rice_paper", "sakura_mist", "ink_slate"]
         let resolved = ids.map { CandidateThemePalette.resolve($0) }
-        XCTAssertEqual(Set(resolved).count, 6)
+        XCTAssertEqual(Set(resolved).count, 7)
+        XCTAssertEqual(CandidateThemePalette.resolve("apple_native").selectedPrimaryText, .white)
         XCTAssertEqual(CandidateThemePalette.resolve("nonexistent_theme"), .system)
+    }
+
+    func testNetworkProxyParsingSupportsHttpSocksAndRejectsInvalid() {
+        XCTAssertNil(ChimeNetworkProxy.proxyDictionary(from: ""))
+        XCTAssertNil(ChimeNetworkProxy.proxyDictionary(from: "   "))
+        XCTAssertNil(ChimeNetworkProxy.proxyDictionary(from: "ftp://127.0.0.1:21"))
+        XCTAssertNil(ChimeNetworkProxy.proxyDictionary(from: "not-a-proxy"))
+
+        let httpDict = ChimeNetworkProxy.proxyDictionary(from: "http://127.0.0.1:7890")
+        XCTAssertEqual(httpDict?[kCFNetworkProxiesHTTPProxy as String] as? String, "127.0.0.1")
+        XCTAssertEqual(httpDict?[kCFNetworkProxiesHTTPPort as String] as? Int, 7890)
+        XCTAssertEqual(httpDict?[kCFNetworkProxiesHTTPSPort as String] as? Int, 7890)
+
+        let bareDict = ChimeNetworkProxy.proxyDictionary(from: "127.0.0.1:7891")
+        XCTAssertEqual(bareDict?[kCFNetworkProxiesHTTPPort as String] as? Int, 7891)
+
+        let socksDict = ChimeNetworkProxy.proxyDictionary(from: "socks5://127.0.0.1:1080")
+        XCTAssertEqual(socksDict?[kCFNetworkProxiesSOCKSProxy as String] as? String, "127.0.0.1")
+        XCTAssertEqual(socksDict?[kCFNetworkProxiesSOCKSPort as String] as? Int, 1080)
     }
 
     func testReleaseManifestAndBundleVersionsStayInLockstep() throws {
