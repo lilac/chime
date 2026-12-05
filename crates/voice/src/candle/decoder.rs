@@ -24,8 +24,8 @@
 //! needs none of the kit's beam machinery: `begin` / `layer` / `commit` per step and `truncate`
 //! for the speculative rollback (an in-place offset change while the arena is unshared, as it
 //! always is here). The arena is leased from a one-slot pool, so a streaming
-//! preview every 180 ms neither allocates nor zero-fills the 100 MB of a 1,000-position cache
-//! (28 layers x 2 x 8 heads x 128 x `f16` = 114 KiB per position).
+//! preview every 180 ms neither allocates nor zero-fills the 112 MiB of a 1,024-position cache
+//! (28 layers x 2 x 8 heads x 128 x `f16` = 112 KiB per position).
 //!
 //! # No intermediate synchronization
 //!
@@ -102,7 +102,7 @@ use crate::{
 const INITIAL_ROPE_POSITIONS: usize = 2048;
 
 /// Capacity of the pooled KV arena: a 22-second rolling window is 286 audio rows plus 30 prompt
-/// rows plus up to 384 generated ones, so 1,024 positions (114 MiB) cover every call of the
+/// rows plus up to 384 generated ones, so 1,024 positions (112 MiB) cover every call of the
 /// product without growing. A larger request grows the arena (one copy, doubling).
 const POOLED_ARENA_POSITIONS: usize = 1024;
 
