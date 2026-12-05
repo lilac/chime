@@ -1,0 +1,209 @@
+name: Portable backends (manual)
+
+# The CI jobs of the candle port. DISABLED BY DEFAULT: this workflow only runs when
+# started by hand (Actions > "Portable backends (manual)" > Run workflow, choose the jobs). To run it on
+# every pull request that can change the dependency graph, uncomment the `pull_request` trigger below.
+#
+# Prerequisite shared by every job that compiles `chime-candle` (Linux jobs, macOS jobs, A/B): the candle
+# fork. `chime-candle` needs `candle_nn::affine`, the q_seq == 1 attention-mask fix, `rope_rows` and
+# `kv_append_rows`, which are not in the crates.io release (0.11.1). Until the fork is vendored under
+# `vendor/candle` with a root `[patch.crates-io]` (or referenced as a git dependency and allowed in
+# deny.toml), only `graph-guard` can succeed on a clean checkout; the other jobs fail at compilation.
+# How the fork is consumed is the maintainer's decision.
+#
+# Runner requirements
+#   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation).
+#   * linux:        ubuntu-latest (x86_64) and ubuntu-24.04-arm (arm64), `libsqlite3-dev` (rusqlite has no
+#                   `bundled` feature) and a C toolchain (preinstalled on the hosted images). No GPU, no
+#                   Apple SDK: candle runs on its CPU kernels there.
+#   * macos / ab-neural: macos-15 on Apple Silicon with Xcode selected per command through DEVELOPER_DIR
+#                   (never `xcode-select -s`). The MLX leg needs the Xcode Metal toolchain; the candle leg
+#                   needs neither. Whether a hosted runner exposes a Metal GPU was not verified: candle
+#                   falls back to its CPU device when there is none, while the MLX tests that run Metal
+#                   kernels need one (release.yml already runs `cargo test --workspace --all-features`
+#                   on macos-15).
+
+# Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
+# the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a
+# writable volume because cargo rewrites Cargo.lock; while the candle fork is consumed through the
+# untracked `.cargo/config.toml` patch, mount the fork at the path that file names, read-only:
+#   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
+#     -v /path/to/candle-fork:/path/to/candle-fork:ro docker.io/library/rust:1.100.0-bookworm bash -c '
+#       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
+#       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
+#       cargo test --workspace --lib --no-fail-fast'
+# (about 4 minutes on 6 virtual CPUs of an Apple Silicon machine; the image already has libsqlite3-dev;
+# the build volume grows to about 16 GB: remove it afterwards with `podman volume rm chime-linux-work`.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      graph_guard:
+        description: "graph-guard: no mlx-rs in candle graphs, no Apple-only crates on Linux"
+        type: boolean
+        default: true
+      linux:
+        description: "linux: type-check, clippy and the portable test suites (x86_64 and arm64)"
+        type: boolean
+        default: true
+      macos:
+        description: "macos: make lint test for BACKEND=mlx and BACKEND=candle"
+        type: boolean
+        default: false
+      ab_neural:
+        description: "ab-neural: MLX against candle in one binary on the 60-query contextual suite"
+        type: boolean
+        default: false
+  # pull_request:
+  #   paths:
+  #     - "Cargo.toml"
+  #     - "Cargo.lock"
+  #     - "crates/*/Cargo.toml"
+  #     - "apps/*/Cargo.toml"
+  #     - "tools/ci/**"
+  #     - ".github/workflows/portable.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  graph-guard:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.graph_guard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Dependency-graph guard (20 rows)
+        run: make graph-guard
+
+  linux:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.linux }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
+
+      - name: Install the pinned Rust toolchain (rustfmt and clippy come from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: portable-linux-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: portable-linux-${{ matrix.runner }}-
+
+      # A plain flag-less build off Apple is a candle build: MLX is structurally absent there.
+      - name: Type-check the whole workspace
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy (AGENTS.md form)
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+
+      # A flag-less workspace test run on Linux is a candle run on the CPU kernels. Suites that need golden
+      # fixtures or model packs skip cleanly without their CHIME_* variables.
+      - name: Workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+      # The no-backend shared-logic suites (RefBackend and mock devices), then the unit suites with the
+      # candle engines selected explicitly: what every host can run.
+      - name: Portable test suites
+        run: make test-portable
+
+  macos:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mlx, candle]
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchains (pinned stable and the nightly rustfmt of rustfmt.toml)
+        run: |
+          rustup toolchain install
+          rustup toolchain install nightly --profile minimal --component rustfmt
+
+      - name: Lint (fmt and clippy, -D warnings)
+        run: make lint BACKEND=${{ matrix.backend }}
+
+      - name: Test
+        run: make test BACKEND=${{ matrix.backend }}
+
+  ab-neural:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ab_neural }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      # The shipped dictionary and the base reranker pack, from the public release assets the site manifest
+      # points at, verified against its digests.
+      - name: Fetch the dictionary and the base model pack
+        run: |
+          set -eu
+          mkdir -p ab/dl ab/dict
+          m=site/releases-manifest.json
+          for key in app_zip base_model; do
+            url=$(jq -r ".${key}_url" "$m"); want=$(jq -r ".${key}_sha256" "$m")
+            curl -fsSL -o "ab/dl/$key.zip" "$url"
+            got=$(shasum -a 256 "ab/dl/$key.zip" | cut -d' ' -f1)
+            [ "$got" = "$want" ] || { echo "digest mismatch for $url"; exit 1; }
+          done
+          unzip -q ab/dl/app_zip.zip -d ab/dict
+          unzip -q ab/dl/base_model.zip -d ab
+          echo "DICT=$(find ab/dict -name core.imedict | head -1)" >> "$GITHUB_ENV"
+          echo "NEURAL=$(dirname "$(find ab -name model.safetensors -path '*neural*' | head -1)")" >> "$GITHUB_ENV"
+
+      - name: MLX against candle, one binary, judged by chime-parity
+        run: tools/ci/ab-neural.sh --dict "$DICT" --neural "$NEURAL" --out ab/out
+
+      - name: Keep the candidate dumps
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-neural
+          path: ab/out
+          if-no-files-found: ignore

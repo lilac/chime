@@ -388,6 +388,11 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
 /// legally permitted while an iOS app runs in background audio mode!) and Metal GPU
 /// (`use_cpu = false`, optimal for foreground dictation).
 ///
+/// With the candle engine (`voice-candle`, no MLX) the switch sets the device policy of the candle
+/// kit instead: `true` forces the CPU for every engine loaded afterwards, `false` releases it and
+/// returns `false` when the machine has no GPU (an explicit GPU request is never downgraded
+/// silently). A candle engine that is already loaded keeps the device it was loaded on.
+///
 /// # Safety
 ///
 /// Must not race with an in-flight `chime_voice_inprocess_flush` call on another thread.

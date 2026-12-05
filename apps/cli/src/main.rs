@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
+mod ledger;
+
 use std::{
     fs,
     io::{self, Write},
@@ -25,11 +28,17 @@ use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuild
 use chime_phonetics::ShuangpinScheme;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::{
+    backend::{BACKEND_HELP, BackendOpt},
+    ledger::LedgerRow,
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "chime",
     version,
-    about = "Chime macOS 15+ IME toolkit & evaluation CLI"
+    about = "Chime macOS 15+ IME toolkit & evaluation CLI",
+    after_help = BACKEND_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -112,6 +121,8 @@ enum Commands {
         /// Beam width for Route A neural beam search.
         #[arg(long, default_value_t = 8)]
         beam_width: usize,
+        #[command(flatten)]
+        backend: BackendOpt,
     },
     /// Build the comprehensive permissive base `.imedict` binary lexicon.
     DictBuildBase {
@@ -221,14 +232,16 @@ enum Commands {
         /// Optional `.imepack` cartridge directories to mount during evaluation.
         #[arg(long)]
         pack: Vec<PathBuf>,
-        /// Optional neural reranker directory (`dist/base_neural`) to evaluate real Qwen3 Metal
+        /// Optional neural reranker directory (`dist/base_neural`) to evaluate the real Qwen3
         /// SLM.
         #[arg(long)]
         neural: Option<PathBuf>,
+        #[command(flatten)]
+        backend: BackendOpt,
     },
     /// Run a large-scale TSV benchmark (`category\tscheme\tapp\tleft_ctx\tkeys\texpected`) with a
-    /// warm persistent lexicon + MLX Metal SLM and report `Acc@1`, `Hit@3`, `Hit@5`, `MRR`, and
-    /// per-category error diagnostics.
+    /// warm persistent lexicon + neural SLM (`--backend`) and report `Acc@1`, `Hit@3`, `Hit@5`,
+    /// `MRR`, and per-category error diagnostics.
     Bench {
         /// Input benchmark TSV file.
         tsv: PathBuf,
@@ -266,7 +279,8 @@ enum Commands {
         #[arg(long)]
         entities: Option<PathBuf>,
         /// Optional JSONL ledger path (`benchmarks/history.jsonl`) to append continuous tracking
-        /// scores.
+        /// scores. The row of an engine other than MLX ends with a `"backend"` field (`candle`,
+        /// `reference`); a row without it was written by MLX.
         #[arg(long)]
         record: Option<PathBuf>,
         /// Optional run tag recorded in `--record` JSONL (e.g. `v0.8.0-dev` or `v0.8.0-holdout`).
@@ -286,11 +300,8 @@ enum Commands {
         /// mid-sentence beam guidance + final rerank evaluation).
         #[arg(long)]
         external_reranker: Option<String>,
-        /// Compute backend for the neural engine (`mlx`, `candle`, `reference`). Defaults to the
-        /// backend this binary was built with (`DefaultBackend`); a backend that is not compiled
-        /// in is rejected, never substituted.
-        #[arg(long)]
-        backend: Option<chime_nn::BackendKind>,
+        #[command(flatten)]
+        backend: BackendOpt,
     },
 }
 
@@ -358,7 +369,9 @@ fn main() -> Result<()> {
             tier2_alpha,
             route_a,
             beam_width,
+            backend,
         } => {
+            let kind = backend.kind();
             let mut lex = if dict.is_some() {
                 Lexicon::with_core_grammar()
             } else {
@@ -372,62 +385,36 @@ fn main() -> Result<()> {
                 let np = neural
                     .as_deref()
                     .context("--route-a requires --neural <model_dir>")?;
-                let mut slm =
-                    chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?;
-                if let Some(t2_dir) = tier2.as_deref() {
-                    slm.attach_tier2(
-                        t2_dir,
+                let tier2_spec = tier2.as_deref().map(|dir| {
+                    (
+                        dir,
                         chime_neural::Tier2Config {
                             margin_threshold: tier2_margin,
                             alpha: tier2_alpha,
                             ..chime_neural::Tier2Config::default()
                         },
-                    )?;
-                }
-                let sch: ShuangpinScheme = scheme.into();
-                let is_single_syl_ctx = !context.trim().is_empty()
-                    && sch == ShuangpinScheme::Full
-                    && !input.contains('\'')
-                    && chime_phonetics::is_valid_syllable(&input.to_ascii_lowercase());
-                let mode = if is_single_syl_ctx {
-                    chime_neural::ScoringMode::OpenContextual
-                } else {
-                    chime_neural::ScoringMode::ClosedSentence
-                };
-                let t0 = Instant::now();
-                let cands = slm.decode_constrained(
-                    &context,
-                    &app,
-                    &input,
-                    sch,
-                    chime_phonetics::FuzzyConfig::default(),
-                    true,
-                    mode,
-                    beam_width,
-                );
-                let elapsed_us = t0.elapsed().as_micros();
-                writeln!(
-                    stdout,
-                    "Input: {input}  [Route-A beam={beam_width}] (decoded in {elapsed_us} us)"
-                )?;
-                for (idx, cand) in cands.iter().take(9).enumerate() {
-                    writeln!(
-                        stdout,
-                        "  {}. {}  [score={:.2}, lm={:.2}, chan={:.2}, exact={}]",
-                        idx + 1,
-                        cand.text,
-                        cand.score,
-                        cand.lm_log_prob,
-                        cand.channel_cost,
-                        cand.is_exact,
-                    )?;
-                }
+                    )
+                });
+                chime_neural::visit_backend(
+                    kind,
+                    DecodeRouteAJob {
+                        out: &mut stdout,
+                        neural_dir: np,
+                        lora_specs: &lora_specs,
+                        tier2_spec,
+                        context: &context,
+                        app: &app,
+                        input: &input,
+                        scheme: scheme.into(),
+                        beam_width,
+                    },
+                )??;
             } else {
                 let mut decoder = LatticeDecoder::new();
                 if let Some(np) = neural
                     && np.join("model.safetensors").exists()
                 {
-                    let slm = AsyncRerankHandle::spawn_from_dir_with_loras(&np, lora_specs)?;
+                    let slm = AsyncRerankHandle::spawn_dyn(kind, &np, lora_specs)?;
                     decoder = decoder.with_reranker(Box::new(SyncNeuralAdapter { inner: slm }));
                 }
                 let user_store = chime_lexicon::UserStore::new();
@@ -683,8 +670,19 @@ fn main() -> Result<()> {
                 out_dir.display()
             )?;
         }
-        Commands::Eval { dict, pack, neural } => {
-            run_golden_eval(&mut stdout, dict.as_deref(), &pack, neural.as_deref())?;
+        Commands::Eval {
+            dict,
+            pack,
+            neural,
+            backend,
+        } => {
+            run_golden_eval(
+                &mut stdout,
+                dict.as_deref(),
+                &pack,
+                neural.as_deref(),
+                backend.kind(),
+            )?;
         }
         Commands::Bench {
             tsv,
@@ -717,9 +715,8 @@ fn main() -> Result<()> {
                     },
                 )
             });
-            let kind = backend.unwrap_or(<chime_neural::DefaultBackend as chime_nn::Backend>::KIND);
             chime_neural::visit_backend(
-                kind,
+                backend.kind(),
                 BenchJob {
                     out: &mut stdout,
                     tsv_path: &tsv,
@@ -807,6 +804,7 @@ fn run_golden_eval(
     dict_path: Option<&Path>,
     pack_dirs: &[PathBuf],
     neural_path: Option<&Path>,
+    kind: chime_nn::BackendKind,
 ) -> Result<()> {
     struct Case {
         category: &'static str,
@@ -1248,11 +1246,11 @@ fn run_golden_eval(
     let slm = if let Some(np) = neural_path
         && np.join("model.safetensors").exists()
     {
-        AsyncRerankHandle::spawn_from_dir_with_loras(np, lora_specs)?
+        AsyncRerankHandle::spawn_dyn(kind, np, lora_specs)?
     } else {
         let tmp_neural_dir = std::env::temp_dir().join("chime_eval_neural");
         TinyModelBuilder::write_demo_bundle(&tmp_neural_dir, &[("端侧", "量化"), ("这个", "PR")])?;
-        AsyncRerankHandle::spawn_from_dir_with_loras(&tmp_neural_dir, lora_specs)?
+        AsyncRerankHandle::spawn_dyn(kind, &tmp_neural_dir, lora_specs)?
     };
     let cfg = slm.config().clone();
     let active_loras = slm.lora_count();
@@ -1264,10 +1262,15 @@ fn run_golden_eval(
     let mut passed = 0usize;
     let mut latencies_us = Vec::with_capacity(cases.len() + 3);
 
+    let engine_label = if kind == chime_nn::BackendKind::Mlx {
+        "MLX Metal".to_string()
+    } else {
+        format!("{kind}")
+    };
     writeln!(
         out,
-        "Running Chime Complete Benchmark Suite ({} decode + interactive cases | MLX Metal SLM: \
-         layers={}, hidden={}, vocab={}, active_loras={}, mode={})...",
+        "Running Chime Complete Benchmark Suite ({} decode + interactive cases | {engine_label} \
+         SLM: layers={}, hidden={}, vocab={}, active_loras={}, mode={})...",
         cases.len(),
         cfg.num_hidden_layers,
         cfg.hidden_size,
@@ -1697,6 +1700,79 @@ impl chime_decoder::NeuralReranker for StdioExternalReranker {
         candidates: &[Candidate],
     ) -> Vec<f32> {
         self.query(left_context, candidates)
+    }
+}
+
+/// `chime decode --route-a` as a task that runs monomorphized on the runtime-selected backend.
+struct DecodeRouteAJob<'a, W: Write> {
+    out: &'a mut W,
+    neural_dir: &'a Path,
+    lora_specs: &'a [LoraMountSpec],
+    tier2_spec: Option<(&'a Path, chime_neural::Tier2Config)>,
+    context: &'a str,
+    app: &'a str,
+    input: &'a str,
+    scheme: ShuangpinScheme,
+    beam_width: usize,
+}
+
+impl<W: Write> chime_neural::BackendVisitor for DecodeRouteAJob<'_, W> {
+    type Out = Result<()>;
+
+    fn visit<B: chime_neural::NeuralBackend>(self) -> Result<()> {
+        let Self {
+            out,
+            neural_dir,
+            lora_specs,
+            tier2_spec,
+            context,
+            app,
+            input,
+            scheme,
+            beam_width,
+        } = self;
+        let mut slm = chime_neural::Reranker::<B>::load_dir_with_loras(neural_dir, lora_specs)?;
+        if let Some((t2_dir, t2_cfg)) = tier2_spec {
+            slm.attach_tier2(t2_dir, t2_cfg)?;
+        }
+        let is_single_syl_ctx = !context.trim().is_empty()
+            && scheme == ShuangpinScheme::Full
+            && !input.contains('\'')
+            && chime_phonetics::is_valid_syllable(&input.to_ascii_lowercase());
+        let mode = if is_single_syl_ctx {
+            chime_neural::ScoringMode::OpenContextual
+        } else {
+            chime_neural::ScoringMode::ClosedSentence
+        };
+        let t0 = Instant::now();
+        let cands = slm.decode_constrained(
+            context,
+            app,
+            input,
+            scheme,
+            chime_phonetics::FuzzyConfig::default(),
+            true,
+            mode,
+            beam_width,
+        );
+        let elapsed_us = t0.elapsed().as_micros();
+        writeln!(
+            out,
+            "Input: {input}  [Route-A beam={beam_width}] (decoded in {elapsed_us} us)"
+        )?;
+        for (idx, cand) in cands.iter().take(9).enumerate() {
+            writeln!(
+                out,
+                "  {}. {}  [score={:.2}, lm={:.2}, chan={:.2}, exact={}]",
+                idx + 1,
+                cand.text,
+                cand.score,
+                cand.lm_log_prob,
+                cand.channel_cost,
+                cand.is_exact,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -2281,13 +2357,22 @@ fn run_large_bench<B: chime_neural::NeuralBackend>(
             .create(true)
             .append(true)
             .open(rec_file)?;
-        writeln!(
-            f,
-            "{{\"timestamp\":{ts},\"version\":{:?},\"tag\":{tag:?},\"suite\":{suite_name:?},\"\
-             cases\":{total},\"acc_at_1\":{acc1:.2},\"hit_at_3\":{h3:.2},\"hit_at_5\":{h5:.2},\"\
-             mrr\":{mrr_val:.4},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99}}}",
-            env!("CARGO_PKG_VERSION")
-        )?;
+        let row = LedgerRow {
+            timestamp: ts,
+            version: env!("CARGO_PKG_VERSION"),
+            tag,
+            suite: suite_name,
+            cases: total,
+            acc_at_1: acc1,
+            hit_at_3: h3,
+            hit_at_5: h5,
+            mrr: mrr_val,
+            p50_us: p50,
+            p95_us: p95,
+            p99_us: p99,
+            backend: B::KIND,
+        };
+        writeln!(f, "{}", row.to_line())?;
     }
     Ok(())
 }

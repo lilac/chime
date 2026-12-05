@@ -37,3 +37,7 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 chime-voice = { workspace = true, optional = true, features = ["candle"] }
 chime-rewrite = { workspace = true, optional = true, features = ["candle"] }
+
+[dev-dependencies]
+# Reads the device policy of the candle kit in the candle-only integration test (tests/candle_backend.rs).
+chime-candle = { workspace = true }
