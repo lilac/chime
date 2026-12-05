@@ -58,7 +58,7 @@ selected developer directory is the Command Line Tools, like the ones of this po
 
 `cargo test -p chime-candle --test aot_coverage` fails when a pack needs a format that
 `CANDLE_METAL_AOT_AFFINE` does not list (`3:64:f16`, `4:64:f16`, `6:64:f16`, `8:64:f16`, `4:64:bf16`,
-`4:64:f32:bf16`, `4:64:f32`: 7 libraries, 1.4 MB). With the packs at hand (`CHIME_MODELS`) it also checks the
+`4:64:f32:bf16`, `4:64:f32`: 7 libraries, 1.56 MB). With the packs at hand (`CHIME_MODELS`) it also checks the
 table in the test against their safetensors headers and configs. The table, from those headers (every
 pack is group size 64):
 
