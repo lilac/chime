@@ -77,6 +77,20 @@ engines compute in f16 on a GPU, the tagger and the rewrite engine in f32 or bf1
 a product of every format that is needed on a device of its own and check that it compiles no
 kernel library from source.
 
+### What it buys (measured, M5 Max, `with-bench-lock`, the GPU quiet probe passed before every repetition, cold: `MTL_SHADER_CACHE_SIZE=0`)
+
+* the first product of each of the seven formats, on a fresh device: 20 to 25 ms with 0 libraries from source when the
+  format is in the list (62 ms for the first row of the table, the first of the process), 187 to 273 ms with 2 or 3
+  libraries from source when it is not (`CANDLE_METAL_ENABLE_AOT=0`, medians of 3): a format that the list lacks costs
+  about 0.2 s the first time it is used. The voice Pro pack would have paid it twice (3 and 6 bit), the tagger and the
+  rewrite engine three times (f32 over bf16 scales, bf16, and the tagger's f32 lookup);
+* the ASR engine (the gate test that loads a pack and decodes the clips of the dumps, debug build of the test, medians of
+  3 and wide scatter): 0.6B 3.9 s, Pro 5.4 s with the precompiled libraries and 12.5 s and 13.1 s with
+  `CANDLE_METAL_ENABLE_AOT=0`; the call of `device::prewarm` with the tower's and the decoder's manifests, in the patch of
+  `bench/o5_cold/engine_wiring_scratch.patch`, made no difference that the scatter (2.7 to 7.8 s) lets one see;
+* the Pinyin model's first forward passes, final build against the previous revision, interleaved, 4 repetitions:
+  `aot` 400 ms (495 before), + prewarm 129 (126), + file 126 (135), + both 25.6 (29.1).
+
 ### What still compiles at run time
 
 * every library, in a build without the Metal compiler (the build warns), and with
