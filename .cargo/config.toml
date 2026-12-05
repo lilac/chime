@@ -19,3 +19,10 @@ include = [{ path = "config.local.toml", optional = true }]
 #     converts the scales of its embedding to f32
 # A variable that is set in the environment of the build wins over this one.
 CANDLE_METAL_AOT_AFFINE = "3:64:f16,4:64:f16,6:64:f16,8:64:f16,4:64:bf16,4:64:f32:bf16,4:64:f32"
+
+# The file of compiled GPU code that the candle engines keep for their next run (one file per build,
+# `crates/candle/warmup/README.md`) goes to `~/Library/Caches/candle-metal` for the installed app.
+# The tests, examples and benchmarks that cargo starts keep theirs in the `target` directory of the
+# checkout instead, so that a `cargo test` does not fill the user's caches with the files of every
+# build it has made. A variable that is set in the environment wins over this one.
+CHIME_CANDLE_PIPELINE_CACHE_DIR = { value = "target/candle-metal", relative = true }

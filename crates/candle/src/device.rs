@@ -190,9 +190,26 @@ fn apply_pipeline_cache(device: &Device) {
         });
         if !off && from_env.is_none() {
             // (when the variable names a directory the kernels use it by themselves)
-            let _ = metal.enable_pipeline_cache(None);
+            let directory = pipeline_cache_directory(|name| std::env::var_os(name));
+            let _ = metal.enable_pipeline_cache(directory.as_deref());
         }
     }
+}
+
+/// The directory that `CHIME_CANDLE_PIPELINE_CACHE_DIR` names for the file of compiled pipelines,
+/// given the environment as `var`: `None` (the user's caches directory) when it is not set or
+/// empty. Unlike `CANDLE_METAL_PIPELINE_CACHE`, which the kernels read in every process that
+/// creates a pipeline, this one only chooses where [`enable_pipeline_cache`] puts the file, so the
+/// rules of [`apply_pipeline_cache`] (not under the validation layers) still hold. The repository's
+/// `.cargo/config.toml` sets it to a directory of the checkout's `target`, so that the tests,
+/// examples and benchmarks that cargo starts do not leave their files in the user's caches.
+#[cfg(target_vendor = "apple")]
+fn pipeline_cache_directory(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    var("CHIME_CANDLE_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 #[cfg(not(target_vendor = "apple"))]
@@ -208,7 +225,9 @@ fn apply_pipeline_cache(_device: &Device) {}
 ///
 /// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and the cache that
 /// is open is kept (its counters and the pipelines it has not written yet are not lost, no thread
-/// is started), see `Kernels::enable_pipeline_cache` in the candle fork.
+/// is started), see `Kernels::enable_pipeline_cache` in the candle fork. The directory is the
+/// user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR` names another one (the
+/// repository's cargo configuration does, for the processes that cargo starts).
 pub fn enable_pipeline_cache() {
     PIPELINE_CACHE.store(true, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
@@ -657,6 +676,26 @@ mod tests {
             let var = move |name: &str| (name == "MTL_DEBUG_LAYER").then(|| off.to_string());
             assert!(!validation_layers_on(var), "`{off}` is off");
         }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_pipeline_cache_directory_comes_from_its_variable() {
+        use std::{ffi::OsString, path::PathBuf};
+        let env = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == "CHIME_CANDLE_PIPELINE_CACHE_DIR")
+                    .then_some(value)
+                    .flatten()
+                    .map(OsString::from)
+            }
+        };
+        assert_eq!(pipeline_cache_directory(env(None)), None);
+        assert_eq!(pipeline_cache_directory(env(Some(""))), None);
+        assert_eq!(
+            pipeline_cache_directory(env(Some("target/candle-metal"))),
+            Some(PathBuf::from("target/candle-metal"))
+        );
     }
 
     #[test]
