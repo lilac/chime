@@ -38,9 +38,13 @@ use std::{
     path::Path,
 };
 
-use candle_nn::affine::{AffineQTensor, precompiled_metal_formats};
+#[cfg(target_vendor = "apple")]
+use candle_nn::affine::AffineQTensor;
+use candle_nn::affine::precompiled_metal_formats;
+#[cfg(target_vendor = "apple")]
+use chime_candle::device::{Device, Tensor};
 use chime_candle::{
-    device::{DType, Device, Tensor, manifests::ALL as MANIFESTS},
+    device::{DType, manifests::ALL as MANIFESTS},
     loader::read_header,
 };
 use common::model_path;
@@ -138,6 +142,7 @@ fn require_fixtures() -> bool {
 }
 
 /// The formats that the packs of `PACKS` need, from the table.
+#[cfg(target_vendor = "apple")]
 fn table_formats() -> HashSet<Format> {
     let mut formats: HashSet<Format> = EXTRA.iter().copied().collect();
     for pack in PACKS {
@@ -189,6 +194,7 @@ fn describe(format: Format) -> String {
 }
 
 /// The product of a tensor of `format` with one row, on `device`.
+#[cfg(target_vendor = "apple")]
 fn product(device: &Device, (bits, group, dtype, scale_dtype): Format) {
     let w = Tensor::randn(0f32, 1f32, (8, group), device)
         .unwrap()
@@ -332,7 +338,9 @@ fn the_table_is_what_the_headers_of_the_packs_say() {
 
 /// A product of every needed format, each on a device of its own (so that nothing was created
 /// before), makes the process compile no library from source: the affine kernels, and the
-/// others that a product uses, are all from the data of the build.
+/// others that a product uses, are all from the data of the build. (Apple targets only: the
+/// statistics of the kernels are those of the Metal device, which other targets do not have.)
+#[cfg(target_vendor = "apple")]
 #[test]
 fn a_product_of_every_needed_format_compiles_no_kernel_library() {
     if compiled().is_none() {
