@@ -14,10 +14,10 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 
 | manifest | engine | common | `[nax]` | `[legacy]` |
 |---|---|---:|---:|---:|
-| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 80 | 14 | 22 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 65 | 0 | 0 |
-| `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 24 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 41 | 38 | 63 |
+| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 78 | 16 | 18 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
+| `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 42 | 41 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder | 46 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
@@ -38,12 +38,16 @@ serves them):
 
 `prewarm` warms up the common part and the part for the GPU it runs on, chosen with the fork's
 `nax_supported` (so also `CANDLE_METAL_DISABLE_NAX=1` and a build failure of the accelerator kernels
-select the other part): an M5 does not create the 63 legacy pipelines of the ASR decoder, an M4 does
+select the other part): an M5 does not create the 41 legacy pipelines of the ASR decoder, an M4 does
 not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5 serves every Mac.
 `PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
-M5 (the accelerators switched off with the process-wide override). The tagger and the rewrite model
-compute in `f32`, which reaches the accelerators only with TF32 (`CANDLE_METAL_ALLOW_TF32`, off in
-every engine): their manifests have one part.
+M5 (the accelerators switched off with the process-wide override). The rewrite model computes in
+`f32`, which reaches the accelerators only with TF32 (`CANDLE_METAL_ALLOW_TF32`, off in every
+engine): its manifest has one part. The tagger (`f32` too) has two small ones for another reason:
+the residual add is fused into the product kernel only on a GPU with the accelerators
+(`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
+with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
+`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
 
 ## What the three layers do (cold start of the Metal kernels)
 
@@ -132,12 +136,12 @@ kernel library from source.
   combination of types. The optional second-tier reranker pack was not among the packs that could be
   checked (its file is not in the port workspace): when it is, add it to the table of
   `tests/aot_coverage.rs`, and to the list if it needs a format that is not there;
-* kernels that need a newer Metal than the libraries are compiled for (Metal 3.1, macOS 14): the
-  sources named `*_nax` (Metal 4 tensor operations for the neural accelerators of the newest GPUs)
-  are not compiled by the build at all and are compiled when they are first used on a system that
-  can run them. When the branch that adds them is integrated they will cost a cold start on those
-  machines unless the build is given a second set of libraries for them: the hook for that is
-  `aot_policy` in `candle-metal-kernels/src/aot_spec.rs` (see its documentation);
+* the sources named `*_nax` (Metal 4 tensor operations for the neural accelerators of the M5), in a
+  build with an Xcode before 26 or with `CANDLE_METAL_AOT_NAX=off`: they need a newer Metal than the
+  first table of libraries is compiled for (3.1, macOS 14), so the build compiles them into a second
+  table (Metal 4, macOS 26.2) that only a GPU and a system with the accelerators look at, and without
+  that table they are compiled when they are first used on an M5 (the first 4-row product:
+  183 ms instead of 37 ms, measured, see below);
 * the GPU code of a pipeline that is neither in the system's shader cache nor in the file of the
   pipeline cache: take it off the critical path with `prewarm`.
 
@@ -182,6 +186,7 @@ for mode in on off; do
   rec tagger_lat.txt env CHIME_TIMING_ITERS=3 CHIME_TIMING_ARMS=metal-f32 <chime-voice test binary> \
       --ignored --exact candle::tests::tagger::tagger_latency_per_tag_call
   rec tagger_dec.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_decisions_equal_the_real_engine_dump
+  rec tagger_ab.txt <chime-voice test binary> --exact candle::tests::tagger::edit_tagger_decisions_equal_the_17_ab_tagger_decisions
 
   # audio_tower
   rec audio_bench.txt <chime-voice test binary> --ignored --exact candle::audio_tower::tests::bench_audio_tower_on_the_15s_clip
@@ -202,6 +207,15 @@ for mode in on off; do
            invariants::v2_3_preview_verification_equals_cold_greedy_{0_6b,pro,pro_lora} \
            invariants::v2_5_streaming_ticks_equal_the_dump_{0_6b,pro} gates::v2_edge_inputs_are_errors_or_answers_never_panics; do
     rec asr_${t##*::}.txt <chime-voice test binary> --exact candle::tests::$t
+  done
+
+  # the product replay of the voice worker (tower, decoder and edit tagger over the clips of the dumps in the three
+  # styles, the three packs), warm-up off: a workload that no single test has. Its pipelines of f32 activations are the
+  # tagger's (tagger_product_<pack>.txt), the others the ASR engine's (asr_product_<pack>.txt); the files are named so that
+  # the globs below take them
+  for pack in 0.6b pro pro-lora; do
+    rec product_$pack.run python3 oracle/voice/worker_driver.py product --model-dir <the pack> --tag $pack --out out/product_$pack.json
+    #   (split by the activation type of the kernels into asr_product_$pack.txt and tagger_product_$pack.txt)
   done
 done
 
@@ -229,12 +243,18 @@ the kind of GPU> | sort) <(grep -v '^#' run | sort)` must be empty). The held-ou
 recorded these files (the second recording of both kinds of GPU, on an M5 with the accelerators on and
 off) were: the Pinyin engine's six query ranges (dev_suite 700-900, test_holdout 400-600 and
 v27_stress_1000 400-600 as whole sentences, test_holdout 300-340 and test_holdout_10k 7001-7150 per
-keystroke, dev_suite_10k 5001-5300), the 17 tagger decisions of the pristine real engine, the rewrite
-engine's three held-out tests, and the CER gates of the three ASR packs and the random draft stress:
-complete in both modes (every pipeline that a run created was in the part of the manifest that the
+keystroke, dev_suite_10k 5001-5300), the rewrite engine's three held-out tests, and the CER gates of
+the three ASR packs and the random draft stress: complete in both modes (the 17 tagger decisions of the
+pristine real engine and the worker replay were held-out runs too, until they found pipelines that
+the tagger's recording lacked and became part of it: no workload of the tagger is left outside its
+recording, so run the replay again after a change of the kernels) (every pipeline that a run created was in the part of the manifest that the
 GPU warms up; a run creates exactly the pipelines of the manifest and nothing else for the Pinyin,
 tagger and rewrite engines, which is what the warm-up does when it finishes before the first
-use). The first recording lacked two things that held-out runs found, and that are in the recording
+use). The recordings of the accelerators-off mode were made again after the residual add stopped being
+fused on those GPUs: the held-out check of that mode then found the plain products that replace the
+fused ones (`affine_qmv_wide_6` for six rows, `affine_qmv_mma_wk8_tm1` / `tm2` and the `wk16_tm1` of
+the decoder's draft verification, `affine_qmv_wide_5` of the tagger, which the 17 decisions of
+`ab_tagger` then added to its recording). The first recording lacked two things that held-out runs found, and that are in the recording
 now: the Pro+LoRA gates (variants of the dense GEMM tile `gemm_nn_f16_f16_32_32_16_2_2` with an
 unaligned K or N) and the edge-input test (a clip of a few samples: a one-row `gemv` and
 simdgroup-matrix variants of the decoder).

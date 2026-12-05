@@ -412,7 +412,9 @@ fn set_accelerators(_: Option<bool>) {}
 /// policies, one iteration of each in turn (the p10 / p50 of every policy and its ratio to the
 /// first). A policy `nax0:all` runs `all` with the kernels for the neural accelerators off and
 /// `nax1:all` with them on (the others follow `CANDLE_METAL_DISABLE_NAX`), so that those kernels
-/// are compared in the same process, one step after the other.
+/// are compared in the same process, one step after the other. The residual add is fused only with
+/// the accelerators on (`ops::residual_fusion_allowed`), so `nax0:all` runs it composed; set
+/// `CHIME_CANDLE_FUSION=residual` (any value, read once per process) to fuse it with them off too.
 fn ab() {
     let kvs: Vec<usize> = list_arg("--kv").map_or_else(
         || vec![4, 16, 64],

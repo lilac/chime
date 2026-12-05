@@ -66,13 +66,9 @@ Gemm	gemm_nt_f16_f16_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:1
 AffineQuantized	affine_qmm_t_splitk_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_splitk_reduce		#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
-AffineQuantized	affine_qmv_mma_wk8_tm6	0=b:0,1=b:0,2=h:0,3=b:1,4=b:1	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm6	0=b:0,1=b:0,2=h:2,3=b:1,4=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
-AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:1,4=b:1	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:2,3=b:1,4=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
-AffineQuantized	affine_qmv_mma_wk8_tm6	0=b:0,1=b:0,2=h:0,3=b:1,4=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm6	0=b:0,1=b:0,2=h:2,3=b:1,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
-AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:1,4=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:2,3=b:1,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
