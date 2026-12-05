@@ -1,0 +1,52 @@
+# candle-metal pipelines v1
+Unary	const_set_f32		
+Binary	badd_u32_rstrided		
+AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Gemm	gemm_nt_f16_f16_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:1,300=b:0	
+AffineQuantized	affine_gather_dequantize		#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Reduce	rmsnorm_f16		
+Binary	bmul_f16_rstrided		
+Reduce	rope_rows_f16_f32		
+Indexing	kv_append_rows_w16		
+Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:0,201=b:0,300=b:0,301=b:1	
+Unary	silu_f16_strided		
+AffineQuantized	affine_qmv1_r2_s2	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Reduce	fast_argmax_f16		
+AffineQuantized	affine_qmv1_r1_s2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Binary	bmul_f16		
+Sdpa	sdpa_vector_float16_t_128	20=b:0,22=b:0	
+Unary	silu_f16		
+Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:0,201=b:1,300=b:0,301=b:1	
+Sdpa	steel_attention_float16_bq32_bk16_bd128_wm4_wn1_maskfloat16	200=b:1,201=b:1,300=b:0,301=b:1	
+AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_gather_dequantize		#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmm_t_splitk_aligned	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_splitk_reduce		#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv1_r2_s2	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_fast		#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Sdpa	sdpa_vector_float16_t_128	20=b:0,22=b:1	
+AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_bn16_tm1	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm5	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_4	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_2	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_bn16_tm1	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm6	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm5	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_4	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_2	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0	#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_3	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_wide_3	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Gemm	gemm_nt_f16_f16_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:0,300=b:0	
+AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Sdpa	sdpa_vector_float16_t_64	20=b:0,22=b:0	
+AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_mma_wk8_tm5	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+Sdpa	steel_attention_float16_bq32_bk32_bd64_wm4_wn1_maskfloat16	200=b:1,201=b:1,300=b:0,301=b:0	
+AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n

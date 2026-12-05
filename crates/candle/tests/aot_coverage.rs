@@ -1,0 +1,370 @@
+//! The quantized Metal kernels of every pack that Chime ships are compiled when the kit is built,
+//! not by the first product of the process that loads the pack.
+//!
+//! A format that the build did not compile makes the process compile a kernel library the first
+//! time it computes with a pack that has it (0.1 to 0.5 s each, more on a loaded machine: the
+//! voice engines of the Pro pack would pay for two, the tagger and the rewrite engine for
+//! three). Which formats are compiled is decided by `CANDLE_METAL_AOT_AFFINE` of the build, set
+//! for every build of this repository in `.cargo/config.toml`. These tests fail when the list is
+//! missing a format that a pack needs:
+//!
+//! * `FORMATS` is the table of what each pack needs: bits, group size, the data type of the scales
+//!   in the file, and the activation types the engines compute with on a GPU (the engine code and
+//!   the pipelines recorded in `warmup/*.txt` say which: f16 for the Pinyin and voice engines, f32
+//!   or bf16 for the tagger and the rewrite engine);
+//! * with the packs at hand (`CHIME_MODELS`), the table is checked against their headers and
+//!   configs, so that a new pack, or a new quantization of an old one, makes it fail until it is
+//!   updated;
+//! * the formats of the pipelines in the warm-up manifests are needed as well;
+//! * every format that is needed must be in `candle_nn::affine::precompiled_metal_formats()`, and a
+//!   product of each, on a device of its own, compiles no kernel library from source.
+//!
+//! A build without precompiled kernels (no Xcode or no Metal toolchain at build time: the build
+//! only warns) has nothing to check: the tests print `SKIP` and pass, unless `CHIME_REQUIRE_AOT=1`
+//! (what a release build and CI should set, next to `CANDLE_METAL_AOT=require`), which turns the
+//! skip into a failure. `CHIME_REQUIRE_FIXTURES=1` does the same for the missing packs.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+mod common;
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
+
+use candle_nn::affine::{AffineQTensor, precompiled_metal_formats};
+use chime_candle::{
+    device::{DType, Device, Tensor, manifests::ALL as MANIFESTS},
+    loader::read_header,
+};
+use common::model_path;
+
+/// A quantized format and the types it is used with: bits, group size, activation type, scale type.
+type Format = (usize, usize, DType, DType);
+
+/// What a pack of the product needs.
+struct Pack {
+    name: &'static str,
+    /// The weights and the config with `quantization.group_size`, relative to `CHIME_MODELS`.
+    weights: &'static str,
+    config: &'static str,
+    /// The bits per value of every quantized matrix of the pack, from the headers.
+    bits: &'static [usize],
+    /// The scale type in the file.
+    scales: DType,
+    /// The activation types the engines of the pack compute with on a GPU.
+    activations: &'static [DType],
+}
+
+const GROUP: usize = 64;
+
+/// The packs of the product, from their safetensors headers (checked by
+/// `the_table_is_what_the_headers_of_the_packs_say`).
+const PACKS: &[Pack] = &[
+    Pack {
+        name: "Pinyin reranker (4 bit layers, 8 bit embedding)",
+        weights: "base/neural/model.safetensors",
+        config: "base/neural/config.json",
+        bits: &[4, 8],
+        scales: DType::F16,
+        activations: &[DType::F16],
+    },
+    Pack {
+        name: "Pinyin draft head (EAGLE ghost)",
+        weights: "base/neural/eagle_ghost.safetensors",
+        config: "base/neural/eagle_config.json",
+        bits: &[4],
+        scales: DType::F16,
+        activations: &[DType::F16],
+    },
+    Pack {
+        name: "voice 0.6B (4 bit decoder, 8 bit audio tower and embedding)",
+        weights: "voice-0.6b/qwen3-asr-0.6b-a4e8d4-g64/model.safetensors",
+        config: "voice-0.6b/qwen3-asr-0.6b-a4e8d4-g64/voice_config.json",
+        bits: &[4, 8],
+        scales: DType::F16,
+        activations: &[DType::F16],
+    },
+    Pack {
+        name: "voice Pro 1.7B (3 bit decoder, 4 bit audio tower, 6 bit embedding)",
+        weights: "voice-pro-1.7b/pro-1.7b-a4e8d4-g64/model.safetensors",
+        config: "voice-pro-1.7b/pro-1.7b-a4e8d4-g64/voice_config.json",
+        bits: &[3, 4, 6],
+        scales: DType::F16,
+        activations: &[DType::F16],
+    },
+    Pack {
+        name: "voice draft head (EAGLE)",
+        weights: "voice-0.6b+eagle-mechanics/eagle_draft.safetensors",
+        config: "voice-0.6b+eagle-mechanics/eagle_config.json",
+        bits: &[4],
+        scales: DType::F16,
+        activations: &[DType::F16],
+    },
+    Pack {
+        name: "edit tagger (4 bit, bf16 scales; f32 or bf16 backbone)",
+        weights: "edit-tagger/edit_tagger/model.safetensors",
+        config: "edit-tagger/edit_tagger/config.json",
+        bits: &[4],
+        scales: DType::BF16,
+        activations: &[DType::F32, DType::BF16],
+    },
+    Pack {
+        name: "rewrite Qwen3-1.7B (4 bit, bf16 scales; f32 or bf16 compute)",
+        weights: "rewrite-base/Qwen3-1.7B-4bit/model.safetensors",
+        config: "rewrite-base/Qwen3-1.7B-4bit/config.json",
+        bits: &[4],
+        scales: DType::BF16,
+        activations: &[DType::F32, DType::BF16],
+    },
+];
+
+/// Formats that the engines use and that no pack's header says: the tagger converts the scales of
+/// its embedding to f32 for the lookup (found in the manifest `warmup/edit_tagger.txt`).
+const EXTRA: &[Format] = &[(4, GROUP, DType::F32, DType::F32)];
+
+fn require_aot() -> bool {
+    std::env::var_os("CHIME_REQUIRE_AOT").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn require_fixtures() -> bool {
+    std::env::var_os("CHIME_REQUIRE_FIXTURES").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The formats that the packs of `PACKS` need, from the table.
+fn table_formats() -> HashSet<Format> {
+    let mut formats: HashSet<Format> = EXTRA.iter().copied().collect();
+    for pack in PACKS {
+        for &bits in pack.bits {
+            for &activation in pack.activations {
+                formats.insert((bits, GROUP, activation, pack.scales));
+            }
+        }
+    }
+    formats
+}
+
+/// `(bits, group, activation, scale type)` of a pipeline of a manifest that is an affine kernel.
+fn manifest_formats(manifest: &str) -> HashSet<Format> {
+    let mut formats = HashSet::new();
+    for line in manifest.lines().filter(|l| !l.starts_with('#')) {
+        let mut fields = line.split('\t');
+        if fields.next() != Some("AffineQuantized") {
+            continue;
+        }
+        let defines = fields.nth(2).unwrap_or_default().replace("\\n", "\n");
+        let value = |name: &str| {
+            defines.lines().find_map(|l| {
+                l.strip_prefix("#define ")?
+                    .strip_prefix(name)?
+                    .strip_prefix(' ')
+            })
+        };
+        let dtype = |name: &str| match value(name) {
+            Some("half") => DType::F16,
+            Some("bfloat") => DType::BF16,
+            Some("float") => DType::F32,
+            other => panic!("{name} of {line:?} is {other:?}"),
+        };
+        let number = |name: &str| value(name).and_then(|v| v.trim().parse::<usize>().ok());
+        formats.insert((
+            number("AFFINE_BITS").unwrap_or_else(|| panic!("no bits in {line:?}")),
+            number("AFFINE_GROUP").unwrap_or_else(|| panic!("no group in {line:?}")),
+            dtype("AFFINE_T"),
+            dtype("AFFINE_S"),
+        ));
+    }
+    formats
+}
+
+fn describe(format: Format) -> String {
+    let (bits, group, dtype, scale_dtype) = format;
+    format!("{bits}:{group}:{dtype:?}:{scale_dtype:?}")
+}
+
+/// The product of a tensor of `format` with one row, on `device`.
+fn product(device: &Device, (bits, group, dtype, scale_dtype): Format) {
+    let w = Tensor::randn(0f32, 1f32, (8, group), device)
+        .unwrap()
+        .to_dtype(scale_dtype)
+        .unwrap();
+    let q = AffineQTensor::quantize(&w, bits, group).unwrap();
+    let x = Tensor::randn(0f32, 1f32, (1, group), device)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
+    q.matmul_t(&x).unwrap().to_device(&Device::Cpu).unwrap();
+}
+
+/// What the build did, or `None` (and a `SKIP` line, or a failure with `CHIME_REQUIRE_AOT`) when it
+/// compiled no affine kernels at all.
+fn compiled() -> Option<Vec<Format>> {
+    let have = precompiled_metal_formats();
+    if have.is_empty() {
+        assert!(
+            !require_aot(),
+            "CHIME_REQUIRE_AOT is set, but this build has no precompiled affine Metal kernels: \
+             build with Xcode's Metal toolchain \
+             (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`, `xcodebuild \
+             -downloadComponent MetalToolchain`; `cargo clean -p candle-metal-kernels` if the \
+             toolchain came after the first build) and CANDLE_METAL_AOT=require"
+        );
+        eprintln!("SKIP: this build has no precompiled affine Metal kernels");
+        return None;
+    }
+    Some(have)
+}
+
+#[test]
+fn every_format_of_the_shipped_packs_is_compiled_ahead_of_time() {
+    let Some(have) = compiled() else { return };
+    eprintln!(
+        "{} affine formats compiled ahead of time: {:?}",
+        have.len(),
+        have.iter().map(|f| describe(*f)).collect::<Vec<_>>()
+    );
+    let mut needed: HashMap<Format, Vec<String>> = HashMap::new();
+    for pack in PACKS {
+        for &bits in pack.bits {
+            for &activation in pack.activations {
+                needed
+                    .entry((bits, GROUP, activation, pack.scales))
+                    .or_default()
+                    .push(pack.name.to_string());
+            }
+        }
+    }
+    for &format in EXTRA {
+        needed
+            .entry(format)
+            .or_default()
+            .push("EXTRA (the tagger's embedding)".to_string());
+    }
+    for (name, manifest) in MANIFESTS {
+        for format in manifest_formats(manifest) {
+            needed
+                .entry(format)
+                .or_default()
+                .push(format!("pipelines of warmup/{name}.txt"));
+        }
+    }
+    let mut missing: Vec<String> = needed
+        .iter()
+        .filter(|(format, _)| !have.contains(format))
+        .map(|(format, users)| format!("{} (needed by {})", describe(*format), users.join(", ")))
+        .collect();
+    missing.sort();
+    assert!(
+        missing.is_empty(),
+        "not compiled ahead of time: the first product with it compiles its kernels when the \
+         process runs. Missing: {missing:#?}. Compiled: {:?}. Add them to CANDLE_METAL_AOT_AFFINE \
+         in .cargo/config.toml (bits:group:activation[:scales])",
+        have.iter().map(|f| describe(*f)).collect::<Vec<_>>()
+    );
+}
+
+/// The table is what the headers of the packs say: the bits per value of every quantized matrix
+/// (the scales are `K / group_size` wide, the packed values `K * bits / 32`), the type of the
+/// scales, and the group size of the config. With the packs absent there is nothing to check.
+#[test]
+fn the_table_is_what_the_headers_of_the_packs_say() {
+    let mut seen_a_pack = false;
+    for pack in PACKS {
+        let (Some(weights), Some(config)) = (model_path(pack.weights), model_path(pack.config))
+        else {
+            assert!(
+                !require_fixtures(),
+                "CHIME_REQUIRE_FIXTURES is set but {} is unavailable",
+                pack.weights
+            );
+            continue;
+        };
+        seen_a_pack = true;
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let group = config["quantization"]["group_size"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{}: no quantization.group_size in the config", pack.name));
+        assert_eq!(group, GROUP as u64, "{}", pack.name);
+        let header = read_header(Path::new(&weights)).unwrap();
+        let find = |name: &str| header.iter().find(|t| t.name == name);
+        let mut bits_seen = BTreeSet::new();
+        let mut scales_seen = BTreeSet::new();
+        for packed in header
+            .iter()
+            .filter(|t| t.name.ends_with(".weight") && t.dtype == DType::U32)
+        {
+            let stem = packed.name.trim_end_matches(".weight");
+            let scales = find(&format!("{stem}.scales"))
+                .unwrap_or_else(|| panic!("{}: {} has no scales", pack.name, packed.name));
+            let (packed_cols, scale_cols) =
+                (*packed.shape.last().unwrap(), *scales.shape.last().unwrap());
+            // packed_cols * 32 = k * bits and scale_cols = k / group
+            let k_times_bits = packed_cols * 32;
+            let k = scale_cols * GROUP;
+            assert_eq!(k_times_bits % k, 0, "{}: {}", pack.name, packed.name);
+            bits_seen.insert(k_times_bits / k);
+            scales_seen.insert(format!("{:?}", scales.dtype));
+        }
+        assert_eq!(
+            bits_seen.iter().copied().collect::<Vec<_>>(),
+            pack.bits,
+            "{}: the bits per value of its quantized matrices",
+            pack.name
+        );
+        assert_eq!(
+            scales_seen.into_iter().collect::<Vec<_>>(),
+            [format!("{:?}", pack.scales)],
+            "{}: the type of its scales",
+            pack.name
+        );
+    }
+    if !seen_a_pack {
+        eprintln!("SKIP: no pack found (CHIME_MODELS)");
+    }
+}
+
+/// A product of every needed format, each on a device of its own (so that nothing was created
+/// before), makes the process compile no library from source: the affine kernels, and the
+/// others that a product uses, are all from the data of the build.
+#[test]
+fn a_product_of_every_needed_format_compiles_no_kernel_library() {
+    if compiled().is_none() {
+        return;
+    }
+    if std::env::var("CANDLE_METAL_ENABLE_AOT").is_ok_and(|v| v == "0")
+        || std::env::var("CANDLE_METAL_ENABLE_FAST_MATH").is_ok_and(|v| v == "0")
+    {
+        eprintln!("SKIP: precompiled libraries are switched off in the environment");
+        return;
+    }
+    let mut needed = table_formats();
+    for (_, manifest) in MANIFESTS {
+        needed.extend(manifest_formats(manifest));
+    }
+    let mut needed: Vec<Format> = needed.into_iter().collect();
+    needed.sort_by_key(|f| describe(*f));
+    for format in needed {
+        let Ok(device) = Device::new_metal(0) else {
+            eprintln!("SKIP: no Metal device");
+            return;
+        };
+        product(&device, format);
+        let stats = device.as_metal_device().unwrap().kernel_stats();
+        assert_eq!(
+            stats.source_libraries,
+            0,
+            "{}: {} libraries were compiled from source, {} came from the build: {stats:?}",
+            describe(format),
+            stats.source_libraries,
+            stats.aot_libraries
+        );
+        assert!(stats.aot_libraries >= 1, "{}: {stats:?}", describe(format));
+    }
+}

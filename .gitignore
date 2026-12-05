@@ -16,3 +16,4 @@ personal-*
 /ios/Chime.xcodeproj
 /ios/Resources/core.imedict
 /ios/Resources/mlx.metallib
+/.cargo/config.local.toml

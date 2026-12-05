@@ -9,11 +9,16 @@
 //! CANDLE_METAL_ENABLE_FAST_MATH=0 cargo run --release -p chime-candle --example kit_bench -- cold
 //! $CHIME_PORT/bin/with-bench-lock target/release/examples/kit_bench steps
 //! target/release/examples/kit_bench clone
+//! target/release/examples/kit_bench cold --prewarm     # the warm-up of the cold-start policy
+//! target/release/examples/kit_bench digest             # hash of the bits of a forward pass
 //! ```
 //!
-//! Metal compiles every kernel library from source at first use and the system caches the result
-//! per source and compile options. `CANDLE_METAL_ENABLE_FAST_MATH=0` changes the compile options,
-//! so its first run is a guaranteed cache miss (the true cold start) and its second run a hit.
+//! Without the `metal-aot` build (see the kit's Cargo.toml) Metal compiles every kernel library
+//! from source at first use and the system caches the result per source and compile options.
+//! `CANDLE_METAL_ENABLE_FAST_MATH=0` changes the compile options, so its first run is a guaranteed
+//! cache miss and its second run a hit. A cache miss of every compile without touching the other
+//! programs' entries is `MTL_SHADER_CACHE_SIZE=0` (the system's shader cache is not used by that
+//! process at all: the true cold start, also of the GPU code of the pipelines).
 
 #![allow(
     clippy::unwrap_used,
@@ -90,6 +95,10 @@ fn cold() {
         name(&device),
         ms(t0.elapsed())
     );
+    // `--prewarm`: create the pipelines of the manifest on background threads while the model loads
+    let prewarm = std::env::args().any(|a| a == "--prewarm").then(|| {
+        chime_candle::device::prewarm(&device, chime_candle::device::manifests::PINYIN_LM)
+    });
     let fast_math =
         std::env::var("CANDLE_METAL_ENABLE_FAST_MATH").unwrap_or_else(|_| "default (on)".into());
     println!("CANDLE_METAL_ENABLE_FAST_MATH = {fast_math}");
@@ -169,6 +178,74 @@ fn cold() {
     println!(
         "process wall time from device creation: {:.1} ms",
         ms(t0.elapsed())
+    );
+    if let Some(prewarm) = prewarm {
+        let summary = prewarm.wait();
+        println!(
+            "prewarm: {} pipelines requested, {} created by it, {} failed, ended {:.1} ms after \
+             it started",
+            summary.requested,
+            summary.created,
+            summary.failed,
+            ms(summary.elapsed)
+        );
+    }
+}
+
+/// A deterministic forward pass of the real model (prefill, beam steps of 1, 8 and 12 beams over
+/// a shared and over distinct parents, the exact head, a candidate pass) reduced to a hash of the
+/// bits of every value it produces: two builds or two kernel sets (for instance
+/// `CANDLE_METAL_ENABLE_AOT=0` against the default) give the same digest exactly when they give
+/// bit for bit the same results.
+fn digest() {
+    struct Fnv(u64);
+    impl Fnv {
+        fn feed(&mut self, values: &[f32]) {
+            for v in values {
+                for b in v.to_bits().to_le_bytes() {
+                    self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+    }
+    let device = default_device();
+    let model = Model::load(&pack(), &device);
+    let tokens = prompt(11);
+    let ids = allowed(24);
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut values = 0usize;
+    let mut feed = |label: &str, v: &[f32]| {
+        hash.feed(v);
+        values += v.len();
+        println!("{label:<28} {} values", v.len());
+    };
+    let (emb, residuals, arena) = model.prefill(&tokens);
+    feed("embeddings", &host(&emb));
+    for (l, r) in residuals.iter().enumerate() {
+        feed(&format!("layer {l}"), &host(r));
+    }
+    let root = arena.to_beam_kv();
+    for b in [1usize, 8, 12] {
+        let parents: Vec<&BeamKvHandle> = vec![&root; b];
+        let (scores, children) = model.step_beams(&parents, &prompt(b), &ids, true);
+        feed(&format!("step B={b}"), &scores);
+        // a second step from the children: parents of different lengths do not occur, but the
+        // child contexts (KV of 12 tokens) are read
+        let refs: Vec<&BeamKvHandle> = children.iter().collect();
+        let (scores, _) = model.step_beams(&refs, &prompt(b), &ids, false);
+        feed(&format!("step B={b} from children"), &scores);
+    }
+    let (_, res, _) = model.prefill(&tokens[..4]);
+    let h = res[res.len() - 1]
+        .narrow(1, 3, 1)
+        .unwrap()
+        .reshape((1, CFG.hidden))
+        .unwrap();
+    feed("exact head", &host(&model.embed.log_probs(&h).unwrap()));
+    println!(
+        "digest {:016x} over {values} values on {}",
+        hash.0,
+        name(&device)
     );
 }
 
@@ -337,9 +414,10 @@ fn clone_cost() {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("cold") => cold(),
+        Some("digest") => digest(),
         Some("steps") => steps(),
         Some("clone") => clone_cost(),
         Some("loop") => looped(&std::env::args().skip(2).collect::<Vec<_>>()),
-        _ => eprintln!("usage: kit_bench cold|steps|clone|loop KIND B KV ITERS"),
+        _ => eprintln!("usage: kit_bench cold [--prewarm]|digest|steps|clone|loop KIND B KV ITERS"),
     }
 }

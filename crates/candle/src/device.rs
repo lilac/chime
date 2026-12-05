@@ -46,9 +46,13 @@
 //! [`select`] treat both as "no GPU": the default device is then the CPU and an explicit GPU
 //! request is an error. See [`gpu_available`].
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
 };
 
 pub use candle_core::{D, DType, Device, Error, Result, Tensor};
@@ -69,6 +73,9 @@ static GPU: OnceLock<Option<Device>> = OnceLock::new();
 /// The requested cap (bytes) of the GPU allocator cache; `usize::MAX` = not requested (candle's
 /// default of 1/8 of the recommended working set, or `CANDLE_METAL_CACHE_LIMIT_MB`, applies).
 static CACHE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Set by [`enable_pipeline_cache`]: the compiled pipelines of the GPU are kept in a file.
+static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
 
 /// Forces (`true`) or releases (`false`) the CPU for every device resolved afterwards by
 /// [`default_device`] and [`select`].
@@ -112,6 +119,7 @@ fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
         .ok()?
         .ok()?;
     apply_cache_limit(&device);
+    apply_pipeline_cache(&device);
     Some(device)
 }
 
@@ -130,6 +138,145 @@ fn apply_cache_limit(device: &Device) {
 /// Non-Apple builds have no GPU device.
 #[cfg(not(target_vendor = "apple"))]
 fn apply_cache_limit(_device: &Device) {}
+
+/// Turns on the file of compiled pipelines of `device` when [`enable_pipeline_cache`] asked for it
+/// (`CANDLE_METAL_PIPELINE_CACHE=off` says no). Best effort: without the file the pipelines are
+/// compiled as usual.
+#[cfg(target_vendor = "apple")]
+fn apply_pipeline_cache(device: &Device) {
+    if !PIPELINE_CACHE.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(metal) = device.as_metal_device() {
+        // an explicit directory in CANDLE_METAL_PIPELINE_CACHE wins over the default one
+        let from_env = std::env::var_os("CANDLE_METAL_PIPELINE_CACHE");
+        let off = from_env.as_ref().is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            )
+        });
+        if !off && from_env.is_none() {
+            // (when the variable names a directory the kernels use it by themselves)
+            let _ = metal.enable_pipeline_cache(None);
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn apply_pipeline_cache(_device: &Device) {}
+
+/// Keeps the compiled Metal pipelines in a file in the user's caches directory (`candle-metal`),
+/// so that a process finds the GPU code of the kernels it uses there instead of having the system
+/// compile them again (5 to 50 ms each, 34 of them for the Pinyin model's beam step): the second
+/// run of a program, and the first run of a new build of it, start without the Metal compiler.
+/// Applied when the GPU is created, at once if it exists (the pipelines created before are not in
+/// the file). `CANDLE_METAL_PIPELINE_CACHE=off` turns it off again, a path chooses the directory.
+/// A no-op without a GPU.
+///
+/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and the cache that
+/// is open is kept (its counters and the pipelines it has not written yet are not lost, no thread
+/// is started), see `Kernels::enable_pipeline_cache` in the candle fork.
+pub fn enable_pipeline_cache() {
+    PIPELINE_CACHE.store(true, Ordering::SeqCst);
+    if let Some(Some(device)) = GPU.get() {
+        apply_pipeline_cache(device);
+    }
+}
+
+/// The result of a warm-up, see [`prewarm`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmSummary {
+    /// Pipelines the manifest lists.
+    pub requested: usize,
+    /// Pipelines that did not exist yet and were created.
+    pub created: usize,
+    /// Pipelines that could not be created (the manifest is out of date with the kernels).
+    pub failed: usize,
+    /// Wall time of the warm-up.
+    pub elapsed: Duration,
+}
+
+/// A warm-up that runs on a background thread, see [`prewarm`]. Dropping it lets the thread run
+/// to its end.
+#[derive(Debug)]
+pub struct Prewarm(Option<JoinHandle<PrewarmSummary>>);
+
+impl Prewarm {
+    /// Waits for the warm-up and returns what it did (nothing for a device without kernels to
+    /// compile).
+    #[must_use]
+    pub fn wait(self) -> PrewarmSummary {
+        self.0
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether the warm-up has ended.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+/// Creates the Metal compute pipelines that a [manifest](manifests) lists on background threads,
+/// so that the first forward pass finds them. Call it before the weights are loaded (the file
+/// read and the upload overlap with the compilation) and let the handle go. On the Pinyin model
+/// the pipelines of a beam step cost 440 ms when the first step creates them one by one with a
+/// cold system cache, and 90 ms when 8 threads create them at once; a pipeline that is not in the
+/// manifest is created when it is first used, as before, and a kernel that no longer exists is
+/// skipped. A no-op for the CPU, and with `CHIME_CANDLE_PREWARM=0`.
+#[must_use]
+pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
+    #[cfg(target_vendor = "apple")]
+    if let Ok(metal) = device.as_metal_device()
+        && std::env::var_os("CHIME_CANDLE_PREWARM").is_none_or(|v| v != "0")
+    {
+        let metal = metal.clone();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let handle = std::thread::Builder::new()
+            .name("chime-candle-prewarm".to_string())
+            .spawn(move || {
+                let report = metal.prewarm_kernels(manifest, threads);
+                PrewarmSummary {
+                    requested: report.requested,
+                    created: report.created,
+                    failed: report.failed,
+                    elapsed: report.elapsed,
+                }
+            })
+            .ok();
+        return Prewarm(handle);
+    }
+    let _ = (device, manifest);
+    Prewarm(None)
+}
+
+/// The manifests of the pipelines of the engines (recorded with
+/// `CANDLE_METAL_RECORD_PIPELINES`, see `warmup/README.md`), for [`prewarm`].
+pub mod manifests {
+    /// The Pinyin reranker: beam steps, prefix cache, candidate scoring, `LoRA`, heads.
+    pub const PINYIN_LM: &str = include_str!("../warmup/pinyin_lm.txt");
+    /// The edit tagger (F32 and BF16 backbones).
+    pub const EDIT_TAGGER: &str = include_str!("../warmup/edit_tagger.txt");
+    /// The audio tower of the ASR engine.
+    pub const AUDIO_TOWER: &str = include_str!("../warmup/audio_tower.txt");
+    /// The Qwen3 rewrite decoder.
+    pub const REWRITE_LM: &str = include_str!("../warmup/rewrite_lm.txt");
+    /// The text decoder of the ASR engine (3, 4, 6 and 8 bit f16 formats of the 0.6B and Pro
+    /// packs): what the engine creates besides the audio tower's pipelines, which are in
+    /// [`AUDIO_TOWER`].
+    pub const ASR_DECODER: &str = include_str!("../warmup/asr_decoder.txt");
+
+    /// Every manifest with its name (the file name in `warmup/` without the extension).
+    pub const ALL: [(&str, &str); 5] = [
+        ("pinyin_lm", PINYIN_LM),
+        ("edit_tagger", EDIT_TAGGER),
+        ("audio_tower", AUDIO_TOWER),
+        ("rewrite_lm", REWRITE_LM),
+        ("asr_decoder", ASR_DECODER),
+    ];
+}
 
 /// Caps the idle-buffer cache of the GPU allocator at `bytes` (best effort, `0` disables caching).
 /// Remembered when the GPU does not exist yet and applied when it is created; applied at once

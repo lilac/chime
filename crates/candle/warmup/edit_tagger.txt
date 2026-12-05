@@ -1,0 +1,33 @@
+# candle-metal pipelines v1
+Cast	cast_bf16_f32		
+Unary	copy2d_f32		
+Unary	const_set_f32		
+Unary	copy2d_u32		
+Unary	copy2d_bf16		
+Binary	badd_f32		
+AffineQuantized	affine_gather_dequantize		#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S float\n
+Reduce	rmsnorm_f32		
+AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+Unary	copy_f32_strided		
+Binary	bmul_f32_rstrided		
+Reduce	rope_rows_f32_f32		
+Sdpa	steel_attention_float32_bq32_bk16_bd128_wm4_wn1_maskfloat32	200=b:0,201=b:0,300=b:0,301=b:0	
+Unary	silu_f32_strided		
+Indexing	is_u32_f32		
+Gemm	gemm_nt_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:1,300=b:0	
+Binary	badd_f32_rstrided		
+Unary	silu_f32		
+Gemm	gemm_nt_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
+Gemv	gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0		
+Gemv	gemv_float32_bm1_bn8_sm1_sn32_tm1_tn4_nc0_axpby0		
+Gemv	gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby0		
+Sdpa	steel_attention_float32_bq32_bk16_bd128_wm4_wn1_maskfloat32	200=b:0,201=b:1,300=b:0,301=b:0	
+Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
+AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmm_t_splitk_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_splitk_reduce		#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:1,300=b:0	
+Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
+Sdpa	steel_attention_float32_bq32_bk16_bd128_wm4_wn1_maskfloat32	200=b:1,201=b:1,300=b:0,301=b:0	
+Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
+AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n

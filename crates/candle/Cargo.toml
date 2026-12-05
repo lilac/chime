@@ -20,9 +20,17 @@ thiserror = { workspace = true }
 # Apple targets (macOS + iOS): Metal and Accelerate are always compiled in and chosen at run time
 # (`ComputeDevice`). Deliberately NOT cargo features: `cargo ... --all-features` must stay buildable
 # on every host (a `cuda`/`mkl` feature would break `make test` / `make lint` on a Mac).
+#
+# `metal-aot`: the Metal kernels are compiled when the build runs (with the Metal compiler of Xcode),
+# not by every process when it first uses them (3 to 6 s for the libraries of one engine, again in
+# every freshly built binary). Without the compiler the build only prints a warning and the kernels are
+# compiled at run time as before. What is compiled is chosen by CANDLE_METAL_AOT_AFFINE (the quantized
+# formats of the shipped packs), which `.cargo/config.toml` sets for every build of the workspace;
+# `build.rs` stops a release build that cannot compile them (no Metal compiler). `warmup/README.md` has
+# the settings, and `tests/aot_coverage.rs` fails when a pack needs a format that is not compiled.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-candle-core = { workspace = true, features = ["metal", "accelerate"] }
-candle-nn = { workspace = true, features = ["metal", "accelerate"] }
+candle-core = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }
+candle-nn = { workspace = true, features = ["metal", "accelerate", "metal-aot"] }
 
 [dev-dependencies]
 chime-golden = { workspace = true }
