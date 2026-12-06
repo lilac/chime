@@ -483,6 +483,21 @@ fn candle_lora_decode_attention_ab() {
                 samples[usize::from(on)].push(run(on));
             }
         }
+        // round by round (the two samples of a round are taken one after the other)
+        let mut ratios: Vec<f64> = samples[0]
+            .iter()
+            .zip(&samples[1])
+            .map(|(a, b)| b / a)
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        eprintln!(
+            "R3 DA ratio one dispatch / composed after a prompt of {len} tokens over {} rounds: \
+             p10 {:.3} p50 {:.3} p90 {:.3}",
+            ratios.len(),
+            percentile(&ratios, 0.1),
+            percentile(&ratios, 0.5),
+            percentile(&ratios, 0.9)
+        );
         for on in [false, true] {
             let v = &mut samples[usize::from(on)];
             v.sort_by(f64::total_cmp);

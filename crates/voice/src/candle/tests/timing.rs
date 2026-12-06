@@ -100,6 +100,24 @@ fn report(what: &str, samples: Vec<f64>) {
     );
 }
 
+/// The ratio of the second variant to the first, round by round (the two samples of a round are
+/// taken one after the other, so that a load that changes slowly changes both): the quantiles of
+/// the ratios are the robust estimate of the speed-up on a machine that is not quiet.
+fn report_ratio(what: &str, first: &[f64], second: &[f64]) {
+    let mut ratios: Vec<f64> = first.iter().zip(second).map(|(a, b)| b / a).collect();
+    ratios.sort_by(f64::total_cmp);
+    let q = |p: f64| ratios[((ratios.len() - 1) as f64 * p).round() as usize];
+    let geo = (ratios.iter().map(|r| r.ln()).sum::<f64>() / ratios.len() as f64).exp();
+    eprintln!(
+        "BENCH {what:46} ratio second/first over {} rounds: p10 {:6.3} p50 {:6.3} p90 {:6.3} \
+         geometric mean {geo:6.3}",
+        ratios.len(),
+        q(0.1),
+        q(0.5),
+        q(0.9)
+    );
+}
+
 fn time_ms(device: &Device, mut f: impl FnMut()) -> f64 {
     let t = Instant::now();
     f();
@@ -704,6 +722,16 @@ fn bench_o7c_attention() {
                     whole[i].clone(),
                 );
             }
+            report_ratio(
+                &format!("{tag}: one dispatch / two: per token"),
+                &per_token[0],
+                &per_token[1],
+            );
+            report_ratio(
+                &format!("{tag}: one dispatch / two: whole decode"),
+                &whole[0],
+                &whole[1],
+            );
             eprintln!("BENCH {tag}: every decode of the clip had {n} tokens: {ids_agree}");
 
             // the steps at longer caches
@@ -753,6 +781,11 @@ fn bench_o7c_attention() {
                         samples[usize::from(on)].clone(),
                     );
                 }
+                report_ratio(
+                    &format!("{tag}: one dispatch / two: cache {len}"),
+                    &samples[0],
+                    &samples[1],
+                );
             }
         }
     }
