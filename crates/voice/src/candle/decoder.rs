@@ -50,8 +50,8 @@
 //!
 //! # One row per step
 //!
-//! The layers can run the products of one row fused (the table of [`one_row`] says which for which
-//! model): the input norm inside the QKV product, the residual add inside the `o_proj` and
+//! The layers can run the products of one row fused (the table of [`super::one_row`] says which for
+//! which model): the input norm inside the QKV product, the residual add inside the `o_proj` and
 //! `down_proj` products, the post-attention norm, the gate/up product and `silu(gate) * up` in one
 //! kernel, and the final norm inside the head product: six dispatches per layer (twelve composed),
 //! `f32` inside, one rounding. The 0.6B decoder fuses all but the head by default and the Pro
@@ -132,7 +132,6 @@ use super::{
     audio_lora::OverlayMap,
     audio_tower::{activation_dtype, backend_err},
     dec_lora::{LayerDims, layer_overlays, unit_scales},
-    one_row,
 };
 use crate::{
     VoiceError,
@@ -191,7 +190,7 @@ pub(super) struct Decoder {
     /// The norm weight and the head are safe in `f16` for the fused norm product
     /// ([`norm_product_is_safe`], read once at load, like the layers' own).
     head_norm_safe: bool,
-    /// The fusions of the layers and of the head ([`one_row::policy`]).
+    /// The fusions of the layers and of the head ([`super::one_row::policy`]).
     fusion: FusionPolicy,
     /// Whether [`Self::decode`] encodes a step before it has read the token that the step before
     /// it made (a GPU, unless `CHIME_CANDLE_VOICE_PIPELINE=0`). An atomic so that a test or a
@@ -352,17 +351,18 @@ impl Decoder {
     /// [`VoiceError::InvalidPack`] for a missing tensor, a shape that disagrees with the
     /// configuration or an overlay that does not fit its projection, [`VoiceError::Backend`] for a
     /// device error.
+    #[cfg(test)]
     pub(super) fn load(
         raw: &mut RawTensors,
         overlays: &mut OverlayMap,
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<Self, VoiceError> {
-        Self::load_with(raw, overlays, cfg, device, one_row::policy(cfg))
+        Self::load_with(raw, overlays, cfg, device, super::one_row::policy(cfg))
     }
 
     /// [`Self::load`] with the fusions of the layers and of the head chosen by the caller (tests
-    /// and benchmarks that compare them: the policy of the product is [`one_row::policy`]).
+    /// and benchmarks that compare them: the policy of the product is [`super::one_row::policy`]).
     ///
     /// # Errors
     ///
@@ -500,7 +500,7 @@ impl Decoder {
         self.layers.len()
     }
 
-    /// The fusions of the layers and of the head ([`one_row::policy`] for the product).
+    /// The fusions of the layers and of the head ([`super::one_row::policy`] for the product).
     #[cfg(test)]
     pub(super) const fn fusion(&self) -> FusionPolicy {
         self.fusion
@@ -888,6 +888,7 @@ impl Decoder {
     /// # Errors
     ///
     /// [`VoiceError::Backend`] on a device failure.
+    #[cfg(test)]
     pub(super) fn step_token(&self, token: i32, arena: &mut KvArena) -> Result<i32, VoiceError> {
         let x = self.text_embeds(&[token])?;
         let h = self.forward(&x, arena)?;

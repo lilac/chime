@@ -57,6 +57,7 @@ use super::backend_error;
 use crate::RewriteError;
 
 /// What the host did with a [`CandleLogits`]: not (yet) sampled.
+#[allow(dead_code)] // the value of a fresh slot (`Default`), named for the documentation of `Slot::mode`
 const UNKNOWN: u8 = 0;
 /// `sample_next` took the largest logit.
 const GREEDY: u8 = 1;
