@@ -683,6 +683,42 @@ fn the_pooled_arena_is_reused_and_grows_for_a_long_request() {
     assert_eq!(dec.dtype(), DType::F32);
 }
 
+/// The arena that a load builds while the weights are read is the one the first request leases
+/// (and gives the same tokens as one that the request builds itself); an arena of another
+/// geometry is not pooled.
+#[test]
+fn a_prebuilt_arena_is_the_pooled_one() {
+    let seed = healthy_seeds()[0];
+    let x = prompt(seed, 6);
+    let cfg = config(&[NO_EOS]);
+    let shape = Decoder::arena_shape(&cfg.text, DType::F32);
+    let want = cold(&decoder(seed, &[NO_EOS]), &x, &[], 30);
+
+    let dec = decoder(seed, &[NO_EOS]);
+    let arena = Decoder::build_arena(shape, &Device::Cpu).unwrap();
+    assert_eq!(arena.shape(), shape);
+    dec.pool_arena(arena);
+    {
+        let lease = dec.lease(10).unwrap();
+        assert_eq!((lease.shape(), lease.capacity()), (shape, 1_024));
+    }
+    assert_eq!(cold(&dec, &x, &[], 30).ids, want.ids);
+
+    // an arena of another geometry (another number of layers) is dropped, not pooled
+    let dec = decoder(seed, &[NO_EOS]);
+    let other = chime_candle::kv::KvShape {
+        layers: shape.layers + 1,
+        ..shape
+    };
+    dec.pool_arena(Decoder::build_arena(other, &Device::Cpu).unwrap());
+    assert_eq!(dec.lease(10).unwrap().shape(), shape);
+    // a second arena does not replace the pooled one
+    let dec = decoder(seed, &[NO_EOS]);
+    dec.pool_arena(Decoder::build_arena(shape, &Device::Cpu).unwrap());
+    dec.pool_arena(Decoder::build_arena(shape, &Device::Cpu).unwrap());
+    assert_eq!(cold(&dec, &x, &[], 30).ids, want.ids);
+}
+
 #[test]
 fn malformed_inputs_are_errors_not_panics() {
     let dec = decoder(50, &[NO_EOS]);

@@ -21,18 +21,61 @@
 //! `acoustic_enc_r24` of the Pro pack) go to the audio tower, the decoder ones to `dec_lora`, and
 //! `AsrLoadInfo::lora_names` lists every adapter that attached at least one overlay, once, in mount
 //! order, exactly like the reference device. The tokenizer assets are loaded by the shared engine.
-//! The load ends with a warm-up (`warm_up`: a 1 s and a 12 s silence through the tower and the
-//! decoder), so that the first dictation does not create Metal pipelines. The libraries of the
+//!
+//! The weights are read straight into their tensors by several threads (`chime_candle::loader`):
+//! the q/k/v and the gate/up projections of a layer land in the rows of one tensor each, the
+//! bounds of the norm weights and of the scales that the norm check needs are taken from the bytes
+//! on their way in, the KV arena of the decoder is built (and its memory populated) on a thread
+//! of its own, and the position table of the tower has the rows of one chunk. The libraries of the
 //! kernels come precompiled with the build, and the pipelines of the manifests
-//! (`crates/candle/warmup`) are created on background threads while the weights load. What a
-//! load of the 0.6B pack costs in a fresh process with the system shader cache off
-//! (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees; three
-//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31,
-//! so INDICATIVE): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build
-//! (the Pro pack 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
-//! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to
-//! 0.10 s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build
-//! without the Metal compiler does). The MLX engine's own load takes 0.45 s.
+//! (`crates/candle/warmup`) are created on background threads while the weights load.
+//!
+//! The load does **not** end with a forward pass on silence unless `CHIME_CANDLE_WARMUP=1`
+//! ([`chime_candle::device::forward_warmup_requested`]; `warm_up`: a 1 s and a 12 s silence
+//! through the tower and the decoder). With the pipelines created by the prewarm threads the
+//! passes buy nothing the first dictation can measure (first clip of the 0.6B pack, fresh process,
+//! with and without them: 63 to 65 ms both ways at a load of 32, 80 and 77 ms at a load of 39, 76
+//! and 73 ms at a load of 150; 134 to 140 ms both ways for a 15 s clip at a load of 32), and the
+//! load that runs them is longer: `load_from_dir + warmup + first clip` of `bench_voice` takes
+//! 197 ms without and 271 ms with them on the 0.6B pack, 370 ms and 596 ms on the Pro pack (5
+//! interleaved fresh processes each, M5 Max, loads of 130 to 150 with the quiet gate passed, AC
+//! power: INDICATIVE; the same ordering at a load of 40: 248 and 295 ms, 441 and 761 ms).
+//!
+//! What a load of the 0.6B pack costs, system shader cache warm: 7 fresh processes of each build,
+//! interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired at a load of
+//! 13 (quiet gate passed, GPU round trip 92 us, AC power; the file of compiled pipelines was the 22
+//! MB that all the engines of a build fill it with): 66 ms (58.7 to 69.8), the Pro pack 79 ms (75.0
+//! to 99.6), against 262 ms (253.9 to 314.2) and 591 ms (519.0 to 624.1) of the loader that copied
+//! every tensor twice, on one thread, ran forward passes at the end and read six tensors back per
+//! layer. The loads that were measured while the other agents of the machine were busy (a load of
+//! 100 to 190, the quiet gate passed, the CPUs are shared) take 86 to 106 ms and 122 to 164 ms
+//! against 608 to 1239 ms and 1433 to 1502 ms. What is left is the creation of the GPU and its
+//! first command submission, which the driver charges whatever the model is (`device::start_gpu`,
+//! on a thread that starts with the load; see its profile with `CHIME_CANDLE_LOAD_PROFILE=1`):
+//! `new_metal` 12 to 13 ms, then the first blit (8 to 10 ms of `fillBuffer` alone, in isolation)
+//! and the first wait of the process, 35 to 55 ms with the weights being read and made resident (20
+//! ms) on the same queue; the steps of the load that run a kernel (the convolutions of the audio
+//! tower) wait for it. The file of compiled pipelines is read on a thread of its own (2 ms per MB,
+//! `MetalDevice::enable_pipeline_cache_in_background` of the fork): that took 9 to 40 ms off the
+//! path to the first allocation (7 interleaved processes, load 12, quiet gate passed, the same
+//! binary with the file read before the device is handed out against after: 54.4 ms to 45.1 ms for
+//! the 0.6B pack, 65.8 to 52.7 ms for Pro, with a prototype that did not make pipelines wait for
+//! the file; with the wait, which keeps every pipeline in the file, 73.2 to 69.3 ms and 93.8 to
+//! 70.9 ms in the session above). In the harness's cold-start cell (`bin/final-bench --cells
+//! cold-start`, state W, `with-bench-lock` acquired at a load of 20, 12 of 12 rounds valid under
+//! the calibration thresholds, the build before the background read of the file) `load + warm-up +
+//! first clip` takes 126 to 131 ms on candle and 179 to 230 ms on the shipped MLX engine; the final
+//! build in a later session (lock acquired at a load of 44, 3 of 5 rounds valid, the engines of
+//! other agents busy on the GPU) takes 0.31 of the time of MLX, where the build before this work
+//! was at 1.04 (5 of 5 rounds valid, lock acquired at a load of 200). Without the system shader
+//! cache (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees;
+//! three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of
+//! 31, so INDICATIVE, measured before the loader read its tensors in place, with the warm-up on):
+//! 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build (the Pro pack 0.80
+//! to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with `CHIME_CANDLE_PREWARM=0`,
+//! where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to 0.10 s with the libraries
+//! compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build without the Metal compiler
+//! does).
 //!
 //! # Provenance
 //!
@@ -44,8 +87,10 @@
 use std::path::Path;
 
 use chime_candle::{
+    block::Qwen3Block,
     device::{Device, Tensor, default_device},
-    loader::load_raw_tensors,
+    loader::load_raw_tensors_with,
+    profile,
 };
 
 use super::{
@@ -125,12 +170,14 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        let _profile = profile::scope("voice load");
         // The GPU memory that the engine keeps idle after a call is bounded (the cache of the
         // allocator is shared by every engine of the process: a lower ceiling of another stays).
         chime_candle::device::cap_gpu_cache(cache_cap());
         // The pipelines of the audio tower and of the decoder are created on background threads
         // while the weights load (best effort: the handles are dropped, a failed warm-up never
         // fails the load).
+        let spawn = profile::span("prewarm.spawn");
         drop(chime_candle::device::prewarm(
             device,
             chime_candle::device::manifests::AUDIO_TOWER,
@@ -139,16 +186,43 @@ impl CandleAsrDevice {
             device,
             chime_candle::device::manifests::ASR_DECODER,
         ));
+        drop(spawn);
+        // The KV arena of the decoder depends on the configuration alone: it is made (and its
+        // memory populated) on a thread of its own while the weights are read.
+        let arena = (!device.is_cpu())
+            .then(|| {
+                let device = device.clone();
+                let shape = Decoder::arena_shape(&cfg.text, activation_dtype(&device));
+                let context = profile::Context::current();
+                std::thread::Builder::new()
+                    .name("chime-candle-arena".to_string())
+                    .spawn(move || {
+                        let _entered = context.enter();
+                        let _span = profile::span("arena");
+                        Decoder::build_arena(shape, &device)
+                    })
+                    .ok()
+            })
+            .flatten();
         let weights = dir.join("model.safetensors");
-        let mut raw = load_raw_tensors(&weights, device).map_err(|e| {
+        let weights_span = profile::span("weights");
+        let options = Qwen3Block::load_options("model.layers", cfg.text.num_hidden_layers);
+        let mut raw = load_raw_tensors_with(&weights, device, &options).map_err(|e| {
             VoiceError::InvalidPack(format!("cannot load {}: {e}", weights.display()))
         })?;
+        drop(weights_span);
         // One pass over the adapter files: the acoustic overlays go to the tower, the decoder
         // ones to the decoder, and an adapter is counted when it attached anything (the rule of
         // `load_lora_overlays`).
+        let overlays_span = profile::span("overlays");
         let mut loaded = load_overlays(dir, activation_dtype(device), device, |_| true)?;
+        drop(overlays_span);
+        let tower_span = profile::span("tower");
         let tower = AudioTower::load(&mut raw, &mut loaded.overlays, cfg)?;
+        drop(tower_span);
+        let decoder_span = profile::span("decoder");
         let decoder = Decoder::load(&mut raw, &mut loaded.overlays, cfg, device)?;
+        drop(decoder_span);
         if tower.output_dim() != decoder.hidden() {
             return Err(VoiceError::InvalidPack(format!(
                 "audio tower output is {} wide, the decoder hidden size is {}",
@@ -156,13 +230,19 @@ impl CandleAsrDevice {
                 decoder.hidden()
             )));
         }
+        if let Some(Ok(Ok(arena))) = arena.map(std::thread::JoinHandle::join) {
+            decoder.pool_arena(arena);
+        }
         let dev = Self {
             device: device.clone(),
             tower,
             decoder,
             mel_bins: cfg.audio.num_mel_bins,
         };
-        dev.warm_up()?;
+        if chime_candle::device::forward_warmup_requested() {
+            let _warm_up = profile::span("warm_up");
+            dev.warm_up()?;
+        }
         Ok((
             dev,
             AsrLoadInfo {
@@ -173,7 +253,9 @@ impl CandleAsrDevice {
     }
 
     /// Runs the paths a dictation takes on silence and drops the result, so that the first real
-    /// dictation finds every Metal kernel compiled and the KV arena allocated.
+    /// dictation finds every Metal kernel compiled and the KV arena allocated. Only with
+    /// `CHIME_CANDLE_WARMUP=1` ([`chime_candle::device::forward_warmup_requested`], see the module
+    /// documentation for why it is not the default).
     ///
     /// Candle builds the kernels it uses from source at first use (about 12 s for a whole engine
     /// when the system shader cache has never seen this binary, a few milliseconds from a warm

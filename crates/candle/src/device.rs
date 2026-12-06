@@ -46,6 +46,8 @@
 //! [`select`] treat both as "no GPU": the default device is then the CPU and an explicit GPU
 //! request is an error. See [`gpu_available`].
 
+#[cfg(target_vendor = "apple")]
+use std::sync::Mutex;
 use std::{
     sync::{
         OnceLock,
@@ -55,8 +57,10 @@ use std::{
     time::Duration,
 };
 
-pub use candle_core::{D, DType, Device, Error, Result, Tensor};
+pub use candle_core::{D, DType, Device, Error, HostTensor, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
+
+use crate::profile;
 
 /// The most rows a *count argument* of the kit may ask for (rows of a step, copies of a start
 /// position, candidate rows): the real values are tens to a few thousand. A larger request is an
@@ -79,6 +83,25 @@ static CACHE_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Set by [`enable_pipeline_cache`]: the compiled pipelines of the GPU are kept in a file.
 static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
+
+/// Set by [`start_gpu`]: the thread that creates the GPU and makes the first submission was
+/// started.
+static GPU_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// A directory for the file of compiled pipelines.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CacheDirectory {
+    /// The user's caches directory.
+    Default,
+    /// The directory that `CHIME_CANDLE_PIPELINE_CACHE_DIR` names.
+    Path(std::path::PathBuf),
+}
+
+/// The directory that the file of compiled pipelines was last asked for (`None`: not yet), see
+/// `apply_pipeline_cache`.
+#[cfg(target_vendor = "apple")]
+static CACHE_ASKED: Mutex<Option<CacheDirectory>> = Mutex::new(None);
 
 /// Forces (`true`) or releases (`false`) the CPU for every device resolved afterwards by
 /// [`default_device`] and [`select`].
@@ -118,9 +141,12 @@ fn gpu() -> Option<&'static Device> {
 /// else: nothing of the kit exists yet that an unwind could leave inconsistent (the result is
 /// cached by the caller, so the failed creation is not retried).
 fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
-    let device = std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
-        .ok()?
-        .ok()?;
+    let device = {
+        let _span = profile::span("new_metal");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
+            .ok()?
+            .ok()?
+    };
     apply_cache_limit(&device);
     apply_pipeline_cache(&device);
     Some(device)
@@ -200,7 +226,23 @@ fn apply_pipeline_cache(device: &Device) {
         if !off && from_env.is_none() {
             // (when the variable names a directory the kernels use it by themselves)
             let directory = pipeline_cache_directory(|name| std::env::var_os(name));
-            let _ = metal.enable_pipeline_cache(directory.as_deref());
+            let wanted = directory
+                .clone()
+                .map_or(CacheDirectory::Default, CacheDirectory::Path);
+            // every engine that loads asks again: a directory is asked for once
+            let mut asked = CACHE_ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if asked.as_ref() != Some(&wanted) {
+                // Reading the file takes about 2 ms per MB (40 ms for the 23 MB that all the
+                // engines of a build fill it with), which the engine that is loading does not
+                // wait for: it allocates and reads its weights meanwhile. A pipeline that is
+                // created before the file is open waits for it, so none is compiled outside the
+                // cache.
+                let _span = profile::span("pipeline_cache");
+                metal.enable_pipeline_cache_in_background(directory);
+                *asked = Some(wanted);
+            }
         }
     }
 }
@@ -232,16 +274,76 @@ fn apply_pipeline_cache(_device: &Device) {}
 /// the file). `CANDLE_METAL_PIPELINE_CACHE=off` turns it off again, a path chooses the directory.
 /// A no-op without a GPU.
 ///
-/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and the cache that
-/// is open is kept (its counters and the pipelines it has not written yet are not lost, no thread
-/// is started), see `Kernels::enable_pipeline_cache` in the candle fork. The directory is the
-/// user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR` names another one (the
-/// repository's cargo configuration does, for the processes that cargo starts).
+/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and a directory is
+/// asked for once per process. The file is read on a thread of its own (about 2 ms per MB, 40 ms
+/// for the 23 MB that the engines of a build fill it with): this function returns at once, the GPU
+/// is there before the file is, and a pipeline that is created meanwhile waits for it, so none
+/// is compiled outside the cache (`MetalDevice::enable_pipeline_cache_in_background` in the candle
+/// fork). The directory is the user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR`
+/// names another one (the repository's cargo configuration does, for the processes that cargo
+/// starts).
 pub fn enable_pipeline_cache() {
     PIPELINE_CACHE.store(true, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
         apply_pipeline_cache(device);
     }
+}
+
+/// Starts creating the GPU, and making the first submission to its command queue, on a thread of
+/// its own (once per process; nothing when the CPU is forced, there is no GPU or the thread cannot
+/// be started: the first user of the GPU then pays, as before).
+///
+/// Creating the device costs 11 to 18 ms (up to 50 on a busy machine), the first command buffer 15
+/// to 30 ms more (the first blit, the first commit, the first wait; more while the weights are
+/// being read and made resident on the same queue), whatever the model is: an engine that calls
+/// this when it starts to load, before it reads its configuration and builds its tokenizer, has
+/// both done by the time its weights are allocated ([`CandleBackend::configure`] does it, which
+/// every engine calls first). A later [`default_device`] waits for the device if it is still being
+/// created, a command buffer that is submitted meanwhile is queued behind the first one.
+///
+/// [`CandleBackend::configure`]: crate::CandleBackend
+pub fn start_gpu() {
+    if !cfg!(target_vendor = "apple") || force_cpu() || GPU_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("chime-candle-gpu".to_string())
+        .spawn(|| {
+            let _span = profile::span("gpu_start");
+            if let Some(device) = gpu() {
+                // the first blit of the process (8 to 10 ms for its `fillBuffer` alone, the driver
+                // sets it up at the first use) and the first round trip of the queue (4 to 5 ms)
+                let encode = profile::span("first_encode");
+                let zeros = Tensor::zeros(1, DType::U8, device);
+                drop(encode);
+                let _sync = profile::span("first_sync");
+                let _ = zeros.and_then(|_| device.synchronize());
+            }
+        });
+    if started.is_err() {
+        GPU_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether the engines run a forward pass on silence when they load (`CHIME_CANDLE_WARMUP=1`; the
+/// default is not to, the value is read once per process).
+///
+/// The passes were meant to create the Metal pipelines before the first request and to touch every
+/// weight once. The pipelines of an engine are created by [`prewarm`] while its weights load, and
+/// the first request pays nothing for what the passes did: measured on the 0.6B voice pack, the
+/// first clip (5 s or 15 s) takes the same time with or without them, and the load of the pack is
+/// 47 to 74 ms shorter (the Pro pack 226 to 320 ms, the rewrite model 34 to 119 ms), see `asr.rs`.
+#[must_use]
+pub fn forward_warmup_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_WARMUP").is_ok_and(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            )
+        })
+    })
 }
 
 /// The result of a warm-up, see [`prewarm`].
@@ -304,9 +406,12 @@ pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
     {
         let metal = metal.clone();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let context = crate::profile::Context::current();
         let handle = std::thread::Builder::new()
             .name("chime-candle-prewarm".to_string())
             .spawn(move || {
+                let _entered = context.enter();
+                let _span = crate::profile::span("prewarm");
                 let nax = candle_metal_kernels::nax_supported(metal.device());
                 let text = manifests::select(manifest, nax);
                 let report = metal.prewarm_kernels(&text, threads);
@@ -845,6 +950,37 @@ mod tests {
         assert_eq!(limit(), 100 << 20);
         // (the ceiling stays for the rest of the process: the tests of this file need no more)
         set_gpu_cache_limit(400 << 20);
+    }
+
+    /// `start_gpu` starts the thread once, never while the CPU is forced, and leaves the device
+    /// usable by the thread that asks for it next.
+    #[test]
+    fn the_gpu_is_started_once_and_never_while_the_cpu_is_forced() {
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        GPU_STARTED.store(false, Ordering::SeqCst);
+        set_force_cpu(true);
+        start_gpu();
+        assert!(
+            !GPU_STARTED.load(Ordering::SeqCst),
+            "no GPU while the CPU is forced"
+        );
+        set_force_cpu(false);
+        start_gpu();
+        start_gpu();
+        assert_eq!(
+            GPU_STARTED.load(Ordering::SeqCst),
+            cfg!(target_vendor = "apple"),
+            "started on an Apple target, never elsewhere"
+        );
+        // whatever the thread is doing, the caller gets the same device (it waits for its creation)
+        assert_eq!(default_device().is_cpu(), !gpu_available());
+        if gpu_available() {
+            assert!(default_device().same_device(&default_device()));
+            let x = Tensor::zeros(3, DType::F32, &default_device()).unwrap();
+            assert_eq!(x.to_vec1::<f32>().unwrap(), [0.0; 3]);
+        }
     }
 
     /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest

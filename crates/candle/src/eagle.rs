@@ -56,7 +56,7 @@ use crate::{
     block::{BlockConfig, Qwen3Block, StepCtx},
     device::{DType, Device, Error, Result, Tensor},
     kv::{KvArena, KvShape},
-    loader::{RawTensors, load_raw_tensors, take},
+    loader::{LoadOptions, RawTensors, load_raw_tensors_with, take},
     norm::rms_norm,
     quant::{Linear, QuantSpec},
     rope::RopeTables,
@@ -220,7 +220,7 @@ impl EagleDraftHead {
             }
             None => EagleConfig::default(),
         };
-        let mut raw = load_raw_tensors(st_path, device)?;
+        let mut raw = load_raw_tensors_with(st_path, device, &LoadOptions::new().with_bounds())?;
         Self::from_raw(&mut raw, &cfg, backbone)
     }
 

@@ -31,16 +31,19 @@
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
 
+use std::collections::HashSet;
+
 use crate::{
     attn::{LayerAttend, RawQkv},
     device::{DType, Device, Error, Result, Tensor, is_empty},
-    loader::{RawTensors, take},
+    loader::{LoadOptions, RawTensors, take, take_bound},
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
     ops::{
-        FusionPolicy, linear_residual, norm_product_is_safe, rms_norm_gate_up_swiglu,
-        rms_norm_linear,
+        FusionPolicy, linear_residual, norm_product_is_safe, norm_product_is_safe_from,
+        rms_norm_gate_up_swiglu, rms_norm_linear,
     },
+    profile,
     quant::{Linear, QuantSpec},
     rope::{RopeTables, RowPositions, rope_rows},
 };
@@ -165,7 +168,120 @@ struct NormSafety {
     gate_up: bool,
 }
 
+/// What a load with `LoadOptions::with_bounds` knows about the parameters of a layer that the fused
+/// norm products depend on (side entries of the loaded tensors, removed here): the largest
+/// magnitude of the two norm weights, and of the scales and of the biases of the projections that
+/// follow them (the fused or the separate ones). Without a load that knew, the fields are `None`
+/// and the check reads the tensors back from the device (`ops::norm_product_is_safe`).
+#[derive(Debug, Default)]
+struct NormBounds {
+    input_norm: Option<f32>,
+    post_norm: Option<f32>,
+    /// `(scales, biases)` of `q_proj`, `k_proj` and `v_proj` (or of `qkv_proj`).
+    qkv: Option<(f32, f32)>,
+    /// `(scales, biases)` of `gate_proj` and `up_proj` (or of `gate_up_proj`).
+    gate_up: Option<(f32, f32)>,
+}
+
+impl NormBounds {
+    /// Takes the side entries of the layer out of `raw`; `name` makes the name of a tensor of the
+    /// layer.
+    fn take(raw: &mut RawTensors, name: &dyn Fn(&str) -> String) -> Self {
+        // the bound of the scales and of the biases of one projection (both or none; the entries
+        // are removed whether or not the pair is complete)
+        let mut projection = |proj: &str| {
+            let scales = take_bound(raw, &name(&format!("{proj}.scales")));
+            let biases = take_bound(raw, &name(&format!("{proj}.biases")));
+            scales.zip(biases)
+        };
+        // the fused projection, or else the largest of the separate ones (all must be known)
+        let mut group = |fused: &str, parts: &[&str]| {
+            let fused = projection(fused);
+            let parts: Vec<Option<(f32, f32)>> = parts.iter().map(|p| projection(p)).collect();
+            fused.or_else(|| {
+                let parts: Option<Vec<(f32, f32)>> = parts.into_iter().collect();
+                parts.map(|v| {
+                    v.into_iter().fold((0.0_f32, 0.0_f32), |(s, b), (ps, pb)| {
+                        (s.max(ps), b.max(pb))
+                    })
+                })
+            })
+        };
+        let qkv = group(
+            "self_attn.qkv_proj",
+            &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+        );
+        let gate_up = group("mlp.gate_up_proj", &["mlp.gate_proj", "mlp.up_proj"]);
+        Self {
+            input_norm: take_bound(raw, &name("input_layernorm.weight")),
+            post_norm: take_bound(raw, &name("post_attention_layernorm.weight")),
+            qkv,
+            gate_up,
+        }
+    }
+
+    /// Whether the fused norm product of `linear` after a norm with the largest weight `norm` is
+    /// safe: from the bounds when the load computed them, else by `read_back`.
+    fn safe(
+        linear: &Linear,
+        norm: Option<f32>,
+        projection: Option<(f32, f32)>,
+        read_back: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        match (linear.quantized(), norm, projection) {
+            (Some(w), Some(norm), Some((scales, biases))) => Ok(norm_product_is_safe_from(
+                f64::from(scales),
+                f64::from(biases),
+                w.bits(),
+                f64::from(norm),
+            )),
+            _ => read_back(),
+        }
+    }
+}
+
 impl Qwen3Block {
+    /// The options with which a load reads the layers `0` to `layers - 1` (named
+    /// `{layer_prefix}.{index}`) of the files it reads: the `q`, `k` and `v` projections of a layer
+    /// are read into the rows of one tensor `self_attn.qkv_proj`, `gate` and `up` into
+    /// `mlp.gate_up_proj` (what [`Self::load`] makes by concatenation when it does not find them:
+    /// the loaded tensors are bit for bit the same, without the copy and without the second set of
+    /// buffers), and the bounds of the quantization parameters that [`Self::load`] needs come with
+    /// the tensors (`LoadOptions::with_bounds`). A layer whose parts the file does not allow to
+    /// fuse (see [`Linear::fusion`]) is loaded as it is.
+    #[must_use]
+    pub fn load_options(layer_prefix: &str, layers: usize) -> LoadOptions {
+        Self::fusion_options(layer_prefix, layers).with_bounds()
+    }
+
+    /// [`Self::load_options`] without the bounds: for the layers that do not check the fused norm
+    /// products (the rewrite engine's own layer).
+    #[must_use]
+    pub fn fusion_options(layer_prefix: &str, layers: usize) -> LoadOptions {
+        let layer_prefix = layer_prefix.to_string();
+        LoadOptions::new().fuse_planned(move |tensors| {
+            let names: HashSet<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+            let mut groups = Vec::new();
+            for layer in 0..layers {
+                let prefix = format!("{layer_prefix}.{layer}");
+                let part = |name: &str| format!("{prefix}.{name}");
+                for (fused, parts) in [
+                    (
+                        "self_attn.qkv_proj",
+                        vec!["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+                    ),
+                    ("mlp.gate_up_proj", vec!["mlp.gate_proj", "mlp.up_proj"]),
+                ] {
+                    let parts: Vec<String> = parts.into_iter().map(part).collect();
+                    if let Some(group) = Linear::fusion(&names, &part(fused), &parts) {
+                        groups.push(group);
+                    }
+                }
+            }
+            groups
+        })
+    }
+
     /// Loads layer `prefix` (`model.layers.3`): `input_layernorm`, `post_attention_layernorm`,
     /// `self_attn.{q,k,v,o}_proj` (with optional `.bias`, fused into one QKV projection),
     /// `self_attn.{q,k}_norm` (optional), `mlp.{gate,up,down}_proj` (gate and up fused).
@@ -187,28 +303,48 @@ impl Qwen3Block {
         let widths = cfg
             .widths()
             .ok_or_else(|| Error::Msg(format!("`{prefix}`: invalid block config {cfg:?}")))?;
+        let _span = profile::span("block");
         let name = |s: &str| format!("{prefix}.{s}");
+        // what a load with `LoadOptions::with_bounds` knows about the parameters of the layer
+        let norm_bounds = NormBounds::take(raw, &name);
         let input_norm = take(raw, &name("input_layernorm.weight"))?;
-        let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
-        let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
-        let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+        // the fused projections come ready from a load that was asked for them
+        // (`Self::load_options`), else they are made of the three and the two that are in `raw`
+        let qkv =
+            if let Some(qkv) = Linear::load_if_present(raw, &name("self_attn.qkv_proj"), quant)? {
+                qkv
+            } else {
+                let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
+                let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
+                let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+                let _fuse = profile::span("fuse");
+                Linear::concat_outputs(&[&q, &k, &v])?
+            };
         let q_norm = raw.remove(&name("self_attn.q_norm.weight"));
         let k_norm = raw.remove(&name("self_attn.k_norm.weight"));
         let o_proj = Linear::load(raw, &name("self_attn.o_proj"), quant)?;
         let post_norm = take(raw, &name("post_attention_layernorm.weight"))?;
-        let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
-        let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+        let gate_up = if let Some(gate_up) =
+            Linear::load_if_present(raw, &name("mlp.gate_up_proj"), quant)?
+        {
+            gate_up
+        } else {
+            let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
+            let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+            let _fuse = profile::span("fuse");
+            Linear::concat_outputs(&[&gate, &up])?
+        };
         let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
         let mut block = Self {
             cfg,
             input_norm,
-            qkv: Linear::concat_outputs(&[&q, &k, &v])?,
+            qkv,
             q_norm,
             k_norm,
             qk_norm: None,
             o_proj,
             post_norm,
-            gate_up: Linear::concat_outputs(&[&gate, &up])?,
+            gate_up,
             down,
             loras: BlockLoras::default(),
             fusion: FusionPolicy::default(),
@@ -220,10 +356,20 @@ impl Qwen3Block {
         // The shapes are verified before anything is built from `cfg`: the fused norm below
         // broadcasts to `n_heads` rows, so a count that no weight backs must not reach it.
         block.check_shapes(prefix, widths)?;
+        let safety = profile::span("norm_safety");
         block.norm_safety = NormSafety {
-            qkv: norm_product_is_safe(&block.input_norm, &block.qkv)?,
-            gate_up: norm_product_is_safe(&block.post_norm, &block.gate_up)?,
+            qkv: NormBounds::safe(&block.qkv, norm_bounds.input_norm, norm_bounds.qkv, || {
+                norm_product_is_safe(&block.input_norm, &block.qkv)
+            })?,
+            gate_up: NormBounds::safe(
+                &block.gate_up,
+                norm_bounds.post_norm,
+                norm_bounds.gate_up,
+                || norm_product_is_safe(&block.post_norm, &block.gate_up),
+            )?,
         };
+        drop(safety);
+        let _qk = profile::span("qk_norm");
         block.qk_norm = match (&block.q_norm, &block.k_norm) {
             (Some(q_w), Some(k_w)) => Some(Self::fuse_qk_norm(&cfg, q_w, k_w)?),
             _ => None,
@@ -1110,6 +1256,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A layer that the loader fused and gave the bounds to is the layer that `Qwen3Block::load`
+    /// builds by concatenation and by reading the parameters back: the same tensors, the same
+    /// verdict of the norm check, the same output bit for bit, with every side entry consumed.
+    #[test]
+    fn a_fused_load_with_bounds_is_the_layer_of_the_concatenation() {
+        use crate::loader::{load_raw_tensors, load_raw_tensors_with};
+        let dir =
+            std::env::temp_dir().join(format!("chime-candle-block-fused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (case, bias, norm_value) in [
+            ("plain", false, None),
+            ("biased", true, None),
+            // a norm weight so large that the fused norm products would overflow f16
+            ("unsafe norm", false, Some(30_000.0_f32)),
+        ] {
+            let mut host = layer_raw("model.layers.0", bias, &Device::Cpu);
+            if let Some(v) = norm_value {
+                let big = vec![v; CFG.hidden];
+                for name in ["input_layernorm", "post_attention_layernorm"] {
+                    host.insert(
+                        format!("model.layers.0.{name}.weight"),
+                        tensor(&big, &[CFG.hidden], DType::F16, &Device::Cpu).unwrap(),
+                    );
+                }
+            }
+            let path = dir.join(format!("{}.safetensors", case.replace(' ', "-")));
+            candle_core::safetensors::save(&host, &path).unwrap();
+            for device in devices() {
+                let spec = Some(QuantSpec::new(4, 64));
+                let mut plain = load_raw_tensors(&path, &device).unwrap();
+                let a = Qwen3Block::load(&mut plain, "model.layers.0", CFG, spec).unwrap();
+                assert!(
+                    plain.is_empty(),
+                    "{case}: every tensor of the layer is consumed"
+                );
+                let options = Qwen3Block::load_options("model.layers", 1);
+                let mut fused = load_raw_tensors_with(&path, &device, &options).unwrap();
+                assert!(
+                    fused.contains_key("model.layers.0.self_attn.qkv_proj.weight")
+                        && fused.contains_key("model.layers.0.mlp.gate_up_proj.scales:max_abs"),
+                    "{case}: the layer was fused and has its bounds: {:?}",
+                    fused.keys().collect::<Vec<_>>()
+                );
+                assert!(!fused.contains_key("model.layers.0.self_attn.q_proj.weight"));
+                let b = Qwen3Block::load(&mut fused, "model.layers.0", CFG, spec).unwrap();
+                assert!(
+                    fused.is_empty(),
+                    "{case}: parts and side entries are consumed"
+                );
+                // the same verdict of the norm check: from the bounds and from the readback
+                assert_eq!(a.effective_fusion(), b.effective_fusion(), "{case}");
+                assert_eq!(
+                    a.effective_fusion().norm_linear,
+                    norm_value.is_none(),
+                    "{case}"
+                );
+                // the fused projections are the same bytes
+                for (x, y) in [(&a.qkv, &b.qkv), (&a.gate_up, &b.gate_up)] {
+                    let (x, y) = (x.quantized().unwrap(), y.quantized().unwrap());
+                    for (t, u) in [
+                        (x.weight(), y.weight()),
+                        (x.scales(), y.scales()),
+                        (x.biases(), y.biases()),
+                    ] {
+                        assert_eq!(t.dims(), u.dims(), "{case}");
+                        let (t, u) = (
+                            t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap(),
+                            u.to_device(&Device::Cpu).unwrap().flatten_all().unwrap(),
+                        );
+                        let bits = |t: &Tensor| -> Vec<u32> {
+                            if t.dtype() == DType::U32 {
+                                t.to_vec1::<u32>().unwrap()
+                            } else {
+                                to_f32(t).unwrap().iter().map(|v| v.to_bits()).collect()
+                            }
+                        };
+                        assert_eq!(bits(&t), bits(&u), "{case}: the fused tensors differ");
+                    }
+                }
+                assert_eq!(a.qkv.bias().is_some(), b.qkv.bias().is_some(), "{case}");
+                // the same output, bit for bit
+                let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+                for t in [1usize, 5, 9] {
+                    let (x, _) = inputs(t, 90 + t as u64, &device);
+                    let pos = rope.offset(2, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let run = |block: &Qwen3Block| {
+                        to_f32(
+                            &block
+                                .forward(&x, &ctx, |q, k, v| {
+                                    sdpa(
+                                        q,
+                                        k,
+                                        v,
+                                        CFG.attn_scale(),
+                                        if t > 1 { Mask::Causal } else { Mask::None },
+                                    )
+                                })
+                                .unwrap(),
+                        )
+                        .unwrap()
+                    };
+                    // (as bits: the output of the layer with the huge norm weight is NaN, in both)
+                    let bits = |y: Vec<f32>| y.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(run(&a)),
+                        bits(run(&b)),
+                        "{case} t={t} on {}",
+                        crate::device::name(&device)
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every combination of the fused ops gives the result of the composed block (the

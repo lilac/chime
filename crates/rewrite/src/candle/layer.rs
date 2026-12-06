@@ -35,6 +35,7 @@ use chime_candle::{
     loader::{RawTensors, take},
     lora::LoraOverlay,
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
+    profile,
     quant::{Linear, QuantSpec},
     rope::rope_rows,
 };
@@ -165,7 +166,7 @@ impl Adapter {
 
 /// The adapters of a layer: `q` and `v` merged on the fused QKV output, `o`, `down`.
 #[derive(Debug, Default)]
-struct LayerLora {
+pub(super) struct LayerLora {
     qkv: Option<Adapter>,
     o: Option<Adapter>,
     down: Option<Adapter>,
@@ -192,28 +193,34 @@ pub(super) struct RewriteLayer {
 
 impl RewriteLayer {
     /// Loads layer `prefix` (`model.layers.3`) out of `raw`, converting the norm weights to
-    /// `dtype` (the activation dtype), and mounts the adapters found for it in `lora`
-    /// (`q_proj`, `v_proj`, `o_proj`, `down_proj`; kit `LoraOverlay` key spellings) on `device`.
+    /// `dtype` (the activation dtype). The adapters come with [`Self::load_lora`] and
+    /// [`Self::set_lora`] (those of the layers are independent, the loader prepares them on
+    /// several threads).
     ///
     /// # Errors
     ///
-    /// Fails when a tensor is missing, when shapes disagree with `cfg`, or when an adapter does
-    /// not fit its projection.
+    /// Fails when a tensor is missing or when shapes disagree with `cfg`.
     pub(super) fn load(
         raw: &mut RawTensors,
-        lora: Option<&mut RawTensors>,
         prefix: &str,
         cfg: BlockConfig,
         quant: Option<QuantSpec>,
         dtype: DType,
-        device: &Device,
     ) -> Result<Self> {
         let name = |s: &str| format!("{prefix}.{s}");
         let norm = |raw: &mut RawTensors, key: &str| take(raw, key)?.to_dtype(dtype);
         let input_norm = norm(raw, &name("input_layernorm.weight"))?;
-        let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
-        let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
-        let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+        // the fused projections come ready from a load that fused them
+        // (`Qwen3Block::fusion_options`)
+        let qkv =
+            if let Some(qkv) = Linear::load_if_present(raw, &name("self_attn.qkv_proj"), quant)? {
+                qkv
+            } else {
+                let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
+                let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
+                let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+                Linear::concat_outputs(&[&q, &k, &v])?
+            };
         let optional = |raw: &mut RawTensors, key: &str| {
             raw.remove(key).map(|w| w.to_dtype(dtype)).transpose()
         };
@@ -221,45 +228,62 @@ impl RewriteLayer {
         let key_norm = optional(raw, &name("self_attn.k_norm.weight"))?;
         let o_proj = Linear::load(raw, &name("self_attn.o_proj"), quant)?;
         let post_norm = norm(raw, &name("post_attention_layernorm.weight"))?;
-        let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
-        let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+        let gate_up = if let Some(gate_up) =
+            Linear::load_if_present(raw, &name("mlp.gate_up_proj"), quant)?
+        {
+            gate_up
+        } else {
+            let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
+            let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+            Linear::concat_outputs(&[&gate, &up])?
+        };
         let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
         let qk_norm = match (&query_norm, &key_norm) {
             (Some(q_w), Some(k_w)) => Some(fuse_qk_norm(&cfg, q_w, k_w)?),
             _ => None,
         };
-        let lora = match lora {
-            Some(raw) => Self::load_lora(raw, prefix, &cfg, dtype, device)?,
-            None => LayerLora::default(),
-        };
         let layer = Self {
             cfg,
             input_norm,
-            qkv: Linear::concat_outputs(&[&q, &k, &v])?,
+            qkv,
             qk_norm,
             o_proj,
             post_norm,
-            gate_up: Linear::concat_outputs(&[&gate, &up])?,
+            gate_up,
             down,
-            lora,
+            lora: LayerLora::default(),
         };
         layer.check_shapes(prefix, query_norm.as_ref().zip(key_norm.as_ref()))?;
         Ok(layer)
     }
 
-    fn load_lora(
+    /// Mounts the adapters of the layer.
+    pub(super) fn set_lora(&mut self, lora: LayerLora) {
+        self.lora = lora;
+    }
+
+    /// The adapters found for layer `prefix` in `raw` (`q_proj`, `v_proj`, `o_proj`, `down_proj`;
+    /// kit `LoraOverlay` key spellings), prepared for `device`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an adapter does not fit its projection.
+    pub(super) fn load_lora(
         raw: &mut RawTensors,
         prefix: &str,
         cfg: &BlockConfig,
         dtype: DType,
         device: &Device,
     ) -> Result<LayerLora> {
+        let take = profile::span("lora.take");
         let mut overlay =
             |projection: &str| LoraOverlay::take(raw, &format!("{prefix}.{projection}"), dtype);
         let q = overlay("self_attn.q_proj")?;
         let v = overlay("self_attn.v_proj")?;
         let o = overlay("self_attn.o_proj")?;
         let down = overlay("mlp.down_proj")?;
+        drop(take);
+        let _adapters = profile::span("lora.adapters");
         let qkv_width = cfg.q_dim() + 2 * cfg.kv_dim();
         let mut qv = Vec::with_capacity(2);
         if let Some(q) = &q {

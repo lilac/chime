@@ -36,10 +36,11 @@ use std::path::{Path, PathBuf};
 
 use chime_candle::{
     bidir::{BidirConfig, BidirEncoder, MlpHead, gather_rows, linear_f32},
-    block::BlockConfig,
+    block::{BlockConfig, Qwen3Block},
     device::{self, DType, Device, Tensor},
     embedding::Embedding,
-    loader::{RawTensors, load_raw_tensors, take},
+    loader::{RawTensors, load_raw_tensors_with, take},
+    profile,
     quant::{Linear, QuantSpec},
 };
 
@@ -165,15 +166,26 @@ impl CandleTaggerNet {
         device: &Device,
         dtype: DType,
     ) -> Result<Self, VoiceError> {
+        let _profile = profile::scope("tagger load");
         // The pipelines of the encoder are created on background threads while the weights load
         // (best effort: the handle is dropped, a failed warm-up never fails the load).
+        let spawn = profile::span("prewarm.spawn");
         drop(device::prewarm(device, device::manifests::EDIT_TAGGER));
-        let mut raw: RawTensors =
-            load_raw_tensors(&pack_file(dir)?, device).map_err(fail("load safetensors"))?;
+        drop(spawn);
+        let weights_span = profile::span("weights");
+        let mut raw: RawTensors = load_raw_tensors_with(
+            &pack_file(dir)?,
+            device,
+            &Qwen3Block::load_options("model.layers", cfg.num_hidden_layers),
+        )
+        .map_err(fail("load safetensors"))?;
+        drop(weights_span);
         let (layer_spec, embed_spec) = quant_specs(cfg)?;
+        let embed_span = profile::span("embedding");
         embedding_follows(&mut raw, dtype).map_err(fail("embedding"))?;
         let embed = Embedding::load(&mut raw, "model.embed_tokens", embed_spec)
             .map_err(fail("embedding"))?;
+        drop(embed_span);
         if embed.dim() != cfg.hidden_size {
             return Err(VoiceError::InvalidPack(format!(
                 "edit tagger: embedding width {} but hidden_size {}",
@@ -181,6 +193,7 @@ impl CandleTaggerNet {
                 cfg.hidden_size
             )));
         }
+        let encoder_span = profile::span("encoder");
         let encoder = BidirEncoder::load(
             &mut raw,
             BidirConfig {
@@ -200,7 +213,9 @@ impl CandleTaggerNet {
             dtype,
         )
         .map_err(fail("backbone"))?;
+        drop(encoder_span);
 
+        let heads_span = profile::span("heads");
         let action_head = MlpHead::load(&mut raw, "action_head").map_err(fail("action_head"))?;
         let mut punct_head = MlpHead::load(&mut raw, "punct_head").map_err(fail("punct_head"))?;
         // Legacy `v0.25.0` exports baked `-ln(w)` into `action_head.2.bias` (indicated by
@@ -228,6 +243,7 @@ impl CandleTaggerNet {
             None
         };
         let utt_head = MlpHead::load(&mut raw, "utt_head").map_err(fail("utt_head"))?;
+        drop(heads_span);
 
         for (name, got, want) in [
             ("action_head", action_head.out_features(), ACTIONS),

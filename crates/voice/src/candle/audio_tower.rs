@@ -98,6 +98,7 @@ use chime_candle::{
     lora::{LoraOverlay, apply_loras},
     norm::layer_norm,
     ops::{linear_gelu, linear_residual},
+    profile,
     quant::{Linear, QuantSpec},
 };
 
@@ -748,7 +749,7 @@ pub(super) struct AudioTower {
     dtype: DType,
     conv: Vec<StridedConv>,
     conv_out: AudioLinear,
-    /// `[max_source_positions, d_model]`, activation dtype.
+    /// `[rows of a chunk, d_model]` (at most `max_source_positions`), activation dtype.
     pos_emb: Tensor,
     layers: Vec<EncoderLayer>,
     ln_post_w: Tensor,
@@ -799,6 +800,7 @@ impl AudioTower {
         let device = first.device().clone();
         let dtype = activation_dtype(&device);
 
+        let conv_span = profile::span("conv");
         let mut conv = Vec::with_capacity(CONV_STAGES);
         for stage in 1..=CONV_STAGES {
             let prefix = format!("audio_tower.conv2d{stage}");
@@ -812,7 +814,10 @@ impl AudioTower {
                 StridedConv::new(&weight, &offset, dtype).map_err(|e| backend_err(&prefix, e))?,
             );
         }
+        drop(conv_span);
+        let conv_out_span = profile::span("conv_out");
         let conv_out = AudioLinear::load(raw, overlays, "audio_tower.conv_out", spec, dtype)?;
+        drop(conv_out_span);
         let flat = audio.downsample_hidden_size * conv_out_height(audio.num_mel_bins);
         if conv_out.base.in_features() != flat || conv_out.base.out_features() != audio.d_model {
             return Err(VoiceError::InvalidPack(format!(
@@ -823,19 +828,30 @@ impl AudioTower {
             )));
         }
 
+        let layers_span = profile::span("layers");
         let layers = (0..audio.encoder_layers)
             .map(|index| EncoderLayer::load(raw, overlays, index, spec, dtype))
             .collect::<Result<Vec<_>, _>>()?;
+        drop(layers_span);
 
+        let projector_span = profile::span("projector");
         let ln_post_w = take_param(raw, "audio_tower.ln_post.weight", dtype)?;
         let ln_post_b = take_param(raw, "audio_tower.ln_post.bias", dtype)?;
         let proj1 = AudioLinear::load(raw, overlays, "audio_tower.proj1", None, dtype)?;
         let proj2 = AudioLinear::load(raw, overlays, "audio_tower.proj2", None, dtype)?;
+        drop(projector_span);
 
         // The table is rounded to f16 first, as the reference engine stores it.
+        let _pos_span = profile::span("pos_table");
+        // (a chunk of `n_window * 2` mel frames has `feat_out_len` rows after the convolutions and
+        // the position table restarts in every chunk: the rows of the table that are ever read are
+        // the first of them, computing the 1500 of `max_source_positions` took 6 ms)
+        let pos_rows = audio
+            .max_source_positions
+            .min(feat_out_len(2 * audio.n_window).max(1));
         let pos_emb = Tensor::from_vec(
-            sinusoidal_table(audio.max_source_positions, audio.d_model),
-            (audio.max_source_positions, audio.d_model),
+            sinusoidal_table(pos_rows, audio.d_model),
+            (pos_rows, audio.d_model),
             &Device::Cpu,
         )
         .and_then(|t| t.to_dtype(DType::F16)?.to_dtype(dtype)?.to_device(&device))
@@ -929,9 +945,11 @@ impl AudioTower {
     /// position table: `[n, T, d_model]`.
     fn project_frames(&self, x: &Tensor) -> DeviceResult<Tensor> {
         let (chunks, freqs, frames, channels) = x.dims4()?;
-        if frames > self.cfg.max_source_positions {
+        let table_rows = self.pos_emb.dim(0)?;
+        if frames > self.cfg.max_source_positions || frames > table_rows {
             return Err(device_msg(format!(
-                "{frames} frames per chunk exceed the {} source positions",
+                "{frames} frames per chunk exceed the {} source positions ({table_rows} of them \
+                 are the rows of a chunk)",
                 self.cfg.max_source_positions
             )));
         }

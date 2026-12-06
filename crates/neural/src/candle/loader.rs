@@ -29,7 +29,8 @@ use chime_candle::{
         DType, Device, Error, Tensor, default_device, manifests, prewarm, select, synchronize,
     },
     embedding::Embedding,
-    loader::{RawTensors, load_raw_tensors, load_sharded, take},
+    loader::{RawTensors, load_raw_tensors_with, load_sharded_with, take},
+    profile,
     quant::{Linear, QuantSpec},
 };
 use chime_nn::{ComputeDevice, QuantConfig};
@@ -201,10 +202,11 @@ fn quant_specs(
 }
 
 /// Reads the tensors of `source` onto `device`.
-fn read(source: Source<'_>, device: &Device) -> Result<RawTensors, NeuralError> {
+fn read(source: Source<'_>, device: &Device, layers: usize) -> Result<RawTensors, NeuralError> {
+    let options = Qwen3Block::load_options("model.layers", layers);
     match source {
-        Source::File(path) => load_raw_tensors(path, device),
-        Source::Dir(dir) => load_sharded(dir, device),
+        Source::File(path) => load_raw_tensors_with(path, device, &options),
+        Source::Dir(dir) => load_sharded_with(dir, device, &options),
     }
     .map_err(err)
 }
@@ -216,8 +218,12 @@ fn read(source: Source<'_>, device: &Device) -> Result<RawTensors, NeuralError> 
 /// Fails on an invalid config, an unreadable or malformed file, a missing tensor, or a tensor
 /// whose shape disagrees with the config.
 pub(super) fn load_weights(cfg: &ModelConfig, source: Source<'_>) -> Result<Weights, NeuralError> {
+    let _profile = profile::scope("neural lm load");
     validate(cfg)?;
-    let device = resolve_device()?;
+    let device = {
+        let _span = profile::span("device");
+        resolve_device()?
+    };
     // The Metal pipelines of a beam step are created on background threads while the weights are
     // read, so the first query does not wait for the GPU compiler one kernel at a time. The
     // handle is dropped on purpose: the warm-up is best effort (a manifest that is out of date,
@@ -225,7 +231,11 @@ pub(super) fn load_weights(cfg: &ModelConfig, source: Source<'_>) -> Result<Weig
     // `resolve_device` because the heads and the judge resolve the device too and need other
     // pipelines than the LM's.
     drop(prewarm(&device, manifests::PINYIN_LM));
-    let mut raw = read(source, &device)?;
+    let mut raw = {
+        let _span = profile::span("weights");
+        read(source, &device, cfg.num_hidden_layers)?
+    };
+    let _span = profile::span("assemble");
     assemble(cfg, &mut raw, &device)
 }
 
@@ -243,7 +253,9 @@ pub(super) fn assemble(
     validate(cfg)?;
     let (layer_spec, embed_spec) = quant_specs(cfg.quantization)?;
 
+    let embed_span = profile::span("embedding");
     let embed = Embedding::load(raw, "model.embed_tokens", embed_spec).map_err(err)?;
+    drop(embed_span);
     if embed.vocab_size() != cfg.vocab_size || embed.dim() != cfg.hidden_size {
         return Err(fail(format!(
             "model.embed_tokens is [{}, {}], config.json says vocab_size {} and hidden_size {}",
@@ -261,13 +273,16 @@ pub(super) fn assemble(
     };
     let block_cfg = block_config(cfg);
     let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+    let layers_span = profile::span("layers");
     for idx in 0..cfg.num_hidden_layers {
         blocks.push(
             Qwen3Block::load(raw, &format!("model.layers.{idx}"), block_cfg, layer_spec)
                 .map_err(err)?,
         );
     }
+    drop(layers_span);
     // Materialize the fused projections now: a failure surfaces here, not in the first keystroke.
+    let _sync = profile::span("synchronize");
     synchronize(device).map_err(err)?;
     Ok(Weights {
         dtype: embed.row_dtype(),

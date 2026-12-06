@@ -15,12 +15,14 @@
 //!   kernels; [`Linear::forward`] returns the dtype of its input.
 //! * **No host round trips**: nothing here reads a device tensor back.
 
+use std::collections::HashSet;
+
 pub use candle_nn::affine::AffineQTensor;
 use chime_nn::QuantConfig;
 
 use crate::{
     device::{DType, Device, Error, Result, Tensor, cast},
-    loader::{RawTensors, take},
+    loader::{Fusion, RawTensors, take},
 };
 
 /// Bit width and group size of an affine-quantized tensor (`chime_nn::QuantConfig` with `usize`
@@ -122,6 +124,73 @@ impl Linear {
             weight_t: weight.t()?,
             bias,
         })
+    }
+
+    /// [`Self::load`] when `{prefix}.weight` is in `raw`, else `None`: for a projection that a load
+    /// may have fused (see [`Self::fusion`]), whose parts are in `raw` under their own names when
+    /// it did not.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn load_if_present(
+        raw: &mut RawTensors,
+        prefix: &str,
+        q: Option<QuantSpec>,
+    ) -> Result<Option<Self>> {
+        if raw.contains_key(&format!("{prefix}.weight")) {
+            Self::load(raw, prefix, q).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The group of fusions with which a load reads the projections `parts` of a file (prefixes
+    /// such as `model.layers.0.self_attn.q_proj`) into the one projection `fused` (prefix
+    /// `model.layers.0.self_attn.qkv_proj`): the packed rows, the scales, the biases and the bias
+    /// are the rows of the fused tensors, in the order of `parts`, which is what
+    /// [`Self::concat_outputs`] makes of the loaded parts without building them (see
+    /// `loader::LoadOptions::fuse`). `None` when the parts of the file cannot be fused as a group:
+    /// a part has no weight, the file has the fused projection already, or the quantization
+    /// tensors or the bias are in some of the parts and not in the others (a quantized projection
+    /// next to a dense one; a bias that only some parts have is zero filled by
+    /// [`Self::concat_outputs`] and not by a read of the file).
+    #[must_use]
+    pub fn fusion(tensors: &HashSet<&str>, fused: &str, parts: &[String]) -> Option<Vec<Fusion>> {
+        let has = |part: &str, suffix: &str| tensors.contains(format!("{part}.{suffix}").as_str());
+        let all = |suffix: &str| parts.iter().all(|p| has(p, suffix));
+        let none = |suffix: &str| parts.iter().all(|p| !has(p, suffix));
+        // (a file that has the fused projection already, as some checkpoints do, needs no fusion)
+        if parts.is_empty() || !all("weight") || has(fused, "weight") {
+            return None;
+        }
+        let quantized = all("scales") && all("biases");
+        let dense = none("scales") && none("biases");
+        if !quantized && !dense {
+            return None;
+        }
+        let biased = all("bias");
+        if !biased && !none("bias") {
+            return None;
+        }
+        let suffixes = ["weight", "scales", "biases", "bias"];
+        let wanted = |suffix: &str| match suffix {
+            "weight" => true,
+            "scales" | "biases" => quantized,
+            _ => biased,
+        };
+        Some(
+            suffixes
+                .into_iter()
+                .filter(|s| wanted(s))
+                .map(|suffix| {
+                    Fusion::new(
+                        format!("{fused}.{suffix}"),
+                        parts.iter().map(|p| format!("{p}.{suffix}")),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Fuses projections that share their input along the output axis (`q_proj + k_proj + v_proj`
@@ -627,6 +696,57 @@ mod tests {
             );
             assert!(max < 0.05, "dense fused {max}");
         }
+    }
+
+    /// The fusion plan of a file: which tensors fuse as a group, and when nothing does.
+    #[test]
+    fn the_fusion_plan_follows_what_the_file_has() {
+        let names =
+            |list: &[&str]| -> HashSet<String> { list.iter().map(|s| (*s).to_string()).collect() };
+        let plan = |set: &HashSet<String>| {
+            let refs: HashSet<&str> = set.iter().map(String::as_str).collect();
+            let parts = ["l.q".to_string(), "l.k".to_string()];
+            Linear::fusion(&refs, "l.qk", &parts)
+                .map(|group| group.into_iter().map(|f| f.name).collect::<Vec<_>>())
+        };
+        let quantized = [
+            "l.q.weight",
+            "l.q.scales",
+            "l.q.biases",
+            "l.k.weight",
+            "l.k.scales",
+            "l.k.biases",
+        ];
+        assert_eq!(
+            plan(&names(&quantized)).unwrap(),
+            ["l.qk.weight", "l.qk.scales", "l.qk.biases"]
+        );
+        // a bias of every part is fused as well, one that only some parts have is not (nothing is)
+        let biased = [&quantized[..], &["l.q.bias", "l.k.bias"]].concat();
+        assert_eq!(plan(&names(&biased)).unwrap().len(), 4);
+        let lopsided = [&quantized[..], &["l.q.bias"]].concat();
+        assert!(plan(&names(&lopsided)).is_none());
+        // dense parts fuse their weights only
+        assert_eq!(
+            plan(&names(&["l.q.weight", "l.k.weight"])).unwrap(),
+            ["l.qk.weight"]
+        );
+        // a quantized part next to a dense one, a part without a weight, a lone scales tensor
+        assert!(
+            plan(&names(&[
+                "l.q.weight",
+                "l.q.scales",
+                "l.q.biases",
+                "l.k.weight"
+            ]))
+            .is_none()
+        );
+        assert!(plan(&names(&["l.q.weight"])).is_none());
+        assert!(plan(&names(&["l.q.weight", "l.k.weight", "l.k.scales"])).is_none());
+        // a file that has the fused projection already needs no fusion
+        let prefused = [&quantized[..], &["l.qk.weight"]].concat();
+        assert!(plan(&names(&prefused)).is_none());
+        assert!(Linear::fusion(&HashSet::new(), "x", &[]).is_none());
     }
 
     #[test]

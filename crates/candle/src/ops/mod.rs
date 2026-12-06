@@ -370,10 +370,30 @@ pub fn norm_product_is_safe(norm_weight: &Tensor, linear: &Linear) -> Result<boo
             f64::INFINITY
         })
     };
-    let levels = f64::from((1u32 << w.bits().min(31)) - 1);
-    let weight_bound = largest(w.scales())? * levels + largest(w.biases())?;
+    Ok(norm_product_is_safe_from(
+        largest(w.scales())?,
+        largest(w.biases())?,
+        w.bits(),
+        largest(norm_weight)?,
+    ))
+}
+
+/// [`norm_product_is_safe`] from the largest magnitudes of the scales and of the biases of a
+/// `bits`-bit quantized projection and of the norm weight (infinite when a value is not finite),
+/// which a load with `LoadOptions::with_bounds` computes from the bytes it has just read: no
+/// readback from the device (a command buffer round trip and a conversion kernel per tensor, four
+/// tensors per layer: 60 ms for the decoder of the 0.6B voice pack).
+#[must_use]
+pub fn norm_product_is_safe_from(
+    max_scale: f64,
+    max_bias: f64,
+    bits: usize,
+    max_norm: f64,
+) -> bool {
+    let levels = f64::from((1u32 << bits.min(31)) - 1);
+    let weight_bound = max_scale * levels + max_bias;
     // (an infinite bound times a zero is a NaN, which compares false)
-    Ok(weight_bound * largest(norm_weight)? <= NORM_PRODUCT_LIMIT)
+    weight_bound * max_norm <= NORM_PRODUCT_LIMIT
 }
 
 pub use gate_up_swiglu::rms_norm_gate_up_swiglu;
