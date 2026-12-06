@@ -419,9 +419,16 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
             let residual_allowed = residual_fusion_allowed(&device);
             forward_seqs(&model, &gold, label, &mut v);
             let forward_count = v.judged.len();
+            // (the beam steps are [beams, 1, hidden] inputs, the shape that a decode step has and
+            // the one that the engine is optimized for; the other passes are [1, tokens, hidden])
+            let (before_beams, residual_beams) = (fused_calls(), residual_fusion_allowed(&device));
             beam_steps(&model, &gold, &mut v);
+            let beam_ran = fused_calls().since(before_beams);
             let beam_count = v.judged.len();
+            let (before_incremental, residual_incremental) =
+                (fused_calls(), residual_fusion_allowed(&device));
             incremental(&model, &gold, &mut v);
+            let incremental_ran = fused_calls().since(before_incremental);
             let incremental_count = v.judged.len();
             mask_modes(&model, &gold, &mut v);
             eprintln!(
@@ -488,6 +495,39 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
                     }
                 }
                 eprintln!("fused products of the layers: {ran:?}");
+                // the beam steps and the incremental steps each ran them as well (the aggregate
+                // above is dominated by the forward passes: a hook or a row count that is lost
+                // for the shape of one phase only would not move it)
+                eprintln!("  beam steps: {beam_ran:?}, incremental: {incremental_ran:?}");
+                for (phase, ran, residual_now) in [
+                    ("beam steps ([beams, 1, hidden])", beam_ran, residual_beams),
+                    ("incremental steps", incremental_ran, residual_incremental),
+                ] {
+                    assert_eq!(
+                        (ran.norm_linear > 0, ran.gate_up > 0, ran.gelu),
+                        (asked.norm_linear, asked.gate_up, 0),
+                        "fused products of the {phase} on {}: {ran:?} (asked: {asked:?})",
+                        chime_candle::device::name(&device),
+                    );
+                    if !residual_now || !asked.residual {
+                        assert_eq!(
+                            ran.residual, 0,
+                            "{phase}: {ran:?}: the residual add is not fused"
+                        );
+                    } else {
+                        assert!(
+                            ran.residual > 0,
+                            "{phase}: {ran:?}: the fused residual never ran"
+                        );
+                        if std::env::var_os("CHIME_CANDLE_FUSION").is_none() {
+                            assert!(
+                                ran.residual >= 2 * ran.gate_up,
+                                "{phase}: {ran:?}: a layer pass ran its fused gate/up product \
+                                 without both of its fused residual products"
+                            );
+                        }
+                    }
+                }
             }
             assert!(
                 v.failures.is_empty(),

@@ -1554,6 +1554,73 @@ mod tests {
         }
     }
 
+    /// The root of a beam step: a prompt of 5 tokens through `block` (one layer of KV) as a handle
+    /// that the siblings of a step extend.
+    fn beam_root(
+        block: &Qwen3Block,
+        rope: &RopeTables,
+        device: &Device,
+    ) -> crate::kv::BeamKvHandle {
+        let c = block.config();
+        let shape = KvShape {
+            layers: 1,
+            n_kv: c.n_kv_heads,
+            head_dim: c.head_dim,
+            dtype: DType::F16,
+        };
+        let mut arena = KvArena::new(shape, 16, device).unwrap();
+        let prompt = layer_input(c, 5, device);
+        let step = arena.begin(5).unwrap();
+        let pos = rope.offset(0, 1).unwrap();
+        let ctx = StepCtx {
+            rope,
+            positions: &pos,
+            lora_scales: &[],
+        };
+        block
+            .forward(&prompt, &ctx, |q, k, v| {
+                step.attend(0, q, k, v, c.attn_scale())
+            })
+            .unwrap();
+        arena.commit(step).unwrap();
+        arena.to_beam_kv()
+    }
+
+    /// One beam step of `rows` siblings of `root` through `block`, `[rows, 1, hidden]` (the shape
+    /// of the decode step of a beam search: `rows` sequences of one token each, the batch dimension
+    /// carries the rows), in the closure form or through the layer handle of the ragged step.
+    fn beam_pass(
+        block: &Qwen3Block,
+        root: &crate::kv::BeamKvHandle,
+        rows: usize,
+        rope: &RopeTables,
+        device: &Device,
+        handle: bool,
+    ) -> Tensor {
+        let c = block.config();
+        let x = tensor(
+            &noise(rows * c.hidden, 400 + rows as u64, 1.5),
+            &[rows, 1, c.hidden],
+            DType::F16,
+            device,
+        )
+        .unwrap();
+        let parents = vec![root; rows];
+        let step = RaggedStep::beams(&parents).unwrap();
+        let pos = rope.positions(step.positions()).unwrap();
+        let ctx = StepCtx {
+            rope,
+            positions: &pos,
+            lora_scales: &[],
+        };
+        if handle {
+            block.forward_layer(&x, &ctx, step.layer(0, c.attn_scale()))
+        } else {
+            block.forward(&x, &ctx, |q, k, v| step.attend(0, q, k, v, c.attn_scale()))
+        }
+        .unwrap()
+    }
+
     /// The fused ops are what a layer runs (the point of `FusionPolicy`): on a GPU each policy runs
     /// the kernels it asks for, for the rows that `FusedRows` fuses, in the closure form and
     /// through the layer handle of the KV owner, and none of them on the CPU or for one row. The
@@ -1616,6 +1683,47 @@ mod tests {
                                 == (want.0, want.1, 0)
                                 && run.residual_is(residual),
                             "{} {policy:?} rows={t} handle={handle}: ran {:?}, expected \
+                             norm_linear {} gate_up {} residual {residual}",
+                            crate::device::name(&device),
+                            run.calls,
+                            want.0,
+                            want.1
+                        );
+                    }
+                }
+            }
+            // the decode step of a beam search: `[beams, 1, hidden]`, the rows in the batch
+            // dimension (every pass above has the batch 1 and the rows in the sequence dimension:
+            // a count of the rows that looked at one dimension only, or a fusion skipped for a
+            // sequence of one, would pass them all)
+            let root = beam_root(&block, &rope, &device);
+            for beams in [4usize, 8, 12] {
+                for policy in policies {
+                    block.set_fusion(policy);
+                    for handle in [false, true] {
+                        if handle && policy != FusionPolicy::all() {
+                            continue;
+                        }
+                        let run = counted(&device, || {
+                            beam_pass(&block, &root, beams, &rope, &device, handle)
+                        });
+                        let on = device.is_metal();
+                        let want = (
+                            usize::from(
+                                on && policy.norm_linear && in_rows.norm_linear.contains(beams),
+                            ),
+                            usize::from(on && policy.gate_up && in_rows.gate_up.contains(beams)),
+                        );
+                        let residual = if policy.residual && in_rows.residual.contains(beams) {
+                            2
+                        } else {
+                            0
+                        };
+                        assert!(
+                            (run.calls.norm_linear, run.calls.gate_up, run.calls.gelu)
+                                == (want.0, want.1, 0)
+                                && run.residual_is(residual),
+                            "{} {policy:?} beams={beams} handle={handle}: ran {:?}, expected \
                              norm_linear {} gate_up {} residual {residual}",
                             crate::device::name(&device),
                             run.calls,
