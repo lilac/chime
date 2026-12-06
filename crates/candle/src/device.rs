@@ -57,7 +57,7 @@ use std::{
     time::Duration,
 };
 
-pub use candle_core::{D, DType, Device, Error, HostTensor, Result, Tensor};
+pub use candle_core::{D, DType, Device, Error, HostTensor, PendingVec, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
 
 use crate::profile;
@@ -661,6 +661,22 @@ pub fn cast(t: &Tensor, dtype: DType) -> Result<Tensor> {
     } else {
         t.to_dtype(dtype)
     }
+}
+
+/// The index of the largest value along the last dimension of `logits` (`U32`, that dimension
+/// removed), the lowest index among equal values: the greedy rule of the engines, and the same
+/// function of the logits on every device. On Metal it is one dispatch (`argmax_row` of the fork)
+/// that leaves the index in memory the host shares: nothing waits for the device, the next step
+/// of a decode loop can take the index as its token without the host ever seeing it
+/// (`AffineQTensor::gather_dequantize_unchecked`), and the host reads it back when it likes
+/// ([`Tensor::to_vec1_async`], one step late). A NaN is never the largest value; a row without a
+/// value above `-inf` gives index 0 on Metal (the CPU follows `Tensor::argmax`).
+///
+/// # Errors
+///
+/// Fails on a device error or for a tensor of no element.
+pub fn argmax_last_dim(logits: &Tensor) -> Result<Tensor> {
+    candle_nn::ops::argmax_last_dim(logits)
 }
 
 /// Test helpers shared by the unit tests of every module (not part of the public API).

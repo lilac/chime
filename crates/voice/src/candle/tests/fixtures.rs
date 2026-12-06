@@ -606,3 +606,30 @@ pub(super) fn engine_decode(
     dev.decode_greedy(prefix, feats, suffix, &[], &[], max_tokens, None)
         .unwrap()
 }
+
+/// The prompt embeddings of a clip from the golden features, and its golden ids.
+pub(super) fn clip_prompt(
+    fx: &Fixtures,
+    pack: Pack,
+    clip: &str,
+    dev: &CandleAsrDevice,
+) -> (Tensor, Vec<i32>) {
+    let asr = asr_json(fx, pack);
+    let c = &asr["clips"][clip];
+    let tensors = asr_tensors(fx, pack);
+    let feats = tensors[&format!("{clip}.audio.proj_out")]
+        .to_device(dev.device())
+        .unwrap()
+        .to_dtype(dev.decoder().dtype())
+        .unwrap();
+    let x = dev
+        .decoder()
+        .prompt_embeds(
+            &ids_of(&c["prefix_ids"]),
+            &feats,
+            &ids_of(&c["suffix_ids"]),
+            &[],
+        )
+        .unwrap();
+    (x, ids_of(&c["out_ids"]))
+}

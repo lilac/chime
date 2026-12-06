@@ -25,10 +25,62 @@ pub fn rms_norm_linear(
     eps: f32,
     linear: &Linear,
 ) -> Result<Tensor> {
+    fused_or_composed(x, norm_weight, eps, linear, false)
+}
+
+/// [`rms_norm_linear`] for the decode step of a single sequence: the product of ONE row is fused
+/// as well, with the matrix-vector kernel of the fork (the norm inside the product, `K` a multiple
+/// of 32, any `N`, every bit width, the activations kept in `f32` and rounded once). Two and three
+/// rows are the composed code (the fused norm is slower there), four to sixteen rows the same as
+/// [`rms_norm_linear`].
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn rms_norm_linear_decode(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    linear: &Linear,
+) -> Result<Tensor> {
+    fused_or_composed(
+        x,
+        norm_weight,
+        eps,
+        linear,
+        super::one_row_ops().norm_linear,
+    )
+}
+
+/// [`rms_norm_linear_decode`] for the final norm and the head of a decoder (the tied embedding as a
+/// projection): the switch of the head (`OneRowOps::head`) decides whether the product of one row
+/// is fused, not the one of the input norm + QKV product of the layers.
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn rms_norm_head_decode(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    head: &Linear,
+) -> Result<Tensor> {
+    fused_or_composed(x, norm_weight, eps, head, super::one_row_ops().head)
+}
+
+fn fused_or_composed(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    linear: &Linear,
+    one_row: bool,
+) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && norm_weight.dtype() == x.dtype()
         && super::fusable(x)
-        && super::fused_rows().norm_linear.contains(super::rows_of(x))
+        && super::fused_rows()
+            .norm_linear
+            .wants(super::rows_of(x), one_row)
     {
         let fusion = Fusion::new().rms_norm(norm_weight, eps);
         let fusion = match bias {
@@ -76,8 +128,8 @@ mod tests {
         ops::{
             FusedCalls, fused_rows,
             testing::{
-                activations, activations_with_outliers, counted, dense, errors, floor, linear,
-                linear_truth, norm_truth,
+                activations, activations_with_outliers, counted, dense, encoders, errors, floor,
+                linear, linear_truth, norm_truth, private_gpu,
             },
         },
     };
@@ -95,12 +147,21 @@ mod tests {
                 &device,
             )
             .unwrap();
-            for bias in [false, true] {
+            for (bias, decode) in [(false, false), (true, false), (false, true), (true, true)] {
                 let lin = linear(n, k, 5, bias, &device);
                 let dense_lin = dense(&lin, &device);
+                // the decode variant also fuses the product of one row
+                let op = |x: &Tensor, lin: &Linear| {
+                    if decode {
+                        rms_norm_linear_decode(x, &weight, 1e-6, lin)
+                    } else {
+                        rms_norm_linear(x, &weight, 1e-6, lin)
+                    }
+                    .unwrap()
+                };
                 for rows in [1usize, 2, 5, 8, 12, 18, 24, 48, 49] {
                     let x = activations(rows, k, 10 + rows as u64, &device);
-                    let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                    let got = op(&x, &lin);
                     let want = composed(&x, &weight, 1e-6, &lin).unwrap();
                     assert_eq!((got.dims(), got.dtype()), (&[1, rows, n][..], DType::F16));
                     if device.is_cpu() {
@@ -115,11 +176,11 @@ mod tests {
                     let (composed_max, _) = errors(&want, &truth);
                     assert!(
                         fused_max <= 1.3 * composed_max + floor(&truth),
-                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
-                         {composed_max}"
+                        "{device:?} bias={bias} decode={decode} rows={rows}: fused {fused_max} \
+                         composed {composed_max}"
                     );
                     // dense weights run the composed code
-                    let a = rms_norm_linear(&x, &weight, 1e-6, &dense_lin).unwrap();
+                    let a = op(&x, &dense_lin);
                     let b = composed(&x, &weight, 1e-6, &dense_lin).unwrap();
                     assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
                 }
@@ -142,12 +203,17 @@ mod tests {
                 &device,
             )
             .unwrap();
-            for bias in [false, true] {
+            for (bias, decode) in [(false, false), (true, false), (false, true), (true, true)] {
                 let lin = linear(n, k, 5, bias, &device);
                 for size in [20000.0_f32, 30000.0] {
                     for rows in [1usize, 4, 8, 12, 16, 18] {
                         let x = activations_with_outliers(rows, k, 10 + rows as u64, size, &device);
-                        let got = rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap();
+                        let got = if decode {
+                            rms_norm_linear_decode(&x, &weight, 1e-6, &lin)
+                        } else {
+                            rms_norm_linear(&x, &weight, 1e-6, &lin)
+                        }
+                        .unwrap();
                         let want = composed(&x, &weight, 1e-6, &lin).unwrap();
                         let truth = linear_truth(&lin, &norm_truth(&x, &weight, 1e-6));
                         let (fused_max, _) = errors(&got, &truth);
@@ -155,8 +221,8 @@ mod tests {
                         assert!(
                             fused_max.is_finite()
                                 && fused_max <= 2.0 * composed_max + floor(&truth),
-                            "{device:?} bias={bias} rows={rows} outlier={size}: fused {fused_max} \
-                             composed {composed_max}"
+                            "{device:?} bias={bias} decode={decode} rows={rows} outlier={size}: \
+                             fused {fused_max} composed {composed_max}"
                         );
                     }
                 }
@@ -208,6 +274,43 @@ mod tests {
                 rms_norm_linear(&x, &f32_weight, 1e-6, &lin).unwrap();
             });
             assert_eq!(run.calls, FusedCalls::default(), "{device:?}");
+        }
+    }
+
+    /// The products of one row are fused by the decode variant only: one dispatch instead of two
+    /// (the norm and the product), and the same for two and three rows (the fused norm is slower
+    /// there) and from four rows on for both.
+    #[test]
+    fn only_the_decode_variant_fuses_the_product_of_one_row() {
+        if let Some(device) = private_gpu() {
+            let (k, n) = (256usize, 512usize);
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let lin = linear(n, k, 5, false, &device);
+            for (rows, plain, decode) in [(1usize, 2u64, 1u64), (2, 2, 2), (3, 2, 2), (4, 1, 1)] {
+                let x = activations(rows, k, 10 + rows as u64, &device);
+                let count = |f: &dyn Fn() -> Tensor| {
+                    let _ = f(); // the pipelines of the kernels exist from here on
+                    let before = encoders(&device);
+                    let _ = f();
+                    encoders(&device) - before
+                };
+                assert_eq!(
+                    count(&|| rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap()),
+                    plain,
+                    "rows={rows}: the plain op"
+                );
+                assert_eq!(
+                    count(&|| rms_norm_linear_decode(&x, &weight, 1e-6, &lin).unwrap()),
+                    decode,
+                    "rows={rows}: the decode variant"
+                );
+            }
         }
     }
 

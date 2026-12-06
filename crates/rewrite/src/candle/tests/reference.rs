@@ -28,16 +28,16 @@ const RANK: usize = 4;
 const THETA: f32 = 10_000.0;
 
 #[derive(Clone, Copy, Debug)]
-struct PackSpec {
+pub(super) struct PackSpec {
     /// 4-bit g64 projections and an 8-bit g64 embedding (else dense F32).
-    quantized: bool,
+    pub(super) quantized: bool,
     /// No `lm_head.weight`: the embedding is the head.
-    tied: bool,
+    pub(super) tied: bool,
     /// A rank-4 adapter on `q`, `v`, `o`, `down` (`alpha / rank = 2`).
-    lora: bool,
+    pub(super) lora: bool,
 }
 
-const SPECS: [PackSpec; 4] = [
+pub(super) const SPECS: [PackSpec; 4] = [
     PackSpec {
         quantized: true,
         tied: true,
@@ -98,7 +98,7 @@ fn projections() -> [(&'static str, usize, usize); 7] {
 
 /// Writes `config.json`, `model.safetensors` and, with `spec.lora`, `rewrite_lora.safetensors`
 /// plus its config into `dir`.
-fn write_tiny_pack(dir: &Path, spec: PackSpec, seed: u64) -> Qwen3Config {
+pub(super) fn write_tiny_pack(dir: &Path, spec: PackSpec, seed: u64) -> Qwen3Config {
     let cfg = tiny_config(spec);
     fs::write(
         dir.join("config.json"),
@@ -499,11 +499,11 @@ fn max_abs_diff(a: &[f32], b: &[f64]) -> (f64, f64) {
     (max, scale)
 }
 
-fn ids(rng: &mut Rng, n: usize) -> Vec<u32> {
+pub(super) fn ids(rng: &mut Rng, n: usize) -> Vec<u32> {
     (0..n).map(|_| rng.below(VOCAB) as u32).collect()
 }
 
-fn to_i32(tokens: &[u32]) -> Vec<i32> {
+pub(super) fn to_i32(tokens: &[u32]) -> Vec<i32> {
     tokens.iter().map(|&t| t as i32).collect()
 }
 

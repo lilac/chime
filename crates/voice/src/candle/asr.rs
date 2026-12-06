@@ -90,6 +90,7 @@ use chime_candle::{
     block::Qwen3Block,
     device::{Device, Tensor, default_device},
     loader::load_raw_tensors_with,
+    ops::FusionPolicy,
     profile,
 };
 
@@ -170,6 +171,21 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        Self::load_on_with(dir, cfg, device, FusionPolicy::decode())
+    }
+
+    /// [`Self::load_on`] with the fusions of the decoder chosen by the caller (tests and
+    /// benchmarks that compare them; the product's choice is [`FusionPolicy::decode`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_on`].
+    pub(super) fn load_on_with(
+        dir: &Path,
+        cfg: &VoiceModelConfig,
+        device: &Device,
+        fusion: FusionPolicy,
+    ) -> Result<(Self, AsrLoadInfo), VoiceError> {
         let _profile = profile::scope("voice load");
         // The GPU memory that the engine keeps idle after a call is bounded (the cache of the
         // allocator is shared by every engine of the process: a lower ceiling of another stays).
@@ -221,7 +237,7 @@ impl CandleAsrDevice {
         let tower = AudioTower::load(&mut raw, &mut loaded.overlays, cfg)?;
         drop(tower_span);
         let decoder_span = profile::span("decoder");
-        let decoder = Decoder::load(&mut raw, &mut loaded.overlays, cfg, device)?;
+        let decoder = Decoder::load_with(&mut raw, &mut loaded.overlays, cfg, device, fusion)?;
         drop(decoder_span);
         if tower.output_dim() != decoder.hidden() {
             return Err(VoiceError::InvalidPack(format!(

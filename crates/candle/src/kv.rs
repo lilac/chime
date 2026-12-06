@@ -643,6 +643,43 @@ impl KvArena {
         ))
     }
 
+    /// Test support: writes `value` (a NaN, for instance) into every position of every layer from
+    /// [`Self::offset`] to the end of the storage, the keys and the values, so that a kernel that
+    /// reads a position that no step has written yet (a window that is too long, a block that
+    /// reads past the end of its keys) shows it in its output. A decode that appends every
+    /// position before it reads it, which the engines do, is not affected.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a handle or a clone still sees one of the positions (they are not the owner's to
+    /// overwrite), or on a device error.
+    #[doc(hidden)]
+    pub fn poison_unwritten(&mut self, value: f32) -> Result<()> {
+        self.adopt_grown();
+        let (from, cap) = (self.offset, self.storage.cap);
+        if from >= cap {
+            return Ok(());
+        }
+        if !self.storage.positions.is_free(from, cap - from) {
+            return Err(Error::Msg(
+                "kv arena: a handle or a clone still sees the positions to poison".into(),
+            ));
+        }
+        let shape = self.shape;
+        let slices = 2 * shape.layers;
+        let device = &self.storage.device;
+        let rows = Tensor::full(
+            value,
+            (slices, shape.n_kv, cap - from, shape.head_dim),
+            device,
+        )?
+        .to_dtype(shape.dtype)?;
+        let start = u32::try_from(from)
+            .map_err(|_| Error::Msg("kv arena: the offset does not fit 32 bits".into()))?;
+        let offsets = Tensor::from_vec(vec![start; slices], slices, device)?;
+        kv_append_rows(&self.storage.data, &rows, &offsets)
+    }
+
     /// A root [`BeamKvHandle`] sharing the cached prefix (`MlxPrefixCache::to_beam_kv`): O(1), no
     /// device work. The handle sees positions `0..offset()` as they are now; later appends of the
     /// owner never change what it sees.

@@ -30,6 +30,14 @@
 //! step, one ([`crate::ops::fused_attention`]). Every call site is a function of the kit (`norm`,
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
+//!
+//! The decode step of a single sequence (one row, [`FusionPolicy::decode`]: the voice and the
+//! rewrite engines) fuses the products of that row as well, which the policy of the Pinyin engine
+//! does not (a beam step has one row only when one beam is alive, and its numbers must not depend
+//! on that): the input norm inside the QKV product, the residual add inside `o_proj` and
+//! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
+//! and the layer handle of the KV owner takes the attention in two dispatches: **6 dispatches per
+//! layer** (12 composed; 8 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
 
 use std::collections::HashSet;
 
@@ -40,8 +48,9 @@ use crate::{
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
     ops::{
-        FusionPolicy, linear_residual, norm_product_is_safe, norm_product_is_safe_from,
-        rms_norm_gate_up_swiglu, rms_norm_linear,
+        FusionPolicy, linear_residual, linear_residual_decode, norm_product_is_safe,
+        norm_product_is_safe_from, rms_norm_gate_up_swiglu, rms_norm_gate_up_swiglu_decode,
+        rms_norm_linear, rms_norm_linear_decode,
     },
     profile,
     quant::{Linear, QuantSpec},
@@ -474,6 +483,16 @@ impl Qwen3Block {
             norm_linear: self.fusion.norm_linear && self.norm_safety.qkv,
             gate_up: self.fusion.gate_up && self.norm_safety.gate_up,
             residual: self.fusion.residual,
+            one_row: self.fusion.one_row,
+        }
+    }
+
+    /// `linear_residual` or, when the policy fuses the products of one row, its decode variant.
+    fn residual_product(&self, x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+        if self.fusion.one_row {
+            linear_residual_decode(x, linear, residual)
+        } else {
+            linear_residual(x, linear, residual)
         }
     }
 
@@ -550,7 +569,7 @@ impl Qwen3Block {
             self.effective_fusion().gate_up && !active(&self.loras.gate) && !active(&self.loras.up);
         let mut post = None;
         let resid = if self.fusion.residual && !active(&self.loras.o) {
-            linear_residual(&flat, &self.o_proj, x)?
+            self.residual_product(&flat, &self.o_proj, x)?
         } else {
             let mut o = self.o_proj.forward(&flat)?;
             if let Some(stack) = &self.loras.o {
@@ -567,7 +586,12 @@ impl Qwen3Block {
 
         // Feed-forward: gate/up, silu(gate) * up, down_proj and the residual connection.
         let act = if gate_up_fused {
-            rms_norm_gate_up_swiglu(
+            let gate_up_product = if self.fusion.one_row {
+                rms_norm_gate_up_swiglu_decode
+            } else {
+                rms_norm_gate_up_swiglu
+            };
+            gate_up_product(
                 &resid,
                 &self.post_norm,
                 c.rms_eps,
@@ -591,7 +615,7 @@ impl Qwen3Block {
             silu_mul(&gate, &up)?
         };
         if self.fusion.residual && !active(&self.loras.down) {
-            return linear_residual(&act, &self.down, &resid);
+            return self.residual_product(&act, &self.down, &resid);
         }
         let mut down = self.down.forward(&act)?;
         if let Some(stack) = &self.loras.down {
@@ -619,8 +643,13 @@ impl Qwen3Block {
         // adapters of q, k and v read the normalized hidden state: with one active the norm runs
         // on its own.
         let (qkv, normed) = if self.effective_fusion().norm_linear && !adapters {
+            let qkv_product = if self.fusion.one_row {
+                rms_norm_linear_decode
+            } else {
+                rms_norm_linear
+            };
             (
-                rms_norm_linear(x, &self.input_norm, c.rms_eps, &self.qkv)?,
+                qkv_product(x, &self.input_norm, c.rms_eps, &self.qkv)?,
                 None,
             )
         } else {
@@ -848,7 +877,10 @@ mod tests {
         },
         kv::{KvArena, KvShape, RaggedStep},
         lora::{LoraAdapterLayer, LoraOverlay},
-        ops::{fused_rows, testing::counted},
+        ops::{
+            fused_rows,
+            testing::{counted, encoders, private_gpu},
+        },
         quant::AffineQTensor,
     };
 
@@ -1405,6 +1437,20 @@ mod tests {
                     residual: true,
                     ..FusionPolicy::none()
                 },
+                // the products of one row too (the decode step of a single sequence)
+                FusionPolicy::all().with_one_row(true),
+                FusionPolicy {
+                    norm_linear: true,
+                    ..FusionPolicy::none().with_one_row(true)
+                },
+                FusionPolicy {
+                    gate_up: true,
+                    ..FusionPolicy::none().with_one_row(true)
+                },
+                FusionPolicy {
+                    residual: true,
+                    ..FusionPolicy::none().with_one_row(true)
+                },
             ] {
                 block.set_fusion(policy);
                 assert_eq!(block.fusion(), policy);
@@ -1725,7 +1771,7 @@ mod tests {
                 Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
             assert_eq!(block.effective_fusion(), FusionPolicy::all());
             let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
-            for rows in [4usize, 8, 16, 17, 24, 48] {
+            for rows in [1usize, 4, 8, 16, 17, 24, 48] {
                 let mut values = noise(rows * CFG.hidden, 70 + rows as u64, 1.5);
                 for (r, row) in values.chunks_mut(CFG.hidden).enumerate() {
                     row[(17 + 31 * r) % CFG.hidden] = if r % 2 == 0 { 20000.0 } else { -20000.0 };
@@ -1745,7 +1791,7 @@ mod tests {
                     lora_scales: &[],
                 };
                 let mut got = Vec::new();
-                for policy in [FusionPolicy::all(), FusionPolicy::none()] {
+                for policy in [FusionPolicy::all().with_one_row(true), FusionPolicy::none()] {
                     block.set_fusion(policy);
                     let y = block
                         .forward(&x, &ctx, |q, k, v| {
@@ -1831,20 +1877,31 @@ mod tests {
                 }
             );
             assert_eq!(block.fusion(), FusionPolicy::all(), "what was asked");
-            // asked for, the unsafe product is the composed one, bit for bit
-            let (x, _) = inputs(8, 5, &device);
-            block.set_fusion(FusionPolicy {
-                norm_linear: true,
-                ..FusionPolicy::none()
-            });
-            let asked = run(&block, &x);
-            block.set_fusion(FusionPolicy::none());
-            let composed = run(&block, &x);
-            assert!(composed.iter().all(|v| v.is_finite()));
-            assert_eq!(
-                asked, composed,
-                "the unsafe fused product runs the composed code"
-            );
+            // asked for, the unsafe product is the composed one, bit for bit: with 8 rows and, with
+            // the products of one row fused as well, with the single row of a decode step
+            for (rows, one_row) in [(8usize, false), (1, true), (1, false)] {
+                let (x, _) = inputs(rows, 5, &device);
+                block.set_fusion(
+                    FusionPolicy {
+                        norm_linear: true,
+                        ..FusionPolicy::none()
+                    }
+                    .with_one_row(one_row),
+                );
+                assert!(
+                    !block.effective_fusion().norm_linear,
+                    "rows={rows} one_row={one_row}: the guard covers every row count"
+                );
+                let asked = run(&block, &x);
+                block.set_fusion(FusionPolicy::none());
+                let composed = run(&block, &x);
+                assert!(composed.iter().all(|v| v.is_finite()));
+                assert_eq!(
+                    asked, composed,
+                    "rows={rows} one_row={one_row}: the unsafe fused product runs the composed \
+                     code"
+                );
+            }
             // the post-attention norm: the gate/up product is not fused
             let mut raw = layer_raw("l", false, &device);
             one_large_channel(&mut raw, "l.post_attention_layernorm.weight", 2, &device);
@@ -1902,7 +1959,8 @@ mod tests {
         for device in devices() {
             let mut raw = layer_raw("l", true, &device);
             let reference = Reference::from_raw("l", &raw);
-            let block = Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
             let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
             let (x_all, rows) = inputs(8, 5, &device);
             let want = flatten(&reference.forward(&rows, 0, true, &no_lora));
@@ -1913,8 +1971,10 @@ mod tests {
                 dtype: DType::F16,
             };
             // the closure form (composed code) and the layer handle (fused q / k norm + rope +
-            // cache write on Metal)
-            for handle in [false, true] {
+            // cache write on Metal), with and without the fused products of one row (the chunks
+            // of one token are the decode step)
+            for (handle, one_row) in [(false, false), (true, false), (true, true)] {
+                block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 let mut arena = KvArena::new(shape, 4, &device).unwrap();
                 let mut got = Vec::new();
                 // prefill 5 tokens, extend by 1, then 2 (chunks of different lengths)
@@ -1938,7 +1998,66 @@ mod tests {
                     arena.commit(step).unwrap();
                     got.extend(to_f32(&y).unwrap());
                 }
-                assert_close(&format!("cached decode (handle {handle})"), &got, &want);
+                assert_close(
+                    &format!("cached decode (handle {handle}, one row {one_row})"),
+                    &got,
+                    &want,
+                );
+            }
+        }
+    }
+
+    /// A decode step of one row is six dispatches per layer with the products of one row fused
+    /// (the input norm and the QKV product, the fused q / k norm + rope + cache write, the
+    /// attention, `o_proj` and its residual, the post-attention norm with the gate/up product and
+    /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; with
+    /// `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two residual adds stay
+    /// separate (eight).
+    #[test]
+    fn a_decode_step_of_one_row_is_six_dispatches_per_layer() {
+        if let Some(device) = private_gpu() {
+            if !crate::ops::qk_rope_append::enabled() {
+                return; // a run that turned the fused attention off has more dispatches
+            }
+            let mut raw = layer_raw("l", false, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let accelerators = crate::ops::residual_fusion_allowed(&device)
+                || crate::ops::one_row_residual_everywhere();
+            for (one_row, want) in [(false, 12u64), (true, if accelerators { 6 } else { 8 })] {
+                block.set_fusion(FusionPolicy::all().with_one_row(one_row));
+                let mut arena = KvArena::new(shape, 16, &device).unwrap();
+                let (x_all, _) = inputs(10, 8, &device);
+                let mut counts = Vec::new();
+                for t in 0..10usize {
+                    let x = x_all.narrow(1, t, 1).unwrap();
+                    let step = arena.begin(1).unwrap();
+                    let pos = rope.offset(t, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let before = encoders(&device);
+                    let y = block
+                        .forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                        .unwrap();
+                    counts.push(encoders(&device) - before);
+                    arena.commit(step).unwrap();
+                    drop(y);
+                }
+                // the first step may create pipelines (no dispatch), every step has the count
+                assert!(
+                    counts.iter().all(|&c| c == want),
+                    "one row {one_row}: {counts:?}, want {want} per layer"
+                );
             }
         }
     }

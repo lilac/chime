@@ -972,5 +972,6 @@ mod fixtures;
 mod gates;
 mod invariants;
 mod memory;
+mod pipeline;
 mod synthetic;
 mod timing;

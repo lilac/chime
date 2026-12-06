@@ -14,11 +14,11 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 
 | manifest | engine | common | `[nax]` | `[legacy]` |
 |---|---|---:|---:|---:|
-| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 78 | 16 | 18 |
+| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 18 | 18 |
 | `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 42 | 41 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder | 46 | 0 | 0 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 40 | 41 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`) | 46 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
 
@@ -48,6 +48,29 @@ the residual add is fused into the product kernel only on a GPU with the acceler
 (`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
 `[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
+
+The decode step of a single sequence (the voice decoder, WS-O7B) runs the products of one row in the
+matrix-vector kernel of the fork that has the norm, the gated activation and the residual add inside
+(`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and fusion), on every GPU: the one-row kernels of the
+older recordings (`affine_qmv1`, `affine_qmv_fast`, `affine_qmv_wide_3`, the one-tile `mma` kernels with a
+fused residual of the accelerators' part) and the elementwise kernels around them (`silu`, the product, the
+reduction `argmax`) left `asr_decoder.txt`; `argmax_row` (the device argmax that leaves the token in
+memory for the next step, also the rewrite engine's greedy rule) replaced `fast_argmax` there and in
+`rewrite_lm.txt`. The two manifests were recorded again (both kinds of GPU, the recipe below with the
+tower's recordings of the earlier merge as the ones to subtract, and the product replay of the three packs
+recorded with the warm-up off, its f32 pipelines left to the tagger's manifest), and `pinyin_lm.txt`, `edit_tagger.txt`
+and `audio_tower.txt` were not touched: their engines run the same kernels (the Pinyin engine keeps the
+composed products of one row, `FusionPolicy::one_row`), which the held-out check below confirms, except for three
+pipelines of the Pinyin engine that the fork brought: its planner now runs the products of two and three rows with a
+fused residual (the `o_proj` and `down_proj` of a beam step with two or three beams, on a GPU with the accelerators)
+in the matrix-vector kernel (`affine_qmv_few_m2_r1_s2`, `_m3_`) where the simdgroup-matrix kernel was before, and the held-out
+run found them missing: they are in the `[nax]` part of `pinyin_lm.txt` now (the scores of such a step move in the
+last bits: the incremental dump of `dev60` differs from the one of the tree before the fork in all of its 295 candidate
+scores, by 0.022 at most, with the same candidates in the same order in all 59 queries: the tree before the fork built
+against this fork gives the same dump bit for bit as the tree of WS-O7B, so the products of one row of the voice and rewrite
+engines are not the cause). The third is the fused attention of a beam step with ONE beam, which the last commit of the
+fork (`6a57e605`) runs with a threadgroup per query head (`qk_rope_sdpa_ragged_float16_128_g1`, next to the `_g2` of two beams
+and more): a pipeline of every GPU, found missing by the held-out run of that fork, in the common part now.
 
 ## What the three layers do (cold start of the Metal kernels)
 

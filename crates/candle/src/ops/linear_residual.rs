@@ -18,11 +18,38 @@ use crate::{
 ///
 /// Fails on a shape, dtype or device mismatch.
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+    fused_or_composed(x, linear, residual, false)
+}
+
+/// [`linear_residual`] for the decode step of a single sequence: the product of ONE row is fused as
+/// well, with the matrix-vector kernel of the fork (`K` a multiple of 32, any `N`, every bit
+/// width, the sum formed in `f32` and rounded once), on every GPU
+/// ([`super::one_row_residual_everywhere`]: the matrix-vector kernel is the same on the GPUs
+/// without accelerators, and the reason for which [`super::residual_fusion_allowed`] keeps the
+/// residual of more rows composed there, the near ties of the beam search of the Pinyin model, is
+/// not one of a greedy decode). Two rows and more are the same as [`linear_residual`].
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn linear_residual_decode(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+    fused_or_composed(x, linear, residual, super::one_row_ops().residual)
+}
+
+fn fused_or_composed(
+    x: &Tensor,
+    linear: &Linear,
+    residual: &Tensor,
+    one_row: bool,
+) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
         && super::fusable(x)
-        && super::fused_rows().residual.contains(super::rows_of(x))
-        && super::residual_fusion_allowed(x.device())
+        && super::fused_rows()
+            .residual
+            .wants(super::rows_of(x), one_row)
+        && ((one_row && super::rows_of(x) == 1 && super::one_row_residual_everywhere())
+            || super::residual_fusion_allowed(x.device()))
         && residual.dims().last() == Some(&w.dims().0)
     {
         let fusion = Fusion::new().residual(residual);
@@ -66,8 +93,11 @@ mod tests {
             testing::{devices, to_f32},
         },
         ops::{
-            FusedCalls, fused_rows,
-            testing::{activations, counted, dense, errors, floor, linear, linear_truth},
+            FusedCalls, fused_rows, one_row_residual_everywhere, residual_fusion_allowed,
+            testing::{
+                activations, counted, dense, encoders, errors, floor, linear, linear_truth,
+                private_gpu,
+            },
         },
     };
 
@@ -107,13 +137,21 @@ mod tests {
     fn matches_the_composed_code() {
         for device in devices() {
             let (k, n) = (384usize, 256usize);
-            for bias in [false, true] {
+            for (bias, decode) in [(false, false), (true, false), (false, true), (true, true)] {
                 let lin = linear(n, k, 9, bias, &device);
                 let dense_lin = dense(&lin, &device);
+                let op = |x: &Tensor, lin: &Linear, residual: &Tensor| {
+                    if decode {
+                        linear_residual_decode(x, lin, residual)
+                    } else {
+                        linear_residual(x, lin, residual)
+                    }
+                    .unwrap()
+                };
                 for rows in [1usize, 2, 5, 8, 12, 18, 24, 48, 49] {
                     let x = activations(rows, k, 50 + rows as u64, &device);
                     let residual = activations(rows, n, 60 + rows as u64, &device);
-                    let got = linear_residual(&x, &lin, &residual).unwrap();
+                    let got = op(&x, &lin, &residual);
                     let want = composed(&x, &lin, &residual).unwrap();
                     assert_eq!((got.dims(), got.dtype()), (&[1, rows, n][..], DType::F16));
                     if device.is_cpu() {
@@ -133,13 +171,55 @@ mod tests {
                     let (composed_max, _) = errors(&want, &truth);
                     assert!(
                         fused_max <= 1.3 * composed_max + floor(&truth),
-                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
-                         {composed_max}"
+                        "{device:?} bias={bias} decode={decode} rows={rows}: fused {fused_max} \
+                         composed {composed_max}"
                     );
-                    let a = linear_residual(&x, &dense_lin, &residual).unwrap();
+                    let a = op(&x, &dense_lin, &residual);
                     let b = composed(&x, &dense_lin, &residual).unwrap();
                     assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
                 }
+            }
+        }
+    }
+
+    /// The product of one row and its residual are one dispatch in the decode variant (on every
+    /// GPU, unless the environment asks for the rule of more rows), two in the plain op; from two
+    /// rows on both are one dispatch where the GPU fuses the residual at all
+    /// ([`residual_fusion_allowed`]).
+    #[test]
+    fn only_the_decode_variant_fuses_the_product_of_one_row() {
+        if let Some(device) = private_gpu() {
+            let (k, n) = (384usize, 256usize);
+            let lin = linear(n, k, 9, false, &device);
+            let fused = residual_fusion_allowed(&device);
+            let one_row = if one_row_residual_everywhere() || fused {
+                1
+            } else {
+                2
+            };
+            for (rows, plain, decode) in [
+                (1usize, 2u64, one_row),
+                (2, if fused { 1 } else { 2 }, if fused { 1 } else { 2 }),
+                (8, if fused { 1 } else { 2 }, if fused { 1 } else { 2 }),
+            ] {
+                let x = activations(rows, k, 50 + rows as u64, &device);
+                let residual = activations(rows, n, 60 + rows as u64, &device);
+                let count = |f: &dyn Fn() -> Tensor| {
+                    let _ = f(); // the pipelines of the kernels exist from here on
+                    let before = encoders(&device);
+                    let _ = f();
+                    encoders(&device) - before
+                };
+                assert_eq!(
+                    count(&|| linear_residual(&x, &lin, &residual).unwrap()),
+                    plain,
+                    "rows={rows}: the plain op"
+                );
+                assert_eq!(
+                    count(&|| linear_residual_decode(&x, &lin, &residual).unwrap()),
+                    decode,
+                    "rows={rows}: the decode variant"
+                );
             }
         }
     }

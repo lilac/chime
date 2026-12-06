@@ -19,6 +19,7 @@
 //! two, so it follows the greedy path of the `bf16` engine wherever that engine is not within its
 //! own rounding noise of a tie (see `tests.rs` for the measured agreement).
 
+mod ahead;
 mod kv;
 mod layer;
 mod lm;
