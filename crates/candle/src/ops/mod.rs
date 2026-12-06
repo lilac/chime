@@ -631,11 +631,18 @@ pub(crate) mod testing {
 
     /// How many encoders (one per kernel launch) the queue of `device` has handed out so far (zero
     /// on the CPU): the difference around a call is the number of dispatches it made.
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn encoders(device: &Device) -> u64 {
         match device {
             Device::Metal(d) => d.encoders_acquired(),
             _ => 0,
         }
+    }
+
+    /// Non-Apple builds have no GPU queue to count.
+    #[cfg(not(target_vendor = "apple"))]
+    pub(crate) fn encoders(_device: &Device) -> u64 {
+        0
     }
 
     /// f64 `rms_norm(x) * weight` rows.
