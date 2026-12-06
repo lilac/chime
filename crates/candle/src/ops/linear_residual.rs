@@ -61,7 +61,9 @@ fn fused_or_composed(
         if let Some(fusion) = fusion
             && w.fused_kernel_available(x, &fusion)
         {
-            return w.matmul_t_fused(x, &fusion);
+            let y = w.matmul_t_fused(x, &fusion)?;
+            super::record(super::FusedOp::Residual);
+            return Ok(y);
         }
     }
     composed(x, linear, residual)
@@ -91,12 +93,45 @@ mod tests {
             testing::{devices, to_f32},
         },
         ops::{
-            one_row_residual_everywhere, residual_fusion_allowed,
+            FusedCalls, fused_rows, one_row_residual_everywhere, residual_fusion_allowed,
             testing::{
-                activations, dense, encoders, errors, floor, linear, linear_truth, private_gpu,
+                activations, counted, dense, encoders, errors, floor, linear, linear_truth,
+                private_gpu,
             },
         },
     };
+
+    /// On a GPU with the accelerators (or where the environment asks for the fusion) the fused
+    /// kernel is what runs, one per call from 2 rows (`FusedRows`) up to the 48 rows that the
+    /// kernels of every GPU cover; on the other GPUs, on the CPU, for one row and for a dense
+    /// projection the composed code runs (see the same test of `rms_norm_linear`).
+    #[test]
+    fn the_fused_kernel_runs_where_it_covers_the_product() {
+        for device in devices() {
+            let (k, n) = (384usize, 256usize);
+            for bias in [false, true] {
+                let lin = linear(n, k, 9, bias, &device);
+                for rows in [1usize, 2, 3, 5, 8, 12, 18, 24, 48] {
+                    let x = activations(rows, k, 50 + rows as u64, &device);
+                    let residual = activations(rows, n, 60 + rows as u64, &device);
+                    let run = counted(&device, || linear_residual(&x, &lin, &residual).unwrap());
+                    let products = usize::from(fused_rows().residual.contains(rows));
+                    assert!(
+                        run.residual_is(products) && run.calls.total() == run.calls.residual,
+                        "{device:?} bias={bias} rows={rows}: {:?}",
+                        run.calls
+                    );
+                }
+            }
+            let lin = linear(n, k, 9, false, &device);
+            let x = activations(8, k, 70, &device);
+            let residual = activations(8, n, 71, &device);
+            let run = counted(&device, || {
+                linear_residual(&x, &dense(&lin, &device), &residual).unwrap()
+            });
+            assert_eq!(run.calls, FusedCalls::default(), "{device:?} dense");
+        }
+    }
 
     #[test]
     fn matches_the_composed_code() {

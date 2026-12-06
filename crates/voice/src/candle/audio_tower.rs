@@ -1284,7 +1284,12 @@ mod tests {
         sync::{Arc, Mutex, MutexGuard, OnceLock},
     };
 
-    use chime_candle::{device::select, loader::load_raw_tensors, quant::AffineQTensor};
+    use chime_candle::{
+        device::select,
+        loader::load_raw_tensors,
+        ops::{FusedCalls, fused_calls, has_accelerators, residual_fusion_allowed},
+        quant::AffineQTensor,
+    };
     use chime_nn::ComputeDevice;
     use serde_json::Value;
 
@@ -1338,6 +1343,63 @@ mod tests {
 
     fn device_name(device: &Device) -> &'static str {
         chime_candle::device::name(device)
+    }
+
+    /// Runs `work` and returns its result with the fused kernels it ran on this thread (the tower
+    /// runs on the thread of the test) and whether the GPU allowed the fused residual add before
+    /// and after it (the accelerator kernels that cannot be built turn the accelerators off at
+    /// their first product: the first work of such a process can see the answer change).
+    fn fused_during<R>(device: &Device, work: impl FnOnce() -> R) -> (R, FusedCalls, [bool; 2]) {
+        let before = fused_calls();
+        let allowed_before = residual_fusion_allowed(device);
+        let out = work();
+        (
+            out,
+            fused_calls().since(before),
+            [allowed_before, residual_fusion_allowed(device)],
+        )
+    }
+
+    /// What the fused products of a tower without adapters did on `device` (`ran`): never a norm
+    /// product (the tower has layer norms), nothing at all on the CPU, and on a GPU the first
+    /// feed-forward projection ran `ops::linear_gelu` and, where the GPU fuses the residual add,
+    /// the attention output and the second projection ran `ops::linear_residual`. The composed
+    /// tower gives the same features up to rounding, so only the count can tell that the tower
+    /// reaches the fused ops (`positive`: false for a pack whose projections carry adapters).
+    fn assert_tower_fused(
+        what: &str,
+        device: &Device,
+        positive: bool,
+        (ran, allowed): (FusedCalls, [bool; 2]),
+    ) {
+        assert_eq!(
+            (ran.norm_linear, ran.gate_up),
+            (0, 0),
+            "{what}: the tower has no RMS norm products"
+        );
+        if !device.is_metal() {
+            assert_eq!(ran, FusedCalls::default(), "{what}: the CPU fuses nothing");
+            return;
+        }
+        if !positive {
+            return;
+        }
+        if std::env::var_os("CHIME_CANDLE_FUSION_ROWS").is_some() {
+            eprintln!("SKIP the count of {what}: CHIME_CANDLE_FUSION_ROWS changes the row ranges");
+            return;
+        }
+        assert!(ran.gelu > 0, "{what}: no fused GELU product ran ({ran:?})");
+        if !allowed[0] {
+            assert_eq!(
+                ran.residual, 0,
+                "{what}: the residual add is not fused here"
+            );
+        } else if allowed[1] {
+            assert!(
+                ran.residual > 0,
+                "{what}: no fused residual product ran ({ran:?})"
+            );
+        }
     }
 
     struct Fixtures {
@@ -1707,20 +1769,31 @@ mod tests {
                 let single = to_act(&unit[&format!("enc.{tag}.x_single")], &tower);
                 let mask = to_act(&unit[&format!("enc.{tag}.mask")], &tower);
                 let mut board = Board::default();
-                for &li in &layer_list {
-                    for (kind, input, m) in [("single", &single, None), ("masked", &x, Some(&mask))]
-                    {
-                        let (attn_h, out) = tower.encoder_layer(li, input, m).unwrap();
-                        for (what, got) in [("attn_h", &attn_h), ("out", &out)] {
-                            let name = format!("enc.{tag}.l{li}.{kind}.{what}");
-                            let verdict = judge_unit(fx, &name, got, &unit[&name]);
-                            board.record(&name, verdict);
+                let ((), ran, allowed) = fused_during(&device, || {
+                    for &li in &layer_list {
+                        for (kind, input, m) in
+                            [("single", &single, None), ("masked", &x, Some(&mask))]
+                        {
+                            let (attn_h, out) = tower.encoder_layer(li, input, m).unwrap();
+                            for (what, got) in [("attn_h", &attn_h), ("out", &out)] {
+                                let name = format!("enc.{tag}.l{li}.{kind}.{what}");
+                                let verdict = judge_unit(fx, &name, got, &unit[&name]);
+                                board.record(&name, verdict);
+                            }
                         }
                     }
-                }
+                });
                 board.finish(
                     &format!("encoder layers {tag} on {}", device_name(&device)),
                     12,
+                );
+                // the inputs have the rows of one and of two windows (104 and 208): the fused
+                // kernels that cover so many rows are the ones of the neural accelerators
+                assert_tower_fused(
+                    &format!("encoder layers {tag} on {}", device_name(&device)),
+                    &device,
+                    tag != "pro-lora" && has_accelerators(&device),
+                    (ran, allowed),
                 );
             }
         }
@@ -1745,18 +1818,30 @@ mod tests {
             for (tag, pack) in packs(fx) {
                 let tower = tower(&pack, &device);
                 let mut board = Board::default();
-                for (&t, &rows) in ENCODE_LENGTHS.iter().zip(&ENCODE_ROWS) {
-                    let mel = &unit[&format!("encode.mel_T{t}")];
-                    let got = tower.encode(mel).unwrap();
-                    assert_eq!(got.dims(), [rows, tower.output_dim()], "T = {t}");
-                    assert_eq!(got.dtype(), tower.dtype());
-                    let name = format!("encode.{tag}.T{t}");
-                    let verdict = judge_unit(fx, &name, &got, &unit[&name]);
-                    board.record(&name, verdict);
-                }
+                let ((), ran, allowed) = fused_during(&device, || {
+                    for (&t, &rows) in ENCODE_LENGTHS.iter().zip(&ENCODE_ROWS) {
+                        let mel = &unit[&format!("encode.mel_T{t}")];
+                        let got = tower.encode(mel).unwrap();
+                        assert_eq!(got.dims(), [rows, tower.output_dim()], "T = {t}");
+                        assert_eq!(got.dtype(), tower.dtype());
+                        let name = format!("encode.{tag}.T{t}");
+                        let verdict = judge_unit(fx, &name, &got, &unit[&name]);
+                        board.record(&name, verdict);
+                    }
+                });
                 board.finish(
                     &format!("whole tower {tag} on {}", device_name(&device)),
                     ENCODE_LENGTHS.len(),
+                );
+                eprintln!(
+                    "fused products of the whole tower {tag} on {}: {ran:?}",
+                    device_name(&device)
+                );
+                assert_tower_fused(
+                    &format!("whole tower {tag} on {}", device_name(&device)),
+                    &device,
+                    tag != "pro-lora",
+                    (ran, allowed),
                 );
             }
         }
@@ -2243,12 +2328,27 @@ mod tests {
         .unwrap()
     }
 
-    /// Inserts `{prefix}.weight` (+ `.scales` / `.biases` when `bits < 16`) and the bias.
+    /// Inserts `{prefix}.weight` (+ `.scales` / `.biases` when `bits < 16`) and the bias, quantized
+    /// in groups of 32.
     fn put_linear(
         raw: &mut RawTensors,
         prefix: &str,
         (n, k): (usize, usize),
         bits: i32,
+        bias: bool,
+        seed: u64,
+        device: &Device,
+    ) {
+        put_linear_group(raw, prefix, (n, k), (bits, 32), bias, seed, device);
+    }
+
+    /// [`put_linear`] with the quantization `(bits, group size)` of the caller (the shipped packs
+    /// use groups of 64).
+    fn put_linear_group(
+        raw: &mut RawTensors,
+        prefix: &str,
+        (n, k): (usize, usize),
+        (bits, group): (i32, usize),
         bias: bool,
         seed: u64,
         device: &Device,
@@ -2262,7 +2362,7 @@ mod tests {
         .to_dtype(DType::F16)
         .unwrap();
         if bits < 16 {
-            let q = AffineQTensor::quantize(&w, bits as usize, 32).unwrap();
+            let q = AffineQTensor::quantize(&w, bits as usize, group).unwrap();
             raw.insert(
                 format!("{prefix}.weight"),
                 q.weight().to_device(device).unwrap(),
@@ -2522,6 +2622,155 @@ mod tests {
             assert_eq!((cache.state().windows(), cache.state().mel_max()), (2, 1.2));
             cache.reset();
             assert_eq!(cache.state(), CacheState::default());
+        }
+    }
+
+    /// Whether a work that should have run `products` residual products ran as many of them as the
+    /// GPU can fuse: that many where it allows the fused residual add, none on the CPU and where it
+    /// does not, and anything between when the answer changed during the work (see
+    /// [`fused_during`]).
+    fn residual_ran(device: &Device, ran: FusedCalls, allowed: [bool; 2], products: usize) -> bool {
+        let fused = |allowed: bool| {
+            if device.is_metal() && allowed {
+                products
+            } else {
+                0
+            }
+        };
+        (fused(allowed[1])..=fused(allowed[0])).contains(&ran.residual)
+    }
+
+    /// The call sites of the fused products of the tower, without model files: an encoder layer of
+    /// quantized projections with widths that the fused kernels of every GPU cover (128 and 256)
+    /// runs the GELU of its first feed-forward projection and its two residual adds inside the
+    /// products and gives the features of the composed layer up to rounding, a projection that
+    /// carries an adapter runs the composed code (and only that one), and the composed layer runs
+    /// none. The composed layer gives the same features, so only the count tells that the layer
+    /// reaches the fused ops.
+    #[test]
+    fn an_encoder_layer_runs_its_epilogues_inside_the_products() {
+        let (d, ffn, heads) = (128usize, 256usize, 2usize);
+        for device in devices() {
+            let dtype = activation_dtype(&device);
+            let spec = Some(QuantSpec::new(4, 64));
+            let layer_raw = || {
+                let mut raw = RawTensors::new();
+                let p = "audio_tower.layers.0";
+                for (j, name) in ["q_proj", "k_proj", "v_proj", "out_proj"]
+                    .iter()
+                    .enumerate()
+                {
+                    let prefix = format!("{p}.self_attn.{name}");
+                    put_linear_group(
+                        &mut raw,
+                        &prefix,
+                        (d, d),
+                        (4, 64),
+                        true,
+                        100 + j as u64,
+                        &device,
+                    );
+                }
+                put_linear_group(
+                    &mut raw,
+                    &format!("{p}.fc1"),
+                    (ffn, d),
+                    (4, 64),
+                    true,
+                    150,
+                    &device,
+                );
+                put_linear_group(
+                    &mut raw,
+                    &format!("{p}.fc2"),
+                    (d, ffn),
+                    (4, 64),
+                    true,
+                    160,
+                    &device,
+                );
+                for (j, name) in ["self_attn_layer_norm", "final_layer_norm"]
+                    .iter()
+                    .enumerate()
+                {
+                    let w: Vec<f32> = noise(d, 200 + j as u64, 0.2)
+                        .iter()
+                        .map(|v| 1.0 + v)
+                        .collect();
+                    raw.insert(format!("{p}.{name}.weight"), f16_tensor(&w, &[d], &device));
+                    raw.insert(
+                        format!("{p}.{name}.bias"),
+                        f16_tensor(&noise(d, 210 + j as u64, 0.1), &[d], &device),
+                    );
+                }
+                raw
+            };
+            // a layer with an adapter (rank 2) on the projection `name`, or none
+            let load = |adapter: Option<(&str, usize, usize)>| {
+                let mut overlays = OverlayMap::new();
+                if let Some((name, n_in, n_out)) = adapter {
+                    let a = f16_tensor(&noise(2 * n_in, 21, 0.3), &[2, n_in], &device);
+                    let b = f16_tensor(&noise(n_out * 2, 22, 0.3), &[n_out, 2], &device);
+                    overlays.insert(
+                        format!("audio_tower.layers.0.{name}"),
+                        vec![LoraOverlay::from_raw(&a, &b, dtype).unwrap()],
+                    );
+                }
+                EncoderLayer::load(&mut layer_raw(), &mut overlays, 0, spec, dtype).unwrap()
+            };
+            let fused = load(None);
+            let mut composed = load(None);
+            for lin in [&mut composed.out, &mut composed.fc1, &mut composed.fc2] {
+                lin.fused = None;
+            }
+            let metal = usize::from(device.is_metal());
+            for rows in [4usize, 8, 24] {
+                let x = f16_tensor(&noise(rows * d, 9, 1.0), &[1, rows, d], &device)
+                    .to_dtype(dtype)
+                    .unwrap();
+                let name = device_name(&device);
+                let (want, ran, _) =
+                    fused_during(&device, || composed.forward(&x, None, heads).unwrap());
+                assert_eq!(
+                    ran,
+                    FusedCalls::default(),
+                    "{name} rows={rows}: the composed layer"
+                );
+                let (got, ran, allowed) =
+                    fused_during(&device, || fused.forward(&x, None, heads).unwrap());
+                assert!(
+                    (ran.gelu, ran.norm_linear, ran.gate_up) == (metal, 0, 0)
+                        && residual_ran(&device, ran, allowed, 2),
+                    "{name} rows={rows}: ran {ran:?}, expected one fused GELU and two residual \
+                     products"
+                );
+                for (a, b, what) in [
+                    (&got.0, &want.0, "after the attention"),
+                    (&got.1, &want.1, "out"),
+                ] {
+                    let (max, rel) = gap(a, b);
+                    assert!(
+                        rel < same_math(&device),
+                        "{name} rows={rows} {what}: max {max:.3e} rel {rel:.3e}"
+                    );
+                }
+                // an adapter keeps the fused op of its projection out, and only that one
+                for (adapter, gelu, residual) in [
+                    (("fc1", d, ffn), 0, 2),
+                    (("self_attn.out_proj", d, d), metal, 1),
+                    (("fc2", ffn, d), metal, 1),
+                ] {
+                    let layer = load(Some(adapter));
+                    let (_, ran, allowed) =
+                        fused_during(&device, || layer.forward(&x, None, heads).unwrap());
+                    assert!(
+                        ran.gelu == gelu && residual_ran(&device, ran, allowed, residual),
+                        "{name} rows={rows} adapter on {}: ran {ran:?}, expected {gelu} fused \
+                         GELU and {residual} residual products",
+                        adapter.0
+                    );
+                }
+            }
         }
     }
 

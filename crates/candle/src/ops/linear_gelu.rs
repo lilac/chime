@@ -31,7 +31,9 @@ pub fn linear_gelu(x: &Tensor, linear: &Linear) -> Result<Tensor> {
         if let Some(fusion) = fusion
             && w.fused_kernel_available(x, &fusion)
         {
-            return w.matmul_t_fused(x, &fusion);
+            let y = w.matmul_t_fused(x, &fusion)?;
+            super::record(super::FusedOp::Gelu);
+            return Ok(y);
         }
     }
     composed(x, linear)
@@ -60,7 +62,10 @@ mod tests {
             DType,
             testing::{devices, to_f32},
         },
-        ops::testing::{activations, dense, errors, floor, linear, linear_truth},
+        ops::{
+            FusedCalls, fused_rows,
+            testing::{activations, counted, dense, errors, floor, linear, linear_truth},
+        },
     };
 
     /// The exact GELU `x (1 + erf(x / sqrt(2))) / 2` in f64 (the series of erf: the arguments are
@@ -73,6 +78,36 @@ mod tests {
             sum += term / f64::from(2 * n + 1);
         }
         0.5 * x * (1.0 + 2.0 / std::f64::consts::PI.sqrt() * sum)
+    }
+
+    /// On a GPU the fused kernel is what runs: one per call from 4 rows (`FusedRows`) up to the 48
+    /// rows that the kernels of every GPU cover (K = 384, a multiple of 128), none below, on the
+    /// CPU or for a dense projection (see the same test of `rms_norm_linear`).
+    #[test]
+    fn the_fused_kernel_runs_where_it_covers_the_product() {
+        for device in devices() {
+            let (k, n) = (384usize, 256usize);
+            for bias in [false, true] {
+                let lin = linear(n, k, 13, bias, &device);
+                for rows in [1usize, 2, 3, 4, 5, 8, 12, 24, 48] {
+                    let x = activations(rows, k, 80 + rows as u64, &device);
+                    let run = counted(&device, || linear_gelu(&x, &lin).unwrap());
+                    let want = usize::from(device.is_metal() && fused_rows().gelu.contains(rows));
+                    assert_eq!(
+                        run.calls,
+                        FusedCalls {
+                            gelu: want,
+                            ..FusedCalls::default()
+                        },
+                        "{device:?} bias={bias} rows={rows}"
+                    );
+                }
+            }
+            let lin = linear(n, k, 13, false, &device);
+            let x = activations(8, k, 90, &device);
+            let run = counted(&device, || linear_gelu(&x, &dense(&lin, &device)).unwrap());
+            assert_eq!(run.calls, FusedCalls::default(), "{device:?} dense");
+        }
     }
 
     #[test]

@@ -45,7 +45,7 @@ use std::{path::PathBuf, time::Instant};
 use chime_candle::{
     device::{DType, Device, Tensor, default_device, name, synchronize},
     kv::{BeamKvHandle, KvArena, RaggedStep},
-    ops::FusionPolicy,
+    ops::{FusionPolicy, fused_calls},
 };
 use model::{CFG, Model};
 
@@ -410,9 +410,10 @@ fn set_accelerators(_: Option<bool>) {}
 
 /// `ab [--kv ..] [--cases ..] [--policies all,none,..] [--iters N]`: the step with several fusion
 /// policies, one iteration of each in turn (the p10 / p50 of every policy and its ratio to the
-/// first). A policy `nax0:all` runs `all` with the kernels for the neural accelerators off and
-/// `nax1:all` with them on (the others follow `CANDLE_METAL_DISABLE_NAX`), so that those kernels
-/// are compared in the same process, one step after the other. The residual add is fused only with
+/// first; a `#` line after each case says how many fused kernels one step of every policy runs).
+/// A policy `nax0:all` runs `all` with the kernels for the neural accelerators off and `nax1:all`
+/// with them on (the others follow `CANDLE_METAL_DISABLE_NAX`), so that those kernels are
+/// compared in the same process, one step after the other. The residual add is fused only with
 /// the accelerators on (`ops::residual_fusion_allowed`), so `nax0:all` runs it composed; set
 /// `CHIME_CANDLE_FUSION=residual` (any value, read once per process) to fuse it with them off too.
 fn ab() {
@@ -484,6 +485,25 @@ fn ab() {
             let parents = parents_for(&model, &root, kind, b, &ids);
             let refs: Vec<&BeamKvHandle> = parents.iter().collect();
             let toks = prompt(refs.len());
+            // the fused kernels that one step of each policy runs: two policies that run the same
+            // ones measure nothing, and a hook that stopped reaching its op would not show in the
+            // times of a comparison between them until somebody asks why they are equal
+            let counts: Vec<String> = policies
+                .iter()
+                .map(|(name, policy, accelerators)| {
+                    for block in &mut model.blocks {
+                        block.set_fusion(*policy);
+                    }
+                    set_accelerators(*accelerators);
+                    let before = fused_calls();
+                    std::hint::black_box(model.step_beams(&refs, &toks, &ids, false));
+                    let ran = fused_calls().since(before);
+                    format!(
+                        "{name}: norm_linear {} gate_up {} residual {}",
+                        ran.norm_linear, ran.gate_up, ran.residual
+                    )
+                })
+                .collect();
             let (p, quiet) = quiet_gate(&device, &mut best_probe);
             let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); policies.len()];
             for i in 0..iters + 40 {
@@ -517,6 +537,10 @@ fn ab() {
                     percentile(s, 0.5) / base
                 );
             }
+            println!(
+                "# {kind} B={b} KV={kv}: fused kernels in one step, {}",
+                counts.join("; ")
+            );
             drop(arena.reset());
         }
     }

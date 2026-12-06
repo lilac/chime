@@ -47,6 +47,14 @@
 //! and the fused code in one process. Kernels that need `unsafe` would live here, with a `SAFETY`
 //! comment and a test.
 //!
+//! Every fused op falls back to the composed code, so a result that is right says nothing about
+//! which of the two ran: a hook that stops reaching an op, an op whose condition stopped holding or
+//! a kernel that the fork stopped covering all leave every numerical test green and cost the speed
+//! that the fusion exists for. [`fused_calls`] counts, per thread, the fused kernels that the four
+//! block ops have run; the tests of the ops, of the block, of the real-model goldens and of the
+//! audio tower assert on it that the fused path is the one that ran. (The attention ops count
+//! process wide with their own `calls()`.)
+//!
 //! Numerics: the kernels keep the normalized activations, the products and the activations in `f32`
 //! and round once (the neural-accelerator kernels of the M5 multiply in `f16`, like they do for a
 //! plain product); the composed code rounds to the activation dtype after every operation. The two
@@ -205,6 +213,91 @@ fn rows_of(x: &crate::device::Tensor) -> usize {
 /// there.
 fn fusable(x: &crate::device::Tensor) -> bool {
     x.dtype() != crate::device::DType::BF16
+}
+
+/// How many fused kernels of each of the four block ops a thread has run: what [`fused_calls`]
+/// returns. All zero where no op fuses (the CPU, `bf16`, dense weights, a number of rows outside
+/// [`FusedRows`], an adapter on the projection, a GPU without a kernel for the shape, a fusion
+/// switched off).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FusedCalls {
+    /// [`rms_norm_linear`]: input norm + fused QKV projection.
+    pub norm_linear: usize,
+    /// [`rms_norm_gate_up_swiglu`]: post-attention norm + gate/up projection + `SwiGLU`.
+    pub gate_up: usize,
+    /// [`linear_residual`]: `o_proj` or `down_proj` + the residual connection (and the attention
+    /// output and the second feed-forward projection of the audio tower).
+    pub residual: usize,
+    /// [`linear_gelu`]: the first feed-forward projection of the audio tower + GELU.
+    pub gelu: usize,
+}
+
+impl FusedCalls {
+    /// What was counted since `earlier`, a count that the same thread returned before.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> Self {
+        Self {
+            norm_linear: self.norm_linear.saturating_sub(earlier.norm_linear),
+            gate_up: self.gate_up.saturating_sub(earlier.gate_up),
+            residual: self.residual.saturating_sub(earlier.residual),
+            gelu: self.gelu.saturating_sub(earlier.gelu),
+        }
+    }
+
+    /// The fused kernels of every op together.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.norm_linear + self.gate_up + self.residual + self.gelu
+    }
+}
+
+thread_local! {
+    static CALLS: std::cell::Cell<FusedCalls> = const {
+        std::cell::Cell::new(FusedCalls { norm_linear: 0, gate_up: 0, residual: 0, gelu: 0 })
+    };
+}
+
+/// The fused kernels that the ops [`rms_norm_linear`], [`rms_norm_gate_up_swiglu`],
+/// [`linear_residual`] and [`linear_gelu`] have run **on the calling thread** since it started
+/// (take a count before and after a piece of work and subtract: [`FusedCalls::since`]).
+///
+/// Per thread and not process wide like the `calls()` of the attention ops, because what a test
+/// needs is the work of the code it runs, and the tests of one process run in parallel threads that
+/// call the ops directly: a process wide count of a block test could be moved by an op test, and a
+/// block that had lost its hook would pass. The ops encode their kernels on the thread that calls
+/// them, which is where the work of an engine call or a test is done.
+///
+/// An op counts a kernel when it asked the fork for the fused product (the fork says that it has a
+/// kernel for it) and the product came back. The one case in which that is not the kernel that was
+/// planned is the first accelerator product of a process whose neural-accelerator kernels do not
+/// build (`CANDLE_METAL_NAX_FAIL_BUILD` simulates it): the fork runs that product with the kernels
+/// of the other GPUs, or as separate operations where they have none for the shape, and turns the
+/// accelerators off from then on (so [`residual_fusion_allowed`] changes its answer); the tests
+/// allow for it.
+#[must_use]
+pub fn fused_calls() -> FusedCalls {
+    CALLS.get()
+}
+
+/// The ops whose fused kernels [`fused_calls`] counts.
+#[derive(Debug, Clone, Copy)]
+enum FusedOp {
+    NormLinear,
+    GateUp,
+    Residual,
+    Gelu,
+}
+
+/// Counts one fused kernel of `op` on this thread.
+fn record(op: FusedOp) {
+    let mut calls = CALLS.get();
+    match op {
+        FusedOp::NormLinear => calls.norm_linear += 1,
+        FusedOp::GateUp => calls.gate_up += 1,
+        FusedOp::Residual => calls.residual += 1,
+        FusedOp::Gelu => calls.gelu += 1,
+    }
+    CALLS.set(calls);
 }
 
 use std::sync::{
@@ -379,17 +472,22 @@ fn explicit_fusion() -> bool {
     *EXPLICIT.get_or_init(|| std::env::var_os("CHIME_CANDLE_FUSION").is_some())
 }
 
-/// Whether `device` is a GPU that the kernels for the neural accelerators run on.
+/// Whether `device` is a GPU that the kernels for the neural accelerators run on (the M5 family on
+/// a system with Metal 4, unless `CANDLE_METAL_DISABLE_NAX` or a failure to build their kernels
+/// turned them off). Their fused kernels cover far more products than the ones that every GPU has,
+/// which stop at a few dozen rows (see the docs of the ops).
+#[must_use]
 #[cfg(target_vendor = "apple")]
-fn has_accelerators(device: &Device) -> bool {
+pub fn has_accelerators(device: &Device) -> bool {
     device
         .as_metal_device()
         .is_ok_and(|metal| candle_metal_kernels::nax_supported(metal.device()))
 }
 
 /// Non-Apple builds have no GPU.
+#[must_use]
 #[cfg(not(target_vendor = "apple"))]
-fn has_accelerators(_device: &Device) -> bool {
+pub fn has_accelerators(_device: &Device) -> bool {
     false
 }
 
@@ -553,6 +651,7 @@ impl Default for FusionPolicy {
 pub(crate) mod testing {
     //! Helpers of the tests of the fused ops: affine-quantized projections and the f64 truth.
 
+    use super::{FusedCalls, fused_calls, residual_fusion_allowed};
     use crate::{
         device::{
             DType, Device, Tensor,
@@ -561,6 +660,46 @@ pub(crate) mod testing {
         loader::RawTensors,
         quant::{AffineQTensor, Linear, QuantSpec},
     };
+
+    /// What a piece of work made the calling thread's fused kernels do ([`counted`]).
+    pub(crate) struct Counted<R> {
+        /// What the work returned.
+        pub out: R,
+        /// The fused kernels that ran while it did.
+        pub calls: FusedCalls,
+        /// Whether the work ran on a GPU (the CPU never fuses).
+        metal: bool,
+        /// Whether the GPU allowed the fused residual add before the work and after it.
+        residual_allowed: (bool, bool),
+    }
+
+    /// Runs `work` and returns what it returned with the fused kernels it ran on this thread. The
+    /// answer to "is the residual add fused on this GPU" is taken before and after: the
+    /// neural-accelerator kernels that fail to build (`CANDLE_METAL_NAX_FAIL_BUILD` simulates a
+    /// system that cannot build them) turn the accelerators off at their first product, so the
+    /// first work of a process can see it change.
+    pub(crate) fn counted<R>(device: &Device, work: impl FnOnce() -> R) -> Counted<R> {
+        let before = fused_calls();
+        let allowed_before = residual_fusion_allowed(device);
+        let out = work();
+        Counted {
+            out,
+            calls: fused_calls().since(before),
+            metal: device.is_metal(),
+            residual_allowed: (allowed_before, residual_fusion_allowed(device)),
+        }
+    }
+
+    impl<R> Counted<R> {
+        /// Whether the work ran `products` residual products that the GPU can fuse: that many where
+        /// it allows the fused residual add and fuses at all, none on the CPU and where the
+        /// residual add is not fused, and between the two when the answer changed during the work.
+        pub(crate) fn residual_is(&self, products: usize) -> bool {
+            let (before, after) = self.residual_allowed;
+            let fused = |allowed: bool| if self.metal && allowed { products } else { 0 };
+            (fused(after)..=fused(before)).contains(&self.calls.residual)
+        }
+    }
 
     /// A quantized projection `[n, k]` with random weights (and a bias when asked) on `device`.
     pub(crate) fn linear(n: usize, k: usize, seed: u64, bias: bool, device: &Device) -> Linear {
@@ -710,8 +849,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{
-        FusedRows, FusionPolicy, Rows, gate_up_swiglu, linear_gelu, linear_residual,
-        norm_product_is_safe, rms_norm_gate_up_swiglu, rms_norm_linear, testing,
+        FusedCalls, FusedRows, FusionPolicy, Rows, fused_calls, gate_up_swiglu, linear_gelu,
+        linear_residual, norm_product_is_safe, rms_norm_gate_up_swiglu, rms_norm_linear, testing,
     };
     use crate::device::{
         DType,
@@ -725,6 +864,7 @@ mod tests {
     #[allow(clippy::unwrap_used, clippy::too_many_lines)]
     fn bf16_activations_run_the_composed_code() {
         let (k, n, inter, eps) = (256usize, 512usize, 256usize, 1e-6_f32);
+        let before = fused_calls();
         for device in devices() {
             let weight = tensor(
                 &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
@@ -777,6 +917,11 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            fused_calls().since(before),
+            FusedCalls::default(),
+            "a bf16 product ran a fused kernel"
+        );
     }
 
     #[test]
@@ -850,6 +995,42 @@ mod tests {
         assert!(residual_decision(true, true));
         assert!(!residual_decision(false, false));
         assert!(!has_accelerators(&crate::device::Device::Cpu));
+    }
+
+    /// The count follows the thread: another thread starts at zero and does not move this one's.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_fused_calls_are_counted_per_thread() {
+        use super::{FusedOp, record};
+        let before = fused_calls();
+        record(FusedOp::Residual);
+        record(FusedOp::Residual);
+        record(FusedOp::Gelu);
+        let ran = fused_calls().since(before);
+        assert_eq!(
+            ran,
+            FusedCalls {
+                residual: 2,
+                gelu: 1,
+                ..FusedCalls::default()
+            }
+        );
+        assert_eq!(ran.total(), 3);
+        std::thread::spawn(|| {
+            assert_eq!(fused_calls(), FusedCalls::default());
+            record(FusedOp::NormLinear);
+            record(FusedOp::GateUp);
+            assert_eq!(fused_calls().total(), 2);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            fused_calls().since(before),
+            ran,
+            "the other thread moved it"
+        );
+        // a count taken later than the one it is compared with never goes below zero
+        assert_eq!(before.since(fused_calls()), FusedCalls::default());
     }
 
     #[test]
