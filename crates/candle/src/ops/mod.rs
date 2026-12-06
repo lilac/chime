@@ -59,6 +59,8 @@
 mod gate_up_swiglu;
 mod linear_gelu;
 mod linear_residual;
+#[cfg(test)]
+mod one_row_guards;
 mod rms_norm_linear;
 
 pub mod fused_attention;
