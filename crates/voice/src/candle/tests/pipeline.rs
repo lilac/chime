@@ -96,7 +96,7 @@ fn config(eos: &[i32]) -> VoiceModelConfig {
         "text": {"vocab_size": VOCAB, "hidden_size": HIDDEN, "intermediate_size": INTER,
                  "num_hidden_layers": LAYERS, "num_attention_heads": HEADS,
                  "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM,
-                 "rms_norm_eps": 1e-6, "rope_theta": 1000000.0}
+                 "rms_norm_eps": 1e-6, "rope_theta": 1_000_000.0}
     }))
     .unwrap()
 }

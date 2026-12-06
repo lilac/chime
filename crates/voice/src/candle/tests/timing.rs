@@ -279,9 +279,11 @@ fn bench_clip_stages() {
     }
 }
 
-/// A steady loop of decoder steps (and of prefills, `CHIME_BENCH_LOOP=prefill`) for `gpu-trace`
-/// (Metal System Trace): `CHIME_BENCH_PACKS` selects the model (first one), `CHIME_BENCH_LOOPS` the
-/// number of steps (default 400).
+/// A steady loop of decoder steps (and of prefills, `CHIME_BENCH_LOOP=prefill`, or of whole greedy
+/// decodes of the 15 s clip, `CHIME_BENCH_LOOP=decode`: `CHIME_BENCH_LOOPS` of them, the loop that
+/// runs a step ahead unless `CHIME_CANDLE_VOICE_PIPELINE=0`) for `gpu-trace` (Metal System Trace):
+/// `CHIME_BENCH_PACKS` selects the model (first one), `CHIME_BENCH_LOOPS` the number of steps
+/// (default 400).
 #[test]
 #[ignore = "benchmark: record with gpu-trace"]
 fn bench_decode_loop_for_traces() {
@@ -294,6 +296,7 @@ fn bench_decode_loop_for_traces() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(400);
     let prefill = std::env::var("CHIME_BENCH_LOOP").is_ok_and(|v| v == "prefill");
+    let whole = std::env::var("CHIME_BENCH_LOOP").is_ok_and(|v| v == "decode");
     let Some(device) = bench_devices().into_iter().next() else {
         return;
     };
@@ -313,7 +316,13 @@ fn bench_decode_loop_for_traces() {
     synchronize(&device).unwrap();
     eprintln!("TRACE-WINDOW-START {} {}", pack.tag(), device_name(&device));
     let t0 = Instant::now();
-    if prefill {
+    if whole {
+        drop(arena);
+        for _ in 0..loops {
+            let out = dec.decode(&x, &[], &[], 256, None).unwrap();
+            assert_eq!(out.ids, ids);
+        }
+    } else if prefill {
         for _ in 0..loops {
             arena.reset().unwrap();
             let _ = dec.prefill(&x, &mut arena).unwrap();

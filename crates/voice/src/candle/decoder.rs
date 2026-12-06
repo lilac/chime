@@ -926,7 +926,7 @@ impl Decoder {
     ///   and every one of them was written by this decode before (prefill rows `0..L`, then one row
     ///   per fed token, each appended by the step that reads it); a later decode that reuses the
     ///   pooled arena starts with `reset` and a prefill that rewrites `0..L'` in every layer, and
-    ///   its steps append position `p'` before they read it (the fused q/k norm + RoPE + append
+    ///   its steps append position `p'` before they read it (the fused q/k norm + `RoPE` + append
     ///   dispatch precedes the attention in the same command stream), so a stale `p` is overwritten
     ///   before it can be read, whatever `L'` is. The speculative verification of `spec.rs` relies
     ///   on the same property (its padded rows write junk beyond the valid offset).
