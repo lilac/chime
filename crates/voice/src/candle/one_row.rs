@@ -116,13 +116,18 @@ mod tests {
     /// never measured fuse none.
     #[test]
     fn the_table_fuses_the_small_decoder_and_nothing_else() {
-        assert_eq!(default_for(&config(1024)), SMALL_DECODER);
-        assert!(
-            SMALL_DECODER.norm_linear
-                && SMALL_DECODER.gate_up
-                && SMALL_DECODER.residual
-                && !SMALL_DECODER.head
+        // the products that the measurements name (the head is not one of them)
+        assert_eq!(
+            default_for(&config(1024)),
+            OneRowOps {
+                norm_linear: true,
+                gate_up: true,
+                residual: true,
+                head: false,
+                residual_everywhere: true,
+            }
         );
+        assert_eq!(SMALL_DECODER, default_for(&config(1024)));
         assert_eq!(default_for(&config(2048)), OneRowOps::NONE);
         for hidden in [512, 768, 1536, 2560, 4096] {
             assert_eq!(default_for(&config(hidden)), OneRowOps::NONE, "{hidden}");
