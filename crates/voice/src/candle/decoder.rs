@@ -908,28 +908,29 @@ impl Decoder {
     /// }
     /// ```
     ///
-    /// With `lookahead` (a GPU) step `t + 1` is encoded and committed before the host has the
-    /// token `t` that it consumes: the token stays on the device (the `argmax` of the step before,
-    /// embedded in place), the host reads it through a [`PendingVec`] one step late, and the
-    /// device runs step `t + 1` while the host makes the decisions 1 to 5 about token `t` and
-    /// encodes step `t + 2`. The decisions are the same values in the same order, so the output is
-    /// the sequential loop's, bit for bit. What differs is only what the device has done when the
-    /// loop ends:
+    /// With `lookahead` (a GPU) step `t + 1` (the step makes token `t + 1` from token `t`) is
+    /// encoded and committed before the host has the token `t` that it consumes: the token stays on
+    /// the device (the `argmax` of the step before, embedded in place), the host reads it through a
+    /// [`PendingVec`] one step late, and the device runs step `t + 1` while the host makes the
+    /// decisions 1 to 5 about token `t` and encodes step `t + 2`. The decisions are the same values
+    /// in the same order, so the output is the sequential loop's, bit for bit. What differs is only
+    /// what the device has done when the loop ends:
     ///
     /// * **The extra step.** When the decisions about token `t` end the loop (an end of sequence, a
-    ///   repetition loop, a cancellation), step `t` has already been committed: it embedded `t`,
-    ///   wrote the keys and values of `t` at position `p = base + (tokens fed so far)` of every
-    ///   layer, and made a token that nobody reads. The host never advances its view of the cache
-    ///   past the tokens that it fed (`truncate` back to it before returning: the arena's offset is
-    ///   host bookkeeping, no device work), so position `p` is garbage beyond the end of the
-    ///   sequence. Nothing reads it: the attention of a step reads the positions `0..offset + 1`,
-    ///   and every one of them was written by this decode before (prefill rows `0..L`, then one row
-    ///   per fed token, each appended by the step that reads it); a later decode that reuses the
-    ///   pooled arena starts with `reset` and a prefill that rewrites `0..L'` in every layer, and
-    ///   its steps append position `p'` before they read it (the fused q/k norm + `RoPE` + append
-    ///   dispatch precedes the attention in the same command stream), so a stale `p` is overwritten
-    ///   before it can be read, whatever `L'` is. The speculative verification of `spec.rs` relies
-    ///   on the same property (its padded rows write junk beyond the valid offset).
+    ///   repetition loop, a cancellation), step `t + 1` (the step that consumes `t`) has already
+    ///   been committed: it embedded `t`, wrote the keys and values of `t` at position `p = base +
+    ///   (tokens fed so far)` of every layer, and made a token that nobody reads. The host never
+    ///   advances its view of the cache past the tokens that it fed (`truncate` back to it before
+    ///   returning: the arena's offset is host bookkeeping, no device work), so position `p` is
+    ///   garbage beyond the end of the sequence. Nothing reads it: the attention of a step reads
+    ///   the positions `0..offset + 1`, and every one of them was written by this decode before
+    ///   (prefill rows `0..L`, then one row per fed token, each appended by the step that reads
+    ///   it); a later decode that reuses the pooled arena starts with `reset` and a prefill that
+    ///   rewrites `0..L'` in every layer, and its steps append position `p'` before they read it
+    ///   (the fused q/k norm + `RoPE` + append dispatch precedes the attention in the same command
+    ///   stream), so a stale `p` is overwritten before it can be read, whatever `L'` is. The
+    ///   speculative verification of `spec.rs` relies on the same property (its padded rows write
+    ///   junk beyond the valid offset).
     /// * **Work in flight.** The host drops the [`PendingVec`]s and the tensors of the step; the
     ///   allocator does not reuse their memory before the queued work has completed. A decode that
     ///   returns (end of sequence, cancellation, an error) leaves at most one step running on the
