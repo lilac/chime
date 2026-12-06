@@ -2159,7 +2159,6 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let accelerators = crate::ops::residual_fusion_allowed(&device);
             let only_where_the_accelerators_are = OneRowOps {
                 residual_everywhere: false,
                 ..OneRowOps::ALL
@@ -2168,15 +2167,20 @@ mod tests {
                 gate_up: true,
                 ..OneRowOps::NONE
             };
-            for (one_row, want) in [
-                (OneRowOps::NONE, 12u64),
-                (OneRowOps::ALL, 6),
-                (
-                    only_where_the_accelerators_are,
-                    if accelerators { 6 } else { 8 },
-                ),
-                (gate_up_only, 9),
+            // (what a step has: the counts that are right for it, the lowest and the highest)
+            for (one_row, fixed) in [
+                (OneRowOps::NONE, Some(12u64)),
+                (OneRowOps::ALL, Some(6)),
+                (only_where_the_accelerators_are, None),
+                (gate_up_only, Some(9)),
             ] {
+                // The residual add is fused where the accelerators are. That is what the GPU says
+                // now, and it can say something else a moment later in a process whose accelerator
+                // kernels do not build (`CANDLE_METAL_NAX_FAIL_BUILD`: the first product of any
+                // test thread that needs one turns them off), so the answer is asked before and
+                // after the steps: six dispatches where it was fused all along, eight where it was
+                // not, and anything between the two when it changed meanwhile.
+                let allowed_before = crate::ops::residual_fusion_allowed(&device);
                 block.set_fusion(FusionPolicy::all().with_one_row_ops(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();
                 let (x_all, _) = inputs(10, 8, &device);
@@ -2198,10 +2202,27 @@ mod tests {
                     arena.commit(step).unwrap();
                     drop(y);
                 }
+                let allowed_after = crate::ops::residual_fusion_allowed(&device);
+                let (lowest, highest) = fixed.map_or(
+                    (
+                        if allowed_before || allowed_after {
+                            6
+                        } else {
+                            8
+                        },
+                        if allowed_before && allowed_after {
+                            6
+                        } else {
+                            8
+                        },
+                    ),
+                    |n| (n, n),
+                );
                 // the first step may create pipelines (no dispatch), every step has the count
                 assert!(
-                    counts.iter().all(|&c| c == want),
-                    "one row {one_row:?}: {counts:?}, want {want} per layer"
+                    counts.iter().all(|c| (lowest..=highest).contains(c)),
+                    "one row {one_row:?}: {counts:?}, want {lowest}..={highest} per layer \
+                     (residual fusion allowed before: {allowed_before}, after: {allowed_after})"
                 );
             }
         }
