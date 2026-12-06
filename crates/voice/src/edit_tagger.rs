@@ -318,12 +318,23 @@ impl<B: VoiceBackend> EditTagger<B> {
         let cfg_bytes = fs::read(dir.join("config.json"))?;
         let cfg: EditTaggerConfig = serde_json::from_slice(&cfg_bytes)
             .map_err(|e| VoiceError::Mlx(format!("edit_tagger config.json parse failed: {e}")))?;
-        let bpe = ByteLevelBpe::from_dir(dir)?;
+        // The tokenizer and the network do not depend on each other: the tokenizer is built on a
+        // thread of its own while the backend loads the weights. An error of the tokenizer is
+        // the one that is reported when both fail, as when it was built first.
+        let (bpe, net) = std::thread::scope(|scope| {
+            let bpe = scope.spawn(|| ByteLevelBpe::from_dir(dir));
+            let net = B::Tagger::load(dir, &cfg);
+            (bpe.join(), net)
+        });
+        let bpe = match bpe {
+            Ok(bpe) => bpe?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         let bos_id = bpe
             .raw_token_id("<|endoftext|>")
             .or_else(|| bpe.raw_token_id("<|im_start|>"))
             .unwrap_or(151_643);
-        let net = B::Tagger::load(dir, &cfg)?;
+        let net = net?;
         let tagger = Self {
             cfg,
             bpe,

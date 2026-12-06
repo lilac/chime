@@ -439,17 +439,32 @@ fn ingest_added_tokens_from_tokenizer_json(
     path: &Path,
     special_map: &mut HashMap<String, u32>,
 ) -> Result<(), RewriteError> {
+    /// The one field of `tokenizer.json` that is read here. The rest of the file (the vocabulary
+    /// and the merges: 11 MB for Qwen3) is skipped without building a value for it, which takes
+    /// 9 ms where the `serde_json::Value` of the whole file took 60 ms.
+    #[derive(Deserialize)]
+    struct AddedTokensOnly {
+        #[serde(default)]
+        added_tokens: Option<serde_json::Value>,
+    }
     let raw = fs::read_to_string(path)?;
-    let root: serde_json::Value = serde_json::from_str(&raw)?;
-    extract_added_tokens(&root, special_map);
+    let root: AddedTokensOnly = serde_json::from_str(&raw)?;
+    if let Some(added) = root.added_tokens {
+        extract_added_token_entries(&added, special_map);
+    }
     Ok(())
 }
 
 fn extract_added_tokens(root: &serde_json::Value, special_map: &mut HashMap<String, u32>) {
-    if let Some(added) = root
-        .get("added_tokens")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(added) = root.get("added_tokens") {
+        extract_added_token_entries(added, special_map);
+    }
+}
+
+/// The `{content, id}` entries of the `added_tokens` value of a `tokenizer.json` (anything else is
+/// skipped: a value that is not an array, an entry without a string `content` or a `u32` `id`).
+fn extract_added_token_entries(added: &serde_json::Value, special_map: &mut HashMap<String, u32>) {
+    if let Some(added) = added.as_array() {
         for entry in added {
             if let (Some(content), Some(id_u64)) = (
                 entry.get("content").and_then(serde_json::Value::as_str),
@@ -499,8 +514,20 @@ impl<B: RewriteBackend> Qwen3RewriteModel<B> {
             ));
         }
 
-        let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
-        let lm = B::Lm::load(model_dir, &config)?;
+        // The tokenizer and the weights do not depend on each other: the tokenizer (60 to 120 ms
+        // for Qwen3's 150k tokens) is built on a thread of its own while the backend loads the
+        // model, which a backend that reads its weights eagerly takes as long over. An error of
+        // the tokenizer is the one that is reported when both fail, as when it was built first.
+        let (tokenizer, lm) = std::thread::scope(|scope| {
+            let tokenizer = scope.spawn(|| RewriteTokenizer::load_dir(model_dir, &config));
+            let lm = B::Lm::load(model_dir, &config);
+            (tokenizer.join(), lm)
+        });
+        let tokenizer = match tokenizer {
+            Ok(tokenizer) => tokenizer?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        let lm = lm?;
         Ok(Self {
             config,
             tokenizer,
@@ -1092,6 +1119,39 @@ mod tests {
             "sampled decode failed: {:?}",
             sampled.err()
         );
+    }
+
+    /// The added tokens that the typed read of `tokenizer.json` finds are the ones that the value
+    /// of the whole file gave, entry by entry (an entry that has no string `content` or no `u32`
+    /// `id` is skipped, a value that is not an array gives nothing).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn added_tokens_are_read_without_a_value_of_the_whole_file() {
+        let cases = [
+            r#"{"added_tokens":[{"id":151643,"content":"<|endoftext|>"},{"id":151644,"content":"<|im_start|>"},
+                {"id":-1,"content":"negative"},{"id":2.5,"content":"float"},{"content":"no id"},{"id":7},
+                {"id":4294967296,"content":"too big"},{"id":8,"content":5},{"id":4294967295,"content":"last"},"text",null],
+                "model":{"vocab":{"a":0,"b":1},"merges":[["a","b"]],"unk":null},"normalizer":{"x":[1,2,{"y":"z"}]}}"#,
+            r#"{"model":{"vocab":{}}}"#,
+            r#"{"added_tokens":null}"#,
+            r#"{"added_tokens":{"id":1,"content":"object"}}"#,
+            r#"{"added_tokens":"string"}"#,
+            r#"{"added_tokens":[]}"#,
+            r#"{"added_tokens":[{"id":1,"content":"a"},{"id":2,"content":"a"}],"added_tokens_decoder":{}}"#,
+        ];
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("tokenizer.json");
+        for text in cases {
+            fs::write(&path, text).unwrap();
+            let mut typed = HashMap::new();
+            ingest_added_tokens_from_tokenizer_json(&path, &mut typed).unwrap();
+            let mut value = HashMap::new();
+            extract_added_tokens(&serde_json::from_str(text).unwrap(), &mut value);
+            assert_eq!(typed, value, "{text}");
+        }
+        // what is not JSON is an error, as before (`load_dir` ignores the result)
+        fs::write(&path, r#"{"added_tokens":[{"id":1,"content":"a"}"#).unwrap();
+        assert!(ingest_added_tokens_from_tokenizer_json(&path, &mut HashMap::new()).is_err());
     }
 
     fn sharded_safetensors_and_tokenizer_json_load_end_to_end<B: RewriteBackend>() {
