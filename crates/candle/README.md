@@ -141,6 +141,30 @@ Pinyin reranker 161 to 74 ms. The rewrite model is held up by its tokenizer (`By
 the others by the first command submission of the process. `crates/voice/src/candle/asr.rs` has the
 conditions and the phases.
 
+## The decode loops of the voice and the rewrite engines
+
+A greedy decode on a GPU runs one step ahead of the host: the token of a step is the `argmax` of its
+logits (`device::argmax_last_dim`: one dispatch, the lowest index wins ties like MLX's `argmax`), it stays
+in memory that the host shares, and the embedding lookup of the NEXT step reads it there, so that step
+`t + 1` is encoded and committed before the host has seen token `t`. The host reads each token one step
+late (`PendingVec` of the fork, whose documentation is the contract) and handles it (end of sequence,
+repetition guard, cancellation, the callback) while the device runs the next step. What this promises
+(`crates/voice/src/candle/decoder.rs`, `crates/rewrite/src/candle/ahead.rs`, their tests):
+
+* **the same ids, bit for bit, as the sequential loop** that reads every token before it encodes the
+  next step (the CPU, `CHIME_CANDLE_VOICE_PIPELINE=0`, `CHIME_CANDLE_REWRITE_AHEAD=0`): the step
+  ahead consumes the very tensor that the host reads, and a token that is not the one a step consumed
+  throws the step away;
+* **the extra step is harmless**: when a decode ends (end of sequence, budget, repetition loop,
+  cancellation) one step is on the device and nobody reads it; the length of the KV arena does not
+  advance for it, and the tests run the arena filled with NaN beyond what was written;
+* **cancellation** is looked at once per token: a flag raised inside the loop returns after the step in
+  flight (about one step of the decoder: 1 ms for the 0.6B, 4 to 13 ms for the Pro, measured).
+
+The products of one row (the decode step of a single sequence) are fused per model by the table of
+`crates/voice/src/candle/one_row.rs` (the rule, the table and its evidence); the rewrite decoder has
+its own composed layer and does not use them.
+
 ## Environment variables of the kit
 
 | variable | meaning |
