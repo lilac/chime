@@ -33,7 +33,7 @@
 //! row, so the three block ops leave the product of ONE row to the composed code unless the policy
 //! asks for it ([`FusionPolicy::one_row`], set by the engines that decode a single sequence, voice
 //! and rewrite: [`FusionPolicy::decode`]). The ops take the matrix-vector kernel of the fork
-//! (`affine_qmv_few`: the RMS norm of the activations, the gated SiLU, the bias and the residual
+//! (`affine_qmv_few`: the RMS norm of the activations, the gated `SiLU`, the bias and the residual
 //! add run inside the product, every intermediate value in `f32`, rounded once) for that row: 6
 //! dispatches per layer of a decode step instead of 12, see [`rms_norm_linear_decode`],
 //! [`rms_norm_gate_up_swiglu_decode`] and [`linear_residual_decode`]. The Pinyin engine, whose
@@ -239,6 +239,19 @@ const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
     explicit || accelerators
 }
 
+/// Whether the residual add of a product of ONE row is fused on every GPU
+/// ([`linear_residual_decode`]) and not only on the GPUs with the accelerators
+/// ([`residual_fusion_allowed`]): yes, unless `CHIME_CANDLE_ONE_ROW` says `nax` (read once, for A/B
+/// runs and a way back to the rule of more rows).
+#[must_use]
+pub fn one_row_residual_everywhere() -> bool {
+    static EVERYWHERE: OnceLock<bool> = OnceLock::new();
+    *EVERYWHERE.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_ONE_ROW")
+            .map_or(true, |v| !v.trim().eq_ignore_ascii_case("nax"))
+    })
+}
+
 /// Whether `CHIME_CANDLE_FUSION` is set (read once per process).
 fn explicit_fusion() -> bool {
     static EXPLICIT: OnceLock<bool> = OnceLock::new();
@@ -307,6 +320,9 @@ pub use linear_residual::{linear_residual, linear_residual_decode};
 pub use rms_norm_linear::{rms_norm_linear, rms_norm_linear_decode};
 
 /// Which fused operations a block runs (see the [module documentation](self)).
+// One switch per fused operation (and the one for the products of one row): a set of independent
+// bools is what the policy is, and what `CHIME_CANDLE_FUSION` names item by item.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FusionPolicy {
     /// [`rms_norm_linear`] for the input norm + QKV projection.
@@ -358,7 +374,9 @@ impl FusionPolicy {
     /// The policy of an engine that decodes a single sequence token by token (the voice and the
     /// rewrite decoder): [`Self::default`] (the environment's choice of fusions) with the
     /// products of one row fused, unless `CHIME_CANDLE_ONE_ROW` says `0` / `off` / `none` /
-    /// `false` (read once: a switch for A/B runs and a way back to the composed step).
+    /// `false` (read once: a switch for A/B runs and a way back to the composed step); `nax`
+    /// fuses the residual add of one row only on the GPUs with the accelerators, like the
+    /// products of more rows ([`one_row_residual_everywhere`]).
     #[must_use]
     pub fn decode() -> Self {
         static ON: OnceLock<bool> = OnceLock::new();

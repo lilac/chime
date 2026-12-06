@@ -1461,13 +1461,14 @@ mod tests {
     /// A decode step of one row is six dispatches per layer with the products of one row fused
     /// (the input norm and the QKV product, the fused q / k norm + rope + cache write, the
     /// attention, `o_proj` and its residual, the post-attention norm with the gate/up product and
-    /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; where
-    /// the GPU has no accelerators the two residual adds stay separate (eight).
+    /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; with
+    /// `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two residual adds stay
+    /// separate (eight).
     #[test]
     fn a_decode_step_of_one_row_is_six_dispatches_per_layer() {
-        for device in private_gpu() {
+        if let Some(device) = private_gpu() {
             if !crate::ops::qk_rope_append::enabled() {
-                continue; // a run that turned the fused attention off has more dispatches
+                return; // a run that turned the fused attention off has more dispatches
             }
             let mut raw = layer_raw("l", false, &device);
             let mut block =
@@ -1479,7 +1480,8 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let accelerators = crate::ops::residual_fusion_allowed(&device);
+            let accelerators = crate::ops::residual_fusion_allowed(&device)
+                || crate::ops::one_row_residual_everywhere();
             for (one_row, want) in [(false, 12u64), (true, if accelerators { 6 } else { 8 })] {
                 block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();

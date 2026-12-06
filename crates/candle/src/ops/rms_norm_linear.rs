@@ -208,7 +208,7 @@ mod tests {
     /// there) and from four rows on for both.
     #[test]
     fn only_the_decode_variant_fuses_the_product_of_one_row() {
-        for device in private_gpu() {
+        if let Some(device) = private_gpu() {
             let (k, n) = (256usize, 512usize);
             let weight = tensor(
                 &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
