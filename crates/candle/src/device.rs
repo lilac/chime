@@ -293,11 +293,12 @@ pub fn enable_pipeline_cache() {
 /// its own (once per process; nothing when the CPU is forced, there is no GPU or the thread cannot
 /// be started: the first user of the GPU then pays, as before).
 ///
-/// Creating the device costs 10 to 50 ms, the first command buffer 15 to 30 ms more (the first
-/// encoder, the first commit, the first wait), whatever the model is: an engine that calls this
-/// when it starts to load, before it reads its configuration and builds its tokenizer, has both
-/// done by the time its weights are allocated ([`CandleBackend::configure`] does it, which every
-/// engine calls first). A later [`default_device`] waits for the device if it is still being
+/// Creating the device costs 11 to 18 ms (up to 50 on a busy machine), the first command buffer 15
+/// to 30 ms more (the first blit, the first commit, the first wait; more while the weights are
+/// being read and made resident on the same queue), whatever the model is: an engine that calls
+/// this when it starts to load, before it reads its configuration and builds its tokenizer, has
+/// both done by the time its weights are allocated ([`CandleBackend::configure`] does it, which
+/// every engine calls first). A later [`default_device`] waits for the device if it is still being
 /// created, a command buffer that is submitted meanwhile is queued behind the first one.
 ///
 /// [`CandleBackend::configure`]: crate::CandleBackend
@@ -310,8 +311,8 @@ pub fn start_gpu() {
         .spawn(|| {
             let _span = profile::span("gpu_start");
             if let Some(device) = gpu() {
-                // the first encoder (15 to 20 ms: the first command buffer of a process) and the
-                // first round trip of the queue (5 ms): a blit of one byte
+                // the first blit of the process (8 to 10 ms for its `fillBuffer` alone, the driver
+                // sets it up at the first use) and the first round trip of the queue (4 to 5 ms)
                 let encode = profile::span("first_encode");
                 let zeros = Tensor::zeros(1, DType::U8, device);
                 drop(encode);

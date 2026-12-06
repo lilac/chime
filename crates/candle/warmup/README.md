@@ -128,7 +128,9 @@ kernel library from source.
   added 0.10 to 0.15 s), 1.2 to 1.5 s for the 0.6B with `CHIME_CANDLE_PREWARM=0` (the warm-up then created the pipelines and
   took 0.39 to 0.45 s), 5.1 to 7.8 s with `CANDLE_METAL_ENABLE_AOT=0`. Before the prewarm was wired into the engines
   (a debug build of the gate test, medians of 3 and wide scatter): 3.9 s and 5.4 s with the precompiled libraries, 12.5 s
-  and 13.1 s without;
+  and 13.1 s without. (With the system's shader cache warm, which is the usual start, the same load takes 66 ms for the 0.6B
+  pack and 79 ms for Pro, and the file of compiled GPU code is read on a thread of its own while the weights load:
+  `crates/voice/src/candle/asr.rs` has the measurements);
 * the Pinyin model's first forward passes, final build against the previous revision, interleaved, 4 repetitions:
   `aot` 400 ms (495 before), + prewarm 129 (126), + file 126 (135), + both 25.6 (29.1).
 

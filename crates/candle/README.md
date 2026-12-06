@@ -88,11 +88,29 @@ so INDICATIVE).
 
 An engine also overlaps what does not depend on its weights: `CandleBackend::configure` (the first
 call of every engine's load) starts the creation of the GPU and its first command submission on a
-thread (`device::start_gpu`, 25 to 70 ms of a fresh process), the pipelines of the manifests are
-created on others (`device::prewarm`), the loader commits the residency of the new buffers on a
-thread while the others read (`MetalDevice::commit_residency`), and the voice engine builds the KV
-arena of its decoder on another. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a load goes,
-per phase and per thread.
+thread (`device::start_gpu`: `new_metal` 11 to 18 ms, then 15 to 25 ms of the first blit and the
+first wait of a process, which the driver charges whatever the model is), the file of compiled
+pipelines is read on another thread (about 2 ms per MB: 9 ms for a file of 5 MB and 40 ms for the 23
+MB that the engines of a build end up filling one with:
+`MetalDevice::enable_pipeline_cache_in_background`, a pipeline that is created meanwhile waits for
+it), the pipelines of the manifests are created on others (`device::prewarm`), the loader commits
+the residency of the new buffers on a thread while the others read
+(`MetalDevice::commit_residency`), and the voice engine builds the KV arena of its decoder on
+another. What is left of a load is the creation of the device (the engine allocates as soon as it
+exists), the reads (about 25 GB/s into fresh buffers, so 20 ms for the 0.6B voice pack), and the
+steps of the load that run a kernel (the casts and the convolution weights of the audio tower, the
+heads of the tagger): they need the first pipelines, so they wait for the file of the cache and for
+the first command buffer of the process. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a
+load goes, per phase and per thread.
+
+What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, 7
+interleaved processes of each build, M5 Max, `with-bench-lock` acquired at a load of 13 with the quiet
+gate passed, AC power; the load before this work against after): voice 0.6B 262 to 66 ms, voice Pro
+591 to 79 ms, rewrite 560 to 166 ms (with the LoRA 609 to 153 ms), edit tagger 136 to 64 ms,
+Pinyin reranker 161 to 74 ms. The rewrite model is held up by its tokenizer (`ByteLevelBpe` of
+`chime-nn`: 70 to 145 ms for the 150k tokens of Qwen3, built on a thread while the weights load);
+the others by the first command submission of the process. `crates/voice/src/candle/asr.rs` has the
+conditions and the phases.
 
 ## Environment variables of the kit
 
