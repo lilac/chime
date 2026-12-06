@@ -85,8 +85,15 @@ fn stats(mut samples: Vec<f64>) -> (f64, f64, f64, f64) {
 }
 
 fn report(what: &str, samples: Vec<f64>) {
+    let mut sorted = samples.clone();
+    sorted.sort_by(f64::total_cmp);
+    // the tenth percentile is the noise-robust estimate of the cost on an idle machine
+    let p10 = sorted[((sorted.len() - 1) as f64 * 0.1).round() as usize];
     let (min, p50, p90, mean) = stats(samples);
-    eprintln!("BENCH {what:46} min {min:8.3} p50 {p50:8.3} p90 {p90:8.3} mean {mean:8.3} ms");
+    eprintln!(
+        "BENCH {what:46} min {min:8.3} p10 {p10:8.3} p50 {p50:8.3} p90 {p90:8.3} mean {mean:8.3} \
+         ms"
+    );
 }
 
 fn time_ms(device: &Device, mut f: impl FnMut()) -> f64 {
