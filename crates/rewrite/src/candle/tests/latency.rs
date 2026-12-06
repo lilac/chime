@@ -454,7 +454,7 @@ fn candle_lora_decode_attention_ab() {
         let prompt: Vec<i32> = (0..len)
             .map(|i| i32::try_from((i * 7919 + 13) % 100_000).unwrap() % vocab)
             .collect();
-        let mut run = |on: bool| -> f64 {
+        let run = |on: bool| -> f64 {
             let _scoped = scoped_decode_switch(switch(on));
             let mut kv = lm.new_kv();
             let mut logits = lm.forward_tokens(&prompt, &mut kv).unwrap();

@@ -217,6 +217,7 @@ impl Drop for ScopedDecodeSwitch {
 /// Forces the switch for the calling thread until the guard is dropped, whatever the process says:
 /// the tests of one process run in parallel threads, and one that flips the switch of the process
 /// would change what the others test. The work of an engine call runs on the thread that calls it.
+#[must_use = "the switch is the thread's own until the guard is dropped"]
 pub fn scoped_decode_switch(switch: DecodeSwitch) -> ScopedDecodeSwitch {
     ScopedDecodeSwitch(DECODE_SCOPED.replace(Some(switch)))
 }
