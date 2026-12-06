@@ -68,12 +68,12 @@ fn a_manifest_that_is_stale_unreadable_or_empty_does_no_harm() {
             (1, 0, 1),
             "{stale:?}"
         );
-        // a line that cannot be read is a pipeline of the manifest that cannot be created: it is
-        // counted as requested and failed (the three lines above), never created and never an
-        // error (`MetalDevice::prewarm_kernels` of the fork)
+        // a line that cannot be read is no pipeline of the manifest (not requested) and counts as
+        // failed (the three lines above), never created and never an error
+        // (`MetalDevice::prewarm_kernels` of the fork)
         assert_eq!(
             (unreadable.requested, unreadable.created, unreadable.failed),
-            (3, 0, 3),
+            (0, 0, 3),
             "{unreadable:?}"
         );
         assert_eq!(empty.requested, 0, "{empty:?}");
