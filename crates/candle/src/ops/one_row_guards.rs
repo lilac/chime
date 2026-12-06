@@ -122,7 +122,7 @@ fn dense_weights_and_another_norm_dtype_at_one_row_run_the_composed_code() {
         let qkv = linear(N, K, 5, false, &device);
         let gate_up = linear(2 * INTER, K, 6, false, &device);
         let down = linear(K, INTER, 7, false, &device);
-        let (dqkv, dgate_up, ddown) = (
+        let (dense_qkv, dense_gate_up, dense_down) = (
             dense(&qkv, &device),
             dense(&gate_up, &device),
             dense(&down, &device),
@@ -137,7 +137,7 @@ fn dense_weights_and_another_norm_dtype_at_one_row_run_the_composed_code() {
                 &weight,
                 &residual,
                 &act,
-                (&dqkv, &dgate_up, &ddown),
+                (&dense_qkv, &dense_gate_up, &dense_down),
                 rows,
             );
             // a norm weight of another dtype (the residual add has no norm weight)
