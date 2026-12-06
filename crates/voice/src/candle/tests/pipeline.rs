@@ -35,7 +35,7 @@ use std::{
 use chime_candle::{
     device::{DType, Device, Tensor, select},
     loader::RawTensors,
-    ops::FusionPolicy,
+    ops::{FusionPolicy, fused_attention, one_row_ops},
     quant::AffineQTensor,
 };
 use chime_nn::ComputeDevice;
@@ -594,6 +594,127 @@ fn real_clips_through_both_loops_0_6b() {
 #[test]
 fn real_clips_through_both_loops_pro() {
     run_real_clips(Pack::Pro);
+}
+
+/// Puts the switch of the one-dispatch decode attention back as it was, whatever happens in a test.
+struct RestoreDecodeAttention(bool);
+
+impl Drop for RestoreDecodeAttention {
+    fn drop(&mut self) {
+        fused_attention::set_decode_enabled(self.0);
+    }
+}
+
+/// The decode steps of the loops are the ones that take the one-dispatch attention (a kernel per
+/// layer and per single-token step, counted on this thread), whatever the loop: the prefill of the
+/// prompt and the verification passes of the speculative loop are not. With the switch off nothing
+/// takes it.
+#[test]
+fn the_decode_steps_of_the_loops_run_the_one_dispatch_attention() {
+    let Some(device) = gpu() else {
+        return;
+    };
+    let _serial = serial();
+    let _restore = RestoreDecodeAttention(fused_attention::decode_enabled());
+    let seed = healthy_seeds(&device)[0];
+    let dec = decoder(seed, &[NO_EOS], &device);
+    let x = prompt(seed, 6, &dec, &device);
+    let free = dec.decode_synchronous(&x, &[], &[], 24, None).unwrap();
+    // the layers of the product fuse the products of one row unless the environment says not to
+    // (and the block then does not ask for the attention either)
+    let asks = one_row_ops().any();
+    for (on, pipelined, draft) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        fused_attention::set_decode_enabled(on);
+        dec.set_pipelined(pipelined);
+        let before = fused_attention::decode_calls();
+        let out = dec
+            .decode(&x, &[], if draft { &free.ids } else { &[] }, 24, None)
+            .unwrap();
+        let ran = fused_attention::decode_calls() - before;
+        let name = format!("switch {on}, lookahead {pipelined}, draft {draft}");
+        if on && asks && !draft {
+            // 24 tokens: the first comes from the prefill, each of the 23 others from one step
+            assert_eq!(out.ids.len(), 24, "{name}");
+            assert_eq!(
+                ran,
+                LAYERS * 23,
+                "{name}: kernels of the single-token steps"
+            );
+        } else if on && asks {
+            // a draft is verified in batches of rows (no kernel); the tail that it does not cover
+            // runs single-token steps
+            assert_eq!(ran % LAYERS, 0, "{name}");
+            assert!(ran <= LAYERS * 23, "{name}: {ran} kernels");
+        } else {
+            assert_eq!(ran, 0, "{name}");
+        }
+    }
+    dec.set_pipelined(true);
+}
+
+/// The ids of the 13 clips of the dumps with the one-dispatch decode attention and without it
+/// are the same bit for bit, and the golden ones (both through the loop that runs a step ahead
+/// and the sequential one): the fused kernel changes the rounding of the attention at the
+/// `1e-3` level, and no clip of the dumps sits on a tie that it moves.
+fn run_real_clips_with_and_without_the_decode_attention(pack: Pack) {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let Some(device) = gpu() else {
+        return;
+    };
+    if !fx.has_pack(pack) {
+        return;
+    }
+    let _serial = serial();
+    let _restore = RestoreDecodeAttention(fused_attention::decode_enabled());
+    let dev = load_device(fx, pack, &device);
+    let dec = dev.decoder();
+    let asr = asr_json(fx, pack);
+    let tag = format!("{} {}", pack.tag(), device_name(&device));
+    let asks = one_row_ops().any();
+    for clip in speech_clips(asr) {
+        let (x, golden) = clip_prompt(fx, pack, &clip, &dev);
+        for pipelined in [true, false] {
+            dec.set_pipelined(pipelined);
+            let mut answers = Vec::new();
+            for on in [true, false] {
+                fused_attention::set_decode_enabled(on);
+                let before = fused_attention::decode_calls();
+                let out = dec.decode(&x, &[], &[], 256, None).unwrap();
+                let ran = fused_attention::decode_calls() - before;
+                if on && asks {
+                    assert!(ran >= golden.len() - 1, "{tag} {clip}: {ran} kernels");
+                } else {
+                    assert_eq!(ran, 0, "{tag} {clip}: switch {on}");
+                }
+                answers.push(out);
+            }
+            let (new, old) = (&answers[0], &answers[1]);
+            assert_eq!(
+                new.ids, old.ids,
+                "{tag} {clip} lookahead {pipelined}: ids with and without the decode attention"
+            );
+            assert_eq!(new.hit_loop, old.hit_loop, "{tag} {clip}");
+            assert_eq!(new.ids, golden, "{tag} {clip}: the golden ids");
+        }
+    }
+    dec.set_pipelined(true);
+}
+
+#[test]
+fn real_clips_with_and_without_the_decode_attention_0_6b() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Base);
+}
+
+#[test]
+fn real_clips_with_and_without_the_decode_attention_pro() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro);
 }
 
 /// The greedy rule of the decoder is one function of the logits on every path: the device argmax
