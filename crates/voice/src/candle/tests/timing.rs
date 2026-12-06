@@ -34,7 +34,7 @@ use std::{
 
 use chime_candle::{
     device::{Device, Tensor, select, synchronize},
-    ops::FusionPolicy,
+    ops::{FusionPolicy, OneRowOps, set_one_row_ops},
 };
 use chime_nn::ComputeDevice;
 
@@ -470,9 +470,14 @@ fn count_step_dispatches() {
 ///
 /// * `before`: the composed layers (twelve dispatches per layer), every token read back before the
 ///   next step is encoded (the integrated tree at `candle/int3`);
-/// * `fused`: the products of one row fused (six dispatches per layer), the same sequential loop;
-/// * `ahead`: the composed layers, the loop that encodes a step before it has read the token;
-/// * `now`: both (the product).
+/// * `fused rows`: the products of one row fused (six dispatches per layer), the same sequential
+///   loop;
+/// * `composed, ahead`: the composed layers, the loop that encodes a step before it has read the
+///   token;
+/// * `now`: both (the product);
+/// * `now, gate_up + head` and `now, no residual`: the loop that runs ahead with only some of the
+///   products of one row fused (`CHIME_CANDLE_ONE_ROW` names them: the ones that leave a near tie
+///   of the product replay where it was).
 ///
 /// A decode of `n` tokens is timed in full and as `max_tokens = 1` (the prefill and the first token
 /// only); the time per token is `(full - first) / (n - 1)`, and the whole decode is reported too.
@@ -507,15 +512,23 @@ fn bench_o7b_loops() {
             let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &new);
             let x_old = x.clone();
             let tag = format!("{} {}", pack.tag(), device_name(&device));
-            // (name, device of the layers, run a step ahead)
-            let variants: [(&str, &CandleAsrDevice, bool); 4] = [
-                ("before (composed, sequential)", &old, false),
-                ("fused rows, sequential", &new, false),
-                ("composed, ahead", &old, true),
-                ("now (fused rows, ahead)", &new, true),
+            let some = |norm_linear, residual| OneRowOps {
+                norm_linear,
+                residual,
+                ..OneRowOps::ALL
+            };
+            // (name, device of the layers, run a step ahead, products of one row)
+            let variants: [(&str, &CandleAsrDevice, bool, OneRowOps); 6] = [
+                ("before (composed, sequential)", &old, false, OneRowOps::ALL),
+                ("fused rows, sequential", &new, false, OneRowOps::ALL),
+                ("composed, ahead", &old, true, OneRowOps::ALL),
+                ("now (fused rows, ahead)", &new, true, OneRowOps::ALL),
+                ("now, gate_up + head only", &new, true, some(false, false)),
+                ("now, no residual fused", &new, true, some(true, false)),
             ];
             let n = golden.len();
-            let time = |dev: &CandleAsrDevice, ahead: bool, tokens: usize| -> (f64, usize) {
+            let time = |dev: &CandleAsrDevice, ahead: bool, ops: OneRowOps, tokens: usize| {
+                set_one_row_ops(ops);
                 dev.decoder().set_pipelined(ahead);
                 let mut best = f64::MAX;
                 let mut got = 0;
@@ -531,9 +544,9 @@ fn bench_o7b_loops() {
                 (best, got)
             };
             // warm up every variant (kernels, arena, the first call of a path)
-            for (_, dev, ahead) in &variants {
+            for (_, dev, ahead, ops) in &variants {
                 for _ in 0..3 {
-                    let _ = time(dev, *ahead, 256);
+                    let _ = time(dev, *ahead, *ops, 256);
                 }
             }
             let mut per_token = vec![Vec::new(); variants.len()];
@@ -542,19 +555,22 @@ fn bench_o7b_loops() {
             for round in 0..rounds {
                 for j in 0..variants.len() {
                     let i = (j + round) % variants.len();
-                    let (_, dev, ahead) = &variants[i];
-                    let (one, _) = time(dev, *ahead, 1);
-                    let (full, got) = time(dev, *ahead, 256);
-                    assert_eq!(
-                        got, n,
-                        "{tag}: the variant {i} decoded {got} tokens, golden {n}"
+                    let (_, dev, ahead, ops) = &variants[i];
+                    let (one, _) = time(dev, *ahead, *ops, 1);
+                    let (full, got) = time(dev, *ahead, *ops, 256);
+                    // a near tie may move with the products that are fused: only the count is
+                    // asserted
+                    assert!(
+                        got.abs_diff(n) <= 3,
+                        "{tag}: variant {i} decoded {got} tokens, golden {n}"
                     );
                     first[i].push(one);
                     whole[i].push(full);
-                    per_token[i].push((full - one) / (n - 1) as f64);
+                    per_token[i].push((full - one) / (got.max(2) - 1) as f64);
                 }
             }
-            for (i, (name, _, _)) in variants.iter().enumerate() {
+            set_one_row_ops(OneRowOps::ALL);
+            for (i, (name, ..)) in variants.iter().enumerate() {
                 report(
                     &format!("{tag}: {name}: ms per token ({n} tokens)"),
                     per_token[i].clone(),

@@ -30,6 +30,14 @@
 //! step, one ([`crate::ops::fused_attention`]). Every call site is a function of the kit (`norm`,
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
+//!
+//! The decode step of a single sequence (one row, [`FusionPolicy::decode`]: the voice and the
+//! rewrite engines) fuses the products of that row as well, which the policy of the Pinyin engine
+//! does not (a beam step has one row only when one beam is alive, and its numbers must not depend
+//! on that): the input norm inside the QKV product, the residual add inside `o_proj` and
+//! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
+//! and the layer handle of the KV owner takes the attention in two dispatches: **6 dispatches per
+//! layer** (12 composed; 8 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
 
 use crate::{
     attn::{LayerAttend, RawQkv},

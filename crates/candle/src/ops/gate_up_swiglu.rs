@@ -46,7 +46,14 @@ pub fn rms_norm_gate_up_swiglu_decode(
     gate_up: &Linear,
     intermediate: usize,
 ) -> Result<Tensor> {
-    fused_or_composed(x, norm_weight, eps, gate_up, intermediate, true)
+    fused_or_composed(
+        x,
+        norm_weight,
+        eps,
+        gate_up,
+        intermediate,
+        super::one_row_ops().gate_up,
+    )
 }
 
 fn fused_or_composed(

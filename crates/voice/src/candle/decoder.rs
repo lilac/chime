@@ -92,7 +92,7 @@ use chime_candle::{
     kv::{KvArena, KvShape},
     loader::{RawTensors, take},
     norm::rms_norm,
-    ops::{FusionPolicy, norm_product_is_safe, rms_norm_linear_decode},
+    ops::{FusionPolicy, norm_product_is_safe, one_row_ops, rms_norm_linear_decode},
     quant::{Linear, QuantSpec},
     rope::RopeTables,
 };
@@ -674,7 +674,11 @@ impl Decoder {
         let last = h
             .narrow(1, seq - 1, 1)
             .map_err(|e| backend_err("decoder head", e))?;
-        if self.fusion.one_row && self.fusion.norm_linear && self.head_norm_safe {
+        if self.fusion.one_row
+            && self.fusion.norm_linear
+            && self.head_norm_safe
+            && one_row_ops().head
+        {
             return rms_norm_linear_decode(&last, &self.final_norm, self.block.rms_eps, &self.head)
                 .map_err(|e| backend_err("decoder head", e));
         }

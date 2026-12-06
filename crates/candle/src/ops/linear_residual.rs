@@ -33,7 +33,7 @@ pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result
 ///
 /// Fails on a shape, dtype or device mismatch.
 pub fn linear_residual_decode(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
-    fused_or_composed(x, linear, residual, true)
+    fused_or_composed(x, linear, residual, super::one_row_ops().residual)
 }
 
 fn fused_or_composed(

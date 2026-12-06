@@ -205,7 +205,10 @@ fn fusable(x: &crate::device::Tensor) -> bool {
     x.dtype() != crate::device::DType::BF16
 }
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU32, Ordering},
+};
 
 use crate::{
     device::{DType, Device, Result, Tensor},
@@ -239,17 +242,133 @@ const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
     explicit || accelerators
 }
 
+/// Which products of ONE row the decode variants fuse ([`rms_norm_linear_decode`] and the others,
+/// the head of the voice decoder), and on which GPUs: the value of `CHIME_CANDLE_ONE_ROW`.
+///
+/// Unset, `1`, `on`, `all` or `true`: every product, the residual add on every GPU (the
+/// matrix-vector kernel of one row is the same on all of them, and the reason for which
+/// [`residual_fusion_allowed`] keeps the residual of more rows composed on the GPUs without the
+/// accelerators, the near ties of the beam search of the Pinyin model, is not one of a greedy
+/// decode). `0`, `off`, `none` or `false`: none. `nax`: every product, the residual add only on the
+/// GPUs with the accelerators like the products of more rows. A comma separated list of
+/// `norm_linear`, `gate_up`, `residual`, `head` (and `nax`) fuses only the products it names: an
+/// A/B switch per product, for the measurements that say which fused epilogue moves a greedy
+/// decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one switch per fused product
+pub struct OneRowOps {
+    /// The input norm + QKV product.
+    pub norm_linear: bool,
+    /// The post-attention norm + gate/up + `SwiGLU` product.
+    pub gate_up: bool,
+    /// `o_proj` and `down_proj` with their residual adds.
+    pub residual: bool,
+    /// The final norm + head product (the decoders that have one).
+    pub head: bool,
+    /// The residual add of one row is fused on every GPU (else like the products of more rows).
+    pub residual_everywhere: bool,
+}
+
+impl OneRowOps {
+    /// Every product, the residual add on every GPU.
+    pub const ALL: Self = Self {
+        norm_linear: true,
+        gate_up: true,
+        residual: true,
+        head: true,
+        residual_everywhere: true,
+    };
+
+    /// No product of one row.
+    pub const NONE: Self = Self {
+        norm_linear: false,
+        gate_up: false,
+        residual: false,
+        head: false,
+        residual_everywhere: true,
+    };
+
+    /// Whether any product of one row is fused.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.norm_linear || self.gate_up || self.residual || self.head
+    }
+
+    /// Parses the value of `CHIME_CANDLE_ONE_ROW` (see the type).
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        let v = value.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "1" | "on" | "all" | "true" => Self::ALL,
+            "0" | "off" | "none" | "false" => Self::NONE,
+            "nax" => Self {
+                residual_everywhere: false,
+                ..Self::ALL
+            },
+            list => {
+                let has = |name: &str| list.split(',').any(|n| n.trim() == name);
+                Self {
+                    norm_linear: has("norm_linear"),
+                    gate_up: has("gate_up"),
+                    residual: has("residual"),
+                    head: has("head"),
+                    residual_everywhere: !has("nax"),
+                }
+            }
+        }
+    }
+}
+
+impl OneRowOps {
+    const fn bits(self) -> u32 {
+        (self.norm_linear as u32)
+            | (self.gate_up as u32) << 1
+            | (self.residual as u32) << 2
+            | (self.head as u32) << 3
+            | (self.residual_everywhere as u32) << 4
+            | 1 << 31
+    }
+
+    const fn from_bits(bits: u32) -> Self {
+        Self {
+            norm_linear: bits & 1 != 0,
+            gate_up: bits & 2 != 0,
+            residual: bits & 4 != 0,
+            head: bits & 8 != 0,
+            residual_everywhere: bits & 16 != 0,
+        }
+    }
+}
+
+/// The products of one row in force: the environment, read once per process, until
+/// [`set_one_row_ops`] says otherwise.
+#[must_use]
+pub fn one_row_ops() -> OneRowOps {
+    let bits = ONE_ROW_OPS.load(Ordering::Relaxed);
+    if bits != 0 {
+        return OneRowOps::from_bits(bits);
+    }
+    let ops =
+        std::env::var("CHIME_CANDLE_ONE_ROW").map_or(OneRowOps::ALL, |v| OneRowOps::parse(&v));
+    // (a race between two first calls stores the same value)
+    ONE_ROW_OPS.store(ops.bits(), Ordering::Relaxed);
+    ops
+}
+
+/// Chooses the products of one row for the whole process from now on (tests and benchmarks that
+/// compare the subsets in one process; the layers read the choice at every step).
+pub fn set_one_row_ops(ops: OneRowOps) {
+    ONE_ROW_OPS.store(ops.bits(), Ordering::Relaxed);
+}
+
+/// The products of one row in force, as bits (`1 << 31` set once the environment was read).
+static ONE_ROW_OPS: AtomicU32 = AtomicU32::new(0);
+
 /// Whether the residual add of a product of ONE row is fused on every GPU
-/// ([`linear_residual_decode`]) and not only on the GPUs with the accelerators
-/// ([`residual_fusion_allowed`]): yes, unless `CHIME_CANDLE_ONE_ROW` says `nax` (read once, for A/B
-/// runs and a way back to the rule of more rows).
+/// ([`OneRowOps::residual_everywhere`]).
 #[must_use]
 pub fn one_row_residual_everywhere() -> bool {
-    static EVERYWHERE: OnceLock<bool> = OnceLock::new();
-    *EVERYWHERE.get_or_init(|| {
-        std::env::var("CHIME_CANDLE_ONE_ROW")
-            .map_or(true, |v| !v.trim().eq_ignore_ascii_case("nax"))
-    })
+    one_row_ops().residual_everywhere
 }
 
 /// Whether `CHIME_CANDLE_FUSION` is set (read once per process).
@@ -373,23 +492,12 @@ impl FusionPolicy {
 
     /// The policy of an engine that decodes a single sequence token by token (the voice and the
     /// rewrite decoder): [`Self::default`] (the environment's choice of fusions) with the
-    /// products of one row fused, unless `CHIME_CANDLE_ONE_ROW` says `0` / `off` / `none` /
-    /// `false` (read once: a switch for A/B runs and a way back to the composed step); `nax`
-    /// fuses the residual add of one row only on the GPUs with the accelerators, like the
-    /// products of more rows ([`one_row_residual_everywhere`]).
+    /// products of one row fused as `CHIME_CANDLE_ONE_ROW` says ([`OneRowOps`]: all of them by
+    /// default, none with `0`).
     #[must_use]
     pub fn decode() -> Self {
-        static ON: OnceLock<bool> = OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            std::env::var("CHIME_CANDLE_ONE_ROW").map_or(true, |v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "off" | "none" | "false"
-                )
-            })
-        });
         Self {
-            one_row: on,
+            one_row: one_row_ops().any(),
             ..Self::default()
         }
     }
@@ -733,6 +841,29 @@ mod tests {
         assert!(residual_decision(true, true));
         assert!(!residual_decision(false, false));
         assert!(!has_accelerators(&crate::device::Device::Cpu));
+    }
+
+    #[test]
+    fn the_products_of_one_row_parse_the_environment_value() {
+        use super::OneRowOps;
+        for on in ["", "1", " On ", "ALL", "true"] {
+            assert_eq!(OneRowOps::parse(on), OneRowOps::ALL, "{on:?}");
+        }
+        for off in ["0", "off", "None", "false"] {
+            assert_eq!(OneRowOps::parse(off), OneRowOps::NONE, "{off:?}");
+            assert!(!OneRowOps::parse(off).any());
+        }
+        let nax = OneRowOps::parse("nax");
+        assert!(nax.norm_linear && nax.gate_up && nax.residual && nax.head);
+        assert!(!nax.residual_everywhere);
+        let some = OneRowOps::parse("gate_up, head");
+        assert!(!some.norm_linear && some.gate_up && !some.residual && some.head);
+        assert!(some.residual_everywhere && some.any());
+        let some = OneRowOps::parse("residual,nax,bogus");
+        assert!(!some.norm_linear && !some.gate_up && some.residual && !some.head);
+        assert!(!some.residual_everywhere);
+        // a list that names nothing known fuses nothing
+        assert!(!OneRowOps::parse("bogus").any());
     }
 
     #[test]

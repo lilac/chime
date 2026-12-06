@@ -43,7 +43,13 @@ pub fn rms_norm_linear_decode(
     eps: f32,
     linear: &Linear,
 ) -> Result<Tensor> {
-    fused_or_composed(x, norm_weight, eps, linear, true)
+    fused_or_composed(
+        x,
+        norm_weight,
+        eps,
+        linear,
+        super::one_row_ops().norm_linear,
+    )
 }
 
 fn fused_or_composed(
