@@ -4,10 +4,10 @@
 //! host gives it exactly as the two-dispatch path does, attends the positions up to the slot and
 //! nothing else, and the extra step that a pipelined decode loop leaves behind is read by nothing.
 //!
-//! No test here flips a process wide switch (the tests of a binary run in parallel threads): what
-//! runs is told by the per-thread count of the kernel ([`fused_attention::decode_calls`]) and by
-//! the dispatches of a private queue; the switch itself is tested in `tests/decode_attention.rs`,
-//! a binary of its own.
+//! No test here flips a process wide switch (the tests of a binary run in parallel threads): each
+//! takes the switch of its own thread ([`fused_attention::scoped_decode_switch`]), and what runs is
+//! told by the per-thread count of the kernel ([`fused_attention::decode_calls`]) and by the
+//! dispatches of a private queue.
 
 #![allow(
     clippy::unwrap_used,
