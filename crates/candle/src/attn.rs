@@ -42,7 +42,9 @@
 //! and keys, the universal form) or the layer handle of a KV owner
 //! ([`crate::kv::CachedStep::layer`], [`crate::kv::RaggedStep::layer`]), which is offered the
 //! projections *before* the q / k norms and the rotation ([`RawQkv`]) and fuses them with the
-//! cache write and, for a beam step, the attention ([`crate::ops`]).
+//! cache write and, for a beam step and for the decode step of a single sequence, the attention
+//! ([`crate::ops`]). The decode step is offered first ([`LayerAttend::attend_decode`], only by the
+//! engines that decode one sequence): one dispatch for the whole attention of a layer.
 
 use std::{ops::Range, sync::OnceLock};
 
@@ -173,9 +175,30 @@ pub trait LayerAttend {
         Ok(None)
     }
 
-    /// Whether [`Self::attend_raw`] may do something: lets the block skip building the raw
-    /// projections for the owners that never fuse (closures). Cheap; the answer `true` does not
-    /// promise that `attend_raw` handles the layer.
+    /// The attention of a **decode step of a single sequence** (one row of one token) in one
+    /// dispatch: from the raw projections, the q / k norm, the rotation, the cache write and the
+    /// attention over the whole cache (`ops::fused_attention::apply_decode`); `None`
+    /// when the owner does not take this step (a beam step, a step of several tokens, another
+    /// device or dtype, the switch `CHIME_CANDLE_FUSED_DECODE_ATTN=0`: the single predicate is
+    /// [`crate::ops::fused_attention::decode_exclusion`]); nothing has been done then and the
+    /// caller goes on with [`Self::attend_raw`] or [`Self::attend`].
+    ///
+    /// Only the engines that decode one sequence token by token ask for it
+    /// ([`crate::ops::FusionPolicy::one_row`]): the Pinyin engine, whose steps have one row only
+    /// when one beam is alive, and its prefix updates of one token never do, so its numbers do not
+    /// depend on it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::attend`].
+    fn attend_decode(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
+        let _ = raw;
+        Ok(None)
+    }
+
+    /// Whether [`Self::attend_raw`] and [`Self::attend_decode`] may do something: lets the block
+    /// skip building the raw projections for the owners that never fuse (closures). Cheap; the
+    /// answer `true` does not promise that either of them handles the layer.
     fn fuses(&self) -> bool {
         false
     }

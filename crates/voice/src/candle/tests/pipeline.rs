@@ -35,7 +35,10 @@ use std::{
 use chime_candle::{
     device::{DType, Device, Tensor, select},
     loader::RawTensors,
-    ops::FusionPolicy,
+    ops::{
+        FusionPolicy, OneRowOps,
+        fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+    },
     quant::AffineQTensor,
 };
 use chime_nn::ComputeDevice;
@@ -598,6 +601,270 @@ fn real_clips_through_both_loops_pro() {
     run_real_clips(Pack::Pro);
 }
 
+/// Whether a decoder takes the one-dispatch attention on `device` under `switch`: its layers ask
+/// for it when the products of one row that it fuses name the attention (`fused`: the policy of the
+/// decoder, `CHIME_CANDLE_ONE_ROW` over it), and the switch lets the GPU have it.
+fn takes_the_kernel(fused: OneRowOps, switch: DecodeSwitch, device: &Device) -> bool {
+    fused.attention
+        && match switch {
+            DecodeSwitch::On => true,
+            DecodeSwitch::Off => false,
+            DecodeSwitch::Auto => chime_candle::ops::has_accelerators(device),
+        }
+}
+
+/// The decode steps of the loops are the ones that take the one-dispatch attention (a kernel per
+/// layer and per single-token step, counted on this thread), whatever the loop: the prefill of the
+/// prompt and the verification passes of the speculative loop are not. With the switch off nothing
+/// takes it, and by default the GPUs with the neural accelerators do (the switch is the thread's
+/// own: nothing here changes what the other tests of the process see).
+#[test]
+fn the_decode_steps_of_the_loops_run_the_one_dispatch_attention() {
+    let Some(device) = gpu() else {
+        return;
+    };
+    let _serial = serial();
+    let seed = healthy_seeds(&device)[0];
+    let dec = decoder(seed, &[NO_EOS], &device);
+    let x = prompt(seed, 6, &dec, &device);
+    let free = dec.decode_synchronous(&x, &[], &[], 24, None).unwrap();
+    for (switch, pipelined, draft) in [
+        (DecodeSwitch::On, false, false),
+        (DecodeSwitch::On, true, false),
+        (DecodeSwitch::On, true, true),
+        (DecodeSwitch::Off, true, false),
+        (DecodeSwitch::Auto, true, false),
+    ] {
+        let _scoped = scoped_decode_switch(switch);
+        let asks = takes_the_kernel(dec.fusion().one_row, switch, &device);
+        dec.set_pipelined(pipelined);
+        let before = fused_attention::decode_calls();
+        let out = dec
+            .decode(&x, &[], if draft { &free.ids } else { &[] }, 24, None)
+            .unwrap();
+        let ran = fused_attention::decode_calls() - before;
+        let name = format!("switch {switch:?}, lookahead {pipelined}, draft {draft}");
+        if asks && !draft {
+            // 24 tokens: the first comes from the prefill, each of the 23 others from one step
+            assert_eq!(out.ids.len(), 24, "{name}");
+            assert_eq!(
+                ran,
+                LAYERS * 23,
+                "{name}: kernels of the single-token steps"
+            );
+        } else if asks {
+            // a draft is verified in batches of rows (no kernel); the tail that it does not cover
+            // runs single-token steps
+            assert_eq!(ran % LAYERS, 0, "{name}");
+            assert!(ran <= LAYERS * 23, "{name}: {ran} kernels");
+        } else {
+            assert_eq!(ran, 0, "{name}");
+        }
+    }
+    dec.set_pipelined(true);
+}
+
+/// The ids of the 13 clips of the dumps with the default of the product (the one-dispatch decode
+/// attention on a GPU with the neural accelerators, the two dispatches on the others) and without
+/// the kernel are the same bit for bit, and the golden ones (both through the loop that runs a
+/// step ahead and the sequential one): the fused kernel changes the rounding of the attention at
+/// the `1e-3` level, and no clip of the dumps sits on a tie that it moves.
+fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: DecodeSwitch) {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let Some(device) = gpu() else {
+        return;
+    };
+    if !fx.has_pack(pack) {
+        return;
+    }
+    let _serial = serial();
+    let dev = load_device(fx, pack, &device);
+    let dec = dev.decoder();
+    let asr = asr_json(fx, pack);
+    let tag = format!("{} {} {switch:?}", pack.tag(), device_name(&device));
+    let asks = takes_the_kernel(dec.fusion().one_row, switch, &device);
+    for clip in speech_clips(asr) {
+        let (x, golden) = clip_prompt(fx, pack, &clip, &dev);
+        for pipelined in [true, false] {
+            dec.set_pipelined(pipelined);
+            let mut answers = Vec::new();
+            for with in [switch, DecodeSwitch::Off] {
+                let _scoped = scoped_decode_switch(with);
+                let before = fused_attention::decode_calls();
+                let out = dec.decode(&x, &[], &[], 256, None).unwrap();
+                let ran = fused_attention::decode_calls() - before;
+                if with == switch && asks {
+                    assert!(ran >= golden.len() - 1, "{tag} {clip}: {ran} kernels");
+                } else {
+                    assert_eq!(ran, 0, "{tag} {clip}: switch {with:?}");
+                }
+                answers.push(out);
+            }
+            let (new, old) = (&answers[0], &answers[1]);
+            assert_eq!(
+                new.ids, old.ids,
+                "{tag} {clip} lookahead {pipelined}: ids with and without the decode attention"
+            );
+            assert_eq!(new.hit_loop, old.hit_loop, "{tag} {clip}");
+            assert_eq!(new.ids, golden, "{tag} {clip}: the golden ids");
+        }
+    }
+    dec.set_pipelined(true);
+}
+
+#[test]
+fn real_clips_with_and_without_the_decode_attention_0_6b() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::Auto);
+}
+
+#[test]
+fn real_clips_with_and_without_the_decode_attention_pro() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::Auto);
+}
+
+/// The same with the kernel forced on every GPU (the default leaves it off on the GPUs without
+/// the accelerators: the product replay of the 0.6B pack moves one transcript there, see
+/// `DecodeSwitch::Auto`); a diagnostic of what asking for it by name does.
+#[test]
+#[ignore = "diagnostic: the kernel forced on every GPU"]
+fn real_clips_with_the_decode_attention_forced_on_0_6b() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::On);
+}
+
+#[test]
+#[ignore = "diagnostic: the kernel forced on every GPU"]
+fn real_clips_with_the_decode_attention_forced_on_pro() {
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::On);
+}
+
+/// How far the one-dispatch decode attention moves a step of the whole decoder (28 layers), from
+/// the very same state, on the real packs: every token of every clip of the dumps is fed to the
+/// step twice (the attention in one dispatch, then in the two of the earlier versions), the cache
+/// being rewound in between and the trajectory of the clip following the earlier path, so that each
+/// step starts from the same cache. Prints the relative difference of the hidden state of the step
+/// (`||h_new - h_old|| / ||h_old||` over the 1,024 or 2,048 values), the largest difference of a
+/// logit, the margin of the greedy token (top 1 minus top 2 of the earlier path) and the number of
+/// steps where the argmax differs; asserts the last is zero.
+#[test]
+#[ignore = "diagnostic: prints the numerics of the one-dispatch decode attention on the real packs"]
+fn numerics_of_the_decode_attention_on_the_real_clips() {
+    for pack in [Pack::Base, Pack::Pro] {
+        let Some(fx) = fixtures() else {
+            return;
+        };
+        let Some(device) = gpu() else {
+            return;
+        };
+        if !fx.has_pack(pack) {
+            continue;
+        }
+        let _serial = serial();
+        let dev = load_device(fx, pack, &device);
+        let dec = dev.decoder();
+        let asr = asr_json(fx, pack);
+        let tag = format!("{} {}", pack.tag(), device_name(&device));
+        let (mut rel, mut abs_logit, mut margins) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut steps, mut flips, mut tight) = (0usize, 0usize, 0usize);
+        let host = |t: &Tensor| -> Vec<f32> {
+            t.flatten_all()
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        for clip in speech_clips(asr) {
+            let (x, golden) = clip_prompt(fx, pack, &clip, &dev);
+            let mut arena = dec
+                .lease(Decoder::arena_positions(
+                    x.dim(1).unwrap(),
+                    golden.len() + 8,
+                ))
+                .unwrap();
+            arena.reset().unwrap();
+            let _ = {
+                let _off = scoped_decode_switch(DecodeSwitch::Off);
+                dec.prefill(&x, &mut arena).unwrap()
+            };
+            for &token in &golden {
+                let emb = dec.text_embeds(&[token]).unwrap();
+                let at = arena.offset();
+                let (h_new, l_new) = {
+                    let _on = scoped_decode_switch(DecodeSwitch::On);
+                    let h = dec.forward(&emb, &mut arena).unwrap();
+                    (host(&h), host(&dec.logits(&h).unwrap()))
+                };
+                arena.truncate(at).unwrap();
+                let (h_old, l_old) = {
+                    let _off = scoped_decode_switch(DecodeSwitch::Off);
+                    let h = dec.forward(&emb, &mut arena).unwrap();
+                    (host(&h), host(&dec.logits(&h).unwrap()))
+                };
+                let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+                let delta: Vec<f32> = h_new.iter().zip(&h_old).map(|(a, b)| a - b).collect();
+                rel.push(norm(&delta) / norm(&h_old));
+                let dl = l_new
+                    .iter()
+                    .zip(&l_old)
+                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                abs_logit.push(f64::from(dl));
+                let (mut best, mut second) = (f32::MIN, f32::MIN);
+                for &v in &l_old {
+                    if v > best {
+                        second = best;
+                        best = v;
+                    } else if v > second {
+                        second = v;
+                    }
+                }
+                let margin = f64::from(best - second);
+                margins.push(margin);
+                let top = |l: &[f32]| {
+                    l.iter()
+                        .enumerate()
+                        .fold(
+                            (0usize, f32::MIN),
+                            |m, (i, &v)| if v > m.1 { (i, v) } else { m },
+                        )
+                        .0
+                };
+                steps += 1;
+                if top(&l_new) != top(&l_old) {
+                    flips += 1;
+                }
+                // a step whose margin is within twice the logit difference could have gone the
+                // other way with a slightly different rounding
+                if margin < 2.0 * f64::from(dl) {
+                    tight += 1;
+                }
+            }
+        }
+        let q = |v: &mut Vec<f64>, p: f64| {
+            v.sort_by(f64::total_cmp);
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        };
+        eprintln!(
+            "NUMERICS {tag}: {steps} steps of {} clips | relative hidden-state difference p50 \
+             {:.2e} p90 {:.2e} max {:.2e} | max logit difference p50 {:.3} p90 {:.3} max {:.3} | \
+             margin of the greedy token min {:.3} p10 {:.3} p50 {:.3} | argmax flips {flips} | \
+             steps with margin < 2 x logit difference {tight}",
+            speech_clips(asr).len(),
+            q(&mut rel, 0.5),
+            q(&mut rel, 0.9),
+            q(&mut rel, 1.0),
+            q(&mut abs_logit, 0.5),
+            q(&mut abs_logit, 0.9),
+            q(&mut abs_logit, 1.0),
+            q(&mut margins, 0.0),
+            q(&mut margins, 0.1),
+            q(&mut margins, 0.5),
+        );
+        assert_eq!(flips, 0, "{tag}: the argmax moved");
+    }
+}
+
 /// The greedy rule of the decoder is one function of the logits on every path: the device argmax
 /// that the loop uses takes the lowest index among equal maxima across a whole row of the real
 /// vocabulary, in `f16` and `f32`, whatever the position of the ties (the row of the head of the
@@ -653,7 +920,7 @@ fn encoders(device: &Device) -> u64 {
 /// replaces the table as a whole.
 #[test]
 fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
-    use chime_candle::ops::{OneRowOps, one_row_override};
+    use chime_candle::ops::one_row_override;
     let Some(fx) = fixtures() else {
         return;
     };
@@ -663,7 +930,7 @@ fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
         let cfg = voice_config(&dir);
         let table = match pack {
             Pack::Base => one_row::SMALL_DECODER,
-            Pack::Pro | Pack::ProLora => OneRowOps::NONE,
+            Pack::Pro | Pack::ProLora => one_row::PRO_DECODER,
         };
         let device = Device::Cpu;
         let dev = load_device(fx, pack, &device);
@@ -689,7 +956,6 @@ fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
 #[cfg(target_vendor = "apple")]
 #[test]
 fn the_switch_of_the_head_fuses_the_head_by_itself() {
-    use chime_candle::ops::OneRowOps;
     let Some(device) = gpu() else {
         return;
     };

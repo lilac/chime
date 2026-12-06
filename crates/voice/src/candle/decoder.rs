@@ -55,8 +55,14 @@
 //! `down_proj` products, the post-attention norm, the gate/up product and `silu(gate) * up` in one
 //! kernel, and the final norm inside the head product: six dispatches per layer (twelve composed),
 //! `f32` inside, one rounding. The 0.6B decoder fuses all but the head by default and the Pro
-//! decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. A verification pass of 8 rows and a
-//! prefill keep the kernels they had.
+//! decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. On a GPU with the neural accelerators
+//! the attention of the step (the q / k norm, the rotation, the cache write and the attention) is
+//! ONE dispatch as well (WS-O7C, `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`, the
+//! `attention` of the table): **five dispatches per layer**, 144 for a step of 28 layers with the
+//! embedding and the head; the other GPUs keep the two dispatches (the kernel moves one
+//! transcript of the product replay of the 0.6B pack there, see `DecodeSwitch::Auto`), and so does
+//! a cache of 1,024 keys or more. A verification pass of 8 rows and a prefill keep the kernels
+//! they had.
 //!
 //! # Speculative verification
 //!
@@ -344,7 +350,11 @@ fn pipeline_enabled() -> bool {
 
 impl Decoder {
     /// Takes the `model.*` tensors out of `raw` (the map of `model.safetensors`, already on the
-    /// device the decoder will run on) and the decoder overlays out of `overlays`.
+    /// device the decoder will run on) and the decoder overlays out of `overlays`, for the tests
+    /// of the tiny models: every product of one row fused (and the attention of the step in one
+    /// dispatch where the GPU takes it) unless `CHIME_CANDLE_ONE_ROW` says otherwise, so that the
+    /// kernels of the decode step are the ones under test whatever the size of the model (the
+    /// product's choice is the table of [`super::one_row`], which has the shipped packs only).
     ///
     /// # Errors
     ///
@@ -358,7 +368,13 @@ impl Decoder {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<Self, VoiceError> {
-        Self::load_with(raw, overlays, cfg, device, super::one_row::policy(cfg))
+        Self::load_with(
+            raw,
+            overlays,
+            cfg,
+            device,
+            FusionPolicy::decode_with(chime_candle::ops::OneRowOps::ALL),
+        )
     }
 
     /// [`Self::load`] with the fusions of the layers and of the head chosen by the caller (tests

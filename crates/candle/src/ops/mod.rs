@@ -14,7 +14,7 @@
 //! | [`linear_gelu`] | `Linear::forward` + `conv::gelu` | the first projection of a GELU feed-forward (audio tower): bias + exact GELU |
 //! | [`qk_rope_append`] | q / k norm, rotation, KV append (six dispatches) | one dispatch (reached through [`crate::attn::LayerAttend`]) |
 //! | [`ragged_sdpa`] | `attn::sdpa_ragged` over the arena with a dense mask | one ragged decode attention kernel |
-//! | [`fused_attention`] | the two ops above | the whole attention of a beam step in one dispatch |
+//! | [`fused_attention`] | the two ops above | the whole attention of a beam step, and of the decode step of a single sequence (one row of one token), in one dispatch |
 //!
 //! The residual epilogue is fused only on a GPU with the neural accelerators
 //! ([`residual_fusion_allowed`]).
@@ -48,7 +48,10 @@
 //! alive. The guards are the same as for every other row count (`bf16`, the safety of the norm
 //! product, adapters, kernels that do not cover the shape).
 //!
-//! The three attention ops are not part of that policy: each has a process wide switch of its own
+//! The decode step of a single sequence has the attention of a layer in one dispatch as well
+//! (`fused_attention::apply_decode`, asked for by a block with [`FusionPolicy::one_row`] and by
+//! the rewrite decoder): 5 dispatches per layer with the products above. The attention ops are not
+//! part of the policy otherwise: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
 //! and the fused code in one process. Kernels that need `unsafe` would live here, with a `SAFETY`
 //! comment and a test.
@@ -381,8 +384,8 @@ fn residual_requested() -> Option<bool> {
 /// accelerators, the near ties of the beam search of the Pinyin model, is not one of a greedy
 /// decode). `0`, `off`, `none` or `false`: none. `nax`: every product, the residual add only on the
 /// GPUs with the accelerators like the products of more rows. A comma separated list of
-/// `norm_linear`, `gate_up`, `residual`, `head` (and `nax`) fuses only the products it names: an
-/// A/B switch per product, for the measurements that say which fused epilogue moves a greedy
+/// `norm_linear`, `gate_up`, `residual`, `head`, `attention` (and `nax`) fuses only what it names:
+/// an A/B switch per product, for the measurements that say which fused epilogue moves a greedy
 /// decision. Not set: what the engine chose for its model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one switch per fused product
@@ -395,6 +398,10 @@ pub struct OneRowOps {
     pub residual: bool,
     /// The final norm + head product (the decoders that have one).
     pub head: bool,
+    /// The whole attention of the step (q / k norm, rotation, cache write and attention) in ONE
+    /// dispatch ([`LayerAttend::attend_decode`](crate::attn::LayerAttend::attend_decode)): which
+    /// GPUs and which dtypes take it is [`fused_attention::DecodeSwitch`]'s (`auto` by default).
+    pub attention: bool,
     /// The residual add of one row is fused on every GPU (else like the products of more rows).
     pub residual_everywhere: bool,
 }
@@ -406,6 +413,7 @@ impl OneRowOps {
         gate_up: true,
         residual: true,
         head: true,
+        attention: true,
         residual_everywhere: true,
     };
 
@@ -415,13 +423,14 @@ impl OneRowOps {
         gate_up: false,
         residual: false,
         head: false,
+        attention: false,
         residual_everywhere: true,
     };
 
-    /// Whether any product of one row is fused.
+    /// Whether any product of one row (the attention of the step included) is fused.
     #[must_use]
     pub const fn any(&self) -> bool {
-        self.norm_linear || self.gate_up || self.residual || self.head
+        self.norm_linear || self.gate_up || self.residual || self.head || self.attention
     }
 
     /// Parses the value of `CHIME_CANDLE_ONE_ROW` (see the type).
@@ -442,6 +451,7 @@ impl OneRowOps {
                     gate_up: has("gate_up"),
                     residual: has("residual"),
                     head: has("head"),
+                    attention: has("attention"),
                     residual_everywhere: !has("nax"),
                 }
             }

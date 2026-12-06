@@ -17,8 +17,8 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 18 | 18 |
 | `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 40 | 41 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`) | 46 | 0 | 0 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 41 | 41 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 47 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
 
@@ -71,6 +71,20 @@ against this fork gives the same dump bit for bit as the tree of WS-O7B, so the 
 engines are not the cause). The third is the fused attention of a beam step with ONE beam, which the last commit of the
 fork (`6a57e605`) runs with a threadgroup per query head (`qk_rope_sdpa_ragged_float16_128_g1`, next to the `_g2` of two beams
 and more): a pipeline of every GPU, found missing by the held-out run of that fork, in the common part now.
+
+The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
+write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
+with its planner's choice of one threadgroup per query head at one row, `_g1`) is taken by default by the rewrite
+decoder (`f32`) on every GPU and by the voice decoder (`f16`) on a GPU with the accelerators only: the worker replay of
+the 0.6B pack moves one transcript on the others, and a speed-up that moves a replay result is opt-in
+(`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`; it is also not used from 1,024 keys, where the
+composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of the rewrite decoder's manifest
+(`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
+(`qk_rope_sdpa_ragged_float16_128_g1`), not in `[legacy]`: a GPU without the accelerators that asks for the kernel by
+name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first token needs it, from the precompiled
+library. The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
+(`record_manifests.sh`, the voice gates of the V2 series and the rewrite goldens) that found no other difference than
+the ones that a smaller set of recorded tests leaves out.
 
 ## What the three layers do (cold start of the Metal kernels)
 

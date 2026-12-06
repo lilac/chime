@@ -101,7 +101,7 @@ use std::{
     },
 };
 
-use candle_nn::kv_cache::kv_append_rows;
+use candle_nn::{attention::RaggedKeys, kv_cache::kv_append_rows};
 
 use crate::{
     attn::{LayerAttend, Mask, RaggedPlan, RawQkv, RowKeys, sdpa, sdpa_ragged},
@@ -602,6 +602,7 @@ impl KvArena {
             start: self.offset,
             len: new_tokens,
             offsets: Tensor::from_vec(vec![start], 1, &self.storage.device)?,
+            decode_keys: Arc::new(OnceLock::new()),
             _claim: Arc::new(claim),
         })
     }
@@ -718,6 +719,11 @@ pub struct CachedStep {
     start: usize,
     len: usize,
     offsets: Tensor,
+    /// The key plan of the one-dispatch attention of a decode row
+    /// ([`fused_attention::decode_keys`]), uploaded by the first layer that takes that path and
+    /// shared by the others (every layer of a step has the same keys); never built for a step that
+    /// does not take it.
+    decode_keys: Arc<OnceLock<std::result::Result<RaggedKeys, String>>>,
     /// Keeps the arena claimed until the last clone of the step is gone.
     _claim: Arc<Claim>,
 }
@@ -778,12 +784,26 @@ impl CachedStep {
         };
         sdpa(q, &keys, &values, scale, mask)
     }
+
+    /// The plan of the keys of the decode row of this step (the positions `0..=start()`), built on
+    /// first use.
+    fn decode_plan(&self) -> Result<&RaggedKeys> {
+        self.decode_keys
+            .get_or_init(|| {
+                fused_attention::decode_keys(self.start, &self.storage.device)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| Error::Msg(format!("decode attention plan: {e}")))
+    }
 }
 
 /// One layer of a [`CachedStep`] as the `attend` of a [`crate::block::Qwen3Block`]
 /// (`block.forward_layer(&h, &ctx, step.layer(l, scale))`): the closure form
 /// `|q, k, v| step.attend(l, q, k, v, scale)` does the same, but this handle also offers the fused
-/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]).
+/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]) and, to the engines that decode
+/// one sequence, the whole attention of a step of one token in one dispatch
+/// ([`LayerAttend::attend_decode`]).
 #[derive(Debug, Clone, Copy)]
 pub struct CachedLayer<'a> {
     step: &'a CachedStep,
@@ -810,6 +830,27 @@ impl LayerAttend for CachedLayer<'_> {
 
     fn fuses(&self) -> bool {
         qk_rope_append::enabled() && self.step.storage.device.is_metal()
+    }
+
+    /// The decode step of a single sequence (a step of one token) in one dispatch per layer: see
+    /// `fused_attention::apply_decode`. The kernel appends the new key and value at the slot
+    /// `start()` of the step, which is where [`CachedStep::append_rows`] writes them, and attends
+    /// `0..=start()`: the same cache, the same bookkeeping, one dispatch instead of two.
+    fn attend_decode(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
+        let step = self.step;
+        step.storage.check_layer(self.layer)?;
+        fused_attention::apply_decode(
+            raw,
+            step.len,
+            (
+                &step.storage.keys[self.layer],
+                &step.storage.values[self.layer],
+                &step.offsets,
+            ),
+            step.start,
+            || step.decode_plan(),
+            self.scale,
+        )
     }
 
     fn attend_raw(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {
@@ -1485,6 +1526,10 @@ struct Import {
     /// First arena position of the copy (set once the room exists).
     dest: usize,
 }
+
+#[cfg(test)]
+#[path = "kv_decode_tests.rs"]
+mod decode_tests;
 
 #[cfg(test)]
 #[allow(

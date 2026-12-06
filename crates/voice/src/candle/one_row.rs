@@ -50,8 +50,11 @@ use chime_candle::ops::{FusionPolicy, OneRowOps};
 
 use crate::model_config::VoiceModelConfig;
 
-/// The hidden size of the text decoder of the 0.6B pack, the one decoder that the table fuses.
+/// The hidden size of the text decoder of the 0.6B pack.
 const SMALL_DECODER_HIDDEN: usize = 1024;
+
+/// The hidden size of the text decoder of the Pro pack.
+const PRO_DECODER_HIDDEN: usize = 2048;
 
 /// What the table fuses for the decoder of the 0.6B pack: the input norm with the QKV product, the
 /// post-attention norm with the gate/up product and `silu(gate) * up`, and the residual adds of
@@ -63,7 +66,15 @@ pub(super) const SMALL_DECODER: OneRowOps = OneRowOps {
     gate_up: true,
     residual: true,
     head: false,
+    attention: true,
     residual_everywhere: true,
+};
+
+/// What the table fuses for the decoder of the Pro pack: the attention of the step in one dispatch,
+/// none of the products.
+pub(super) const PRO_DECODER: OneRowOps = OneRowOps {
+    attention: true,
+    ..OneRowOps::NONE
 };
 
 /// The products of one row that the decoder of the model `cfg` describes fuses unless
@@ -73,6 +84,7 @@ pub(super) const SMALL_DECODER: OneRowOps = OneRowOps {
 pub(super) fn default_for(cfg: &VoiceModelConfig) -> OneRowOps {
     match cfg.text.hidden_size {
         SMALL_DECODER_HIDDEN => SMALL_DECODER,
+        PRO_DECODER_HIDDEN => PRO_DECODER,
         _ => OneRowOps::NONE,
     }
 }
@@ -89,7 +101,7 @@ pub(super) fn policy(cfg: &VoiceModelConfig) -> FusionPolicy {
 mod tests {
     use chime_candle::ops::one_row_override;
 
-    use super::{OneRowOps, SMALL_DECODER, VoiceModelConfig, default_for, policy};
+    use super::{OneRowOps, PRO_DECODER, SMALL_DECODER, VoiceModelConfig, default_for, policy};
 
     /// The configuration of a text decoder of `hidden` units (the other fields are those of the
     /// shipped packs).
@@ -124,11 +136,12 @@ mod tests {
                 gate_up: true,
                 residual: true,
                 head: false,
+                attention: true,
                 residual_everywhere: true,
             }
         );
         assert_eq!(SMALL_DECODER, default_for(&config(1024)));
-        assert_eq!(default_for(&config(2048)), OneRowOps::NONE);
+        assert_eq!(default_for(&config(2048)), PRO_DECODER);
         for hidden in [512, 768, 1536, 2560, 4096] {
             assert_eq!(default_for(&config(hidden)), OneRowOps::NONE, "{hidden}");
         }

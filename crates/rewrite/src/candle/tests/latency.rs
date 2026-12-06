@@ -25,7 +25,10 @@
 
 use std::time::Instant;
 
-use chime_candle::{CandleBackend, device};
+use chime_candle::{
+    CandleBackend, device,
+    ops::fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+};
 
 use super::{apply_device_request, golden::golden_cases, model_pack, voice_golden_dir};
 use crate::{
@@ -388,4 +391,290 @@ fn candle_lora_ahead_ab() {
             tok_ms[i].len(),
         );
     }
+}
+
+/// The attention of the decode step in one dispatch against the composed one (the seven dispatches
+/// of the closure form: `CHIME_CANDLE_FUSED_DECODE_ATTN=0`), interleaved in one process on the
+/// `LoRA` variant, the order of the two alternating every round:
+///
+/// * the five dumped prompts through `generate_stream` (the time to the first token, the interval
+///   between the tokens, the decode rate), which must give the same texts;
+/// * greedy decode steps after a prompt of `CHIME_BENCH_KV` tokens (default `118,500,900,1500`, the
+///   last above the 1,024 keys from which the kernel is not used; random ids), `CHIME_BENCH_STEPS`
+///   of them (default 64) per sample: milliseconds per token.
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_lora_decode_attention_ab() {
+    let rounds: usize = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(6);
+    let steps: usize = std::env::var("CHIME_BENCH_STEPS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(64);
+    let lengths: Vec<usize> = std::env::var("CHIME_BENCH_KV")
+        .unwrap_or_else(|_| "118,500,900,1500".into())
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .collect();
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let switch = |on: bool| {
+        if on {
+            DecodeSwitch::On
+        } else {
+            DecodeSwitch::Off
+        }
+    };
+    let name = |on: bool| if on { "one dispatch" } else { "composed" };
+    let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
+    let sampling = SamplingConfig {
+        max_tokens: Some(160),
+        ..SamplingConfig::greedy()
+    };
+    let cases = golden_cases(&golden, "lora");
+    let mut ttft = [Vec::new(), Vec::new()];
+    let mut tok_ms = [Vec::new(), Vec::new()];
+    let mut tps = [Vec::new(), Vec::new()];
+    let mut texts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    let mut kernels = [0usize; 2];
+    for round in 0..=rounds {
+        for j in 0..2 {
+            let on = (j + round) % 2 == 1;
+            let _scoped = scoped_decode_switch(switch(on));
+            let before = fused_attention::decode_calls();
+            for case in &cases {
+                let mut stamps = Vec::new();
+                let start = Instant::now();
+                let r = model
+                    .generate_stream(
+                        &case.selected,
+                        &case.instruction,
+                        &case.history,
+                        &sampling,
+                        |_| {
+                            stamps.push(start.elapsed().as_secs_f64() * 1e3);
+                            true
+                        },
+                    )
+                    .unwrap();
+                if round == 0 {
+                    texts[usize::from(on)].push(r.raw_text);
+                    continue;
+                }
+                let first = stamps.first().copied().unwrap_or(0.0);
+                ttft[usize::from(on)].push(first);
+                tok_ms[usize::from(on)].extend(stamps.windows(2).map(|w| w[1] - w[0]));
+                if stamps.len() > 1 {
+                    tps[usize::from(on)].push(
+                        (stamps.len() - 1) as f64 / ((stamps[stamps.len() - 1] - first) / 1e3),
+                    );
+                }
+            }
+            kernels[usize::from(on)] += fused_attention::decode_calls() - before;
+        }
+    }
+    eprintln!(
+        "R3 DA kernel runs on the thread of the test: composed {}, one dispatch {}",
+        kernels[0], kernels[1]
+    );
+    assert_eq!(kernels[0], 0, "the composed variant ran the kernel");
+    assert!(
+        kernels[1] > 0,
+        "the one-dispatch variant never ran the kernel"
+    );
+    assert_eq!(texts[0], texts[1], "the two decodes give the same text");
+    for on in [false, true] {
+        let i = usize::from(on);
+        ttft[i].sort_by(f64::total_cmp);
+        tok_ms[i].sort_by(f64::total_cmp);
+        tps[i].sort_by(f64::total_cmp);
+        let q = |v: &[f64]| [0.0, 0.1, 0.5, 0.9].map(|p| percentile(v, p));
+        let [t0, t10, t50, t90] = q(&ttft[i]);
+        let [k0, k10, k50, k90] = q(&tok_ms[i]);
+        eprintln!(
+            "R3 DA {}: TTFT min/p10/p50/p90 {t0:.1}/{t10:.1}/{t50:.1}/{t90:.1} ms | per-token \
+             min/p10/p50/p90 {k0:.2}/{k10:.2}/{k50:.2}/{k90:.2} ms | decode {:.0} tok/s p50 ({} \
+             requests, {} tokens)",
+            name(on),
+            percentile(&tps[i], 0.5),
+            ttft[i].len(),
+            tok_ms[i].len(),
+        );
+    }
+
+    // greedy steps at longer caches
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device::default_device()).unwrap();
+    let vocab = i32::try_from(cfg.vocab_size).unwrap();
+    for &len in &lengths {
+        let prompt: Vec<i32> = (0..len)
+            .map(|i| i32::try_from((i * 7919 + 13) % 100_000).unwrap() % vocab)
+            .collect();
+        let run = |on: bool| -> f64 {
+            let _scoped = scoped_decode_switch(switch(on));
+            let mut kv = lm.new_kv();
+            let mut logits = lm.forward_tokens(&prompt, &mut kv).unwrap();
+            let mut rng = 0u64;
+            let mut tok = lm
+                .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                .unwrap();
+            let t = Instant::now();
+            for _ in 0..steps {
+                logits = lm
+                    .forward_tokens(&[i32::try_from(tok).unwrap()], &mut kv)
+                    .unwrap();
+                tok = lm
+                    .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                    .unwrap();
+            }
+            t.elapsed().as_secs_f64() * 1e3 / steps as f64
+        };
+        for on in [true, false] {
+            let _ = run(on);
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..rounds * 2 {
+            for j in 0..2 {
+                let on = (j + round) % 2 == 1;
+                samples[usize::from(on)].push(run(on));
+            }
+        }
+        // round by round (the two samples of a round are taken one after the other)
+        let mut ratios: Vec<f64> = samples[0]
+            .iter()
+            .zip(&samples[1])
+            .map(|(a, b)| b / a)
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        eprintln!(
+            "R3 DA ratio one dispatch / composed after a prompt of {len} tokens over {} rounds: \
+             p10 {:.3} p50 {:.3} p90 {:.3}",
+            ratios.len(),
+            percentile(&ratios, 0.1),
+            percentile(&ratios, 0.5),
+            percentile(&ratios, 0.9)
+        );
+        for on in [false, true] {
+            let v = &mut samples[usize::from(on)];
+            v.sort_by(f64::total_cmp);
+            eprintln!(
+                "R3 DA {}: ms per token after a prompt of {len} tokens: min {:.2} p10 {:.2} p50 \
+                 {:.2} p90 {:.2} ({} samples of {steps} steps)",
+                name(on),
+                percentile(v, 0.0),
+                percentile(v, 0.1),
+                percentile(v, 0.5),
+                percentile(v, 0.9),
+                v.len()
+            );
+        }
+    }
+}
+
+/// How far the one-dispatch decode attention moves a decode step of the whole decoder (28 layers,
+/// `f32`), from the very same state, on the five dumped rewrites of the `LoRA` variant: every
+/// token of the greedy transcript is fed to the step twice (the kernel, then the composed code),
+/// the cache being rewound in between and the trajectory following the composed code. Prints the
+/// relative difference of the logits (`||new - old|| / ||old||`), the largest difference of a
+/// logit, the margin of the greedy token (top 1 minus top 2 of the composed code) and the number
+/// of steps where the argmax differs; asserts the last is zero.
+#[test]
+#[ignore = "diagnostic: prints the numerics of the one-dispatch decode attention on the dumped \
+            rewrites"]
+fn numerics_of_the_decode_attention_on_the_dumped_rewrites() {
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let device = device::default_device();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device).unwrap();
+    let host =
+        |l: &crate::candle::ahead::CandleLogits| crate::candle::sample::host_logits(l).unwrap();
+    let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let (mut rel, mut abs, mut margins) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut steps, mut flips, mut tight) = (0usize, 0usize, 0usize);
+    for case in golden_cases(&golden, "lora") {
+        let mut kv = lm.new_kv();
+        {
+            let _off = scoped_decode_switch(DecodeSwitch::Off);
+            lm.forward_tokens(&case.prompt_ids, &mut kv).unwrap();
+        }
+        for &token in &case.generated {
+            let base = kv.offset();
+            let new = {
+                let _on = scoped_decode_switch(DecodeSwitch::On);
+                host(&lm.forward_tokens(&[token], &mut kv).unwrap())
+            };
+            kv.rewind(base).unwrap();
+            let old = {
+                let _off = scoped_decode_switch(DecodeSwitch::Off);
+                host(&lm.forward_tokens(&[token], &mut kv).unwrap())
+            };
+            let delta: Vec<f32> = new.iter().zip(&old).map(|(a, b)| a - b).collect();
+            rel.push(norm(&delta) / norm(&old));
+            let dl = new
+                .iter()
+                .zip(&old)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            abs.push(f64::from(dl));
+            let (mut best, mut second) = (f32::MIN, f32::MIN);
+            for &v in &old {
+                if v > best {
+                    second = best;
+                    best = v;
+                } else if v > second {
+                    second = v;
+                }
+            }
+            let margin = f64::from(best - second);
+            margins.push(margin);
+            let top = |l: &[f32]| {
+                l.iter()
+                    .enumerate()
+                    .fold(
+                        (0usize, f32::MIN),
+                        |m, (i, &v)| if v > m.1 { (i, v) } else { m },
+                    )
+                    .0
+            };
+            steps += 1;
+            flips += usize::from(top(&new) != top(&old));
+            tight += usize::from(margin < 2.0 * f64::from(dl));
+        }
+    }
+    let q = |v: &mut Vec<f64>, p: f64| {
+        v.sort_by(f64::total_cmp);
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    };
+    eprintln!(
+        "NUMERICS rewrite lora {}: {steps} teacher-forced steps | relative logit difference p50 \
+         {:.2e} p90 {:.2e} max {:.2e} | max logit difference p50 {:.2e} p90 {:.2e} max {:.2e} | \
+         margin of the greedy token min {:.3} p10 {:.3} p50 {:.3} | argmax flips {flips} | steps \
+         with margin < 2 x logit difference {tight}",
+        device::name(&device),
+        q(&mut rel, 0.5),
+        q(&mut rel, 0.9),
+        q(&mut rel, 1.0),
+        q(&mut abs, 0.5),
+        q(&mut abs, 0.9),
+        q(&mut abs, 1.0),
+        q(&mut margins, 0.0),
+        q(&mut margins, 0.1),
+        q(&mut margins, 0.5),
+    );
+    assert_eq!(flips, 0, "the argmax moved");
 }
