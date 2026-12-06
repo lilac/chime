@@ -186,10 +186,16 @@ pub fn set_decode_enabled(on: bool) {
 /// far as the switch goes (the other reasons are [`decode_exclusion`]'s).
 #[must_use]
 pub fn decode_enabled_for(device: &Device) -> bool {
-    match decode_switch() {
+    switch_allows(decode_switch(), || super::has_accelerators(device))
+}
+
+/// What a switch lets a GPU do, given the answer about its accelerators (asked for only by
+/// [`DecodeSwitch::Auto`]).
+fn switch_allows(switch: DecodeSwitch, accelerators: impl FnOnce() -> bool) -> bool {
+    match switch {
         DecodeSwitch::On => true,
         DecodeSwitch::Off => false,
-        DecodeSwitch::Auto => super::has_accelerators(device),
+        DecodeSwitch::Auto => accelerators(),
     }
 }
 
@@ -656,6 +662,17 @@ mod tests {
                 ),
                 Some(DecodeExclusion::Device)
             );
+        }
+    }
+
+    #[test]
+    fn a_switch_lets_the_gpus_do_what_it_says() {
+        assert!(switch_allows(DecodeSwitch::On, || false));
+        assert!(!switch_allows(DecodeSwitch::Off, || true));
+        assert!(switch_allows(DecodeSwitch::Auto, || true));
+        assert!(!switch_allows(DecodeSwitch::Auto, || false));
+        for fixed in [DecodeSwitch::On, DecodeSwitch::Off] {
+            switch_allows(fixed, || panic!("asked for the accelerators"));
         }
     }
 
