@@ -1118,8 +1118,17 @@ mod tests {
             assert!(!OneRowOps::parse(off).any());
         }
         let nax = OneRowOps::parse("nax");
-        assert!(nax.norm_linear && nax.gate_up && nax.residual && nax.head);
+        assert!(nax.norm_linear && nax.gate_up && nax.residual && nax.head && nax.attention);
         assert!(!nax.residual_everywhere);
+        // the attention of the step is the fifth product: named by itself, part of `all`, not of
+        // `none`
+        let attention = OneRowOps::parse("attention");
+        assert!(attention.attention && attention.any());
+        assert!(
+            !attention.norm_linear && !attention.gate_up && !attention.residual && !attention.head
+        );
+        assert!(OneRowOps::ALL.attention && !OneRowOps::NONE.attention);
+        assert!(!OneRowOps::parse("gate_up,head").attention);
         let some = OneRowOps::parse("gate_up, head");
         assert!(!some.norm_linear && some.gate_up && !some.residual && some.head);
         assert!(some.residual_everywhere && some.any());
