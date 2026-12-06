@@ -34,6 +34,15 @@ tools/ci/fork-config.sh --check                  # is it consumed? (make BACKEND
   `candle` feature, and then need the fork: without it they fail with unresolved imports of
   `chime_candle`. Integration tests and examples of this crate need the fork too.
 
+The CPU kernels have a timing gate for the large sizes (a model step is small; a prefill, a tagger on a
+long text and an audio encoder are not, and a kernel that is fast on the first can be slow on the
+others): `cargo run --release -p chime-candle --example cpu_bench -- attn-large` times the attention
+of the shapes of the engines on the route that `attn::sdpa` takes, on the fork's kernel and on the
+composed code, and exits with 1 when the kit's route is more than 15 % slower than the better one; the
+tagger latency test (`tagger_latency_per_tag_call`, up to 512 tokens) and the rewrite prefill test
+(`candle_prefill_by_length`, 128 and 512 tokens) time the models. All of them are timing tools: run them
+under `with-bench-lock` and report the load and the power source.
+
 ## Build and test
 
 ```sh
