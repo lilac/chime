@@ -54,7 +54,13 @@
 //! the QKV product, the residual add inside the `o_proj` and `down_proj` products, the
 //! post-attention norm, the gate/up product and `silu(gate) * up` in one kernel, and the final
 //! norm inside the head product: six dispatches per layer (twelve composed), `f32` inside, one
-//! rounding. A verification pass of 8 rows and a prefill keep the kernels they had.
+//! rounding. On a GPU with the neural accelerators the attention of the step (the q / k norm, the
+//! rotation, the cache write and the attention) is ONE dispatch as well (WS-O7C,
+//! `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`): **five dispatches per layer**, 144
+//! for a step of 28 layers with the embedding and the head; the other GPUs keep the two dispatches
+//! (the kernel moves one transcript of the product replay of the 0.6B pack there, see
+//! `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A verification pass of 8 rows
+//! and a prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
