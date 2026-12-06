@@ -33,9 +33,9 @@
 //!
 //! The kernels that [`FusedRows`] chooses for two rows and more waste most of their tile on one
 //! row, so the three block ops leave the product of ONE row to the composed code unless the policy
-//! asks for it ([`FusionPolicy::one_row`], product by product: [`OneRowOps`]). The engines that
-//! decode a single sequence (voice and rewrite) make that choice for their model
-//! ([`FusionPolicy::decode_with`]; `CHIME_CANDLE_ONE_ROW` replaces it as a whole), because the
+//! asks for it ([`FusionPolicy::one_row`], product by product: [`OneRowOps`]). The voice decoder
+//! makes that choice for its model ([`FusionPolicy::decode_with`]; `CHIME_CANDLE_ONE_ROW` replaces
+//! it as a whole; the rewrite decoder has its own composed layer), because the
 //! fused products gain where the step is bound by the number of dispatches (a small decoder) and
 //! nothing where it is bound by the weights it reads, and because the single rounding of a fused
 //! product moves a near tie of a greedy decode that the composed code decides the other way. The
