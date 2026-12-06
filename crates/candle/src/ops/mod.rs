@@ -25,7 +25,9 @@
 //! for numbers of rows where fusing does not pay ([`FusedRows`]), for `bf16` activations and, in
 //! the block, whenever an adapter is active on a fused projection) and can be turned off for an
 //! A/B comparison with the environment variable `CHIME_CANDLE_FUSION` (`0` / `off` / `none`, or a
-//! comma separated list of `norm_linear`, `gate_up`, `residual`).
+//! comma separated list of `norm_linear`, `gate_up`, `residual`); when it is set its value also
+//! decides on every GPU whether the residual add is fused ([`residual_fusion_allowed`]), for the
+//! audio tower as for the blocks.
 //!
 //! # One row (the decode step of a single sequence)
 //!
