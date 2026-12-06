@@ -571,17 +571,19 @@ mod tests {
     #[test]
     fn the_scoped_switch_is_the_one_of_its_thread_until_it_is_dropped() {
         let outer = decode_switch();
+        // a value that is not the process's: another thread must not see it
+        let other = if outer == DecodeSwitch::Off {
+            DecodeSwitch::On
+        } else {
+            DecodeSwitch::Off
+        };
         {
             let _on = scoped_decode_switch(DecodeSwitch::On);
             assert_eq!(decode_switch(), DecodeSwitch::On);
             {
-                let _off = scoped_decode_switch(DecodeSwitch::Off);
-                assert_eq!(decode_switch(), DecodeSwitch::Off);
-                // another thread does not see it
-                assert_ne!(
-                    std::thread::spawn(decode_switch).join().unwrap(),
-                    DecodeSwitch::Off
-                );
+                let _other = scoped_decode_switch(other);
+                assert_eq!(decode_switch(), other);
+                assert_eq!(std::thread::spawn(decode_switch).join().unwrap(), outer);
             }
             assert_eq!(decode_switch(), DecodeSwitch::On);
         }
