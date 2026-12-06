@@ -633,3 +633,32 @@ fn a_cache_of_1024_keys_keeps_the_composed_attention_and_one_of_1023_does_not() 
         }
     }
 }
+
+#[test]
+fn the_last_position_of_the_rotary_tables_decodes_and_the_next_one_cannot_be_asked_for() {
+    // the kernel writes NaN for a position that its tables do not cover: the positions of a step
+    // cannot be built beyond them (and `check_positions` stops a hand-made one before a dispatch)
+    let _on = scoped_decode_switch(DecodeSwitch::On);
+    for device in metal_devices() {
+        let c = cases()[0];
+        let model = Model {
+            q_w: Model::new(c, &device).q_w,
+            k_w: Model::new(c, &device).k_w,
+            rope: RopeTables::new(c.d, 1e6, 64, &device).unwrap(),
+        };
+        let mut arena = filled(c, 63, 8, 3, &device);
+        let tok = Token::new(c, 77, &device);
+        // the 64th position (index 63) is the last that the tables cover
+        let pos = model.rope.offset(63, 1).unwrap();
+        let s = arena.begin(1).unwrap();
+        let out = s
+            .layer(0, scale_of(c))
+            .attend_decode(&model.raw(&tok, &pos))
+            .unwrap()
+            .expect("the decode path");
+        assert!(to_f32(&out).unwrap().iter().all(|x| x.is_finite()));
+        arena.commit(s).unwrap();
+        let err = model.rope.offset(64, 1).unwrap_err();
+        assert!(err.to_string().contains("beyond"), "{err}");
+    }
+}
