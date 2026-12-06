@@ -9,6 +9,13 @@ description = "Portable candle tensor kit (affine-quantized Linear/Embedding, KV
 [lints]
 workspace = true
 
+[features]
+# Turned on by the `candle` features of the engine crates (and by nothing else): the kit is only
+# useful with the candle fork, and without it the build stops at the kit with the steps to take
+# (`src/lib.rs`) instead of at the unresolved imports of the engines. The default (MLX) build never
+# enables it: the kit is an empty crate there (`build.rs`).
+engine = []
+
 [dependencies]
 candle-core = { workspace = true }
 candle-nn = { workspace = true }

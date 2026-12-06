@@ -12,8 +12,12 @@
 # it. Never commit it, and never commit a `Cargo.lock` that names the fork's path: cargo rewrites the lock
 # while the patch is active, so run `git checkout Cargo.lock` before a commit.
 #
-# Without the fork nothing else breaks: the default (MLX) build resolves and compiles from a clean
-# checkout, and the kit (`chime-candle`) is empty there (see crates/candle/README.md).
+# Without the fork the commands of the default (MLX) build still work: it resolves and compiles from a
+# clean checkout, and the kit (`chime-candle`) is empty there (see crates/candle/README.md). Whatever
+# turns the candle backend on needs the fork (the `candle` features of the engine crates stop with a
+# message that names this script), and so do `--all-features` and `--all-targets` commands (`make lint`
+# and `make test` of the MLX backend, `cargo test --workspace --all-features` of release.yml), which
+# fail on a clean checkout.
 #
 # `make BACKEND=candle <target>` runs `--check` first, so that a missing fork is reported as what it is
 # and not as the compile errors of the kit that follow.

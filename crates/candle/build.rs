@@ -12,9 +12,9 @@
 //! script sets it when `Cargo.lock` names `candle-nn` without a registry source (a `[patch]` of a
 //! path or a git dependency, which is what consuming the fork looks like) or when
 //! `CHIME_CANDLE_FORK=on`; `CHIME_CANDLE_FORK=off` makes it empty on purpose. An engine crate that
-//! asks for the `candle` feature without the fork gets unresolved imports of this crate: configure
-//! the fork (`README.md`). The integration tests and examples of this crate need the fork too and
-//! are not gated.
+//! asks for the `candle` feature without the fork gets a compile error of this crate (its `engine`
+//! feature, `src/lib.rs`) that names `tools/ci/fork-config.sh`. The integration tests and examples
+//! of this crate need the fork too and are not gated.
 //!
 //! # Ahead-of-time Metal kernels
 //!
@@ -27,9 +27,12 @@
 //! to 12 s for a whole cold start, again in every freshly built binary. A development build can
 //! live with that (it builds on a machine without Xcode's Metal toolchain); a build that is
 //! released cannot, so in the release profile this script checks that the compiler is there and
-//! stops the build with the steps to take if it is not: the equivalent, for this crate, of
-//! `CANDLE_METAL_AOT=require`, which the `Makefile` and the workflows of the application can set as
-//! well (the cargo calls of every crate that needs the kernels, not only of this one).
+//! stops the build with the steps to take if it is not (only where the kit is compiled: the empty
+//! crate of a checkout without the fork has nothing to compile ahead of time, and a release build
+//! of the workspace on a machine without Xcode's Metal toolchain must not fail in it): the
+//! equivalent, for this crate, of `CANDLE_METAL_AOT=require`, which the `Makefile` and the
+//! workflows of the application can set as well (the cargo calls of every crate that needs the
+//! kernels, not only of this one).
 //!
 //! * `CHIME_CANDLE_AOT=require` asks for the check in any profile, `off` (also `0`, `false`, `no`)
 //!   skips it, for a release build that is only used to measure something and does not need the
@@ -104,7 +107,8 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=CHIME_CANDLE_FORK");
     println!("cargo::rustc-check-cfg=cfg(chime_fork)");
-    if fork_consumed() {
+    let fork = fork_consumed();
+    if fork {
         println!("cargo::rustc-cfg=chime_fork");
     }
     for var in [
@@ -116,7 +120,9 @@ fn main() {
     ] {
         println!("cargo::rerun-if-env-changed={var}");
     }
-    if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
+    // the crate is empty without the fork: nothing to compile ahead of time, no compiler to check
+    // for
+    if !fork || env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
         return;
     }
     let (kit, kernels) = (setting("CHIME_CANDLE_AOT"), setting("CANDLE_METAL_AOT"));

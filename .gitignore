@@ -17,3 +17,5 @@ personal-*
 /ios/Resources/core.imedict
 /ios/Resources/mlx.metallib
 /.cargo/config.local.toml
+# the backup that `tools/ci/fork-config.sh --force` writes of the previous one (it names a local path)
+/.cargo/config.local.toml.bak

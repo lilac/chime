@@ -26,13 +26,23 @@ tools/ci/fork-config.sh --check                  # is it consumed? (make BACKEND
   `git merge` and checked in by `git commit -a`.
 * While the patch is active cargo rewrites `Cargo.lock` (the three candle crates lose their registry
   source). Never commit that lock: `git checkout Cargo.lock` before a commit.
-* Without the fork nothing else breaks. The default (MLX) build resolves and compiles from a clean
-  checkout, `cargo clippy --workspace --lib --bins` and `cargo test --workspace --lib` included,
-  because this crate is **empty** there: the build script sets `cfg(chime_fork)` when `Cargo.lock`
-  resolves `candle-nn` from somewhere other than the registry (`CHIME_CANDLE_FORK=on` / `off`
-  overrides it), and the modules are compiled only with it. The engines need the kit only with their
-  `candle` feature, and then need the fork: without it they fail with unresolved imports of
-  `chime_candle`. Integration tests and examples of this crate need the fork too.
+* Without the fork the commands of the default (MLX) build still work. The default build resolves
+  and compiles from a clean checkout, `cargo clippy --workspace --lib --bins`, `cargo test
+  --workspace --lib` and `cargo build -p chime-cli` included, because this crate is **empty** there:
+  the build script sets `cfg(chime_fork)` when `Cargo.lock` resolves `candle-nn` from somewhere other
+  than the registry (`CHIME_CANDLE_FORK=on` / `off` overrides it), and the modules are compiled only
+  with it (and a release build of the empty crate asks for no Metal compiler). **Whatever turns the
+  candle backend on needs the fork**: the `candle` features of the engine crates enable this crate's
+  `engine` feature, which is a `compile_error!` without the fork that names
+  `tools/ci/fork-config.sh` (`cargo build -p chime-cli --no-default-features --features candle`
+  says so instead of failing at the engines' imports; `tests/build_gate.rs` runs the builds). So do
+  the commands that turn every feature on or compile every target: `--all-features` enables those
+  `candle` features, and `--all-targets` compiles the integration tests and examples of this crate,
+  which use the fork's APIs and are not gated. `make lint` and `make test` of the MLX backend and
+  the `cargo test --workspace --all-features` of `release.yml` therefore fail on a clean checkout
+  (a clean CI runner) and pass on one that consumes the fork. Vendoring the fork into the
+  repository, a git dependency on a published fork or a sibling path is the maintainer's decision
+  (the integration report compares them).
 
 The CPU kernels have a timing gate for the large sizes (a model step is small; a prefill, a tagger on a
 long text and an audio encoder are not, and a kernel that is fast on the first can be slow on the
@@ -143,8 +153,8 @@ conditions and the phases.
 | `CHIME_CANDLE_WARMUP` | `1`: the voice and the rewrite engine run forward passes on silence at the end of their load (off by default: see `src/device.rs`, `forward_warmup_requested`) |
 | `CHIME_CANDLE_PIPELINE_CACHE_DIR` | where the file of compiled GPU code goes (default: `~/Library/Caches/candle-metal`; cargo-started processes of this repository use `target/candle-metal`) |
 | `CHIME_CANDLE_VOICE_CACHE_CAP_MB` | MiB of idle GPU buffers that the voice engine keeps after a dictation (default 1024, `0`: none; `crates/voice/src/candle/asr.rs` has the measurements) |
-| `CHIME_CANDLE_FUSION`, `CHIME_CANDLE_FUSION_ROWS` | the fused block ops and the row counts they are used for (`src/ops/mod.rs`); the residual add is fused only on a GPU with the neural accelerators, unless `CHIME_CANDLE_FUSION` is set (any value: the fusions it names run on every GPU); the list form takes `one_row` too (`all,one_row`: the products of one row of every block, the Pinyin engine's included) |
-| `CHIME_CANDLE_ONE_ROW` | the voice and the rewrite decoder fuse the products of one row (the decode step of a single sequence: 6 dispatches per layer instead of 12); `0` / `off`: the composed step; `nax`: the residual add of one row only on a GPU with the accelerators, like the products of more rows; a list of `norm_linear`, `gate_up`, `residual`, `head`: only those products (a switch per product for A/B runs: a greedy decode that sits on a near tie moves with any of the fused products, see `ops::OneRowOps`) (read once) |
+| `CHIME_CANDLE_FUSION`, `CHIME_CANDLE_FUSION_ROWS` | the fused block ops and the row counts they are used for (`src/ops/mod.rs`); `0` / `off` / `none`, or a list of `norm_linear`, `gate_up`, `residual`. The residual add is fused on a GPU with the neural accelerators when the variable is not set; when it is set its value decides on every GPU, accelerators or not: the residual is fused where the value names it (`residual`, `all`, `1`, `on`, empty) and nowhere else, for the audio tower as for the blocks. The list form takes `one_row` too (`all,one_row`: the products of one row of every block, the Pinyin engine's included, and of the voice decoders over their table) (read once) |
+| `CHIME_CANDLE_ONE_ROW` | the products of one row that a voice decoder fuses (the decode step of a single sequence: 6 dispatches per layer instead of 12), replacing the choice of the engine for its model as a whole (`crates/voice/src/candle/one_row.rs` has the table, the rule and the evidence): `0` / `off`: the composed step; `1` / `all`: every product; `nax`: every product, the residual add of one row only on a GPU with the accelerators, like the products of more rows; a list of `norm_linear`, `gate_up`, `residual`, `head`: only those products (a switch per product for A/B runs: a greedy decode that sits on a near tie moves with any of the fused products, see `ops::OneRowOps`) (read once). The rewrite decoder has its own composed layer and does not use them |
 | `CHIME_CANDLE_REWRITE_AHEAD` | `0` / `off`: the rewrite decoder encodes the next step only after the host has read the token (the default launches it before, for a greedy decode: `crates/rewrite/src/candle/ahead.rs`) |
 | `CHIME_CANDLE_VOICE_PIPELINE` | `0` / `off`: the voice decoder reads every token before it encodes the next step (the sequential loop; the default on a GPU encodes a step before it has read the token that the step before made) |
 | `CHIME_CANDLE_QK_ROPE`, `CHIME_CANDLE_RAGGED_SDPA`, `CHIME_CANDLE_FUSED_ATTENTION` | `0`: the composed code instead of the fused attention ops |
