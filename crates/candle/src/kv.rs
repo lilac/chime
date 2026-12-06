@@ -833,7 +833,7 @@ impl LayerAttend for CachedLayer<'_> {
     }
 
     /// The decode step of a single sequence (a step of one token) in one dispatch per layer: see
-    /// [`fused_attention::apply_decode`]. The kernel appends the new key and value at the slot
+    /// `fused_attention::apply_decode`. The kernel appends the new key and value at the slot
     /// `start()` of the step, which is where [`CachedStep::append_rows`] writes them, and attends
     /// `0..=start()`: the same cache, the same bookkeeping, one dispatch instead of two.
     fn attend_decode(&self, raw: &RawQkv<'_>) -> Result<Option<Tensor>> {

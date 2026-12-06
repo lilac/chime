@@ -43,7 +43,7 @@
 //! shape).
 //!
 //! The decode step of a single sequence has the attention of a layer in one dispatch as well
-//! ([`fused_attention::apply_decode`], asked for by a block with [`FusionPolicy::one_row`] and by
+//! (`fused_attention::apply_decode`, asked for by a block with [`FusionPolicy::one_row`] and by
 //! the rewrite decoder): 5 dispatches per layer with the products above. The attention ops are not
 //! part of the policy otherwise: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed

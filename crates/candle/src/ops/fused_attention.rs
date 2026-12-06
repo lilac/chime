@@ -6,12 +6,11 @@
 //! the step extend existing sequences instead of each other, keeping the new key and value of a
 //! row in threadgroup memory instead of reading them back from the arena. Two callers use it:
 //!
-//! * a **beam step** ([`apply`]): the first choice of [`crate::kv::RaggedLayer`], which falls back
-//!   to the two ops (candidate passes, whose rows extend each other, always do). The switch is
-//!   process wide: `CHIME_CANDLE_FUSED_ATTENTION=0` in the environment (read once) or
-//!   [`set_enabled`].
-//! * the **decode step of a single sequence** ([`apply_decode`]): one row of one token over the
-//!   cache of its sequence, the step of the voice and of the rewrite decoder. The kernel runs one
+//! * a **beam step** (`apply`): the first choice of [`crate::kv::RaggedLayer`], which falls back to
+//!   the two ops (candidate passes, whose rows extend each other, always do). The switch is process
+//!   wide: `CHIME_CANDLE_FUSED_ATTENTION=0` in the environment (read once) or [`set_enabled`].
+//! * the **decode step of a single sequence** (`apply_decode`): one row of one token over the cache
+//!   of its sequence, the step of the voice and of the rewrite decoder. The kernel runs one
 //!   threadgroup per query head when the step has few rows (the planner of the fork,
 //!   `qk_rope_sdpa_ragged_heads_per_group`), and it replaces the two dispatches of the front half
 //!   (q / k norm, rotation, cache write) and of the attention: **5 dispatches per layer** of a

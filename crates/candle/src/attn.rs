@@ -175,7 +175,7 @@ pub trait LayerAttend {
 
     /// The attention of a **decode step of a single sequence** (one row of one token) in one
     /// dispatch: from the raw projections, the q / k norm, the rotation, the cache write and the
-    /// attention over the whole cache ([`crate::ops::fused_attention::apply_decode`]); `None`
+    /// attention over the whole cache (`ops::fused_attention::apply_decode`); `None`
     /// when the owner does not take this step (a beam step, a step of several tokens, another
     /// device or dtype, the switch `CHIME_CANDLE_FUSED_DECODE_ATTN=0`: the single predicate is
     /// [`crate::ops::fused_attention::decode_exclusion`]); nothing has been done then and the
