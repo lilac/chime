@@ -1,6 +1,10 @@
 [workspace]
 members = ["crates/*", "apps/*"]
 default-members = ["crates/*", "apps/*"]
+# vendor/candle is a workspace of its own: third-party code that inherits its manifests from the
+# workspace of vendor/candle/Cargo.toml (a path dependency inside this directory would otherwise become a
+# member of THIS workspace)
+exclude = ["vendor/candle"]
 resolver = "3"
 
 [workspace.package]
@@ -63,3 +67,10 @@ chime-rewrite = { version = "0.27.0", path = "crates/rewrite", default-features 
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }
+# The candle fork the candle backend needs (candle_nn::affine, the ragged attention, the neural-accelerator
+# kernels, ...), vendored: vendor/candle/PROVENANCE.md, tools/ci/vendor-fork.sh. A checkout that wants its
+# own clone of the fork instead writes `[patch.crates-io]` into the untracked .cargo/config.local.toml
+# (tools/ci/fork-config.sh), which takes precedence over this table.
+candle-core = { path = "vendor/candle/candle-core" }
+candle-nn = { path = "vendor/candle/candle-nn" }
+candle-metal-kernels = { path = "vendor/candle/candle-metal-kernels" }

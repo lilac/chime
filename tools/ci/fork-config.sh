@@ -6,18 +6,13 @@
 #
 # The candle backend (crates/candle, the `candle` features of the engine crates) needs APIs that the
 # crates.io release of candle does not have: `candle_nn::affine` (MLX-affine quantized matrices), the
-# ragged attention, `rope_rows`, the neural-accelerator kernels. Until the fork is vendored or released,
-# a checkout consumes it through `[patch.crates-io]` in `.cargo/config.local.toml`, which `.cargo/config.toml`
-# includes when it exists. That file is NOT tracked (it names a path of this machine); this script writes
-# it. Never commit it, and never commit a `Cargo.lock` that names the fork's path: cargo rewrites the lock
-# while the patch is active, so run `git checkout Cargo.lock` before a commit.
-#
-# Without the fork the commands of the default (MLX) build still work: it resolves and compiles from a
-# clean checkout, and the kit (`chime-candle`) is empty there (see crates/candle/README.md). Whatever
-# turns the candle backend on needs the fork (the `candle` features of the engine crates stop with a
-# message that names this script), and so do `--all-features` and `--all-targets` commands (`make lint`
-# and `make test` of the MLX backend, `cargo test --workspace --all-features` of release.yml), which
-# fail on a clean checkout.
+# ragged attention, `rope_rows`, the neural-accelerator kernels. This repository VENDORS the fork
+# (`vendor/candle`, `tools/ci/vendor-fork.sh`, a tracked `[patch.crates-io]` in the root Cargo.toml), so a
+# clean checkout needs nothing. This script is for a checkout that works on the fork itself: it writes
+# `.cargo/config.local.toml`, which `.cargo/config.toml` includes when it exists and whose
+# `[patch.crates-io]` takes precedence over the vendored one. That file is NOT tracked (it names a path of
+# this machine). Never commit it; a `Cargo.lock` that cargo rewrote for a clone with other dependencies
+# than the vendored copy is not to be committed either (`git checkout Cargo.lock`).
 #
 # `make BACKEND=candle <target>` runs `--check` first, so that a missing fork is reported as what it is
 # and not as the compile errors of the kit that follow.

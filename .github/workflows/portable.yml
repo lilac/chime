@@ -4,16 +4,11 @@ name: Portable backends (manual)
 # started by hand (Actions > "Portable backends (manual)" > Run workflow, choose the jobs). To run it on
 # every pull request that can change the dependency graph, uncomment the `pull_request` trigger below.
 #
-# Prerequisite of every job but graph-guard: the candle fork. `chime-candle` needs `candle_nn::affine`, the
-# q_seq == 1 attention-mask fix, `rope_rows`, `kv_append_rows` and the ragged attention, which are not in the
-# crates.io release (0.11.1), so a candle job needs the fork consumed (`tools/ci/fork-config.sh`). A clean
-# checkout without it still resolves (no manifest names a feature that only the fork has: the ahead-of-time
-# Metal libraries are asked for by `CANDLE_METAL_AOT` in the `[env]` of `.cargo/config.toml`, which crates
-# without a build script for it ignore), the default (MLX) build compiles, and graph-guard passes 20 of 20,
-# because `chime-candle` is an empty crate there (crates/candle/README.md). Until the fork is vendored under
-# `vendor/candle` with a root `[patch.crates-io]` (or referenced as a git dependency and allowed in
-# deny.toml), the other jobs cannot succeed on a clean checkout. How the fork is consumed is the
-# maintainer's decision.
+# The candle fork: `chime-candle` needs `candle_nn::affine`, the q_seq == 1 attention-mask fix, `rope_rows`,
+# `kv_append_rows` and the ragged attention, which are not in the crates.io release (0.11.1). This branch
+# VENDORS the fork under `vendor/candle` (tools/ci/vendor-fork.sh, vendor/candle/PROVENANCE.md) with a tracked
+# `[patch.crates-io]` of relative paths in the root Cargo.toml, so every job runs on a clean checkout with no
+# local setup (`cargo test --workspace --all-features` and `make lint` / `make test` included).
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation); the fork is not needed.
@@ -32,8 +27,9 @@ name: Portable backends (manual)
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a
-# writable volume because cargo rewrites Cargo.lock; while the candle fork is consumed through the
-# untracked `.cargo/config.local.toml` patch, mount the fork at the path that file names, read-only:
+# writable volume because cargo may rewrite Cargo.lock; a checkout that consumes a clone of the fork through the
+# untracked `.cargo/config.local.toml` patch instead of the vendored copy mounts the clone at the path that file
+# names, read-only:
 #   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
 #     -v /path/to/candle-fork:/path/to/candle-fork:ro docker.io/library/rust:1.100.0-bookworm bash -c '
 #       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
