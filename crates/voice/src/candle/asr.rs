@@ -21,18 +21,33 @@
 //! `acoustic_enc_r24` of the Pro pack) go to the audio tower, the decoder ones to `dec_lora`, and
 //! `AsrLoadInfo::lora_names` lists every adapter that attached at least one overlay, once, in mount
 //! order, exactly like the reference device. The tokenizer assets are loaded by the shared engine.
-//! The load ends with a warm-up (`warm_up`: a 1 s and a 12 s silence through the tower and the
-//! decoder), so that the first dictation does not create Metal pipelines. The libraries of the
+//!
+//! The weights are read straight into their tensors by several threads (`chime_candle::loader`):
+//! the q/k/v and the gate/up projections of a layer land in the rows of one tensor each, the
+//! bounds of the norm weights and of the scales that the norm check needs are taken from the bytes
+//! on their way in, the KV arena of the decoder is built (and its memory populated) on a thread
+//! of its own, and the position table of the tower has the rows of one chunk. The libraries of the
 //! kernels come precompiled with the build, and the pipelines of the manifests
-//! (`crates/candle/warmup`) are created on background threads while the weights load. What a
-//! load of the 0.6B pack costs in a fresh process with the system shader cache off
-//! (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees; three
-//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31,
-//! so INDICATIVE): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build
+//! (`crates/candle/warmup`) are created on background threads while the weights load.
+//!
+//! The load does **not** end with a forward pass on silence unless `CHIME_CANDLE_WARMUP=1`
+//! ([`chime_candle::device::forward_warmup_requested`]; `warm_up`: a 1 s and a 12 s silence
+//! through the tower and the decoder). With the pipelines created by the prewarm threads the
+//! passes buy nothing the first dictation can measure: a first clip of 5 s and of 15 s takes the
+//! same time with and without them (63 to 65 ms and 134 to 140 ms, 0.6B pack, fresh process,
+//! INDICATIVE), and the load that runs them is 17 to 60 ms longer (the
+//! Pro pack 150 ms). What a load of the 0.6B pack costs in a fresh process with the system shader
+//! cache off (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update
+//! sees; three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a
+//! load of 31, so INDICATIVE, measured before the loader read its tensors in place, with the
+//! warm-up on): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build
 //! (the Pro pack 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
 //! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to
 //! 0.10 s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build
-//! without the Metal compiler does). The MLX engine's own load takes 0.45 s.
+//! without the Metal compiler does). With the system shader cache warm the 0.6B load takes
+//! 44 ms and the Pro load 63 ms, against 218 and 388 ms of the loader that copied every tensor
+//! twice (7 fresh processes each, interleaved, M5 Max, `with-bench-lock` acquired at a load of 12
+//! to 16, quiet gate passed, AC power). The MLX engine's own load takes 0.45 s.
 //!
 //! # Provenance
 //!
@@ -196,7 +211,7 @@ impl CandleAsrDevice {
             decoder,
             mel_bins: cfg.audio.num_mel_bins,
         };
-        {
+        if chime_candle::device::forward_warmup_requested() {
             let _warm_up = profile::span("warm_up");
             dev.warm_up()?;
         }
@@ -210,7 +225,9 @@ impl CandleAsrDevice {
     }
 
     /// Runs the paths a dictation takes on silence and drops the result, so that the first real
-    /// dictation finds every Metal kernel compiled and the KV arena allocated.
+    /// dictation finds every Metal kernel compiled and the KV arena allocated. Only with
+    /// `CHIME_CANDLE_WARMUP=1` ([`chime_candle::device::forward_warmup_requested`], see the module
+    /// documentation for why it is not the default).
     ///
     /// Candle builds the kernels it uses from source at first use (about 12 s for a whole engine
     /// when the system shader cache has never seen this binary, a few milliseconds from a warm

@@ -280,6 +280,27 @@ pub fn start_gpu() {
     }
 }
 
+/// Whether the engines run a forward pass on silence when they load (`CHIME_CANDLE_WARMUP=1`; the
+/// default is not to, the value is read once per process).
+///
+/// The passes were meant to create the Metal pipelines before the first request and to touch every
+/// weight once. The pipelines of an engine are created by [`prewarm`] while its weights load, and
+/// the first request pays nothing for what the passes did: measured on the 0.6B voice pack, the
+/// first clip (5 s or 15 s) takes the same time with or without them, and the load of the pack is
+/// 17 to 60 ms shorter (the Pro pack 150 ms, the rewrite model 45 ms), see `asr.rs`.
+#[must_use]
+pub fn forward_warmup_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_WARMUP").is_ok_and(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
 /// The result of a warm-up, see [`prewarm`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrewarmSummary {

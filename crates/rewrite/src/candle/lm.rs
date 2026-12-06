@@ -214,7 +214,7 @@ impl CandleChatLm {
             lm_head,
             rope: RwLock::new(rope),
         };
-        {
+        if device::forward_warmup_requested() {
             let _warm_up = profile::span("warm_up");
             lm.warm_up()?;
         }
