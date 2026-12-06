@@ -162,10 +162,14 @@ const SLACK: u64 = 128 << 20;
 /// depends on what the call before it left in the cache, so every cap is measured in its own
 /// block of calls (three that fill the cache, then the measured ones), and the blocks of the caps
 /// follow each other in a different order in every round. A measurement, not a gate: run it in
-/// release mode under `with-bench-lock`:
+/// release mode under `with-bench-lock`, **with the engine's own ceiling lifted**: the engine caps
+/// the allocator cache at 1 GiB when it loads (`CACHE_CAP` of `asr.rs`) and a ceiling only lowers,
+/// so without `CHIME_CANDLE_VOICE_CACHE_CAP_MB` the `allocator` arm below (the allocator's own
+/// limit, one eighth of the working set) would be the 1 GiB arm again, and the benchmark refuses to
+/// run that way:
 ///
 /// ```text
-/// with-bench-lock <test binary> --ignored --exact candle::tests::memory::bench_the_cache_cap --nocapture
+/// CHIME_CANDLE_VOICE_CACHE_CAP_MB=100000 with-bench-lock <test binary> --ignored --exact candle::tests::memory::bench_the_cache_cap --nocapture
 /// ```
 ///
 /// `CHIME_BENCH_ITERS` sets the measured calls per block, 8 by default (4 rounds).
@@ -178,6 +182,14 @@ fn bench_the_cache_cap() {
         return;
     };
     let _serial = serial();
+    // the `allocator` arm must run with the allocator's own limit (one eighth of the working set,
+    // 6 GB on a 64 GB Mac): the engine's ceiling would clamp it to the 1 GiB arm
+    assert!(
+        cache_cap() > (8 << 30),
+        "the engine's own cache ceiling ({} MiB) would clamp the `allocator` arm to the cap of 1 \
+         GiB: run with CHIME_CANDLE_VOICE_CACHE_CAP_MB=100000",
+        cache_cap() >> 20
+    );
     let iters: usize = std::env::var("CHIME_BENCH_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -194,7 +206,7 @@ fn bench_the_cache_cap() {
         Some(0),
     ];
     let label =
-        |cap: Option<usize>| cap.map_or("default".to_string(), |c| format!("{} MiB", c >> 20));
+        |cap: Option<usize>| cap.map_or("allocator".to_string(), |c| format!("{} MiB", c >> 20));
     for seconds in [5usize, 15, 22] {
         let pcm = long_pcm(fx, seconds, Pack::Base);
         let mut samples: Vec<Vec<f64>> = vec![Vec::new(); caps.len()];
