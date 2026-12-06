@@ -63,17 +63,15 @@ public final class LiveContextExtractor {
         let now = ProcessInfo.processInfo.systemUptime
         let shouldSampleAX = !axInFlight && (force || (now - lastSampleAt >= 2.0))
 
-        // Frontmost app name (zero-IPC local NSWorkspace read) + optional window title (async
-        // off-main AX read with 80 ms timeout ONLY when `AXIsProcessTrusted()` is already true).
+        // Sample focused window title and focused text off the main thread (80 ms timeout ONLY
+        // when `AXIsProcessTrusted()` is already true). Never feed the frontmost app's own chrome
+        // name (`Ghostty`, `Terminal`, `Safari`, ...) as a document entity — it wastes Pass 1
+        // context slots without carrying real user content.
         if shouldSampleAX, let frontApp = NSWorkspace.shared.frontmostApplication {
             lastSampleAt = now
-            if let appName = frontApp.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-               appName.count >= 2,
-               appName.count <= 64,
-               appName != lastAppName
-            {
+            let appName = frontApp.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !appName.isEmpty {
                 lastAppName = appName
-                sink(appName)
             }
             // Only issue AX window-title IPC if the user has ALREADY granted Accessibility
             // permission. Calling `AXUIElementCopyAttributeValue` while untrusted triggers
@@ -81,6 +79,7 @@ public final class LiveContextExtractor {
             // trigger that dialog unprompted.
             if AXIsProcessTrusted() {
                 let pid = frontApp.processIdentifier
+                let chromeName = appName
                 axInFlight = true
                 Self.axQueue.async { [weak self] in
                     let sample = Self.readFocusedContextOffMain(pid: pid)
@@ -88,7 +87,11 @@ public final class LiveContextExtractor {
                         guard let self else { return }
                         self.axInFlight = false
                         guard !IsSecureEventInputEnabled() else { return }
-                        if let title = sample.windowTitle, !title.isEmpty, title != self.lastWindowTitle {
+                        if let title = sample.windowTitle,
+                           !title.isEmpty,
+                           title.caseInsensitiveCompare(chromeName) != .orderedSame,
+                           title != self.lastWindowTitle
+                        {
                             self.lastWindowTitle = title
                             sink(title)
                         }

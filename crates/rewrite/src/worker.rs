@@ -550,7 +550,11 @@ fn handle_load_command<W: Write>(
     match Qwen3RewriteModel::load(Path::new(&model_dir)) {
         Ok(model) => {
             *loaded_model = Some((target_path, model));
-            emit_event(writer, &OutboundRewriteEvent::Ready { model_dir })
+            emit_event(writer, &OutboundRewriteEvent::Ready { model_dir })?;
+            if let Some((_, m)) = loaded_model.as_ref() {
+                m.warmup_voice_polish_prefix();
+            }
+            Ok(())
         }
         Err(e) => emit_event(
             writer,

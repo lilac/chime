@@ -831,6 +831,27 @@ impl Qwen3RewriteModel {
         self.supports_unified_polish
     }
 
+    /// Pre-warms the Metal shaders and shared KV Prefix Cache for `VOICE_UNIFIED_POLISH_INSTRUCTION`
+    /// right after worker startup so the very first voice utterance skips ~200 ms of cold prefill.
+    pub fn warmup_voice_polish_prefix(&self) {
+        if !self.supports_unified_polish {
+            return;
+        }
+        let instruction = crate::prompt::VOICE_UNIFIED_POLISH_INSTRUCTION;
+        let probe = build_qwen3_chatml_prompt("", instruction, &[]);
+        let prefix_only = probe
+            .split_once("<|im_end|>\n<|im_start|>assistant")
+            .map_or(probe.as_str(), |(p, _)| p);
+        let prompt_ids = self.tokenizer.encode_chatml(prefix_only);
+        if prompt_ids.is_empty() {
+            return;
+        }
+        let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
+        if lcp < prompt_ids.len() && self.forward_tokens(&prompt_ids[lcp..], &mut caches).is_ok() {
+            self.save_prefix_cache(&prompt_ids, caches);
+        }
+    }
+
     /// Runs Stage 2B Unified Speculative `Qwen3-1.7B` Voice Polish (`POLISH:<cleaned>` /
     /// `REPLACE:<cleaned_prev>` / `CANCEL`) accelerated by bit-exact `k=8` prompt-lookup
     /// speculative verification against `draft` (or `prev_commit` when replacing).

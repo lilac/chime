@@ -943,12 +943,16 @@ fn execute_route_a_timed(
 
     // Phase 1: emit fast Tier-1 Route A candidates immediately (0 ms Tier-2 blocking!) with
     // lock-free mid-beam preemption whenever a newer keystroke arrives.
+    // Measure `elapsed_ms` from post-coalesce execution start so intentional burst-typing
+    // coalescing (`95..=215 ms`) never trips the downstream anti-jitter freeze guard and drops
+    // the very Route A neural result we scheduled!
+    let exec_started_at = Instant::now();
     let mut out = run_route_a_tier1_only_cancellable(ctx.reranker, req, Some(cancel));
     if cancel.is_cancelled() {
         return false;
     }
     if sync_reply_tx.send(out.clone()).is_err() {
-        let elapsed_ms = u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_ms = u64::try_from(exec_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let _ = ctx.route_a_result_tx.try_send(RouteAResult {
             session_id,
             generation_id,

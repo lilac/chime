@@ -1523,7 +1523,7 @@ public final class ChimeEngineBridge {
     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = Task { @MainActor [weak self] in
-            for delayMs in [15, 40, 65, 95, 130] {
+            for delayMs in [15, 35, 55, 75, 100, 120, 150] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
                 guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {

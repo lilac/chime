@@ -45,13 +45,21 @@ impl ChimeEngine {
             .find(|s| s.id == session_id)
             .map_or("", |s| s.app_bundle_id.as_str());
         // 1. Pre-speech Pass 1 context (Line 1): ONLY high-information entities currently visible
-        //    in the focused document (`surrounding_text`) plus the newest RAM-only live screen /
-        //    window / clipboard entities (`live_context_entities`, 10-min TTL). Never dump stale
-        //    historical habits into Pass 1's unconditional pre-speech prompt — unrelated past terms
-        //    hijack acoustics before any draft exists (#131/#132).
+        //    in the focused document (`surrounding_text`) — or, when AX returns empty (terminals /
+        //    Electron / canvas apps), this app's own 3-min rolling committed context — plus live
+        //    entities scoped to THIS `app_id` (or explicit cross-app user corrections). Never dump
+        //    stale passive text captured in another app (e.g. browser chat prose) into Pass 1's
+        //    unconditional pre-speech acoustic prompt (#131/#132).
         let mut terms = extract_surrounding_entities(&self.lexicon, surrounding_text, 8);
-        let live_entities = self.active_live_entities();
-        for ent in &live_entities {
+        if terms.is_empty()
+            && !app_id.is_empty()
+            && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
+            && ts.elapsed() < std::time::Duration::from_mins(20)
+        {
+            terms = extract_surrounding_entities(&self.lexicon, rolling, 8);
+        }
+        let app_live_entities = self.active_live_entities_for_app(app_id);
+        for ent in &app_live_entities {
             if terms.len() >= 10 {
                 break;
             }
@@ -59,6 +67,7 @@ impl ChimeEngine {
                 terms.push(ent.clone());
             }
         }
+        let live_entities = self.active_live_entities();
 
         // 2. Unified Lifetime Bilingual Personal Memory (`memory:` line): prioritize RAM-only live
         //    screen/clipboard & 1-correction entities at the very front, followed by up to 450
@@ -323,6 +332,9 @@ impl ChimeEngine {
         if trimmed.is_empty() {
             return;
         }
+        // Keep unverified ASR text strictly in ephemeral session `left_context` (never in
+        // `app_rolling_context` or `user_habits`) so OOV ASR hallucinations (`cineapps`, `IFC`)
+        // can never self-loop back into Pass 1's pre-speech acoustic prompt.
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.record_emitted_text(trimmed);
             sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
@@ -353,6 +365,10 @@ impl ChimeEngine {
                 sess.record_emitted_text(new_trimmed);
                 sess.last_voice_commit = Some((new_trimmed.to_string(), now_epoch_secs));
             }
+        }
+        if !new_trimmed.is_empty() && !app_id.is_empty() {
+            self.record_app_rolling_context(&app_id, new_trimmed);
+            self.record_app_rolling_context(&app_id, "\n");
         }
         let (old_span, new_span) = extract_correction_diff(old_text, new_text)?;
         let reading = derive_entity_reading(&new_span)?;
@@ -679,6 +695,62 @@ fn is_low_surprisal_oov_composition(lexicon: &Lexicon, surface: &str) -> bool {
     min_char_lp >= HIGH_FREQ_CHAR_LOG_PROB
 }
 
+/// Returns `true` when an OOV 4..=6 char CJK sequence decomposes via Viterbi DP over
+/// `core.imedict` into at least one genuinely rare/high-surprisal word or character (e.g.
+/// `瘦金体字库`, `中关村软件园`, `量化感知训练`), while rejecting everyday compositional
+/// conversational clauses (`好好想想`, `你觉得呢`, `不要一个`, `明有问题`).
+fn has_high_surprisal_cjk_component(lexicon: &Lexicon, surface: &str) -> bool {
+    const RARE_SEG_LOG_PROB: f32 = -5.80;
+    const RARE_CHAR_LOG_PROB: f32 = -6.20;
+    let run: Vec<char> = surface.chars().collect();
+    let m = run.len();
+    if m < 2 {
+        return false;
+    }
+    let mut best_lp = vec![f32::NEG_INFINITY; m + 1];
+    let mut prev_idx = vec![0usize; m + 1];
+    let mut seg_lp = vec![0.0f32; m + 1];
+    best_lp[0] = 0.0;
+    for i in 0..m {
+        if !best_lp[i].is_finite() {
+            continue;
+        }
+        let mut single_buf = [0u8; 4];
+        let s1 = run[i].encode_utf8(&mut single_buf);
+        let raw_lp1 = lexicon_cjk_unigram_log_prob(lexicon, s1).unwrap_or(-9.5);
+        let cand1 = best_lp[i] + raw_lp1 - 0.5;
+        if cand1 > best_lp[i + 1] {
+            best_lp[i + 1] = cand1;
+            prev_idx[i + 1] = i;
+            seg_lp[i + 1] = raw_lp1;
+        }
+        for span_len in 2..=4.min(m - i) {
+            let span: String = run[i..i + span_len].iter().collect();
+            if let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span) {
+                let cand = best_lp[i] + lp;
+                if cand > best_lp[i + span_len] {
+                    best_lp[i + span_len] = cand;
+                    prev_idx[i + span_len] = i;
+                    seg_lp[i + span_len] = lp;
+                }
+            }
+        }
+    }
+    let mut cur = m;
+    while cur > 0 {
+        let start = prev_idx[cur];
+        let span_len = cur - start;
+        let lp = seg_lp[cur];
+        if (span_len == 1 && lp < RARE_CHAR_LOG_PROB)
+            || (span_len >= 2 && lp < RARE_SEG_LOG_PROB)
+        {
+            return true;
+        }
+        cur = start;
+    }
+    false
+}
+
 fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
     let trimmed = surface.trim();
     if trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
@@ -691,6 +763,7 @@ fn entity_information_score(lexicon: &Lexicon, surface: &str) -> f32 {
 
 pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bool {
     const COMMON_THREE_CHAR_LOG_PROB: f32 = -5.10;
+    const COMMON_FOUR_PLUS_CHAR_LOG_PROB: f32 = -5.50;
     let trimmed = surface.trim();
     let char_count = trimmed.chars().count();
     if !(2..=24).contains(&char_count) {
@@ -726,9 +799,27 @@ pub(crate) fn is_high_information_entity(lexicon: &Lexicon, surface: &str) -> bo
             None => !is_low_surprisal_oov_composition(lexicon, trimmed),
         };
     }
-    // 4+ char CJK phrases: keep genuine entities (up to 6 chars for voice biasing); reject long
-    // whole-clause fragments accidentally committed in one shot (`当下正在做哪一个字体`).
-    char_count <= 6
+    // 4..=6 char CJK phrases: enforce the same information-theoretic Shannon surprisal discipline
+    // via Viterbi DP over `core.imedict`, rejecting compositional everyday conversational clauses
+    // (`好好想想`, `你觉得呢`, `不要一个`, `明有问题`) while preserving genuine multi-character
+    // proper nouns and domain terminology (`瘦金体字库`, `量化感知训练`).
+    if char_count > 6 {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if matches!(
+        chars[0],
+        '你' | '我' | '他' | '她' | '这' | '那' | '不' | '没'
+    ) || matches!(
+        chars[chars.len() - 1],
+        '呢' | '吗' | '么' | '吧' | '啊' | '呀' | '了' | '的'
+    ) {
+        return false;
+    }
+    match lexicon_cjk_unigram_log_prob(lexicon, trimmed) {
+        Some(lp) => lp < COMMON_FOUR_PLUS_CHAR_LOG_PROB,
+        None => has_high_surprisal_cjk_component(lexicon, trimmed),
+    }
 }
 
 /// Extracts high-information ASCII/technical and rare 2..=4 char CJK domain entities from focused
@@ -770,7 +861,7 @@ pub(crate) fn extract_surrounding_entities(
                 .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
             if (2..=28).contains(&len)
                 && has_alpha
-                && (has_upper_or_digit || len >= 5)
+                && (has_upper_or_digit || len >= 3)
                 && !is_common_ascii_two_letter_stopword(tok)
                 && !is_ui_chrome_stopword(tok)
                 && !is_ordinary_english_prose_or_typo(lexicon, tok)
@@ -831,6 +922,7 @@ pub(crate) fn extract_surrounding_entities(
             if (2..=4).contains(&span_len) {
                 let span: String = run[start..cur].iter().collect();
                 if is_high_information_entity(lexicon, &span)
+                    && (span_len != 2 || !has_dominant_common_homophone(lexicon, &span))
                     && let Some(lp) = lexicon_cjk_unigram_log_prob(lexicon, &span)
                     && lp < -4.5
                 {
@@ -1777,4 +1869,101 @@ fn prune_sentence_fillers_with_lm(
         current = batch.swap_remove(best_idx);
     }
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ChimeConfig;
+
+    #[test]
+    fn four_char_conversational_clauses_rejected_by_shannon_surprisal() {
+        let mut lex = Lexicon::new();
+        for (py, surf, lp) in [
+            ("hao hao", "好好", -3.8),
+            ("xiang xiang", "想想", -4.1),
+            ("ni", "你", -2.5),
+            ("jue de", "觉得", -3.4),
+            ("ne", "呢", -3.1),
+            ("bu yao", "不要", -3.2),
+            ("yi ge", "一个", -2.6),
+            ("ming", "明", -4.2),
+            ("you wen ti", "有问题", -4.0),
+            ("shou jin ti", "瘦金体", -8.5),
+            ("zi ku", "字库", -6.4),
+            ("liang hua", "量化", -6.8),
+            ("gan zhi", "感知", -5.9),
+            ("xun lian", "训练", -5.2),
+        ] {
+            assert!(lex.insert_pinyin_word(surf, py, lp, false));
+        }
+
+        // Everyday compositional 4-char conversational clauses MUST be rejected.
+        assert!(!is_high_information_entity(&lex, "好好想想"));
+        assert!(!is_high_information_entity(&lex, "你觉得呢"));
+        assert!(!is_high_information_entity(&lex, "不要一个"));
+        assert!(!is_high_information_entity(&lex, "明有问题"));
+        // Genuine high-surprisal multi-character domain entities MUST be preserved.
+        assert!(is_high_information_entity(&lex, "瘦金体字库"));
+        assert!(is_high_information_entity(&lex, "量化感知训练"));
+    }
+
+    #[test]
+    fn extract_surrounding_entities_keeps_short_tech_tokens_and_drops_prose() {
+        let mut lex = Lexicon::new();
+        for (word, lp, is_tech) in [
+            ("the", -2.1, false),
+            ("and", -2.3, false),
+            ("for", -2.8, false),
+            ("test", -5.2, false),
+            ("lib", -7.5, true),
+            ("git", -7.2, true),
+            ("sql", -7.8, true),
+            ("debug", -7.0, true),
+        ] {
+            lex.insert_english_term(word, lp, is_tech);
+        }
+        let terms = extract_surrounding_entities(
+            &lex,
+            "run cargo test --workspace --lib and cargo clippy --all-targets for git sql debug",
+            12,
+        );
+        for expected in ["cargo", "workspace", "lib", "clippy", "all-targets", "git", "sql", "debug"]
+        {
+            assert!(
+                terms.iter().any(|t| t == expected),
+                "expected technical token `{expected}` in {terms:?}"
+            );
+        }
+        for prose in ["the", "and", "for", "test"] {
+            assert!(
+                !terms.iter().any(|t| t == prose),
+                "unexpected prose word `{prose}` in {terms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn passive_live_entities_are_app_scoped_for_pass1_but_cross_app_for_rag() {
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        let chrome_sid = engine.create_session("com.google.Chrome");
+        let ghostty_sid = engine.create_session("com.mitchellh.ghostty");
+
+        engine.sync_surrounding_context(chrome_sid, "讨论了一下 OpenLibrary 和 ClaudeHaiku");
+        let _ = engine.promote_live_entity("SlimBadge");
+
+        let ghostty_prompt = engine.voice_bias_prompt_with_context(ghostty_sid, "", 1_700_000_000);
+        let mut prompt_lines = ghostty_prompt.lines();
+        let pass1_line = prompt_lines.next().unwrap_or("");
+        let mem_line = prompt_lines.find(|l| l.starts_with("memory:")).unwrap_or("");
+
+        // Explicit cross-app correction (`SlimBadge`) stays in Line 1, whereas passive Chrome
+        // screen entities (`OpenLibrary`, `ClaudeHaiku`) MUST NOT leak into Ghostty's Pass 1
+        // pre-speech prompt while remaining available in Line 2 (`memory:`) Phonetic RAG.
+        assert!(pass1_line.contains("SlimBadge"), "pass1={pass1_line}");
+        assert!(!pass1_line.contains("OpenLibrary"), "pass1={pass1_line}");
+        assert!(!pass1_line.contains("ClaudeHaiku"), "pass1={pass1_line}");
+        assert!(mem_line.contains("OpenLibrary"), "mem={mem_line}");
+        assert!(mem_line.contains("ClaudeHaiku"), "mem={mem_line}");
+    }
 }

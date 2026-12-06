@@ -1005,11 +1005,27 @@ impl LatticeDecoder {
             })
             .collect();
 
-        // Detect OOV / fragmented multi-syllable inputs (`yuguigou`, `yugui`, `guigou`) where the
-        // top path is glued from isolated characters, a very rare compound, or a forced typo guess
-        // over canonical Pinyin.
+        // First-principles canonical-exact dominance in Stage-1 Frame-0: when the user typed
+        // 100% canonical exact Pinyin (`yuyicuowu`) and at least one exact Chinese decomposition
+        // exists (`语义错误`), never let a static `.imepack` single-edge `TypoCorrected` guess
+        // (`羽衣催舞` via `cuo -> cui`) steal Slot #1 in Frame-0 before Route A (`BI-12L`) scores
+        // the true joint semantic likelihood.
         let full_is_canonical_pinyin =
             ctx.scheme == ShuangpinScheme::Full && chime_phonetics::can_segment_exact(&lower_all);
+        if full_is_canonical_pinyin
+            && n >= 4
+            && let Some(best_exact_score) = full_candidates
+                .iter()
+                .filter(|c| c.kind == MatchKind::Exact)
+                .map(|c| c.score)
+                .reduce(f32::max)
+        {
+            for cand in &mut full_candidates {
+                if cand.kind == MatchKind::TypoCorrected && cand.score >= best_exact_score {
+                    cand.score = best_exact_score - 0.50;
+                }
+            }
+        }
         let is_oov_fragmented = if !is_single_syllable_input && n >= 4 {
             terminal_beams
                 .iter()
@@ -3530,5 +3546,27 @@ mod tests {
                 cands.first()
             );
         }
+    }
+
+    #[test]
+    fn canonical_exact_pinyin_never_loses_slot_one_to_pack_typo_guess() {
+        let mut lex = Lexicon::new();
+        lex.insert_pinyin_word("语义", "yu yi", -4.8, false);
+        lex.insert_pinyin_word("错误", "cuo wu", -4.6, false);
+        // Simulate a 4-char `.imepack` classical poetry entry whose 3rd syllable (`cui`) is a
+        // 1-key neighbor typo of `cuo`: single-edge score would naively beat 2-edge `语义 + 错误`.
+        lex.insert_pinyin_word("羽衣催舞", "yu yi cui wu", -5.2, false);
+
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+        let cands = dec.decode("yuyicuowu", &lex, &store, &ctx);
+
+        assert_eq!(
+            cands.first().map(|c| (c.text.as_str(), c.kind)),
+            Some(("语义错误", MatchKind::Exact)),
+            "canonical exact Pinyin must never be overridden by a TypoCorrected pack word in Frame-0: {:?}",
+            cands.iter().take(5).collect::<Vec<_>>()
+        );
     }
 }

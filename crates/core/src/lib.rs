@@ -337,6 +337,19 @@ impl InputSession {
     }
 }
 
+/// RAM-only live screen/window/clipboard or explicit-correction entity shared across Keyboard
+/// (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
+#[derive(Debug, Clone)]
+struct LiveContextEntity {
+    surface: String,
+    compact_key: String,
+    is_ascii: bool,
+    /// Owning app bundle ID for passive screen/AX captures; empty string for explicit user
+    /// corrections (which remain globally available across apps).
+    app_bundle_id: String,
+    last_seen: Instant,
+}
+
 /// Core IME engine managing layered `mmap` lexicons, `SQLite` WAL user store, Stage-2 worker, and
 /// LRU sessions.
 #[derive(Debug)]
@@ -357,10 +370,10 @@ pub struct ChimeEngine {
     /// RAM-only cross-window entity hot-memory `(entity, last_committed_at)` (max 64 entries,
     /// 30-min TTL, zero disk persistence).
     recent_entities: VecDeque<(String, Instant)>,
-    /// RAM-only live screen/window/clipboard context entities `(surface, compact_key, is_ascii,
-    /// last_seen)` shared across Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG` + Pass 1).
-    /// Strictly 10-min TTL, max 64 entries, sanitized against secrets/PII, zero disk writes.
-    live_context_entities: VecDeque<(String, String, bool, Instant)>,
+    /// RAM-only live screen/window/clipboard context entities shared across Keyboard (Stage-1 +
+    /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
+    /// against secrets/PII, zero disk writes.
+    live_context_entities: VecDeque<LiveContextEntity>,
     /// RAM-only per-app cross-sentence rolling committed context `(app_bundle_id -> (tail_text,
     /// last_commit_at))` (3-min TTL) used as fallback whenever macOS AX returns empty
     /// `left_context` (common in terminals, Electron apps, and web inputs).
@@ -887,6 +900,11 @@ impl ChimeEngine {
     /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
     /// field/line or after `Cmd+A/V/X/Z`) so Pangu auto-spacing never fires against stale CJK.
     pub fn sync_surrounding_context(&mut self, session_id: u64, surrounding_left: &str) {
+        let app_id = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map_or_default(|s| s.app_bundle_id.clone());
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id)
             && !sess.is_composing()
         {
@@ -902,15 +920,25 @@ impl ChimeEngine {
             }
         }
         if !surrounding_left.is_empty() {
-            let _ = self.ingest_live_context_text(surrounding_left);
+            let _ = self.ingest_live_context_text_for_app(surrounding_left, &app_id);
         }
     }
 
     /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
     /// focused document text, or newly updated non-secret clipboard snippet) into the shared
     /// cross-modal entity bus feeding BOTH Keyboard (Stage-1 + Route A) and Voice (`PhoneticRAG`).
-    /// Returns the number of entities ingested.
+    /// Automatically scopes passive captures to the currently active session's app bundle ID so
+    /// stale prose from one app never hijacks Pass 1 acoustics in another app.
     pub fn ingest_live_context_text(&mut self, raw_text: &str) -> usize {
+        let active_app_id = self
+            .sessions
+            .back()
+            .map_or_default(|s| s.app_bundle_id.clone());
+        self.ingest_live_context_text_for_app(raw_text, &active_app_id)
+    }
+
+    /// App-scoped variant of [`Self::ingest_live_context_text`].
+    pub fn ingest_live_context_text_for_app(&mut self, raw_text: &str, app_bundle_id: &str) -> usize {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
@@ -918,7 +946,7 @@ impl ChimeEngine {
         let extracted = voice_bridge::extract_surrounding_entities(&self.lexicon, trimmed, 20);
         let mut count = 0usize;
         for surface in extracted {
-            if self.promote_live_entity(&surface) {
+            if self.promote_live_entity_scoped(&surface, app_bundle_id, false) {
                 count += 1;
             }
         }
@@ -930,22 +958,59 @@ impl ChimeEngine {
         self.live_context_entities.clear();
     }
 
-    /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities,
-    /// newest first.
+    /// Returns currently active (within 10-min TTL) live screen/clipboard & 1-correction entities
+    /// across all apps, newest first (used by Keyboard Stage-1/Route A and Pass 2 Phonetic RAG).
     #[must_use]
     pub fn active_live_entities(&self) -> Vec<String> {
         let now = Instant::now();
         self.live_context_entities
             .iter()
             .rev()
-            .filter(|(_, _, _, ts)| now.saturating_duration_since(*ts) < Duration::from_mins(10))
-            .map(|(surf, _, _, _)| surf.clone())
+            .filter(|e| now.saturating_duration_since(e.last_seen) < Duration::from_mins(10))
+            .map(|e| e.surface.clone())
             .collect()
     }
 
+    /// Returns live entities scoped to `app_bundle_id` plus explicit cross-app user corrections
+    /// (`app_bundle_id.is_empty()`), newest first. Used for Pass 1's unconditional pre-speech
+    /// acoustic prompt so passive text captured in another app (e.g. a browser chat) never
+    /// degrades acoustics in the current app (e.g. a terminal or IDE).
+    #[must_use]
+    pub(crate) fn active_live_entities_for_app(&self, app_bundle_id: &str) -> Vec<String> {
+        let now = Instant::now();
+        self.live_context_entities
+            .iter()
+            .rev()
+            .filter(|e| {
+                now.saturating_duration_since(e.last_seen) < Duration::from_mins(10)
+                    && (e.app_bundle_id.is_empty()
+                        || (!app_bundle_id.is_empty() && e.app_bundle_id == app_bundle_id))
+            })
+            .map(|e| e.surface.clone())
+            .collect()
+    }
+
+    /// Promotes an explicit user correction or verified entity globally across apps (`app_bundle_id
+    /// = ""`).
     pub(crate) fn promote_live_entity(&mut self, surface: &str) -> bool {
+        self.promote_live_entity_scoped(surface, "", true)
+    }
+
+    pub(crate) fn promote_live_entity_scoped(
+        &mut self,
+        surface: &str,
+        app_bundle_id: &str,
+        is_explicit_correction: bool,
+    ) -> bool {
         let trimmed = surface.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
+            return false;
+        }
+        // Passive screen/AX captures must pass strict information-theoretic entropy gating so
+        // everyday conversational phrases never poison the cross-modal entity bus.
+        if !is_explicit_correction
+            && !voice_bridge::is_high_information_entity(&self.lexicon, trimmed)
+        {
             return false;
         }
         let is_ascii = trimmed.is_ascii();
@@ -976,20 +1041,33 @@ impl ChimeEngine {
         };
 
         let now = Instant::now();
-        self.live_context_entities.retain(|(s, k, ascii, ts)| {
-            let fresh = now.saturating_duration_since(*ts) < Duration::from_mins(10);
-            let same = if *ascii && is_ascii {
-                k == &compact_key
+        let mut upgraded_global = app_bundle_id.is_empty();
+        self.live_context_entities.retain(|e| {
+            let fresh = now.saturating_duration_since(e.last_seen) < Duration::from_mins(10);
+            let same = if e.is_ascii && is_ascii {
+                e.compact_key == compact_key
             } else {
-                s == trimmed
+                e.surface == trimmed
             };
+            if fresh && same && e.app_bundle_id.is_empty() {
+                upgraded_global = true;
+            }
             fresh && !same
         });
         if self.live_context_entities.len() >= 64 {
             self.live_context_entities.pop_front();
         }
-        self.live_context_entities
-            .push_back((trimmed.to_string(), compact_key, is_ascii, now));
+        self.live_context_entities.push_back(LiveContextEntity {
+            surface: trimmed.to_string(),
+            compact_key,
+            is_ascii,
+            app_bundle_id: if upgraded_global {
+                String::new()
+            } else {
+                app_bundle_id.to_string()
+            },
+            last_seen: now,
+        });
         true
     }
 
@@ -1254,12 +1332,26 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
-            // Respect the exact configured anti-jitter freeze window (`freeze_ms`, default 120 ms)
-            // so once the user has paused to read the candidate bar, slot #1 is NEVER swapped out
-            // underneath their eye or finger.
+            // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
+            // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
+            // Never freeze Slot #1 to a Stage-1 placeholder inside a normal neural decode budget
+            // (`max(freeze_ms, 350 ms)`), and NEVER freeze onto a `TypoCorrected` Stage-1 guess
+            // when neural decoding found an exact semantic match.
             self.sessions[pos].pending_route_a_gen = None;
-            self.sessions[pos].all_candidates =
-                apply_anti_jitter_freeze_window(&displayed, merged, ra.elapsed_ms, freeze_ms);
+            let route_a_freeze_ms = if displayed
+                .first()
+                .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
+            {
+                u64::MAX
+            } else {
+                freeze_ms.max(350)
+            };
+            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
+                &displayed,
+                merged,
+                ra.elapsed_ms,
+                route_a_freeze_ms,
+            );
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1570,6 +1662,8 @@ impl ChimeEngine {
                 }
                 VirtualKey::Return => {
                     self.sessions[idx].record_emitted_text("\n");
+                    let rolling_app = self.sessions[idx].app_bundle_id.clone();
+                    self.record_app_rolling_context(&rolling_app, "\n");
                     self.sessions[idx].last_auto_committed = None;
                     self.sessions[idx].ghost_suggestion = None;
                 }
@@ -2059,9 +2153,18 @@ impl ChimeEngine {
         if effective_left.trim().is_empty()
             && !app_id.is_empty()
             && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
-            && Instant::now().saturating_duration_since(*ts) < Duration::from_secs(180)
+            && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
         {
-            effective_left.push_str(rolling);
+            // Feed at most the last 128 chars of this app's unified keyboard+voice rolling history
+            // (preserving `\n` turn boundaries so a previous submitted command never glues directly
+            // onto a brand-new sentence).
+            let char_cnt = rolling.chars().count();
+            if char_cnt > 128 {
+                let tail: String = rolling.chars().skip(char_cnt - 128).collect();
+                effective_left.push_str(&tail);
+            } else {
+                effective_left.push_str(rolling);
+            }
         }
         effective_left.push_str(&self.sessions[idx].partial_prefix);
         effective_left
@@ -2217,15 +2320,17 @@ impl ChimeEngine {
             .map_or(0.0, |c| c.score);
         let mut exact_hits: Vec<String> = Vec::new();
         let mut prefix_hits: Vec<String> = Vec::new();
-        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
-            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+        for entry in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
+            let surf = &entry.surface;
+            let key = &entry.compact_key;
             if key == &raw_clean {
                 if !exact_hits.contains(surf) {
                     exact_hits.push(surf.clone());
                 }
-            } else if *is_ascii
+            } else if entry.is_ascii
                 && raw_clean.len() >= 4
                 && key.len() > raw_clean.len()
                 && key.starts_with(&raw_clean)
@@ -2612,7 +2717,15 @@ impl ChimeEngine {
         let keep_full = if middle_partial.is_empty() || is_single_syl_input {
             merged_full.len()
         } else {
-            lead_full_count.max(1).min(merged_full.len())
+            // Preserve the #2 full-span neural candidate whenever `BI-12L` reports a genuinely
+            // tight exact runner-up (e.g. `我再来写一些字` vs `我再来写一些自`), so users can pick
+            // it directly with `2` instead of committing + backspacing the trailing character.
+            let tight_runner_up = merged_full.len() >= 2
+                && merged_full[0].kind == MatchKind::Exact
+                && merged_full[1].kind == MatchKind::Exact
+                && (merged_full[0].score - merged_full[1].score) <= 2.25;
+            let min_keep = if tight_runner_up { 2 } else { 1 };
+            lead_full_count.max(min_keep).min(merged_full.len())
         };
         let mut overflow = if merged_full.len() > keep_full {
             merged_full.split_off(keep_full)
@@ -3073,8 +3186,12 @@ impl ChimeEngine {
         self.build_snapshot(idx, true, spaced_output)
     }
 
-    fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
-        if app_bundle_id.is_empty() || text.is_empty() {
+    pub(crate) fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
+        const MAX_ROLLING_CHARS: usize = 1200;
+        if app_bundle_id.is_empty()
+            || text.is_empty()
+            || sanitize::is_sensitive_or_secret_text(text)
+        {
             return;
         }
         let now = Instant::now();
@@ -3082,13 +3199,13 @@ impl ChimeEngine {
             .app_rolling_context
             .entry(app_bundle_id.to_string())
             .or_insert_with(|| (String::new(), now));
-        if now.saturating_duration_since(entry.1) >= Duration::from_secs(180) {
+        if now.saturating_duration_since(entry.1) >= Duration::from_mins(20) {
             entry.0.clear();
         }
         entry.0.push_str(text);
         let char_cnt = entry.0.chars().count();
-        if char_cnt > 48 {
-            let drop_n = char_cnt - 48;
+        if char_cnt > MAX_ROLLING_CHARS {
+            let drop_n = char_cnt - MAX_ROLLING_CHARS;
             if let Some((byte_idx, _)) = entry.0.char_indices().nth(drop_n) {
                 entry.0.drain(..byte_idx);
             }
@@ -3205,11 +3322,13 @@ impl ChimeEngine {
         let now = Instant::now();
         // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
         //    CJK, 10-min TTL, RAM-only).
-        for (surf, key, is_ascii, ts) in self.live_context_entities.iter().rev() {
-            if now.saturating_duration_since(*ts) >= Duration::from_mins(10) {
+        for entry in self.live_context_entities.iter().rev() {
+            if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
             }
-            let min_len = if *is_ascii { 2 } else { 4 };
+            let surf = &entry.surface;
+            let key = &entry.compact_key;
+            let min_len = if entry.is_ascii { 2 } else { 4 };
             if key.len() >= min_len
                 && raw_clean.contains(key.as_str())
                 && !out.iter().any(|(_, s, _)| s == surf)
