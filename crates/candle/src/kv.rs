@@ -801,7 +801,9 @@ impl CachedStep {
 /// One layer of a [`CachedStep`] as the `attend` of a [`crate::block::Qwen3Block`]
 /// (`block.forward_layer(&h, &ctx, step.layer(l, scale))`): the closure form
 /// `|q, k, v| step.attend(l, q, k, v, scale)` does the same, but this handle also offers the fused
-/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]).
+/// q / k norm + rope + cache write ([`crate::ops::qk_rope_append`]) and, to the engines that decode
+/// one sequence, the whole attention of a step of one token in one dispatch
+/// ([`LayerAttend::attend_decode`]).
 #[derive(Debug, Clone, Copy)]
 pub struct CachedLayer<'a> {
     step: &'a CachedStep,
