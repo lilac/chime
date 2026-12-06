@@ -68,12 +68,23 @@ is an `Err` and no tensor is returned. `LoadOptions` adds
 
 * **fusions**: the `q`, `k` and `v` projections of a layer (and `gate`, `up`) are read into the rows
   of one tensor, which is what `Linear::concat_outputs` builds by copying: bit for bit the same, and
-  half of the memory during the load (`Qwen3Block::load_options`, `Linear::fusion`);
+  no second copy of the projections in memory (`Qwen3Block::load_options`, `Linear::fusion`);
 * **bounds**: the largest magnitude of the norm weights, scales and biases that the check of the
   fused norm products needs (`ops::norm_product_is_safe`), computed from the bytes that were just
-  read, instead of 4 readbacks from the device per layer (60 ms for the 28 layers of the 0.6B
+  read, instead of 6 readbacks from the device per layer (60 ms for the 28 layers of the 0.6B
   decoder);
 * the number of threads and the grain of the reads (tests and measurements).
+
+The file is **not memory-mapped** (`newBufferWithBytesNoCopy` over a mapping would save the copy
+into the buffer): a no-copy buffer must start on a page and cover whole pages, and the tensors of
+the real packs are at arbitrary offsets of the file (the safetensors header is not padded: no
+tensor of any of the packs here is page aligned or 16-byte aligned, and in the 0.6B voice pack, the
+rewrite model and the edit tagger not even 4-byte aligned, which the packed `u32` weights need); a
+file that is truncated or rewritten under a mapping is a `SIGBUS` in a kernel or weights that
+changed after the header was validated, where the same file read with `pread` is an `Err` or the
+bytes that are there; and the first GPU touch of a mapped buffer is slower than that of a buffer
+the CPU wrote (87 ms against 38 ms for the 508 MB of the 0.6B voice pack, M5 Max, a loaded machine
+so INDICATIVE).
 
 An engine also overlaps what does not depend on its weights: `CandleBackend::configure` (the first
 call of every engine's load) starts the creation of the GPU and its first command submission on a

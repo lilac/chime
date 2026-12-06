@@ -7,12 +7,22 @@
 //! under the span that started it with [`Context`], and spans with the same path are summed.
 //!
 //! ```text
-//! CHIME_CANDLE_LOAD_PROFILE=1 target/release/chime ...
-//! voice load: 211.4 ms
-//!    +0.0  211.4 ms  voice.load
-//!    +0.1    0.3 ms    prewarm.spawn
-//!    +0.5  118.2 ms    weights                               702 x  508.0 MB  4.3 GB/s
+//! CHIME_CANDLE_LOAD_PROFILE=1 <a program that loads the 0.6B voice pack>    # measured on a loaded machine
+//! voice load: 59.7 ms (phases in order of their first start; sum adds the threads)
+//!   start ms   wall ms    sum ms      n  phase                                         MB (GB/s)  threads
+//!        0.0      83.8      83.8      1  gpu_start                                                chime-candle-gpu
+//!       56.5      59.7      59.7      1  voice load                                               main
+//!       56.5       0.1       0.1      1    prewarm.spawn                                          main
+//!       56.7      46.5      46.5      1    weights                                                main
+//!       56.7      34.1      34.1      1    arena                                                  chime-candle-arena
+//!       58.4       2.8       2.8      1        allocate                               507.8 (179.1)  main
+//!       61.4      38.2      38.2      1        resident                                           chime-candle-resident
+//!       61.4      34.2     248.2   1236        read                                   507.8 (2.0)  chime-candle-load-1,...,main
 //! ```
+//!
+//! (an excerpt: the table lists every phase of the load. `start` is the offset of the first span of
+//! a path from the first use of the profile, `wall` the time from its first start to its last end,
+//! `sum` the total of its spans, `n` how many there were.)
 //!
 //! The cost when the profile is off is one relaxed atomic load per span; the engines call it at the
 //! boundaries of the phases of `load` (tens of calls, a few hundred for the per-tensor spans of the

@@ -287,7 +287,7 @@ pub fn start_gpu() {
 /// weight once. The pipelines of an engine are created by [`prewarm`] while its weights load, and
 /// the first request pays nothing for what the passes did: measured on the 0.6B voice pack, the
 /// first clip (5 s or 15 s) takes the same time with or without them, and the load of the pack is
-/// 17 to 60 ms shorter (the Pro pack 150 ms, the rewrite model 45 ms), see `asr.rs`.
+/// 47 to 74 ms shorter (the Pro pack 226 to 320 ms, the rewrite model 34 to 119 ms), see `asr.rs`.
 #[must_use]
 pub fn forward_warmup_requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();

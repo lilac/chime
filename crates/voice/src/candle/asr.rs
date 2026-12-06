@@ -33,21 +33,35 @@
 //! The load does **not** end with a forward pass on silence unless `CHIME_CANDLE_WARMUP=1`
 //! ([`chime_candle::device::forward_warmup_requested`]; `warm_up`: a 1 s and a 12 s silence
 //! through the tower and the decoder). With the pipelines created by the prewarm threads the
-//! passes buy nothing the first dictation can measure: a first clip of 5 s and of 15 s takes the
-//! same time with and without them (63 to 65 ms and 134 to 140 ms, 0.6B pack, fresh process,
-//! INDICATIVE), and the load that runs them is 17 to 60 ms longer (the
-//! Pro pack 150 ms). What a load of the 0.6B pack costs in a fresh process with the system shader
-//! cache off (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update
-//! sees; three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a
-//! load of 31, so INDICATIVE, measured before the loader read its tensors in place, with the
-//! warm-up on): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build
-//! (the Pro pack 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
+//! passes buy nothing the first dictation can measure (first clip of the 0.6B pack, fresh process,
+//! with and without them: 63 to 65 ms both ways at a load of 32, 80 and 77 ms at a load of 39, 76
+//! and 73 ms at a load of 150; 134 to 140 ms both ways for a 15 s clip at a load of 32), and the
+//! load that runs them is longer: `load_from_dir + warmup + first clip` of `bench_voice` takes
+//! 197 ms without and 271 ms with them on the 0.6B pack, 370 ms and 596 ms on the Pro pack (5
+//! interleaved fresh processes each, M5 Max, loads of 130 to 150 with the quiet gate passed, AC
+//! power: INDICATIVE; the same ordering at a load of 40: 248 and 295 ms, 441 and 761 ms).
+//!
+//! What a load of the 0.6B pack costs, system shader cache warm (7 fresh processes each,
+//! interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired at a load of
+//! 12 to 16, quiet gate passed, AC power; the build of that run did not yet build the tokenizer on
+//! a thread of its own): 44 ms, the Pro pack 63 ms, against 218 and 388 ms of the loader that
+//! copied every tensor twice, on one thread, and ran forward passes at the end. The final build,
+//! 5 fresh processes with the load profile on at a load of 7: 55 ms and 65 ms; at a load of 100
+//! to 190 (quiet gate passed, the CPUs are shared) 86 to 106 ms and 122 to 164 ms against 608 to
+//! 1239 ms and 1433 to 1502 ms. Most of what is left is the creation of the GPU and its first
+//! command submission (`device::start_gpu`: 25 to 75 ms of a fresh process, on a thread that
+//! starts with the load). In the harness's cold-start cell (`bin/final-bench --cells
+//! cold-start`, state W, 3 rounds, `with-bench-lock` acquired at a load of 20, 12 of 12 rounds
+//! valid under the calibration thresholds) `load + warm-up + first clip` takes 126 to 131 ms on
+//! candle and 179 to 230 ms on the shipped MLX engine. Without the system shader cache
+//! (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees; three
+//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31,
+//! so INDICATIVE, measured before the loader read its tensors in place, with the warm-up on):
+//! 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build (the Pro pack
+//! 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
 //! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to
 //! 0.10 s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build
-//! without the Metal compiler does). With the system shader cache warm the 0.6B load takes
-//! 44 ms and the Pro load 63 ms, against 218 and 388 ms of the loader that copied every tensor
-//! twice (7 fresh processes each, interleaved, M5 Max, `with-bench-lock` acquired at a load of 12
-//! to 16, quiet gate passed, AC power). The MLX engine's own load takes 0.45 s.
+//! without the Metal compiler does).
 //!
 //! # Provenance
 //!
