@@ -82,6 +82,7 @@ use chime_candle::{
     kv::{KvArena, KvShape},
     loader::{RawTensors, take},
     norm::rms_norm,
+    profile,
     quant::QuantSpec,
     rope::RopeTables,
 };
@@ -270,8 +271,10 @@ impl Decoder {
             VoiceError::InvalidPack(format!("{what}: {e}"))
         };
 
+        let embed_span = profile::span("embedding");
         let embed = Embedding::load(raw, "model.embed_tokens", embed_spec)
             .map_err(|e| pack("model.embed_tokens", e))?;
+        drop(embed_span);
         if embed.vocab_size() != text.vocab_size || embed.dim() != text.hidden_size {
             return Err(VoiceError::InvalidPack(format!(
                 "model.embed_tokens is {} x {}, voice_config.json says {} x {}",
@@ -284,7 +287,9 @@ impl Decoder {
         // Activations are `f16` on a GPU and `f32` on the CPU (like the audio tower: the CPU has no
         // half-precision matmul), the weights stay packed and the norm weights follow.
         let dtype = activation_dtype(device);
+        let norms_span = profile::span("cast_norms");
         cast_norms(raw, text.num_hidden_layers, dtype)?;
+        drop(norms_span);
 
         let dims = LayerDims {
             hidden: block.hidden,
@@ -292,6 +297,7 @@ impl Decoder {
             kv_dim: block.kv_dim(),
             intermediate: block.intermediate,
         };
+        let layers_span = profile::span("layers");
         let mut depth = 0;
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for index in 0..text.num_hidden_layers {
@@ -314,6 +320,7 @@ impl Decoder {
             layer.set_loras(found.loras);
             layers.push(layer);
         }
+        drop(layers_span);
         let final_norm =
             take(raw, "model.norm.weight").map_err(|e| pack("model.norm.weight", e))?;
         if final_norm.dims() != [text.hidden_size] {
@@ -323,6 +330,7 @@ impl Decoder {
                 text.hidden_size
             )));
         }
+        let rope_span = profile::span("rope_tables");
         let rope = RopeTables::new(
             block.head_dim,
             text.rope_theta,
@@ -330,6 +338,7 @@ impl Decoder {
             device,
         )
         .map_err(|e| backend_err("RoPE tables", e))?;
+        drop(rope_span);
         Ok(Self {
             device: device.clone(),
             dtype,
@@ -380,6 +389,47 @@ impl Decoder {
             )?;
         }
         Ok(tables.clone())
+    }
+
+    /// The geometry of the arenas of a decoder with the text configuration `text` on a device that
+    /// computes in `dtype`.
+    pub(super) const fn arena_shape(text: &TextDecoderConfig, dtype: DType) -> KvShape {
+        KvShape {
+            layers: text.num_hidden_layers,
+            n_kv: text.num_key_value_heads,
+            head_dim: text.head_dim,
+            dtype,
+        }
+    }
+
+    /// Builds the pooled KV arena (see [`Self::pool_arena`]) and waits until it is on the device.
+    /// It depends on the configuration alone, so a load can build it on a thread of its own while
+    /// the weights are read: the arena is 112 MiB of fresh memory, which the first request would
+    /// otherwise wait for.
+    ///
+    /// # Errors
+    ///
+    /// [`VoiceError::Backend`] when the arena cannot be made.
+    pub(super) fn build_arena(shape: KvShape, device: &Device) -> Result<KvArena, VoiceError> {
+        let arena = KvArena::new(shape, POOLED_ARENA_POSITIONS, device)
+            .map_err(|e| backend_err("KV arena", e))?;
+        chime_candle::device::synchronize(device).map_err(|e| backend_err("KV arena", e))?;
+        Ok(arena)
+    }
+
+    /// Puts `arena`, built by [`Self::build_arena`], into the pool unless there is one already
+    /// (or it has the geometry of another decoder).
+    pub(super) fn pool_arena(&self, arena: KvArena) {
+        let shape = KvShape {
+            layers: self.layers.len(),
+            n_kv: self.block.n_kv_heads,
+            head_dim: self.block.head_dim,
+            dtype: self.dtype,
+        };
+        let mut pool = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.is_none() && arena.shape() == shape {
+            *pool = Some(arena);
+        }
     }
 
     /// An empty KV arena with room for `needed` positions: the pooled one when it exists (rewound,

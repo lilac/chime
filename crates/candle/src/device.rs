@@ -55,8 +55,10 @@ use std::{
     time::Duration,
 };
 
-pub use candle_core::{D, DType, Device, Error, Result, Tensor};
+pub use candle_core::{D, DType, Device, Error, HostTensor, Result, Tensor};
 use chime_nn::{ComputeDevice, NnError};
+
+use crate::profile;
 
 /// The most rows a *count argument* of the kit may ask for (rows of a step, copies of a start
 /// position, candidate rows): the real values are tens to a few thousand. A larger request is an
@@ -79,6 +81,10 @@ static CACHE_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Set by [`enable_pipeline_cache`]: the compiled pipelines of the GPU are kept in a file.
 static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
+
+/// Set by [`start_gpu`]: the thread that creates the GPU and makes the first submission was
+/// started.
+static GPU_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Forces (`true`) or releases (`false`) the CPU for every device resolved afterwards by
 /// [`default_device`] and [`select`].
@@ -244,6 +250,36 @@ pub fn enable_pipeline_cache() {
     }
 }
 
+/// Starts creating the GPU, and making the first submission to its command queue, on a thread of
+/// its own (once per process; nothing when the CPU is forced, there is no GPU or the thread cannot
+/// be started: the first user of the GPU then pays, as before).
+///
+/// Creating the device costs 10 to 50 ms, the first command buffer 15 to 30 ms more (the first
+/// encoder, the first commit, the first wait), whatever the model is: an engine that calls this
+/// when it starts to load, before it reads its configuration and builds its tokenizer, has both
+/// done by the time its weights are allocated ([`CandleBackend::configure`] does it, which every
+/// engine calls first). A later [`default_device`] waits for the device if it is still being
+/// created, a command buffer that is submitted meanwhile is queued behind the first one.
+///
+/// [`CandleBackend::configure`]: crate::CandleBackend
+pub fn start_gpu() {
+    if !cfg!(target_vendor = "apple") || force_cpu() || GPU_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("chime-candle-gpu".to_string())
+        .spawn(|| {
+            let _span = profile::span("gpu_start");
+            if let Some(device) = gpu() {
+                // the first encoder and the first round trip of the queue: a blit of one byte
+                let _ = Tensor::zeros(1, DType::U8, device).and_then(|_| device.synchronize());
+            }
+        });
+    if started.is_err() {
+        GPU_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The result of a warm-up, see [`prewarm`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrewarmSummary {
@@ -304,9 +340,12 @@ pub fn prewarm(device: &Device, manifest: &'static str) -> Prewarm {
     {
         let metal = metal.clone();
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let context = crate::profile::Context::current();
         let handle = std::thread::Builder::new()
             .name("chime-candle-prewarm".to_string())
             .spawn(move || {
+                let _entered = context.enter();
+                let _span = crate::profile::span("prewarm");
                 let nax = candle_metal_kernels::nax_supported(metal.device());
                 let text = manifests::select(manifest, nax);
                 let report = metal.prewarm_kernels(&text, threads);
@@ -849,6 +888,37 @@ mod tests {
 
     /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest
     /// without markers is all common.
+    /// `start_gpu` starts the thread once, never while the CPU is forced, and leaves the device
+    /// usable by the thread that asks for it next.
+    #[test]
+    fn the_gpu_is_started_once_and_never_while_the_cpu_is_forced() {
+        let _guard = SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        GPU_STARTED.store(false, Ordering::SeqCst);
+        set_force_cpu(true);
+        start_gpu();
+        assert!(
+            !GPU_STARTED.load(Ordering::SeqCst),
+            "no GPU while the CPU is forced"
+        );
+        set_force_cpu(false);
+        start_gpu();
+        start_gpu();
+        assert_eq!(
+            GPU_STARTED.load(Ordering::SeqCst),
+            cfg!(target_vendor = "apple"),
+            "started on an Apple target, never elsewhere"
+        );
+        // whatever the thread is doing, the caller gets the same device (it waits for its creation)
+        assert_eq!(default_device().is_cpu(), !gpu_available());
+        if gpu_available() {
+            assert!(default_device().same_device(&default_device()));
+            let x = Tensor::zeros(3, DType::F32, &default_device()).unwrap();
+            assert_eq!(x.to_vec1::<f32>().unwrap(), [0.0; 3]);
+        }
+    }
+
     #[test]
     fn a_manifest_is_cut_into_the_parts_of_the_gpu_that_uses_it() {
         use manifests::{pipelines, select};

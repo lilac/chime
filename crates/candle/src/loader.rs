@@ -1,9 +1,12 @@
 //! Safetensors loading onto a candle device.
 //!
 //! Replaces `Array::load_safetensors`, `chime_mlx::take_tensor` and the sharded-index handling of
-//! `MlxTransformer::load_safetensors_dir`. A file is parsed header first and then read tensor by
-//! tensor with sequential reads into one reusable host buffer, so the peak host memory is the
-//! largest tensor (not the file) and nothing in this module needs `unsafe` (no memory map).
+//! `MlxTransformer::load_safetensors_dir`. A file is parsed header first; its tensors are then
+//! read straight into the memory of the tensors (shared memory on Metal) with positioned reads by
+//! several threads, so no host copy of the file exists and nothing in this module needs `unsafe`
+//! (no memory map: a file that changes under a mapping would be a crash). [`LoadOptions`] chooses
+//! the number of threads, reads tensors into slices of fused tensors ([`Fusion`]) and asks for the
+//! largest magnitudes of the quantization parameters ([`take_bound`]).
 //! Supported element types are the ones candle can compute with: `F16`, `BF16`, `F32`, `F64`,
 //! `U8`, `U32` (the packed affine weights), `I16`, `I32` and `I64`; any other dtype of the format
 //! (`I8`, `U16`, `BOOL`, the 8-bit floats, the sub-byte floats, ...) is an error.
@@ -46,7 +49,7 @@ use std::{
     fmt,
     fs::File,
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{
@@ -54,7 +57,14 @@ use serde::{
     de::{Deserializer as _, Error as _, MapAccess, Visitor},
 };
 
-use crate::device::{DType, Device, Error, Result, Tensor};
+use crate::{
+    device::{DType, Device, Error, Result, Tensor},
+    profile,
+};
+
+mod parallel;
+
+pub use parallel::{BOUND_SUFFIX, Fusion, LoadOptions, THREADS_ENV};
 
 /// The tensors of one or several safetensors files by name (the analogue of
 /// `HashMap<String, mlx_rs::Array>`). Loaders and `load` constructors take entries out of the map
@@ -291,8 +301,12 @@ fn parse_header(path: &Path, header: &[u8], data_len: u64) -> Result<Vec<TensorI
 }
 
 /// Reads and validates the header from the start of a file of `file_len` bytes. Returns the
-/// tensors in file order; the reader is left at the first byte of the data section.
-fn read_header_from(reader: &mut impl Read, file_len: u64, path: &Path) -> Result<Vec<TensorInfo>> {
+/// tensors in file order and the offset of the data section (where the reader is left).
+fn read_header_from(
+    reader: &mut impl Read,
+    file_len: u64,
+    path: &Path,
+) -> Result<(Vec<TensorInfo>, u64)> {
     if file_len < 8 {
         return Err(bad(
             path,
@@ -331,61 +345,20 @@ fn read_header_from(reader: &mut impl Read, file_len: u64, path: &Path) -> Resul
     if got != n {
         return Err(bad(path, "the file ends inside the header"));
     }
-    parse_header(path, &header, file_len - data_start)
+    Ok((
+        parse_header(path, &header, file_len - data_start)?,
+        data_start,
+    ))
 }
 
-/// Reads the tensors of `infos` (a validated header) sequentially from `reader`, which is at the
-/// start of the data section, and creates them on `device`.
-fn read_tensors(
-    reader: &mut impl Read,
-    infos: Vec<TensorInfo>,
-    device: &Device,
-    path: &Path,
-) -> Result<RawTensors> {
-    // The header validation tied every size to the real file, so this is at most the file size.
-    let largest = infos.iter().map(|i| i.bytes).max().unwrap_or(0);
-    let largest = usize::try_from(largest).map_err(|_| bad(path, "tensor size"))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(largest).map_err(|_| {
-        Error::Msg(format!(
-            "{}: cannot allocate {largest} bytes for the largest tensor",
-            path.display()
-        ))
-    })?;
-    let mut out = RawTensors::with_capacity(infos.len());
-    // The tensors tile the data section, so each one starts where the previous one ended: no
-    // seek is ever needed.
-    for info in infos {
-        let tensor = if info.bytes == 0 {
-            Tensor::zeros(info.shape.as_slice(), info.dtype, device)?
-        } else {
-            buf.clear();
-            let got = Read::take(&mut *reader, info.bytes)
-                .read_to_end(&mut buf)
-                .map_err(|e| io_error(path, &e))?;
-            if got as u64 != info.bytes {
-                return Err(bad(
-                    path,
-                    format!(
-                        "the file ends inside `{}` ({got} of {} bytes)",
-                        shown(&info.name),
-                        info.bytes
-                    ),
-                ));
-            }
-            Tensor::from_raw_buffer(&buf, info.dtype, &info.shape, device)?
-        };
-        out.insert(info.name, tensor);
-    }
-    Ok(out)
-}
-
-/// Opens `path` and validates its header; the file is left at the data section.
-fn open_validated(path: &Path) -> Result<(File, Vec<TensorInfo>)> {
+/// Opens `path` and validates its header; the file is left at the data section, whose offset is
+/// the last item of the result.
+fn open_validated(path: &Path) -> Result<(File, Vec<TensorInfo>, u64)> {
+    let _span = profile::span("header");
     let mut file = File::open(path).map_err(|e| io_error(path, &e))?;
     let file_len = file.metadata().map_err(|e| io_error(path, &e))?.len();
-    let infos = read_header_from(&mut file, file_len, path)?;
-    Ok((file, infos))
+    let (infos, data_start) = read_header_from(&mut file, file_len, path)?;
+    Ok((file, infos, data_start))
 }
 
 /// Reads the header of a safetensors file without touching the tensor data. The result is sorted
@@ -400,15 +373,86 @@ pub fn read_header(path: &Path) -> Result<Vec<TensorInfo>> {
     Ok(open_validated(path)?.1)
 }
 
+/// A safetensors file whose header has been validated and whose tensors have not been read yet:
+/// look at the tensors ([`SafetensorsFile::tensors`]) to decide what to fuse, then
+/// [`SafetensorsFile::load`] them.
+#[derive(Debug)]
+pub struct SafetensorsFile {
+    path: PathBuf,
+    file: File,
+    infos: Vec<TensorInfo>,
+    data_start: u64,
+}
+
+impl SafetensorsFile {
+    /// Opens `path` and validates its header (as [`read_header`] does).
+    ///
+    /// # Errors
+    ///
+    /// As [`read_header`].
+    pub fn open(path: &Path) -> Result<Self> {
+        let (file, infos, data_start) = open_validated(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            infos,
+            data_start,
+        })
+    }
+
+    /// The tensors of the file in file order, as [`read_header`] lists them.
+    #[must_use]
+    pub fn tensors(&self) -> &[TensorInfo] {
+        &self.infos
+    }
+
+    /// Reads the tensors onto `device` as `options` say: the tensors of the file by their names
+    /// (and the fused tensors of the fusions that happened), read in parallel straight into the
+    /// memory of the tensors. Bit exact: the bytes on the device are the bytes of the file.
+    ///
+    /// # Errors
+    ///
+    /// Fails on I/O errors (a file that got shorter since it was opened included), when a tensor
+    /// cannot be allocated on the device and on invalid fusions (see [`Fusion`]). No tensor is
+    /// returned on an error.
+    pub fn load(self, device: &Device, options: &LoadOptions) -> Result<RawTensors> {
+        let _span = profile::span("load_raw_tensors");
+        parallel::read_all(
+            &self.file,
+            &self.path,
+            self.data_start,
+            &self.infos,
+            device,
+            options,
+        )
+    }
+}
+
 /// Loads every tensor of one safetensors file onto `device`.
+///
+/// The tensors are read straight into the memory of the tensors (shared memory on Metal), by
+/// several threads (up to 8; [`THREADS_ENV`]), see [`LoadOptions`] to fuse tensors and to choose
+/// the threads.
 ///
 /// # Errors
 ///
 /// Fails on I/O errors, a malformed or truncated file (as [`read_header`]), or when a tensor
 /// cannot be created on the device.
 pub fn load_raw_tensors(path: &Path, device: &Device) -> Result<RawTensors> {
-    let (mut file, infos) = open_validated(path)?;
-    read_tensors(&mut file, infos, device, path)
+    load_raw_tensors_with(path, device, &LoadOptions::default())
+}
+
+/// [`load_raw_tensors`] with `options`.
+///
+/// # Errors
+///
+/// As [`SafetensorsFile::load`] and [`SafetensorsFile::open`].
+pub fn load_raw_tensors_with(
+    path: &Path,
+    device: &Device,
+    options: &LoadOptions,
+) -> Result<RawTensors> {
+    SafetensorsFile::open(path)?.load(device, options)
 }
 
 /// The `weight_map` of a `model.safetensors.index.json`: tensor name to shard file name, in file
@@ -497,9 +541,20 @@ fn read_index(index_path: &Path) -> Result<IndexJson> {
 /// Fails when neither the file nor a readable index exists, on a malformed or inconsistent index
 /// (see above), or on any error of [`load_raw_tensors`].
 pub fn load_sharded(dir: &Path, device: &Device) -> Result<RawTensors> {
+    load_sharded_with(dir, device, &LoadOptions::default())
+}
+
+/// [`load_sharded`] with `options` for every file that it reads (the fusions of
+/// [`LoadOptions`] find their parts in one shard each: a fusion whose parts are in different
+/// shards does not happen).
+///
+/// # Errors
+///
+/// As [`load_sharded`].
+pub fn load_sharded_with(dir: &Path, device: &Device, options: &LoadOptions) -> Result<RawTensors> {
     let single = dir.join("model.safetensors");
     if single.is_file() {
-        return load_raw_tensors(&single, device);
+        return load_raw_tensors_with(&single, device, options);
     }
     let index_path = dir.join("model.safetensors.index.json");
     let index = read_index(&index_path)?;
@@ -516,8 +571,10 @@ pub fn load_sharded(dir: &Path, device: &Device) -> Result<RawTensors> {
     }
     let mut all = RawTensors::new();
     for (shard, listed) in by_shard {
-        let tensors = load_raw_tensors(&dir.join(shard), device)?;
-        if let Some(missing) = listed.iter().find(|&&name| !tensors.contains_key(name)) {
+        let file = SafetensorsFile::open(&dir.join(shard))?;
+        // the tensors of the file (a fusion takes some of them into one tensor of the result)
+        let present: HashSet<&str> = file.tensors().iter().map(|t| t.name.as_str()).collect();
+        if let Some(missing) = listed.iter().find(|&&name| !present.contains(name)) {
             return Err(Error::Msg(format!(
                 "{}: the index maps `{}` to `{}`, which has no such tensor",
                 index_path.display(),
@@ -525,6 +582,7 @@ pub fn load_sharded(dir: &Path, device: &Device) -> Result<RawTensors> {
                 shown(shard)
             )));
         }
+        let tensors = file.load(device, options)?;
         for (name, tensor) in tensors {
             if all.contains_key(&name) {
                 return Err(Error::Msg(format!(
@@ -548,6 +606,14 @@ pub fn load_sharded(dir: &Path, device: &Device) -> Result<RawTensors> {
 pub fn take(raw: &mut RawTensors, key: &str) -> Result<Tensor> {
     raw.remove(key)
         .ok_or_else(|| Error::Msg(format!("missing tensor `{key}`")))
+}
+
+/// Removes and returns the largest magnitude of the values of the tensor `name`, which a load with
+/// [`LoadOptions::with_bounds`] computed (infinite when a value is not finite); `None` when the
+/// load did not.
+pub fn take_bound(raw: &mut RawTensors, name: &str) -> Option<f32> {
+    raw.remove(&format!("{name}{BOUND_SUFFIX}"))
+        .and_then(|t| t.to_scalar::<f32>().ok())
 }
 
 #[cfg(test)]
@@ -941,6 +1007,75 @@ mod tests {
         let raw = load_sharded(&dir.0, &Device::Cpu).unwrap();
         assert_eq!(raw.keys().collect::<Vec<_>>(), vec!["only"]);
         assert!(load_sharded(&Scratch::new("empty").0, &Device::Cpu).is_err());
+    }
+
+    #[test]
+    fn a_sharded_load_fuses_inside_a_shard_and_checks_the_index_against_the_files() {
+        let dir = Scratch::new("sharded-fuse");
+        let rows = |seed: u8, n: usize| -> Vec<u8> {
+            (0..n * 4).map(|i| seed.wrapping_add(i as u8)).collect()
+        };
+        let (q, k, v, o) = (rows(1, 8), rows(2, 4), rows(3, 4), rows(4, 2));
+        fn tensor(data: &[u8], n: usize) -> TensorView<'_> {
+            TensorView::new(Dtype::U8, vec![n, 4], data).unwrap()
+        }
+        safetensors::serialize_to_file(
+            [
+                ("a.q.weight".to_string(), tensor(&q, 8)),
+                ("a.k.weight".to_string(), tensor(&k, 4)),
+                ("a.v.weight".to_string(), tensor(&v, 4)),
+            ],
+            None,
+            &dir.join("one.safetensors"),
+        )
+        .unwrap();
+        safetensors::serialize_to_file(
+            [("b.o.weight".to_string(), tensor(&o, 2))],
+            None,
+            &dir.join("two.safetensors"),
+        )
+        .unwrap();
+        let index = |map: &str| {
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                format!(r#"{{"weight_map":{{{map}}}}}"#),
+            )
+            .unwrap();
+        };
+        index(
+            r#""a.q.weight":"one.safetensors","a.k.weight":"one.safetensors","a.v.weight":"one.safetensors","b.o.weight":"two.safetensors""#,
+        );
+        let fuse = LoadOptions::new().fuse([Fusion::new(
+            "a.qkv.weight",
+            ["a.q.weight", "a.k.weight", "a.v.weight"],
+        )]);
+        let raw = load_sharded_with(&dir.0, &Device::Cpu, &fuse).unwrap();
+        let mut names: Vec<_> = raw.keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["a.qkv.weight", "b.o.weight"]);
+        let want: Vec<u8> = [q.clone(), k.clone(), v.clone()].concat();
+        assert_eq!(
+            raw["a.qkv.weight"]
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<u8>()
+                .unwrap(),
+            want
+        );
+        // the index is still checked against the tensors of the files, not of the result
+        index(r#""a.q.weight":"one.safetensors","zzz":"one.safetensors""#);
+        let e = load_sharded_with(&dir.0, &Device::Cpu, &fuse)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("which has no such tensor"), "{e}");
+        // a fusion whose parts are in different shards does not happen
+        index(
+            r#""a.q.weight":"one.safetensors","a.k.weight":"one.safetensors","a.v.weight":"one.safetensors","b.o.weight":"two.safetensors""#,
+        );
+        let across =
+            LoadOptions::new().fuse([Fusion::new("x.weight", ["a.q.weight", "b.o.weight"])]);
+        let raw = load_sharded_with(&dir.0, &Device::Cpu, &across).unwrap();
+        assert_eq!(raw.len(), 4);
     }
 
     #[test]

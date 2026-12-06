@@ -56,6 +56,33 @@ The tests that need the model packs and goldens read `CHIME_MODELS`, `CHIME_GOLD
 Xcode's Metal compiler (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for a shell, the
 Makefile does it): `warmup/README.md` has the settings and what each one buys.
 
+## Loading a model
+
+`loader::load_raw_tensors` (and `load_raw_tensors_with` / `SafetensorsFile` for the options) reads a
+validated safetensors file straight into the memory of its tensors, with positioned reads on up to 8
+threads: no host copy of the file, and on Metal the tensor is the shared buffer that was read into
+(`candle_core::HostTensor`, `Allocator::alloc_for_host_write` of the fork). The header is checked
+against the length of the file before anything is allocated, so the corrupt-file guarantees of the
+old sequential loader are unchanged (`tests/loader_corrupt.rs`), and a read that fails on any thread
+is an `Err` and no tensor is returned. `LoadOptions` adds
+
+* **fusions**: the `q`, `k` and `v` projections of a layer (and `gate`, `up`) are read into the rows
+  of one tensor, which is what `Linear::concat_outputs` builds by copying: bit for bit the same, and
+  half of the memory during the load (`Qwen3Block::load_options`, `Linear::fusion`);
+* **bounds**: the largest magnitude of the norm weights, scales and biases that the check of the
+  fused norm products needs (`ops::norm_product_is_safe`), computed from the bytes that were just
+  read, instead of 4 readbacks from the device per layer (60 ms for the 28 layers of the 0.6B
+  decoder);
+* the number of threads and the grain of the reads (tests and measurements).
+
+An engine also overlaps what does not depend on its weights: `CandleBackend::configure` (the first
+call of every engine's load) starts the creation of the GPU and its first command submission on a
+thread (`device::start_gpu`, 25 to 70 ms of a fresh process), the pipelines of the manifests are
+created on others (`device::prewarm`), the loader commits the residency of the new buffers on a
+thread while the others read (`MetalDevice::commit_residency`), and the voice engine builds the KV
+arena of its decoder on another. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a load goes,
+per phase and per thread.
+
 ## Environment variables of the kit
 
 | variable | meaning |
@@ -63,6 +90,8 @@ Makefile does it): `warmup/README.md` has the settings and what each one buys.
 | `CHIME_CANDLE_FORK` | `on` / `off`: force `cfg(chime_fork)` (build time; the default reads `Cargo.lock`) |
 | `CHIME_CANDLE_AOT` | `require` / `off`: the build check for the Metal compiler (release builds check by default) |
 | `CHIME_CANDLE_PREWARM` | `0`: no warm-up of the Metal pipelines when an engine loads |
+| `CHIME_CANDLE_LOAD_PROFILE` | anything but `0`: every engine prints the table of the phases of its load to stderr when it is loaded (`src/profile.rs`) |
+| `CHIME_CANDLE_LOAD_THREADS` | the threads that read a model file (default: the cores, at most 8; `1`: the calling thread alone) |
 | `CHIME_CANDLE_PIPELINE_CACHE_DIR` | where the file of compiled GPU code goes (default: `~/Library/Caches/candle-metal`; cargo-started processes of this repository use `target/candle-metal`) |
 | `CHIME_CANDLE_VOICE_CACHE_CAP_MB` | MiB of idle GPU buffers that the voice engine keeps after a dictation (default 1024, `0`: none; `crates/voice/src/candle/asr.rs` has the measurements) |
 | `CHIME_CANDLE_FUSION`, `CHIME_CANDLE_FUSION_ROWS` | the fused block ops and the row counts they are used for (`src/ops/mod.rs`); the residual add is fused only on a GPU with the neural accelerators, unless `CHIME_CANDLE_FUSION` is set (any value: the fusions it names run on every GPU) |

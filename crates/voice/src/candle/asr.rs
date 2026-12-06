@@ -44,8 +44,10 @@
 use std::path::Path;
 
 use chime_candle::{
+    block::Qwen3Block,
     device::{Device, Tensor, default_device},
-    loader::load_raw_tensors,
+    loader::load_raw_tensors_with,
+    profile,
 };
 
 use super::{
@@ -125,12 +127,14 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        let _profile = profile::scope("voice load");
         // The GPU memory that the engine keeps idle after a call is bounded (the cache of the
         // allocator is shared by every engine of the process: a lower ceiling of another stays).
         chime_candle::device::cap_gpu_cache(cache_cap());
         // The pipelines of the audio tower and of the decoder are created on background threads
         // while the weights load (best effort: the handles are dropped, a failed warm-up never
         // fails the load).
+        let spawn = profile::span("prewarm.spawn");
         drop(chime_candle::device::prewarm(
             device,
             chime_candle::device::manifests::AUDIO_TOWER,
@@ -139,16 +143,43 @@ impl CandleAsrDevice {
             device,
             chime_candle::device::manifests::ASR_DECODER,
         ));
+        drop(spawn);
+        // The KV arena of the decoder depends on the configuration alone: it is made (and its
+        // memory populated) on a thread of its own while the weights are read.
+        let arena = (!device.is_cpu())
+            .then(|| {
+                let device = device.clone();
+                let shape = Decoder::arena_shape(&cfg.text, activation_dtype(&device));
+                let context = profile::Context::current();
+                std::thread::Builder::new()
+                    .name("chime-candle-arena".to_string())
+                    .spawn(move || {
+                        let _entered = context.enter();
+                        let _span = profile::span("arena");
+                        Decoder::build_arena(shape, &device)
+                    })
+                    .ok()
+            })
+            .flatten();
         let weights = dir.join("model.safetensors");
-        let mut raw = load_raw_tensors(&weights, device).map_err(|e| {
+        let weights_span = profile::span("weights");
+        let options = Qwen3Block::load_options("model.layers", cfg.text.num_hidden_layers);
+        let mut raw = load_raw_tensors_with(&weights, device, &options).map_err(|e| {
             VoiceError::InvalidPack(format!("cannot load {}: {e}", weights.display()))
         })?;
+        drop(weights_span);
         // One pass over the adapter files: the acoustic overlays go to the tower, the decoder
         // ones to the decoder, and an adapter is counted when it attached anything (the rule of
         // `load_lora_overlays`).
+        let overlays_span = profile::span("overlays");
         let mut loaded = load_overlays(dir, activation_dtype(device), device, |_| true)?;
+        drop(overlays_span);
+        let tower_span = profile::span("tower");
         let tower = AudioTower::load(&mut raw, &mut loaded.overlays, cfg)?;
+        drop(tower_span);
+        let decoder_span = profile::span("decoder");
         let decoder = Decoder::load(&mut raw, &mut loaded.overlays, cfg, device)?;
+        drop(decoder_span);
         if tower.output_dim() != decoder.hidden() {
             return Err(VoiceError::InvalidPack(format!(
                 "audio tower output is {} wide, the decoder hidden size is {}",
@@ -156,13 +187,19 @@ impl CandleAsrDevice {
                 decoder.hidden()
             )));
         }
+        if let Some(Ok(Ok(arena))) = arena.map(std::thread::JoinHandle::join) {
+            decoder.pool_arena(arena);
+        }
         let dev = Self {
             device: device.clone(),
             tower,
             decoder,
             mel_bins: cfg.audio.num_mel_bins,
         };
-        dev.warm_up()?;
+        {
+            let _warm_up = profile::span("warm_up");
+            dev.warm_up()?;
+        }
         Ok((
             dev,
             AsrLoadInfo {

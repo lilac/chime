@@ -28,16 +28,20 @@
 use std::{
     fs,
     path::Path,
-    sync::{PoisonError, RwLock},
+    sync::{
+        Mutex, PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use chime_candle::{
-    block::{BlockConfig, StepCtx},
+    block::{BlockConfig, Qwen3Block, StepCtx},
     device::{self, DType, Device, Tensor},
     embedding::Embedding,
     kv::KvShape,
     loader::{self, RawTensors},
     norm::rms_norm,
+    profile,
     quant::{Linear, QuantSpec},
     rope::RopeTables,
 };
@@ -115,9 +119,12 @@ impl CandleChatLm {
         cfg: &Qwen3Config,
         device: &Device,
     ) -> Result<Self, RewriteError> {
+        let _profile = profile::scope("rewrite load");
         // The pipelines of the decoder are created on background threads while the weights load
         // (best effort: the handle is dropped, a failed warm-up never fails the load).
+        let spawn = profile::span("prewarm.spawn");
         drop(device::prewarm(device, device::manifests::REWRITE_LM));
+        drop(spawn);
         check_dimensions(cfg)?;
         let block = BlockConfig {
             hidden: cfg.hidden_size,
@@ -140,8 +147,13 @@ impl CandleChatLm {
             })
             .transpose()?;
 
-        let mut raw = load_weights(model_dir, device)?;
-        let mut lora = load_optional_lora(model_dir)?;
+        let weights_span = profile::span("weights");
+        let mut raw = load_weights(model_dir, device, cfg.num_hidden_layers)?;
+        drop(weights_span);
+        let lora = {
+            let _span = profile::span("lora_file");
+            load_optional_lora(model_dir)?
+        };
 
         let embed =
             Embedding::load(&mut raw, "model.embed_tokens", embed_spec).map_err(pack_error)?;
@@ -170,22 +182,20 @@ impl CandleChatLm {
             )));
         }
 
+        let layers_span = profile::span("layers");
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for idx in 0..cfg.num_hidden_layers {
             let prefix = format!("model.layers.{idx}");
             layers.push(
-                RewriteLayer::load(
-                    &mut raw,
-                    lora.as_mut(),
-                    &prefix,
-                    block,
-                    layer_spec,
-                    ACTIVATIONS,
-                    device,
-                )
-                .map_err(pack_error)?,
+                RewriteLayer::load(&mut raw, &prefix, block, layer_spec, ACTIVATIONS)
+                    .map_err(pack_error)?,
             );
         }
+        if let Some(lora) = lora {
+            let _span = profile::span("lora");
+            mount_adapters(&mut layers, lora, block, device)?;
+        }
+        drop(layers_span);
 
         let rope = RopeTables::new(
             block.head_dim,
@@ -204,7 +214,10 @@ impl CandleChatLm {
             lm_head,
             rope: RwLock::new(rope),
         };
-        lm.warm_up()?;
+        {
+            let _warm_up = profile::span("warm_up");
+            lm.warm_up()?;
+        }
         Ok(lm)
     }
 
@@ -292,6 +305,74 @@ impl CandleChatLm {
     }
 }
 
+/// Mounts the adapters of `lora` (`rewrite_lora.safetensors`, on the CPU) on `layers`. The
+/// adapters of a layer are made of tensors of that layer alone, so the layers are prepared on up to
+/// eight threads (the conversion of the matrices to the activation type and their transposes are
+/// CPU work that took 27 ms for the 28 layers of the shipped adapter).
+fn mount_adapters(
+    layers: &mut [RewriteLayer],
+    lora: RawTensors,
+    block: BlockConfig,
+    device: &Device,
+) -> Result<(), RewriteError> {
+    // the tensors of every layer, by the index in their names
+    let mut by_layer: Vec<RawTensors> = (0..layers.len()).map(|_| RawTensors::new()).collect();
+    for (key, tensor) in lora {
+        let index = key
+            .strip_prefix("model.layers.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok());
+        if let Some(layer) = index.and_then(|i| by_layer.get_mut(i)) {
+            layer.insert(key, tensor);
+        }
+    }
+    let by_layer: Vec<Mutex<RawTensors>> = by_layer.into_iter().map(Mutex::new).collect();
+    let made = parallel(layers.len(), |idx| {
+        let mut raw = by_layer[idx].lock().unwrap_or_else(PoisonError::into_inner);
+        RewriteLayer::load_lora(
+            &mut raw,
+            &format!("model.layers.{idx}"),
+            &block,
+            ACTIVATIONS,
+            device,
+        )
+    });
+    for (layer, lora) in layers.iter_mut().zip(made) {
+        layer.set_lora(lora.map_err(pack_error)?);
+    }
+    Ok(())
+}
+
+/// `f(0)` .. `f(n - 1)` on up to eight threads (the calling one included), in order.
+fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let value = f(i);
+            *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(8)
+        .min(n);
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(work);
+        }
+        work();
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect()
+}
+
 /// Token ids as the `u32` the embedding lookup takes.
 fn token_ids(tokens: &[i32]) -> Result<Vec<u32>, RewriteError> {
     tokens
@@ -326,7 +407,11 @@ fn quant_spec(bits: i32, group_size: i32) -> Result<QuantSpec, RewriteError> {
 }
 
 /// Loads `model.safetensors`, or the shards named by `model.safetensors.index.json`.
-fn load_weights(model_dir: &Path, device: &Device) -> Result<RawTensors, RewriteError> {
+fn load_weights(
+    model_dir: &Path,
+    device: &Device,
+    layers: usize,
+) -> Result<RawTensors, RewriteError> {
     if !model_dir.join("model.safetensors").is_file()
         && !model_dir.join("model.safetensors.index.json").is_file()
     {
@@ -335,7 +420,9 @@ fn load_weights(model_dir: &Path, device: &Device) -> Result<RawTensors, Rewrite
             model_dir.display()
         )));
     }
-    loader::load_sharded(model_dir, device).map_err(|e| {
+    // the q/k/v and gate/up projections of a layer are read into one tensor each
+    let options = Qwen3Block::fusion_options("model.layers", layers);
+    loader::load_sharded_with(model_dir, device, &options).map_err(|e| {
         RewriteError::InvalidPack(format!(
             "candle load of the weights in {} failed: {e}",
             model_dir.display()

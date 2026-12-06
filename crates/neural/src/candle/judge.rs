@@ -27,7 +27,7 @@ use chime_candle::{
     bidir::{BidirConfig, BidirEncoder, MlpHead, gather_rows},
     device::{Device, synchronize},
     embedding::Embedding,
-    loader::load_raw_tensors,
+    loader::{LoadOptions, load_raw_tensors_with},
     quant::QuantSpec,
 };
 use chime_nn::{QuantConfig, st_header::has_tensor};
@@ -87,7 +87,8 @@ impl CandleJudge {
     ) -> Result<Self, NeuralError> {
         validate(cfg)?;
         let (layer_spec, embed_spec) = quant_specs(cfg.quantization)?;
-        let mut raw = load_raw_tensors(path, device).map_err(err)?;
+        let mut raw =
+            load_raw_tensors_with(path, device, &LoadOptions::new().with_bounds()).map_err(err)?;
         let head = MlpHead::load(&mut raw, "score_head").map_err(err)?;
         if head.in_features() != cfg.hidden_size || head.out_features() != 1 {
             return Err(fail(format!(

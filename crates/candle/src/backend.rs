@@ -21,9 +21,13 @@ impl Backend for CandleBackend {
     /// Nothing to locate for candle (the Metal kernels are in the binary, as metallib data when the
     /// build had the Metal compiler and as source otherwise); this keeps the compiled GPU code of
     /// the kernels in the user's caches directory for the next run, see
-    /// [`device::enable_pipeline_cache`]. Idempotent and cheap: the engines call it on every load.
+    /// [`device::enable_pipeline_cache`], and starts the creation of the GPU on a thread of its
+    /// own, see [`device::start_gpu`]. Idempotent and cheap: the engines call it on every load.
     fn configure(_model_dir: &Path) {
         device::enable_pipeline_cache();
+        // creating the GPU and its first submission take as long as the engine's tokenizer: let
+        // them overlap
+        device::start_gpu();
     }
 
     /// Caps the idle-buffer cache of the Metal allocator (`bytes`, `0` disables caching); applied
