@@ -30,6 +30,8 @@ fn through_the_seam(
     expect_ahead: bool,
 ) -> (Vec<u32>, Vec<Vec<f32>>) {
     let mut kv = lm.new_kv();
+    // the protocol is tested on the CPU as well, where it does not run by itself
+    kv.force_ahead = expect_ahead;
     let mut logits = lm.forward_tokens(&to_i32(prompt), &mut kv).unwrap();
     let (mut tokens, mut rows) = (Vec::new(), Vec::new());
     let mut rng = 0u64;
@@ -117,6 +119,7 @@ fn a_token_that_is_not_the_one_the_step_consumed_discards_the_step() {
             (4, vec![1, 2, 3]),
         ] {
             let (mut kv, mut kv_plain) = (lm.new_kv(), lm.new_kv());
+            kv.force_ahead = true;
             let mut logits = lm.forward_tokens(&to_i32(&prompt), &mut kv).unwrap();
             lm.forward_tokens(&to_i32(&prompt), &mut kv_plain).unwrap();
             let mut rng = 0u64;
@@ -201,6 +204,7 @@ fn sampling_the_same_logits_again_and_dropping_a_decode_in_flight_are_harmless()
         for stop_at in [0usize, 1, 2, 5, 11] {
             // a decode that stops at `stop_at` with its step in flight, and is dropped
             let mut kv = lm.new_kv();
+            kv.force_ahead = true;
             let mut logits = lm.forward_tokens(&to_i32(&prompt), &mut kv).unwrap();
             let mut rng = 0u64;
             for step in 0..=stop_at {
@@ -222,5 +226,42 @@ fn sampling_the_same_logits_again_and_dropping_a_decode_in_flight_are_harmless()
             let again = through_the_seam(&lm, &prompt, 12, true);
             assert_eq!(again.0, want.0, "after a decode dropped at {stop_at}");
         }
+    }
+}
+
+/// By itself the step runs ahead on a GPU only: on the CPU nothing is launched before the host
+/// asks (it would run at once, and the step beyond the end of the generation would be waste), and
+/// the decode is the same.
+#[test]
+fn the_step_runs_ahead_by_itself_on_a_gpu_only() {
+    let spec = SPECS[1];
+    let dir = tempdir().unwrap();
+    let cfg = write_tiny_pack(dir.path(), spec, 6);
+    let prompt = ids(&mut Rng::new(5), 9);
+    for device in tiny_devices() {
+        let lm = CandleChatLm::load_on(dir.path(), &cfg, &device).unwrap();
+        let want = sequentially(&lm, &prompt, 16);
+        let mut kv = lm.new_kv();
+        let mut logits = lm.forward_tokens(&to_i32(&prompt), &mut kv).unwrap();
+        let mut rng = 0u64;
+        let mut tokens = Vec::new();
+        for step in 0..16 {
+            let token = lm
+                .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                .unwrap();
+            tokens.push(token);
+            if step + 1 < 16 {
+                logits = lm
+                    .forward_tokens(&[i32::try_from(token).unwrap()], &mut kv)
+                    .unwrap();
+                assert_eq!(
+                    kv.ahead.is_some(),
+                    device.is_metal(),
+                    "{}: step {step}",
+                    device::name(&device)
+                );
+            }
+        }
+        assert_eq!(tokens, want.0, "{}", device::name(&device));
     }
 }

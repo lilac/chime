@@ -27,6 +27,10 @@
 //!   decode step after a prefill is computed the usual way (the first token is what the user waits
 //!   for: its time does not change), every later one runs ahead. A sampled request never launches
 //!   anything.
+//! * **Only on a GPU.** On the CPU the step would run at once, nothing would overlap, and the step
+//!   beyond the end of a generation would be a whole step of waste: there the loop is the same
+//!   without the step ahead (the tests of the protocol ask for it on the CPU with
+//!   `CandleKv::force_ahead`).
 //! * **Equal by construction.** A step ahead is used only if the host's token IS the token that it
 //!   consumed: `sample_next` stores the value it read from the very `argmax` tensor that the step
 //!   embedded, and `forward_tokens` compares it with its argument. Any other token (a caller that

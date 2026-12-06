@@ -28,6 +28,10 @@ pub struct CandleKv {
     pub(super) last: Option<Arc<Slot>>,
     /// The step that was launched ahead of the host, which its keys and values are in `arena` for.
     pub(super) ahead: Option<Ahead>,
+    /// Test support: the step runs ahead on a device that has no overlap to gain from it (the
+    /// CPU), so that the protocol of `ahead.rs` is tested where no GPU exists.
+    #[cfg(test)]
+    pub(super) force_ahead: bool,
 }
 
 impl CandleKv {
