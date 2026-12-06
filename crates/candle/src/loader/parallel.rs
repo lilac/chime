@@ -1176,7 +1176,7 @@ mod tests {
                     let word = if i == 3 {
                         bits
                     } else {
-                        0x3c00 / (1 + (esize == 4) as u32 * 0x100)
+                        0x3c00 / (1 + u32::from(esize == 4) * 0x100)
                     };
                     bytes.extend_from_slice(&word.to_ne_bytes()[..esize]);
                 }
@@ -1213,7 +1213,7 @@ mod tests {
     fn half_to_bits(v: f32) -> u16 {
         let b = v.to_bits();
         let sign = ((b >> 16) & 0x8000) as u16;
-        let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+        let exp = ((b >> 23) & 0xFF).cast_signed() - 127 + 15;
         let mant = b & 0x7F_FFFF;
         if v == 0.0 {
             return sign;
@@ -1227,7 +1227,7 @@ mod tests {
             let round = (mant | 0x80_0000) >> (13 - exp) & 1;
             return sign | (m + round) as u16;
         }
-        let half = (sign as u32) | ((exp as u32) << 10) | (mant >> 13);
+        let half = u32::from(sign) | ((exp as u32) << 10) | (mant >> 13);
         let round = (mant >> 12) & 1;
         let sticky = mant & 0xFFF;
         (half + u32::from(round == 1 && (sticky != 0 || half & 1 == 1))) as u16

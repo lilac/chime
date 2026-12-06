@@ -1011,14 +1011,14 @@ mod tests {
 
     #[test]
     fn a_sharded_load_fuses_inside_a_shard_and_checks_the_index_against_the_files() {
+        fn tensor(data: &[u8], n: usize) -> TensorView<'_> {
+            TensorView::new(Dtype::U8, vec![n, 4], data).unwrap()
+        }
         let dir = Scratch::new("sharded-fuse");
         let rows = |seed: u8, n: usize| -> Vec<u8> {
             (0..n * 4).map(|i| seed.wrapping_add(i as u8)).collect()
         };
         let (q, k, v, o) = (rows(1, 8), rows(2, 4), rows(3, 4), rows(4, 2));
-        fn tensor(data: &[u8], n: usize) -> TensorView<'_> {
-            TensorView::new(Dtype::U8, vec![n, 4], data).unwrap()
-        }
         safetensors::serialize_to_file(
             [
                 ("a.q.weight".to_string(), tensor(&q, 8)),
