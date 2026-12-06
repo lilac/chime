@@ -244,7 +244,7 @@ fn has_accelerators(_device: &Device) -> bool {
 const NORM_PRODUCT_LIMIT: f64 = 16384.0;
 
 /// Whether a norm product with the weights of `linear` and the norm weight `norm_weight` is safe in
-/// `f16` on the fused kernels (see [`NORM_PRODUCT_LIMIT`]): the bound on the magnitude of a decoded
+/// `f16` on the fused kernels (see `NORM_PRODUCT_LIMIT`): the bound on the magnitude of a decoded
 /// weight (`|scale| * (2^bits - 1) + |bias|` of the largest group; no value of the matrix is
 /// larger) times the largest magnitude of the norm weight stays within the limit. A dense
 /// projection and a norm weight of another type than `f16` are not fused at all (the answer is
