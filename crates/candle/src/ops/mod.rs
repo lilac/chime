@@ -536,7 +536,7 @@ pub fn norm_product_is_safe(norm_weight: &Tensor, linear: &Linear) -> Result<boo
 pub use gate_up_swiglu::{rms_norm_gate_up_swiglu, rms_norm_gate_up_swiglu_decode};
 pub use linear_gelu::linear_gelu;
 pub use linear_residual::{linear_residual, linear_residual_decode};
-pub use rms_norm_linear::{rms_norm_linear, rms_norm_linear_decode};
+pub use rms_norm_linear::{rms_norm_head_decode, rms_norm_linear, rms_norm_linear_decode};
 
 /// Which fused operations a block runs (see the [module documentation](self)).
 // One switch per fused operation (and the one for the products of one row): a set of independent

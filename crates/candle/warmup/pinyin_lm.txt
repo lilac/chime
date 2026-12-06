@@ -29,6 +29,7 @@ SdpaRagged	sdpa_ragged_float16_128_g2
 AffineQuantized	affine_qmv_mma_wk8_bn16_tm1	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 Indexing	gather_u32_f32		
 QkRopeSdpaRagged	qk_rope_sdpa_ragged_float16_128_g2	50=b:1,51=b:1	
+QkRopeSdpaRagged	qk_rope_sdpa_ragged_float16_128_g1	50=b:1,51=b:1	
 AffineQuantized	affine_qmm_t_splitk_unaligned	0=b:1	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_splitk_reduce		#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:1,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n

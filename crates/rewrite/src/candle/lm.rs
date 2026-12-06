@@ -114,6 +114,7 @@ impl ChatLm for CandleChatLm {
         let logits = CandleLogits::new(self.forward(&ids, kv)?);
         if ids.len() == 1
             && ahead::enabled()
+            && self.overlaps(kv)
             && kv.last.as_ref().is_some_and(|slot| slot.was_greedy())
         {
             self.run_ahead(&logits, kv)?;
@@ -332,6 +333,20 @@ impl CandleChatLm {
             .and_then(|h| self.lm_head.forward(&h))
             .and_then(|l| l.reshape(self.config.vocab_size))
             .map_err(backend_error)
+    }
+
+    /// Whether a step launched ahead of the host can overlap with the host's work: on a GPU. On the
+    /// CPU the step would run at once and the one beyond the end of a generation would be a whole
+    /// step of waste: the loop is the same without the overlap.
+    #[cfg(not(test))]
+    fn overlaps(&self, _kv: &CandleKv) -> bool {
+        self.device.is_metal()
+    }
+
+    /// As above, and a cache that asks for it (the tests of the protocol on the CPU).
+    #[cfg(test)]
+    fn overlaps(&self, kv: &CandleKv) -> bool {
+        self.device.is_metal() || kv.force_ahead
     }
 
     /// Launches the step that follows `logits` before the host has the token it consumes: starts

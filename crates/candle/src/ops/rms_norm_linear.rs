@@ -52,6 +52,22 @@ pub fn rms_norm_linear_decode(
     )
 }
 
+/// [`rms_norm_linear_decode`] for the final norm and the head of a decoder (the tied embedding as a
+/// projection): the switch of the head (`OneRowOps::head`) decides whether the product of one row
+/// is fused, not the one of the input norm + QKV product of the layers.
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn rms_norm_head_decode(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    head: &Linear,
+) -> Result<Tensor> {
+    fused_or_composed(x, norm_weight, eps, head, super::one_row_ops().head)
+}
+
 fn fused_or_composed(
     x: &Tensor,
     norm_weight: &Tensor,
