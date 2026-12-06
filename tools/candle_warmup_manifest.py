@@ -24,8 +24,10 @@ and the attention pick another kernel by the number of rows and by the alignment
 so a workload that was not recorded finds variants):
 
 * the alignment variants of the dense matrix products (`Gemm`: function constants 200, 201 and 202,
-  the dimensions M, N and K being multiples of the tile) and of the tiled attention (`Sdpa` functions
-  `steel_attention_*`: constants 200 and 201, the lengths of the queries and keys) are ENUMERATED: every
+  the dimensions M, N and K being multiples of the tile), of the tiled attention (`Sdpa` functions
+  `steel_attention_*`: constants 200 and 201, the lengths of the queries and keys) and of the kernels
+  of the neural accelerators (`AffineQuantizedNax` `affine_qmm_t_nax_*`: constants 5 and 6, whole row
+  and column tiles; `GemmNax` `gemm_nax_*`: constants 0 and 1) are ENUMERATED: every
   combination is listed for every kernel that was recorded with one of them, because creating one
   costs about a millisecond from the precompiled library, and a missing one costs the first
   dictation that needs it;
@@ -45,6 +47,11 @@ LEGACY_MARKER = "# [legacy]"
 ALIGNMENT_CONSTANTS = {
     ("Gemm", "gemm_"): (200, 201, 202),
     ("Sdpa", "steel_attention_"): (200, 201),
+    # the kernels of the neural accelerators: whole row tiles and whole column tiles of the quantized
+    # product (`2=h:..,3=b:bias,4=b:residual,5=b:aligned rows,6=b:aligned columns`), and the dense
+    # product's aligned dimensions. A clip of 25 s or longer made an unlisted pipeline of the first.
+    ("AffineQuantizedNax", "affine_qmm_t_nax_"): (5, 6),
+    ("GemmNax", "gemm_nax_"): (0, 1),
 }
 
 
@@ -131,6 +138,20 @@ def self_test():
     }
     vector = "Sdpa\tsdpa_vector_float16_t_128\t20=b:0,22=b:0"
     assert alignment_variants(vector) == [vector]
+    # the accelerators' kernels: the constants 5 and 6 of the quantized product, 0 and 1 of the dense
+    nax_q = "AffineQuantizedNax\taffine_qmm_t_nax_32x64\t2=h:0,3=b:1,4=b:1,5=b:0,6=b:1\t#define AFFINE_BITS 4\n"
+    variants = alignment_variants(nax_q)
+    assert len(variants) == 4 and variants[0] == nax_q and len(set(variants)) == 4, variants
+    assert {v.split("\t")[2] for v in variants} == {
+        f"2=h:0,3=b:1,4=b:1,5=b:{a},6=b:{b}" for a in (0, 1) for b in (0, 1)
+    }
+    assert all(v.endswith("\t#define AFFINE_BITS 4\n") for v in variants)
+    nax_g = "GemmNax\tgemm_nax_nt_64x32_w2x1\t0=b:0,1=b:1\t#define GEMM_T half\n"
+    variants = alignment_variants(nax_g)
+    assert len(variants) == 4 and variants[0] == nax_g, variants
+    assert {v.split("\t")[2] for v in variants} == {f"0=b:{a},1=b:{b}" for a in (0, 1) for b in (0, 1)}
+    # only the listed constants vary: the flags of the bias and of the residual stay as recorded
+    assert all(v.split("\t")[2].startswith("2=h:0,3=b:1,4=b:1,") for v in alignment_variants(nax_q))
     plain = "Unary\tsilu_f16\t\t"
     assert alignment_variants(plain) == [plain]
     affine = "AffineQuantized\taffine_qmv_mma_wk8_tm2\t0=b:0\t#define AFFINE_BITS 4"
