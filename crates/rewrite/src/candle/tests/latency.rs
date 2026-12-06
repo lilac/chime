@@ -229,7 +229,7 @@ fn candle_step_split() {
 }
 
 /// The greedy decode with and without the step that runs ahead of the host (`ahead.rs`),
-/// interleaved in one process over the five dumped prompts of the LoRA variant: the order of the
+/// interleaved in one process over the five dumped prompts of the `LoRA` variant: the order of the
 /// two alternates every round. The time to the first token, the interval between consecutive tokens
 /// and the decode rate of every request are reported for both.
 #[test]
@@ -246,6 +246,13 @@ fn candle_lora_ahead_ab() {
         return;
     };
     apply_device_request();
+    // a pause between the requests (`CHIME_BENCH_GAP_MS`, default none): with none the step that
+    // the decode of one request leaves in flight at its end is still running when the next request
+    // submits its prefill
+    let gap_ms: u64 = std::env::var("CHIME_BENCH_GAP_MS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0);
     let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
     let sampling = SamplingConfig {
         max_tokens: Some(160),
@@ -256,11 +263,14 @@ fn candle_lora_ahead_ab() {
     let mut tok_ms = [Vec::new(), Vec::new()];
     let mut tps = [Vec::new(), Vec::new()];
     let mut texts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for round in 0..rounds + 1 {
+    for round in 0..=rounds {
         for j in 0..2 {
             let ahead = (j + round) % 2 == 1;
             ahead::set_enabled(ahead);
             for case in &cases {
+                if gap_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+                }
                 let mut stamps = Vec::new();
                 let start = Instant::now();
                 let r = model
@@ -294,6 +304,9 @@ fn candle_lora_ahead_ab() {
     }
     ahead::set_enabled(true);
     assert_eq!(texts[0], texts[1], "the two decodes give the same text");
+    if gap_ms > 0 {
+        eprintln!("R3 AB: {gap_ms} ms between the requests");
+    }
     for (i, name) in ["sequential", "step ahead"].into_iter().enumerate() {
         ttft[i].sort_by(f64::total_cmp);
         tok_ms[i].sort_by(f64::total_cmp);
