@@ -9,7 +9,15 @@
 //! cargo run --release -p chime-candle --example cpu_bench -- anatomy hetero 8 16 200
 //! cargo run --release -p chime-candle --example cpu_bench -- qmm
 //! cargo run --release -p chime-candle --example cpu_bench -- loop hetero 8 16 2000   # for a profiler
+//! cargo run --release -p chime-candle --example cpu_bench -- attn-large [--dtypes f32,f16] [--reps 40]
 //! ```
+//!
+//! `attn-large` is the gate of the large-M attention: the shapes of the edit tagger (47 to 512
+//! tokens), of the prefill of the rewrite and voice models, of the windows of the audio tower and
+//! of the Pinyin model, each timed on the route that [`attn::sdpa`] takes, on the fork's CPU kernel
+//! alone and on the composed code, alternating in one process; it exits with status 1 when the
+//! route of the kit is more than 15 % slower (p10) than the better of the two on some shape, which
+//! is what a routing threshold that does not fit the machine looks like.
 //!
 //! Timing runs go through `$CHIME_PORT/bin/with-bench-lock`; `CANDLE_NUM_THREADS` (or
 //! `RAYON_NUM_THREADS`) sizes the pool.
@@ -37,7 +45,7 @@ mod model;
 use std::{fmt::Write as _, path::PathBuf, time::Instant};
 
 use chime_candle::{
-    attn::{RaggedPlan, RowKeys, sdpa_ragged},
+    attn::{Mask, RaggedPlan, RowKeys, sdpa, sdpa_composed, sdpa_ragged},
     block::silu_mul,
     device::{DType, Device, Tensor},
     kv::{BeamKvHandle, KvArena, RaggedStep},
@@ -592,6 +600,224 @@ fn dump(args: &[String]) {
     std::fs::write(&args[3], text).expect("write");
 }
 
+/// How the keys of a case are masked.
+#[derive(Clone, Copy)]
+enum MaskKind {
+    /// Every query sees every key (a bidirectional encoder).
+    Open,
+    /// Lower-right causal mask (a prefill).
+    Causal,
+    /// An additive mask `[batch, 1, 1, kv]` that removes the last 7 keys (the padding of a window).
+    Keys,
+}
+
+/// One shape of `attn-large`: `(name, [batch, heads, kv_heads, q_len, kv_len, head_dim], mask,
+/// half)`; `half` is for the shapes of the Pinyin model, which always runs in half precision.
+type AttnCase = (&'static str, [usize; 6], MaskKind, bool);
+
+/// `attn-large`: the attention of the large-M workloads on the CPU, three routes alternating in
+/// one process (the same fork build and threads, so the route is the only difference): the one
+/// [`sdpa`] takes, the fork's CPU kernel alone (`candle_nn::ops::sdpa`) and the composed code
+/// ([`sdpa_composed`]: matrix products through Accelerate on Apple, `gemm` elsewhere). Prints the
+/// p10 and p50 of each in microseconds and returns whether the route of the kit is within 15 % of
+/// the better of the other two at p10 on every shape.
+fn attn_large() -> bool {
+    let reps: usize = list_arg("--reps").map_or(40, |l| l[0].parse().expect("--reps"));
+    let pause: u64 = list_arg("--pause-us").map_or(300, |l| l[0].parse().expect("--pause-us"));
+    let dtypes: Vec<DType> = list_arg("--dtypes").map_or_else(
+        || vec![DType::F32],
+        |l| {
+            l.iter()
+                .map(|d| match d.as_str() {
+                    "f32" => DType::F32,
+                    "f16" => DType::F16,
+                    "bf16" => DType::BF16,
+                    other => panic!("--dtypes: {other}"),
+                })
+                .collect()
+        },
+    );
+    // the shapes of the engines: edit tagger (6 layers, 16 / 8 heads, head size 128, no mask),
+    // rewrite and voice decoders (causal prefill, 16 / 8 heads), audio tower windows (14 heads of
+    // 64, a mask of the padded keys), Pinyin model (prefill of a sentence, and the folded rows of
+    // a beam step with their tree mask)
+    let cases: Vec<AttnCase> = vec![
+        ("tagger 47", [1, 16, 8, 47, 47, 128], MaskKind::Open, false),
+        (
+            "tagger 128",
+            [1, 16, 8, 128, 128, 128],
+            MaskKind::Open,
+            false,
+        ),
+        (
+            "tagger 256",
+            [1, 16, 8, 256, 256, 128],
+            MaskKind::Open,
+            false,
+        ),
+        (
+            "tagger 512",
+            [1, 16, 8, 512, 512, 128],
+            MaskKind::Open,
+            false,
+        ),
+        (
+            "prefill 128 causal",
+            [1, 16, 8, 128, 128, 128],
+            MaskKind::Causal,
+            false,
+        ),
+        (
+            "prefill 225 causal",
+            [1, 16, 8, 225, 225, 128],
+            MaskKind::Causal,
+            false,
+        ),
+        (
+            "prefill 512 causal",
+            [1, 16, 8, 512, 512, 128],
+            MaskKind::Causal,
+            false,
+        ),
+        (
+            "tower [2,14,104,64] keys",
+            [2, 14, 14, 104, 104, 64],
+            MaskKind::Keys,
+            false,
+        ),
+        (
+            "tower [2,14,104,64] open",
+            [2, 14, 14, 104, 104, 64],
+            MaskKind::Open,
+            false,
+        ),
+        (
+            "pinyin prefill 40",
+            [1, 16, 8, 40, 40, 128],
+            MaskKind::Causal,
+            true,
+        ),
+        (
+            "pinyin beam 12 rows",
+            [1, 16, 8, 12, 64, 128],
+            MaskKind::Keys,
+            true,
+        ),
+    ];
+    println!(
+        "{}; microseconds per call, three routes alternating (pause {pause} us between calls, \
+         {reps} reps after 5 warm-up)",
+        threads()
+    );
+    println!(
+        "{:<26} {:>5} | {:>9} {:>9} | {:>9} {:>9} | {:>9} {:>9} | {:>6} {:>9}",
+        "case",
+        "dtype",
+        "kit p10",
+        "p50",
+        "fork p10",
+        "p50",
+        "comp p10",
+        "p50",
+        "kit/best",
+        "max diff"
+    );
+    let mut ok = true;
+    for (di, &dtype) in dtypes.iter().enumerate() {
+        for &(name, [b, h, hkv, tq, tk, d], mask_kind, half) in &cases {
+            if half && di > 0 {
+                continue; // (the Pinyin shapes have their own dtype: once)
+            }
+            let dtype = if half { DType::F16 } else { dtype };
+            let noise = |dims: &[usize], seed: u64| noise_tensor(dims, dtype, seed);
+            let (q, k, v) = (
+                noise(&[b, h, tq, d], 1),
+                noise(&[b, hkv, tk, d], 2),
+                noise(&[b, hkv, tk, d], 3),
+            );
+            let keys = {
+                let mut m = vec![0f32; b * tk];
+                for row in m.chunks_mut(tk) {
+                    row[tk - 7..].fill(f32::NEG_INFINITY);
+                }
+                Tensor::from_vec(m, (b, 1, 1, tk), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let mask = match mask_kind {
+                MaskKind::Open => Mask::None,
+                MaskKind::Causal => Mask::Causal,
+                MaskKind::Keys => Mask::Additive(&keys),
+            };
+            let scale = (d as f32).powf(-0.5);
+            let fork = || {
+                let (additive, causal) = match mask {
+                    Mask::None => (None, false),
+                    Mask::Causal => (None, tq > 1),
+                    Mask::Additive(m) => (Some(m), false),
+                };
+                candle_nn::ops::sdpa(&q, &k, &v, additive, causal, scale, 1.0).unwrap()
+            };
+            let routes: [&dyn Fn() -> Tensor; 3] =
+                [&|| sdpa(&q, &k, &v, scale, mask).unwrap(), &fork, &|| {
+                    sdpa_composed(&q, &k, &v, scale, mask).unwrap()
+                }];
+            let mut times: [Vec<f64>; 3] = Default::default();
+            for rep in 0..5 + reps {
+                for j in 0..3 {
+                    // the order rotates, so that no route always follows the same one
+                    let which = (j + rep) % 3;
+                    std::thread::sleep(std::time::Duration::from_micros(pause));
+                    let t = Instant::now();
+                    let out = routes[which]();
+                    let us = t.elapsed().as_secs_f64() * 1e6;
+                    drop(out);
+                    if rep >= 5 {
+                        times[which].push(us);
+                    }
+                }
+            }
+            for t in &mut times {
+                t.sort_by(f64::total_cmp);
+            }
+            let p = |i: usize, f: f64| percentile(&times[i], f);
+            let best = p(1, 0.1).min(p(2, 0.1));
+            let diff = (routes[0]().to_dtype(DType::F32).unwrap()
+                - routes[2]().to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+            let slow = p(0, 0.1) > 1.15 * best;
+            ok &= !slow;
+            println!(
+                "{name:<26} {:>5} | {:>9.0} {:>9.0} | {:>9.0} {:>9.0} | {:>9.0} {:>9.0} | {:>6.2} \
+                 {diff:>9.1e}{}",
+                format!("{dtype:?}").to_lowercase(),
+                p(0, 0.1),
+                p(0, 0.5),
+                p(1, 0.1),
+                p(1, 0.5),
+                p(2, 0.1),
+                p(2, 0.5),
+                p(0, 0.1) / best,
+                if slow { "  <- GATE FAIL" } else { "" }
+            );
+        }
+    }
+    println!(
+        "attn-large gate (the route of the kit within 15 % of the better route, p10): {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(2).collect();
     match std::env::args().nth(1).as_deref() {
@@ -601,6 +827,11 @@ fn main() {
         Some("anatomy") => anatomy(&args),
         Some("qmm") => qmm(),
         Some("attn") => attn_micro(),
-        _ => eprintln!("usage: cpu_bench steps|loop|anatomy|qmm|attn ..."),
+        Some("attn-large") => {
+            if !attn_large() {
+                std::process::exit(1);
+            }
+        }
+        _ => eprintln!("usage: cpu_bench steps|loop|anatomy|qmm|attn|attn-large ..."),
     }
 }

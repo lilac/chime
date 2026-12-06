@@ -152,6 +152,71 @@ fn mlx_nolora() {
     run::<chime_mlx::MlxBackend>("mlx", "nolora", 6, false);
 }
 
+/// The prefill by length of the prompt, in the lengths of the large-M gate of the CPU kernels: the
+/// longest dumped prompt, repeated to each of `CHIME_BENCH_PROMPT_LENS` (default `128,512`)
+/// tokens; `CHIME_BENCH_ROUNDS` (default 8) prefills of each, the first of them not counted. The
+/// time is that of `forward_tokens` and of the first sample, which is what the first token of a
+/// request waits for (without the tokenizer). The 512 tokens are a long selection with its
+/// history: the attention of a prefill of that length is where a CPU kernel that is slow for many
+/// queries shows, the dumped prompts of about 128 tokens do not.
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_prefill_by_length() {
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let rounds = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(8usize);
+    let lens: Vec<usize> = std::env::var("CHIME_BENCH_PROMPT_LENS")
+        .unwrap_or_else(|_| "128,512".to_string())
+        .split(',')
+        .map(|l| l.trim().parse().expect("CHIME_BENCH_PROMPT_LENS"))
+        .collect();
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device::default_device()).unwrap();
+    let longest = golden_cases(&golden, "lora")
+        .into_iter()
+        .max_by_key(|c| c.prompt_ids.len())
+        .unwrap();
+    for len in lens {
+        let ids: Vec<i32> = longest
+            .prompt_ids
+            .iter()
+            .cycle()
+            .take(len)
+            .copied()
+            .collect();
+        let mut times = Vec::new();
+        for round in 0..=rounds {
+            let mut kv = lm.new_kv();
+            let t = Instant::now();
+            let logits = lm.forward_tokens(&ids, &mut kv).unwrap();
+            let mut rng = 0u64;
+            lm.sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                .unwrap();
+            if round > 0 {
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "R3 prefill {len} tokens: min {:.1} p10 {:.1} p50 {:.1} p90 {:.1} ms ({} prefills)",
+            percentile(&times, 0.0),
+            percentile(&times, 0.1),
+            percentile(&times, 0.5),
+            percentile(&times, 0.9),
+            times.len()
+        );
+    }
+}
+
 /// Where a decode step of the candle engine goes: the host time of `forward_tokens` (it encodes
 /// the 28 layers and returns without waiting) against the time `sample_next` then waits for the
 /// device (the GPU work not yet done plus the readback of the sampled id), for `steps` greedy

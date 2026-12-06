@@ -634,7 +634,9 @@ mod tagger {
             .collect();
         inputs.sort_by_key(|i| i.1.len());
         let longest = inputs.last().unwrap().clone();
-        for target in [128usize, 256] {
+        // (512 tokens is the longest text the large-M gate times: the attention is a quarter of
+        // the call there, and a kernel that is slow for long queries shows)
+        for target in [128usize, 256, 512] {
             let mut ids = Vec::new();
             while ids.len() < target {
                 ids.extend(&longest.1);
