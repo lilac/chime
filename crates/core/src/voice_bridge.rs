@@ -196,6 +196,12 @@ impl ChimeEngine {
         {
             out_lines.push(format!("en_dict: {}", core_path.display()));
         }
+        if let Some(hist) = self.active_discourse_history(app_id) {
+            let escaped = hist.trim().replace('\r', "").replace('\n', "\\n");
+            if !escaped.is_empty() {
+                out_lines.push(format!("history: {escaped}"));
+            }
+        }
         out_lines.join("\n")
     }
 
@@ -332,12 +338,18 @@ impl ChimeEngine {
         if trimmed.is_empty() {
             return;
         }
-        // Keep unverified ASR text strictly in ephemeral session `left_context` (never in
-        // `app_rolling_context` or `user_habits`) so OOV ASR hallucinations (`cineapps`, `IFC`)
-        // can never self-loop back into Pass 1's pre-speech acoustic prompt.
+        // Keep unverified ASR text out of `app_rolling_context` and `user_habits` so OOV ASR
+        // hallucinations (`cineapps`, `IFC`) can never self-loop back into Pass 1's pre-speech
+        // acoustic prompt, while recording it into Pass 2's read-only `[HISTORY]` discourse stream.
+        let mut discourse_app = String::new();
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.record_emitted_text(trimmed);
             sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
+            discourse_app.clone_from(&sess.app_bundle_id);
+        }
+        if !discourse_app.is_empty() {
+            self.record_app_discourse_history(&discourse_app, trimmed);
+            self.record_app_discourse_history(&discourse_app, "\n");
         }
     }
 

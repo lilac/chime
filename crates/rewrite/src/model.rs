@@ -489,7 +489,39 @@ struct Qwen3Layer {
     down_lora: Vec<LoraOverlay>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LoraCapabilities(u8);
+
+impl LoraCapabilities {
+    const SELF_REPAIR_GATE: u8 = 1 << 0;
+    const UNIFIED_POLISH: u8 = 1 << 1;
+    const HISTORY_CONTEXT: u8 = 1 << 2;
+    const KEEP_EARLY_EXIT: u8 = 1 << 3;
+
+    const fn from_config(cfg: &RewriteLoraConfig) -> Self {
+        let mut bits = 0u8;
+        if cfg.supports_self_repair_gate {
+            bits |= Self::SELF_REPAIR_GATE;
+        }
+        if cfg.supports_unified_polish {
+            bits |= Self::UNIFIED_POLISH;
+        }
+        if cfg.supports_history_context {
+            bits |= Self::HISTORY_CONTEXT;
+        }
+        if cfg.supports_keep_early_exit {
+            bits |= Self::KEEP_EARLY_EXIT;
+        }
+        Self(bits)
+    }
+
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct RewriteLoraConfig {
     #[serde(default)]
     rank: Option<f32>,
@@ -501,13 +533,22 @@ struct RewriteLoraConfig {
     supports_self_repair_gate: bool,
     #[serde(default)]
     supports_unified_polish: bool,
+    #[serde(default)]
+    supports_history_context: bool,
+    #[serde(default)]
+    supports_keep_early_exit: bool,
+    #[serde(default)]
+    keep_early_exit_margin: Option<f32>,
 }
+
+const DEFAULT_KEEP_EARLY_EXIT_MARGIN: f32 = 6.0;
+const CANCEL_OVERRIDE_MARGIN: f32 = 1.5;
 
 struct RawLoraBundle {
     tensors: HashMap<String, Array>,
     scale: f32,
-    supports_self_repair_gate: bool,
-    supports_unified_polish: bool,
+    capabilities: LoraCapabilities,
+    keep_early_exit_margin: f32,
 }
 
 fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
@@ -515,7 +556,7 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
     if !st_path.is_file() {
         return Ok(None);
     }
-    let (scale, supports_self_repair_gate, supports_unified_polish) = {
+    let (scale, capabilities, keep_early_exit_margin) = {
         let cfg_path = model_dir.join("rewrite_lora_config.json");
         if cfg_path.is_file() {
             let bytes = fs::read(&cfg_path).map_err(|e| {
@@ -526,13 +567,13 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
                 (Some(a), Some(r)) if r > 0.0 => a / r,
                 _ => 1.0,
             });
-            (
-                sc,
-                cfg.supports_self_repair_gate,
-                cfg.supports_unified_polish,
-            )
+            let margin = cfg
+                .keep_early_exit_margin
+                .filter(|m| m.is_finite() && *m >= 0.0)
+                .unwrap_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN);
+            (sc, LoraCapabilities::from_config(&cfg), margin)
         } else {
-            (1.0, false, false)
+            (1.0, LoraCapabilities::default(), DEFAULT_KEEP_EARLY_EXIT_MARGIN)
         }
     };
     let tensors = Array::load_safetensors(&st_path)
@@ -540,8 +581,8 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
     Ok(Some(RawLoraBundle {
         tensors,
         scale,
-        supports_self_repair_gate,
-        supports_unified_polish,
+        capabilities,
+        keep_early_exit_margin,
     }))
 }
 
@@ -713,7 +754,9 @@ struct PromptPrefixCache {
 }
 
 const MIN_REUSABLE_PREFIX_TOKENS: usize = 24;
-const MAX_CACHED_PREFIX_TOKENS: usize = 512;
+/// Hard ceiling for GPU Prompt KV Prefix Cache (`1536` tokens ~= `172 MB` worst-case on
+/// Qwen3-1.7B FP16; typical 1,024-token `[HISTORY]` window ~= `112 MB`).
+const MAX_CACHED_PREFIX_TOKENS: usize = 1536;
 
 /// Pure-Rust Apple Silicon Metal Qwen3 Instruct model for local streaming text rewriting.
 #[derive(Debug)]
@@ -724,8 +767,8 @@ pub struct Qwen3RewriteModel {
     layers: Vec<Qwen3Layer>,
     final_norm: Array,
     lm_head: Linear,
-    supports_self_repair_gate: bool,
-    supports_unified_polish: bool,
+    capabilities: LoraCapabilities,
+    keep_early_exit_margin: f32,
     prefix_cache: RefCell<Option<PromptPrefixCache>>,
 }
 
@@ -761,12 +804,12 @@ impl Qwen3RewriteModel {
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
         let mut raw = load_safetensors_dir(model_dir)?;
         let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
-        let supports_self_repair_gate = lora_raw
+        let capabilities = lora_raw
             .as_ref()
-            .is_some_and(|b| b.supports_self_repair_gate);
-        let supports_unified_polish = lora_raw
+            .map_or_else(LoraCapabilities::default, |b| b.capabilities);
+        let keep_early_exit_margin = lora_raw
             .as_ref()
-            .is_some_and(|b| b.supports_unified_polish);
+            .map_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN, |b| b.keep_early_exit_margin);
 
         let qcfg = config.effective_quant().map(|qc| QuantConfig {
             group_size: qc.group_size,
@@ -805,8 +848,8 @@ impl Qwen3RewriteModel {
             layers,
             final_norm,
             lm_head,
-            supports_self_repair_gate,
-            supports_unified_polish,
+            capabilities,
+            keep_early_exit_margin,
             prefix_cache: RefCell::new(None),
         })
     }
@@ -821,23 +864,46 @@ impl Qwen3RewriteModel {
     /// spoken self-repair gate.
     #[must_use]
     pub const fn supports_self_repair_gate(&self) -> bool {
-        self.supports_self_repair_gate
+        self.capabilities.has(LoraCapabilities::SELF_REPAIR_GATE)
     }
 
     /// Returns `true` when the loaded `rewrite_lora` (`v12+`) supports the Stage 2B Unified
     /// Speculative Voice Polish contract (`POLISH:` / `REPLACE:` / `CANCEL`).
     #[must_use]
     pub const fn supports_unified_polish(&self) -> bool {
-        self.supports_unified_polish
+        self.capabilities.has(LoraCapabilities::UNIFIED_POLISH)
     }
 
-    /// Pre-warms the Metal shaders and shared KV Prefix Cache for `VOICE_UNIFIED_POLISH_INSTRUCTION`
-    /// right after worker startup so the very first voice utterance skips ~200 ms of cold prefill.
+    /// Returns `true` when the loaded `rewrite_lora` (`v13+`) supports read-only `[HISTORY]`
+    /// session discourse context for topic/terminology disambiguation.
+    #[must_use]
+    pub const fn supports_history_context(&self) -> bool {
+        self.capabilities.has(LoraCapabilities::HISTORY_CONTEXT)
+    }
+
+    /// Returns `true` when the loaded `rewrite_lora` (`v13+`) supports 1-token `KEEP` early-exit
+    /// so already-clean utterances return in ~25 ms without regenerating the whole sentence.
+    #[must_use]
+    pub const fn supports_keep_early_exit(&self) -> bool {
+        self.capabilities.has(LoraCapabilities::KEEP_EARLY_EXIT)
+    }
+
+    fn effective_voice_polish_instruction(&self) -> &'static str {
+        if self.supports_history_context() || self.supports_keep_early_exit() {
+            crate::prompt::VOICE_UNIFIED_POLISH_V13_INSTRUCTION
+        } else {
+            crate::prompt::VOICE_UNIFIED_POLISH_INSTRUCTION
+        }
+    }
+
+    /// Pre-warms the Metal shaders and shared KV Prefix Cache for the active voice polish
+    /// instruction right after worker startup so the very first voice utterance skips ~200 ms of
+    /// cold prefill.
     pub fn warmup_voice_polish_prefix(&self) {
-        if !self.supports_unified_polish {
+        if !self.supports_unified_polish() {
             return;
         }
-        let instruction = crate::prompt::VOICE_UNIFIED_POLISH_INSTRUCTION;
+        let instruction = self.effective_voice_polish_instruction();
         let probe = build_qwen3_chatml_prompt("", instruction, &[]);
         let prefix_only = probe
             .split_once("<|im_end|>\n<|im_start|>assistant")
@@ -865,8 +931,76 @@ impl Qwen3RewriteModel {
         ctx_terms: &[String],
         prev_commit: Option<&str>,
     ) -> Result<(VoiceRepairDecision, u64, u64), RewriteError> {
-        let instruction = crate::prompt::VOICE_UNIFIED_POLISH_INSTRUCTION;
-        let payload = crate::prompt::format_voice_unified_polish_input(draft, ctx_terms, prev_commit);
+        self.run_voice_unified_polish_speculative_with_history(draft, ctx_terms, prev_commit, None)
+    }
+
+    /// Evaluates Token-0 logits for calibrated `KEEP` early-exit (`v13+`).
+    ///
+    /// Returns `Ok(Some(decision))` to halt immediately on Token 0 (`Keep` or `Cancel`), or
+    /// `Ok(None)` paired with the possibly-overridden `first_tok` to proceed into speculative
+    /// `POLISH:` decoding when `logit(KEEP) - logit(POLISH) < keep_early_exit_margin`.
+    fn calibrate_token0_early_exit(
+        &self,
+        first_logits: &Array,
+        first_tok: i32,
+    ) -> (Option<VoiceRepairDecision>, i32) {
+        if !self.supports_keep_early_exit() {
+            return (None, first_tok);
+        }
+        let keep_id = self.tokenizer.encode_chatml("KEEP").first().copied();
+        if keep_id != Some(first_tok) {
+            return (None, first_tok);
+        }
+        let polish_id = self.tokenizer.encode_chatml("POLISH").first().copied();
+        let cancel_id = self.tokenizer.encode_chatml("CANCEL").first().copied();
+        if let (Some(kid), Some(pid), Some(cid)) = (keep_id, polish_id, cancel_id)
+            && let Ok(flat) = first_logits.reshape(&[-1])
+            && let (Ok(ka), Ok(pa), Ok(ca)) = (
+                flat.try_index(kid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
+                flat.try_index(pid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
+                flat.try_index(cid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
+            )
+            && eval([&ka, &pa, &ca]).is_ok()
+        {
+            let lk = ka.as_slice::<f32>().first().copied().unwrap_or(0.0);
+            let lp = pa.as_slice::<f32>().first().copied().unwrap_or(0.0);
+            let lc = ca
+                .as_slice::<f32>()
+                .first()
+                .copied()
+                .unwrap_or(f32::NEG_INFINITY);
+            if lc >= lk - CANCEL_OVERRIDE_MARGIN && lc > lp + 3.0 {
+                return (Some(VoiceRepairDecision::Cancel), first_tok);
+            }
+            if lk - lp < self.keep_early_exit_margin {
+                return (None, pid);
+            }
+        }
+        (Some(VoiceRepairDecision::Keep), first_tok)
+    }
+
+    /// Runs Stage 2B Unified Speculative Voice Polish with optional read-only `[HISTORY]` session
+    /// context (placed first for append-only block-sliding GPU KV prefix caching) and 1-token
+    /// `KEEP` early-exit when supported by the loaded `rewrite_lora` (`v13+`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RewriteError`] if MLX Metal generation fails.
+    pub fn run_voice_unified_polish_speculative_with_history(
+        &self,
+        draft: &str,
+        ctx_terms: &[String],
+        prev_commit: Option<&str>,
+        history: Option<&str>,
+    ) -> Result<(VoiceRepairDecision, u64, u64), RewriteError> {
+        let instruction = self.effective_voice_polish_instruction();
+        let effective_history = self.supports_history_context().then_some(history).flatten();
+        let payload = crate::prompt::format_voice_unified_polish_input_with_history(
+            draft,
+            ctx_terms,
+            prev_commit,
+            effective_history,
+        );
         let prompt = build_qwen3_chatml_prompt(&payload, instruction, &[]);
         let prompt_ids = self.tokenizer.encode_chatml(&prompt);
         if prompt_ids.is_empty() {
@@ -887,6 +1021,12 @@ impl Qwen3RewriteModel {
         let first_tok = i32::try_from(first_tok_u32)
             .map_err(|_| RewriteError::Mlx("argmax token id exceeded i32".into()))?;
         let ttft_ms = elapsed_ms_u64(start);
+
+        let (early_decision, first_tok) = self.calibrate_token0_early_exit(&first_logits, first_tok);
+        if let Some(dec) = early_decision {
+            self.save_prefix_cache(&prompt_ids, caches);
+            return Ok((dec, ttft_ms, ttft_ms));
+        }
 
         let source_text = prev_commit
             .map(str::trim)

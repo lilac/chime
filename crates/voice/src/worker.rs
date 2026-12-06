@@ -7,10 +7,11 @@
 
 use std::{
     cell::RefCell,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -911,6 +912,7 @@ struct ParsedPromptPayload {
     debug_dir: Option<PathBuf>,
     pack_dict_paths: Vec<PathBuf>,
     en_dict_path: Option<PathBuf>,
+    history_context: Option<String>,
 }
 
 fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
@@ -920,6 +922,7 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
     let mut debug_dir: Option<PathBuf> = None;
     let mut pack_dict_paths: Vec<PathBuf> = Vec::new();
     let mut en_dict_path: Option<PathBuf> = None;
+    let mut history_context: Option<String> = None;
     for line in raw_prompt.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("memory:") {
@@ -946,6 +949,11 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
             if !p.is_empty() {
                 en_dict_path = Some(PathBuf::from(p));
             }
+        } else if let Some(rest) = trimmed.strip_prefix("history:") {
+            let unescaped = rest.trim().replace("\\n", "\n");
+            if !unescaped.trim().is_empty() {
+                history_context = Some(unescaped);
+            }
         } else if !trimmed.is_empty() {
             if pass1_lines.is_empty() {
                 for term in trimmed.split(',') {
@@ -971,6 +979,7 @@ fn parse_prompt_payload(raw_prompt: &str) -> ParsedPromptPayload {
         debug_dir,
         pack_dict_paths,
         en_dict_path,
+        history_context,
     }
 }
 
@@ -993,6 +1002,7 @@ type ResolvedPromptAssets = (
     Option<PathBuf>,
     Arc<PackDictRag>,
     Option<Arc<CompiledDict>>,
+    Option<String>,
 );
 
 impl WorkerPromptCache {
@@ -1028,6 +1038,7 @@ impl WorkerPromptCache {
             parsed.debug_dir,
             Arc::clone(&self.pack_rag),
             self.en_dict.clone(),
+            parsed.history_context,
         )
     }
 }
@@ -1573,9 +1584,14 @@ fn run_unified_polish_if_supported(
     draft: &str,
     ctx_terms: &[String],
     prev_commit: Option<&str>,
+    history: Option<&str>,
 ) -> Option<chime_rewrite::VoiceRepairDecision> {
-    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish(draft, ctx_terms, prev_commit)
-    {
+    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish_with_history(
+        draft,
+        ctx_terms,
+        prev_commit,
+        history,
+    ) {
         drop_local_semantic_repair_model();
         if !remote.supported {
             return None;
@@ -1594,7 +1610,7 @@ fn run_unified_polish_if_supported(
             return None;
         }
         model
-            .run_voice_unified_polish_speculative(draft, ctx_terms, prev_commit)
+            .run_voice_unified_polish_speculative_with_history(draft, ctx_terms, prev_commit, history)
             .ok()
             .map(|(dec, _, _)| dec)
     })
@@ -1789,6 +1805,175 @@ fn has_en_sentence_boundary(s: &str) -> bool {
     false
 }
 
+/// Splits `text` into `(completed_sentences, trailing_fragment)`, treating `。/？/！/?/!` and
+/// non-decimal `.` as sentence boundaries (preserving closing quotes/brackets with the sentence).
+fn split_completed_sentences(text: &str) -> (Vec<String>, String) {
+    let mut completed = Vec::new();
+    let mut start = 0usize;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        let (_, ch) = chars[i];
+        let is_term = match ch {
+            '。' | '？' | '！' | '?' | '!' => true,
+            '.' => {
+                let prev_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
+                let next_digit = i + 1 < len && chars[i + 1].1.is_ascii_digit();
+                !(prev_digit && next_digit)
+                    && (i + 1 == len
+                        || chars[i + 1].1.is_whitespace()
+                        || ('\u{4E00}'..='\u{9FFF}').contains(&chars[i + 1].1))
+            }
+            _ => false,
+        };
+        if is_term {
+            let mut end_idx = i + 1;
+            while end_idx < len
+                && matches!(
+                    chars[end_idx].1,
+                    '"' | '\'' | '”' | '’' | '）' | ')' | '」' | '』'
+                )
+            {
+                end_idx += 1;
+            }
+            let byte_end = if end_idx < len {
+                chars[end_idx].0
+            } else {
+                text.len()
+            };
+            let sent = text[start..byte_end].trim();
+            if !sent.is_empty() {
+                completed.push(sent.to_string());
+            }
+            start = byte_end;
+            i = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim().to_string();
+    (completed, tail)
+}
+
+/// Joins two adjacent polished sentences with a single ASCII space only when both boundaries are
+/// ASCII (preserving Chinese zero-space sentence flow).
+fn stitch_polished_segments(prefix: &str, tail: &str) -> String {
+    let p = prefix.trim_end();
+    let t = tail.trim_start();
+    if p.is_empty() {
+        return t.to_string();
+    }
+    if t.is_empty() {
+        return p.to_string();
+    }
+    let needs_space = p.chars().last().is_some_and(|c| c.is_ascii())
+        && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if needs_space {
+        format!("{p} {t}")
+    } else {
+        format!("{p}{t}")
+    }
+}
+
+#[derive(Default)]
+struct PrepolishState {
+    cache: HashMap<String, String>,
+    inflight: HashSet<String>,
+}
+
+const PREPOLISH_INFLIGHT_WAIT: Duration = Duration::from_millis(450);
+const PREPOLISH_MULTI_TURN_MIN_CHARS: usize = 36;
+
+/// Splits `draft` against completed leading sentences already pre-polished in the background.
+///
+/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)`
+///   so short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
+/// - Always leaves at least the final sentence/clause un-cached so end-of-utterance self-repairs
+///   are evaluated fresh at `fn_up`.
+/// - If the next eligible leading sentence is already in-flight on `--rewrite-worker`, waits up to
+///   `inflight_wait` on the `Condvar` instead of re-queuing duplicate GPU work.
+fn resolve_prepolished_prefix(
+    prepolish: &(Mutex<PrepolishState>, Condvar),
+    draft: &str,
+    has_prev_commit: bool,
+    inflight_wait: Duration,
+) -> (Option<String>, String) {
+    if has_prev_commit && draft.chars().count() < PREPOLISH_MULTI_TURN_MIN_CHARS {
+        return (None, draft.to_string());
+    }
+    let (completed, trailing) = split_completed_sentences(draft);
+    let max_reusable = if trailing.is_empty() {
+        completed.len().saturating_sub(1)
+    } else {
+        completed.len()
+    };
+    if max_reusable == 0 {
+        return (None, draft.to_string());
+    }
+    let mut reused = 0usize;
+    let mut prefix_out = String::new();
+    let deadline = Instant::now() + inflight_wait;
+    let (lock, cvar) = prepolish;
+    if let Ok(mut guard) = lock.lock() {
+        for sent in completed.iter().take(max_reusable) {
+            while !guard.cache.contains_key(sent) && guard.inflight.contains(sent) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(guard, remaining) {
+                    Ok((g, wait_res)) => {
+                        guard = g;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => return (None, draft.to_string()),
+                }
+            }
+            if let Some(polished_sent) = guard.cache.get(sent) {
+                prefix_out = stitch_polished_segments(&prefix_out, polished_sent);
+                reused += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if reused > 0 {
+        let mut rem = String::new();
+        for sent in completed.iter().skip(reused) {
+            rem = stitch_polished_segments(&rem, sent);
+        }
+        if !trailing.is_empty() {
+            rem = stitch_polished_segments(&rem, &trailing);
+        }
+        (Some(prefix_out), rem)
+    } else {
+        (None, draft.to_string())
+    }
+}
+
+fn collect_unified_ctx(rag_hits: &[String], system_prompt: &str) -> Vec<String> {
+    let mut ctx: Vec<String> = Vec::with_capacity(10);
+    for term in rag_hits.iter().map(String::as_str).chain(
+        system_prompt
+            .trim_start_matches("terms:")
+            .split([',', '，', ';', '\n']),
+    ) {
+        let clean = term.trim();
+        if !clean.is_empty() && !ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+            ctx.push(clean.to_string());
+            if ctx.len() >= 10 {
+                break;
+            }
+        }
+    }
+    ctx
+}
+
 fn try_unified_polish_pass2(
     utt: &ActiveUtterance,
     draft: &str,
@@ -1798,21 +1983,30 @@ fn try_unified_polish_pass2(
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
     let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
-    let mut unified_ctx: Vec<String> = Vec::with_capacity(10);
-    for term in rag_hits.iter().map(String::as_str).chain(
-        utt.system_prompt
-            .trim_start_matches("terms:")
-            .split([',', '，', ';', '\n']),
-    ) {
-        let clean = term.trim();
-        if !clean.is_empty() && !unified_ctx.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
-            unified_ctx.push(clean.to_string());
-            if unified_ctx.len() >= 10 {
-                break;
-            }
-        }
-    }
-    let uni_dec = run_unified_polish_if_supported(draft, &unified_ctx, gate_prev)?;
+    let hist_opt = utt
+        .history_context
+        .as_deref()
+        .filter(|h| !h.trim().is_empty());
+    let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt);
+
+    // Background sentence pre-polish fast-path: on multi-sentence utterances, reuse
+    // already-polished leading completed sentences that were silently pre-processed on the idle
+    // `--rewrite-worker` while the user kept speaking. When a cached prefix is reused, do not pass
+    // `prev_commit` for the tail so it cannot emit `REPLACE:` against an earlier turn.
+    let (cached_prefix, active_draft) = resolve_prepolished_prefix(
+        &utt.prepolish,
+        draft,
+        gate_prev.is_some(),
+        PREPOLISH_INFLIGHT_WAIT,
+    );
+    let effective_prev = if cached_prefix.is_some() {
+        None
+    } else {
+        gate_prev
+    };
+
+    let uni_dec =
+        run_unified_polish_if_supported(&active_draft, &unified_ctx, effective_prev, hist_opt)?;
     let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match uni_dec {
         chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
@@ -1826,20 +2020,29 @@ fn try_unified_polish_pass2(
                 "unified_speculative_polish_replace_prev",
             ))
         }
-        chime_rewrite::VoiceRepairDecision::Edit(polished)
-            if is_safe_semantic_repair_edit(draft, &polished) =>
+        chime_rewrite::VoiceRepairDecision::Edit(polished_tail)
+            if is_safe_semantic_repair_edit(&active_draft, &polished_tail) =>
         {
+            let full_polished = match cached_prefix {
+                Some(ref pre) => stitch_polished_segments(pre, &polished_tail),
+                None => polished_tail,
+            };
+            let guard_reason = if cached_prefix.is_some() {
+                "unified_speculative_polish_prepolished"
+            } else {
+                "unified_speculative_polish"
+            };
             Some(build_semantic_repair_outcome(
                 utt,
                 &unified_ctx,
-                polished,
+                full_polished,
                 false,
                 total_ms,
                 "UNIFIED_SPECULATIVE_POLISH",
-                "unified_speculative_polish",
+                guard_reason,
             ))
         }
-        chime_rewrite::VoiceRepairDecision::Cancel if should_allow_noop(draft) => {
+        chime_rewrite::VoiceRepairDecision::Cancel if cached_prefix.is_none() && should_allow_noop(draft) => {
             Some(DeliverPass2Outcome {
                 text: String::new(),
                 replace_prev: false,
@@ -1853,15 +2056,24 @@ fn try_unified_polish_pass2(
             })
         }
         chime_rewrite::VoiceRepairDecision::Keep => {
-            let clean = clean_transcript_with_style(draft, utt.output_style);
+            let clean_tail = clean_transcript_with_style(&active_draft, utt.output_style);
+            let full_clean = match cached_prefix {
+                Some(ref pre) => stitch_polished_segments(pre, &clean_tail),
+                None => clean_tail,
+            };
+            let guard_reason = if cached_prefix.is_some() {
+                "unified_speculative_polish_prepolished_keep"
+            } else {
+                "unified_speculative_polish_keep"
+            };
             Some(build_semantic_repair_outcome(
                 utt,
                 &unified_ctx,
-                clean,
+                full_clean,
                 false,
                 total_ms,
                 "UNIFIED_SPECULATIVE_POLISH_KEEP",
-                "unified_speculative_polish_keep",
+                guard_reason,
             ))
         }
         chime_rewrite::VoiceRepairDecision::Edit(_)
@@ -2253,6 +2465,7 @@ fn execute_deliver_pass2(
 struct ActiveUtterance {
     session_id: u64,
     system_prompt: String,
+    history_context: Option<String>,
     phonetic_memory: Arc<PhoneticMemoryIndex>,
     pack_rag: Arc<PackDictRag>,
     en_dict: Option<Arc<CompiledDict>>,
@@ -2269,6 +2482,8 @@ struct ActiveUtterance {
     last_preview_at: Instant,
     last_emitted: String,
     last_emitted_replace: bool,
+    prev_preview_completed: Vec<String>,
+    prepolish: Arc<(Mutex<PrepolishState>, Condvar)>,
     stream_cache: StreamCache,
 }
 
@@ -2284,11 +2499,12 @@ impl ActiveUtterance {
     ) -> Self {
         let clamped_secs = max_record_secs.clamp(10, 1800);
         let max_samples = usize::try_from(clamped_secs).unwrap_or(600) * SAMPLE_RATE;
-        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict) =
+        let (pass1_prompt, phonetic_memory, debug_dir, pack_rag, en_dict, history_context) =
             prompt_cache.resolve(system_prompt);
         Self {
             session_id,
             system_prompt: pass1_prompt,
+            history_context,
             phonetic_memory,
             pack_rag,
             en_dict,
@@ -2307,8 +2523,76 @@ impl ActiveUtterance {
                 .unwrap_or_else(Instant::now),
             last_emitted: String::new(),
             last_emitted_replace: false,
+            prev_preview_completed: Vec::new(),
+            prepolish: Arc::new((Mutex::new(PrepolishState::default()), Condvar::new())),
             stream_cache: StreamCache::default(),
         }
+    }
+
+    /// Opportunistically dispatches background pre-polishing on the idle `--rewrite-worker` Unix
+    /// socket for completed leading sentences that have been `LocalAgreement-2` frozen across two
+    /// consecutive previews and are already followed by newer speech (zero visual interruption).
+    fn maybe_dispatch_background_prepolish(&mut self, preview_text: &str) {
+        if self.output_style != VoiceOutputStyle::WrittenPolish {
+            return;
+        }
+        let (completed, trailing) = split_completed_sentences(preview_text);
+        let eligible_len = if trailing.trim().is_empty() {
+            completed.len().saturating_sub(1)
+        } else {
+            completed.len()
+        };
+        for (idx, sent) in completed.iter().take(eligible_len).enumerate() {
+            if sent.chars().count() < 8 || self.prev_preview_completed.get(idx) != Some(sent) {
+                continue;
+            }
+            let reserved = self.prepolish.0.lock().is_ok_and(|mut st| {
+                if st.cache.contains_key(sent) || st.cache.len() >= 16 || st.inflight.len() >= 2 {
+                    return false;
+                }
+                st.inflight.insert(sent.clone())
+            });
+            if !reserved {
+                continue;
+            }
+            let rag_hits = retrieve_pass2_rag_hits(self, sent);
+            let ctx = collect_unified_ctx(&rag_hits, &self.system_prompt);
+            let sent_owned = sent.clone();
+            let hist_owned = self.history_context.clone();
+            let prepolish_ref = Arc::clone(&self.prepolish);
+            let _ = thread::Builder::new()
+                .name("chime-voice-prepolish".into())
+                .spawn(move || {
+                    let polished_opt = chime_rewrite::try_remote_voice_unified_polish_with_history(
+                        &sent_owned,
+                        &ctx,
+                        None,
+                        hist_owned.as_deref(),
+                    )
+                    .filter(|resp| resp.supported && !resp.cancel && !resp.replace_prev)
+                    .and_then(|resp| {
+                        let out = match resp.repaired {
+                            Some(ref edited) if is_safe_semantic_repair_edit(&sent_owned, edited) => {
+                                edited.clone()
+                            }
+                            None => clean_transcript_with_style(
+                                &sent_owned,
+                                VoiceOutputStyle::WrittenPolish,
+                            ),
+                            Some(_) => String::new(),
+                        };
+                        (!out.is_empty()).then_some(out)
+                    });
+                    if let Ok(mut st) = prepolish_ref.0.lock() {
+                        if let Some(polished) = polished_opt {
+                            st.cache.insert(sent_owned.clone(), polished);
+                        }
+                        st.inflight.remove(&sent_owned);
+                        prepolish_ref.1.notify_all();
+                    }
+                });
+        }
+        self.prev_preview_completed = completed;
     }
 
     fn allows_replace(&self, native_written: bool) -> bool {
@@ -2711,6 +2995,12 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_samples = 0;
                         utt.last_emitted.clear();
                         utt.last_emitted_replace = false;
+                        utt.prev_preview_completed.clear();
+                        if let Ok(mut st) = utt.prepolish.0.lock() {
+                            st.cache.clear();
+                            st.inflight.clear();
+                            utt.prepolish.1.notify_all();
+                        }
                         utt.stream_cache.reset();
                     }
 
@@ -2771,15 +3061,17 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                 } else {
                                     let (replace_prev, body) =
                                         parse_replace_output(&tail, allow_replace);
-                                    let combined = clean_transcript_with_style(
-                                        &utt.join_with_prefix(body),
-                                        eff_style,
-                                    );
+                                    let raw_combined = utt.join_with_prefix(body);
+                                    let combined =
+                                        clean_transcript_with_style(&raw_combined, eff_style);
                                     if combined != utt.last_emitted
                                         || replace_prev != utt.last_emitted_replace
                                     {
                                         utt.last_emitted.clone_from(&combined);
                                         utt.last_emitted_replace = replace_prev;
+                                        if !replace_prev {
+                                            utt.maybe_dispatch_background_prepolish(&raw_combined);
+                                        }
                                         write_json_frame(
                                             &mut stdout,
                                             &WorkerMsg::Partial {
@@ -2788,6 +3080,11 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                                 replace_prev,
                                             },
                                         )?;
+                                    } else if !replace_prev && !raw_combined.is_empty() {
+                                        // Even when the tail hasn't changed, a second identical
+                                        // preview freezes leading completed sentences under
+                                        // `LocalAgreement-2` so background pre-polish can start.
+                                        utt.maybe_dispatch_background_prepolish(&raw_combined);
                                     }
                                 }
                             }
@@ -3643,5 +3940,89 @@ mod tests {
         // Genuine 1.8 s long pause crosses PAUSE_ROLL_SILENCE_SAMPLES cleanly.
         pcm.extend(std::iter::repeat_n(0.0_f32, (SAMPLE_RATE * 120) / 100));
         assert!(trailing_silence_samples_from_tail(&pcm) >= PAUSE_ROLL_SILENCE_SAMPLES);
+    }
+
+    #[test]
+    fn parse_prompt_payload_extracts_history_without_leaking_to_pass1() {
+        let raw = "Rust, Clippy\nmemory: Chime, Qwen3\nhistory: 第一轮对话。\\n第二轮对话。";
+        let parsed = parse_prompt_payload(raw);
+        assert_eq!(parsed.pass1_prompt, "Rust, Clippy");
+        assert!(!parsed.pass1_prompt.contains("第一轮对话"));
+        assert_eq!(
+            parsed.history_context.as_deref(),
+            Some("第一轮对话。\n第二轮对话。")
+        );
+    }
+
+    #[test]
+    fn split_completed_sentences_and_stitch_handle_decimals_quotes_and_ascii() {
+        let (done, tail) = split_completed_sentences(
+            "我们刚刚发布了v0.32.1版本。然后准备做v0.33“历史上下文”！接着验证一下",
+        );
+        assert_eq!(
+            done,
+            vec![
+                "我们刚刚发布了v0.32.1版本。",
+                "然后准备做v0.33“历史上下文”！"
+            ]
+        );
+        assert_eq!(tail, "接着验证一下");
+
+        let (en_done, en_tail) =
+            split_completed_sentences("Ship v0.32.1 now. Check latency! Still talking");
+        assert_eq!(en_done, vec!["Ship v0.32.1 now.", "Check latency!"]);
+        assert_eq!(en_tail, "Still talking");
+
+        assert_eq!(
+            stitch_polished_segments("第一句。", "第二句。"),
+            "第一句。第二句。"
+        );
+        assert_eq!(
+            stitch_polished_segments("First sentence.", "Second sentence."),
+            "First sentence. Second sentence."
+        );
+    }
+
+    #[test]
+    fn resolve_prepolished_prefix_reuses_cache_joins_inflight_and_protects_short_prev_repairs() {
+        let state = Arc::new((Mutex::new(PrepolishState::default()), Condvar::new()));
+        let s1 = "第一句已经说完了，而且长度足够触发后台预润色。";
+        let s2 = "第二句也在后台刚刚开始处理中，马上就要完成了。";
+        let s3 = "最后这一句刚刚说完。";
+        let long_draft = format!("{s1}{s2}{s3}");
+
+        if let Ok(mut st) = state.0.lock() {
+            st.cache.insert(s1.to_string(), "第一句已润色。".to_string());
+            st.inflight.insert(s2.to_string());
+        }
+
+        // Short utterance with `has_prev_commit == true` must NOT consume prepolish cache so
+        // cross-turn `REPLACE:` can inspect `prev_commit`.
+        let short_draft = "不对，改一下。好的。";
+        let (short_pre, short_rem) =
+            resolve_prepolished_prefix(&state, short_draft, true, Duration::from_millis(20));
+        assert!(short_pre.is_none());
+        assert_eq!(short_rem, short_draft);
+
+        // Spawn a thread that finishes `s2` after 25 ms and wakes the `Condvar`.
+        let bg = Arc::clone(&state);
+        let s2_owned = s2.to_string();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            if let Ok(mut st) = bg.0.lock() {
+                st.cache
+                    .insert(s2_owned.clone(), "第二句已润色。".to_string());
+                st.inflight.remove(&s2_owned);
+                bg.1.notify_all();
+            }
+        });
+
+        // Even with `has_prev_commit == true`, a long multi-sentence paragraph (>= 36 chars)
+        // reuses `s1` from cache, waits cleanly for in-flight `s2`, and leaves only `s3` for fn_up!
+        let (pre, rem) =
+            resolve_prepolished_prefix(&state, &long_draft, true, Duration::from_millis(300));
+        assert!(handle.join().is_ok());
+        assert_eq!(pre.as_deref(), Some("第一句已润色。第二句已润色。"));
+        assert_eq!(rem, s3);
     }
 }

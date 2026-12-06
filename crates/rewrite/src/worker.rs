@@ -130,6 +130,10 @@ pub struct VoiceRepairRpcRequest {
     /// `CANCEL`) if the loaded `LoRA` declares `supports_unified_polish: true`.
     #[serde(default)]
     pub unified_polish: bool,
+    /// Optional read-only per-app rolling discourse history (`[HISTORY]`) consumed by `v13+`
+    /// models with `supports_history_context: true`.
+    #[serde(default)]
+    pub history: Option<String>,
 }
 
 /// Single-line NDJSON RPC reply returned by `Chime --rewrite-worker` for [`VoiceRepairRpcRequest`].
@@ -187,6 +191,18 @@ pub fn try_remote_voice_unified_polish(
     ctx_terms: &[String],
     prev_commit: Option<&str>,
 ) -> Option<VoiceRepairRpcResponse> {
+    try_remote_voice_unified_polish_with_history(draft, ctx_terms, prev_commit, None)
+}
+
+/// Attempts a fast (`< 0.1 ms` IPC) Stage 2B Unified Speculative Voice Polish RPC with optional
+/// read-only `[HISTORY]` session context.
+#[must_use]
+pub fn try_remote_voice_unified_polish_with_history(
+    draft: &str,
+    ctx_terms: &[String],
+    prev_commit: Option<&str>,
+    history: Option<&str>,
+) -> Option<VoiceRepairRpcResponse> {
     let sock_path = default_repair_socket_path()?;
     let req = VoiceRepairRpcRequest {
         draft: draft.to_string(),
@@ -194,6 +210,7 @@ pub fn try_remote_voice_unified_polish(
         selected_text: None,
         rag_hits: ctx_terms.to_vec(),
         unified_polish: true,
+        history: history.map(str::to_string),
     };
     send_rpc_request(&sock_path, &req)
 }
@@ -226,6 +243,7 @@ fn try_remote_selection_intent_gate_at(
         selected_text: Some(selected_text.to_string()),
         rag_hits: Vec::new(),
         unified_polish: false,
+        history: None,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -242,6 +260,7 @@ fn try_remote_voice_repair_gate_at(
         selected_text: None,
         rag_hits: rag_hits.to_vec(),
         unified_polish: false,
+        history: None,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -483,10 +502,11 @@ fn handle_socket_repair_gate(
             return unsupported;
         }
         return decision_to_rpc_response(
-            model.run_voice_unified_polish_speculative(
+            model.run_voice_unified_polish_speculative_with_history(
                 &req.draft,
                 &req.rag_hits,
                 req.prev_commit.as_deref(),
+                req.history.as_deref(),
             ),
             unsupported,
         );

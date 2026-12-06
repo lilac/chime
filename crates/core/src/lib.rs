@@ -350,6 +350,46 @@ struct LiveContextEntity {
     last_seen: Instant,
 }
 
+/// Appends `text` into a per-app RAM-only block-sliding window (`MAX_CHARS = 1200`, `20 min` TTL).
+///
+/// Crucially, this uses **block-sliding compaction** rather than per-turn FIFO trimming: the buffer
+/// grows strictly append-only up to `1200` chars (so downstream GPU KV Prefix Caching hits 100%
+/// LCP on every consecutive turn), and ONLY when exceeding `1200` chars does it drop the oldest
+/// half down to `~600` chars aligned cleanly on a `\n` turn boundary.
+fn append_block_sliding_window(
+    store: &mut HashMap<String, (String, Instant)>,
+    app_bundle_id: &str,
+    text: &str,
+) {
+    const MAX_WINDOW_CHARS: usize = 1200;
+    const COMPACT_TARGET_CHARS: usize = 600;
+    let now = Instant::now();
+    let entry = store
+        .entry(app_bundle_id.to_string())
+        .or_insert_with(|| (String::new(), now));
+    if now.saturating_duration_since(entry.1) >= Duration::from_mins(20) {
+        entry.0.clear();
+    }
+    entry.0.push_str(text);
+    let char_cnt = entry.0.chars().count();
+    if char_cnt > MAX_WINDOW_CHARS {
+        let min_drop_chars = char_cnt.saturating_sub(COMPACT_TARGET_CHARS);
+        let fallback_byte = entry
+            .0
+            .char_indices()
+            .nth(min_drop_chars)
+            .map_or(entry.0.len(), |(b, _)| b);
+        // Prefer cutting cleanly right after a `\n` turn boundary near the midpoint.
+        let cut_byte = entry.0[fallback_byte..]
+            .find('\n')
+            .map(|rel| fallback_byte + rel + 1)
+            .filter(|&b| b < entry.0.len())
+            .unwrap_or(fallback_byte);
+        entry.0.drain(..cut_byte);
+    }
+    entry.1 = now;
+}
+
 /// Core IME engine managing layered `mmap` lexicons, `SQLite` WAL user store, Stage-2 worker, and
 /// LRU sessions.
 #[derive(Debug)]
@@ -374,10 +414,15 @@ pub struct ChimeEngine {
     /// Route A) and Voice (`PhoneticRAG` + Pass 1). Strictly 10-min TTL, max 64 entries, sanitized
     /// against secrets/PII, zero disk writes.
     live_context_entities: VecDeque<LiveContextEntity>,
-    /// RAM-only per-app cross-sentence rolling committed context `(app_bundle_id -> (tail_text,
-    /// last_commit_at))` (3-min TTL) used as fallback whenever macOS AX returns empty
-    /// `left_context` (common in terminals, Electron apps, and web inputs).
+    /// RAM-only per-app verified rolling committed context `(app_bundle_id -> (tail_text,
+    /// last_commit_at))` (20-min TTL, block-sliding 1,200-char cap) used as fallback whenever
+    /// macOS AX returns empty `left_context` (terminals, Electron, canvas apps).
     app_rolling_context: HashMap<String, (String, Instant)>,
+    /// RAM-only per-app unified cross-modal (keyboard + voice) block-sliding discourse history
+    /// `(app_bundle_id -> (history_text, last_commit_at))` (20-min TTL, append-only up to 1,200
+    /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
+    /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
+    app_discourse_history: HashMap<String, (String, Instant)>,
 }
 
 impl Default for ChimeEngine {
@@ -408,6 +453,7 @@ impl ChimeEngine {
             recent_entities: VecDeque::with_capacity(64),
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
         }
     }
 
@@ -449,6 +495,7 @@ impl ChimeEngine {
             recent_entities: VecDeque::with_capacity(64),
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
         };
         engine.reload_assets();
         Ok(engine)
@@ -694,6 +741,8 @@ impl ChimeEngine {
         self.live_context_entities.shrink_to_fit();
         self.app_rolling_context.clear();
         self.app_rolling_context.shrink_to_fit();
+        self.app_discourse_history.clear();
+        self.app_discourse_history.shrink_to_fit();
         self.user_store.trim_memory();
         #[cfg(feature = "neural-mlx")]
         if let Some(worker) = &self.async_reranker {
@@ -3187,30 +3236,37 @@ impl ChimeEngine {
     }
 
     pub(crate) fn record_app_rolling_context(&mut self, app_bundle_id: &str, text: &str) {
-        const MAX_ROLLING_CHARS: usize = 1200;
         if app_bundle_id.is_empty()
             || text.is_empty()
             || sanitize::is_sensitive_or_secret_text(text)
         {
             return;
         }
-        let now = Instant::now();
-        let entry = self
-            .app_rolling_context
-            .entry(app_bundle_id.to_string())
-            .or_insert_with(|| (String::new(), now));
-        if now.saturating_duration_since(entry.1) >= Duration::from_mins(20) {
-            entry.0.clear();
+        append_block_sliding_window(&mut self.app_rolling_context, app_bundle_id, text);
+        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+    }
+
+    pub(crate) fn record_app_discourse_history(&mut self, app_bundle_id: &str, text: &str) {
+        if app_bundle_id.is_empty()
+            || text.is_empty()
+            || sanitize::is_sensitive_or_secret_text(text)
+        {
+            return;
         }
-        entry.0.push_str(text);
-        let char_cnt = entry.0.chars().count();
-        if char_cnt > MAX_ROLLING_CHARS {
-            let drop_n = char_cnt - MAX_ROLLING_CHARS;
-            if let Some((byte_idx, _)) = entry.0.char_indices().nth(drop_n) {
-                entry.0.drain(..byte_idx);
-            }
+        append_block_sliding_window(&mut self.app_discourse_history, app_bundle_id, text);
+    }
+
+    /// Returns the active per-app block-sliding cross-modal discourse history (`[HISTORY]`) if
+    /// fresh within the 20-minute session window.
+    #[must_use]
+    pub fn active_discourse_history(&self, app_bundle_id: &str) -> Option<&str> {
+        if app_bundle_id.is_empty() {
+            return None;
         }
-        entry.1 = now;
+        self.app_discourse_history
+            .get(app_bundle_id)
+            .filter(|(hist, ts)| !hist.trim().is_empty() && ts.elapsed() < Duration::from_mins(20))
+            .map(|(hist, _)| hist.as_str())
     }
 
     fn effective_page_size(&self, idx: usize) -> usize {
@@ -4749,14 +4805,19 @@ mod tests {
         );
 
         // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
-        // must NOT self-pollute `user_habits`, whereas typing `Synapse ` in inline English mode
-        // immediately learns `Synapse` AND detects the post-voice English phonetic repair!
+        // must NOT self-pollute Pass 1 pre-speech bias or `memory:` (`user_habits`), whereas typing
+        // `Synapse ` in inline English mode immediately learns `Synapse` AND detects the post-voice
+        // English phonetic repair!
         engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
+        let bias_after_asr = engine.voice_bias_prompt(sid, 1_710_000_012);
+        let non_history_lines: String = bias_after_asr
+            .lines()
+            .filter(|l| !l.starts_with("history:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !engine
-                .voice_bias_prompt(sid, 1_710_000_012)
-                .contains("cineapps"),
-            "unverified ASR OOV hallucination must not pollute personal memory"
+            !non_history_lines.contains("cineapps"),
+            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: {non_history_lines}"
         );
         assert!(is_phonetic_repair_of_voice(
             "cineapps还有什么需要去做的事情呢？",
@@ -4777,14 +4838,19 @@ mod tests {
         assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
         assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
         assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
-        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison `user_habits`:
+        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
         engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
         let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
+        let after_raw_non_history: String = after_raw_voice
+            .lines()
+            .filter(|l| !l.starts_with("history:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !after_raw_voice.contains("IFC")
-                && !after_raw_voice.contains("TestFly")
-                && !after_raw_voice.contains("ISDN"),
-            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_voice}"
+            !after_raw_non_history.contains("IFC")
+                && !after_raw_non_history.contains("TestFly")
+                && !after_raw_non_history.contains("ISDN"),
+            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_non_history}"
         );
         // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
         for _ in 0..20 {
@@ -5012,5 +5078,69 @@ mod tests {
         );
         let phrase_texts: Vec<&str> = phrase_cands.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(phrase_texts, vec!["走得很快", "走的很快", "走得很块"]);
+    }
+
+    #[test]
+    fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() {
+        // 1. Append-only prefix stability up to 1,200 chars, then clean `\n`-aligned compaction
+        // down to ~600 chars so the GPU KV prefix cache keeps ~93% hit rate across turns.
+        let mut store: HashMap<String, (String, Instant)> = HashMap::new();
+        for i in 0..10 {
+            let line = format!("第{i}句测试内容用于验证前缀稳定。\n");
+            let prev = store
+                .get("com.apple.Terminal")
+                .map_or_default(|(s, _)| s.clone());
+            append_block_sliding_window(&mut store, "com.apple.Terminal", &line);
+            let cur = &store["com.apple.Terminal"].0;
+            assert!(
+                cur.starts_with(&prev),
+                "buffer under 1200 chars must stay strictly append-only for KV cache hits"
+            );
+        }
+        let turn_str = "这是一段用于测试块滑动压缩的较长对话内容，确保超出阈值后按换行边界对齐。\n";
+        let mut compacted = false;
+        for _ in 0..50 {
+            let prev_len = store["com.apple.Terminal"].0.chars().count();
+            append_block_sliding_window(&mut store, "com.apple.Terminal", turn_str);
+            let cur_len = store["com.apple.Terminal"].0.chars().count();
+            if cur_len < prev_len {
+                compacted = true;
+                break;
+            }
+        }
+        assert!(compacted, "exceeding 1200 chars must trigger block compaction");
+        let cur = &store["com.apple.Terminal"].0;
+        assert!(
+            cur.chars().count() <= 700,
+            "exceeding max_chars must compact oldest half down near 600 chars, got {} chars",
+            cur.chars().count()
+        );
+        assert!(
+            cur.starts_with("第") || cur.starts_with("这是一段"),
+            "compaction must align on a clean turn newline boundary, got: {cur}"
+        );
+
+        // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
+        let mut engine = ChimeEngine::new(ChimeConfig::default());
+        let sid_a = engine.create_session("com.apple.Terminal");
+        let sid_b = engine.create_session("com.apple.Notes");
+        engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
+        engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
+
+        let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
+        let hist_a = prompt_a
+            .lines()
+            .find(|l| l.starts_with("history:"))
+            .unwrap_or("");
+        assert!(
+            hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
+            "Terminal history must unify voice and keyboard turns: {hist_a}"
+        );
+
+        let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
+        assert!(
+            !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
+            "Notes session must NOT leak Terminal discourse history: {prompt_b}"
+        );
     }
 }

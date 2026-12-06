@@ -963,24 +963,40 @@ public final class VoiceModelManager: ObservableObject {
         }
     }
 
-    /// Automatically fetches and SHA-256-verifies the lightweight (`~2.8 MB`) Audio-Encoder-Only
-    /// Rank-24 LoRA overlay (`adapters/acoustic_enc_r24.{safetensors,json}` — `Wave 9` Gate-5
-    /// winner) into an installed `Pro 1.7B` voice pack without re-downloading the `850 MB` base.
+    /// Automatically fetches and SHA-256-verifies the matching lightweight acoustic LoRA overlay
+    /// into an installed `Pro 1.7B` voice pack without re-downloading the base weights:
+    /// - 4-bit full-vocab `a8e4d4`: `adapters/acoustic_enc_a8e4d4_r24.{safetensors,json}` (~4.4 MB)
+    /// - legacy 3-bit 51K `Pro S2.2`: `adapters/acoustic_enc_r24.{safetensors,json}` (~2.8 MB)
     public func syncProAcousticLoraIfNeeded(force: Bool = false) async {
         guard pack.isInstalled, pack.installedTier == .pro else { return }
-        // `acoustic_enc_r24` was trained strictly for the 3-bit 51K `Pro S2.2` checkpoint
-        // (`decoder_bits == 3`). Never mount it onto a 4-bit full-vocab pack.
-        if (pack.installedDecoderBits ?? 3) != 3 {
-            return
-        }
+        let decBits = pack.installedDecoderBits ?? 3
+        guard decBits == 3 || decBits == 4 else { return }
 
         if ChimeUpdateManager.shared.latestManifest == nil {
             await ChimeUpdateManager.shared.refreshManifest(userInitiated: false)
         }
-        guard let manifest = ChimeUpdateManager.shared.latestManifest,
-              let version = manifest.voice_pro_lora_version, !version.isEmpty,
-              let urlStr = manifest.voice_pro_lora_url, let url = URL(string: urlStr),
-              let expectedSha = manifest.voice_pro_lora_sha256?
+        guard let manifest = ChimeUpdateManager.shared.latestManifest else { return }
+
+        let (versionOpt, urlStrOpt, shaOpt, bytesOpt, baseName): (String?, String?, String?, UInt64?, String) =
+            decBits == 4
+            ? (
+                manifest.voice_pro_a8e4d4_lora_version,
+                manifest.voice_pro_a8e4d4_lora_url,
+                manifest.voice_pro_a8e4d4_lora_sha256,
+                manifest.voice_pro_a8e4d4_lora_bytes,
+                "acoustic_enc_a8e4d4_r24"
+            )
+            : (
+                manifest.voice_pro_lora_version,
+                manifest.voice_pro_lora_url,
+                manifest.voice_pro_lora_sha256,
+                manifest.voice_pro_lora_bytes,
+                "acoustic_enc_r24"
+            )
+
+        guard let version = versionOpt, !version.isEmpty,
+              let urlStr = urlStrOpt, let url = URL(string: urlStr),
+              let expectedSha = shaOpt?
                   .trimmingCharacters(in: .whitespacesAndNewlines)
                   .lowercased(),
               !expectedSha.isEmpty
@@ -989,8 +1005,8 @@ public final class VoiceModelManager: ObservableObject {
         }
 
         let adaptersDir = pack.adaptersDirectory
-        let weightsURL = adaptersDir.appendingPathComponent("acoustic_enc_r24.safetensors")
-        let markerURL = adaptersDir.appendingPathComponent(".acoustic_enc_r24_version")
+        let weightsURL = adaptersDir.appendingPathComponent("\(baseName).safetensors")
+        let markerURL = adaptersDir.appendingPathComponent(".\(baseName)_version")
         let installedVersion = (try? String(contentsOf: markerURL, encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !force,
@@ -1001,7 +1017,7 @@ public final class VoiceModelManager: ObservableObject {
         }
 
         let rootDir = pack.rootDirectory
-        let expectedBytes = manifest.voice_pro_lora_bytes ?? 3_200_000
+        let expectedBytes = bytesOpt ?? 4_600_000
         let installed: Bool = await Task.detached(priority: .utility) {
             let fm = FileManager.default
             let tmpZip = rootDir.appendingPathComponent(".voice-lora-\(UUID().uuidString).zip")
@@ -1032,7 +1048,7 @@ public final class VoiceModelManager: ObservableObject {
                 ditto.waitUntilExit()
                 guard ditto.terminationStatus == 0 else { return false }
 
-                let names = ["acoustic_enc_r24.safetensors", "acoustic_enc_r24.json"]
+                let names = ["\(baseName).safetensors", "\(baseName).json"]
                 guard names.allSatisfy({ fm.fileExists(atPath: staging.appendingPathComponent($0).path) }) else {
                     return false
                 }

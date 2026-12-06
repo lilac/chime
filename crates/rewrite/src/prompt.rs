@@ -94,6 +94,20 @@ Rules:\n\
 5. Apply clean technical ITN (e.g. P零->P0, 六十四GB->64GB, A T P->ATP, four p.m.->4 p.m.) and natural, restrained punctuation.\n\
 6. Output ONLY `POLISH:<cleaned text>` (or `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV]).";
 
+/// Stage 2B Unified Speculative Voice Polish v13 instruction supporting read-only `[HISTORY]`
+/// session discourse context, 1-token `KEEP` early-exit, generalized symbolic ITN (CLI/code/paths/
+/// URLs/math), spoken character-disambiguation cues, and non-adjacent false starts.
+pub const VOICE_UNIFIED_POLISH_V13_INSTRUCTION: &str = "\
+Polish this speech recognition transcript into clean, natural written text.\n\
+Rules:\n\
+1. [HISTORY] is read-only prior session context for topic/terminology disambiguation—NEVER repeat, merge, or replace [HISTORY].\n\
+2. Remove hesitation fillers (呃/嗯/啊/um/uh), stutters, and spoken false starts (including non-adjacent restarts) while preserving legitimate correlative structures.\n\
+3. Preserve EVERY factual clause, option, question, and meaning—NEVER delete valid content.\n\
+4. Apply spoken self-corrections (including short cues like 不/呃不 and character-disambiguation cues like 瓶口的瓶) cleanly.\n\
+5. Use [HISTORY] and [CTX] to fix acoustically confusable spellings, acronyms, and cross-lingual homophones ONLY when supported by both phonetics and context; NEVER insert unrelated distractors.\n\
+6. Apply generalized symbolic & technical ITN (numbers, versions, CLI flags/operators, code identifiers, paths, URLs, emails, math symbols) when the local linguistic frame or context is technical, while staying strictly conservative in everyday prose.\n\
+7. Output ONLY `KEEP` if [RAW] is already clean written text, `POLISH:<cleaned text>` if edited, `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV].";
+
 /// Formats the `[CTX]` / `[PREV]` / `[RAW]` payload for Stage 2B Unified Speculative Voice Polish.
 ///
 /// MUST remain byte-for-byte identical to
@@ -104,7 +118,22 @@ pub fn format_voice_unified_polish_input(
     ctx_terms: &[String],
     prev_commit: Option<&str>,
 ) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(3);
+    format_voice_unified_polish_input_with_history(raw_draft, ctx_terms, prev_commit, None)
+}
+
+/// Formats `[HISTORY]` (optional, placed FIRST for append-only block-sliding GPU KV prefix cache
+/// reuse) + `[CTX]` + `[PREV]` + `[RAW]` for Stage 2B Unified Speculative Voice Polish (`v13+`).
+#[must_use]
+pub fn format_voice_unified_polish_input_with_history(
+    raw_draft: &str,
+    ctx_terms: &[String],
+    prev_commit: Option<&str>,
+    history: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(4);
+    if let Some(hist) = history.map(str::trim).filter(|h| !h.is_empty()) {
+        lines.push(format!("[HISTORY]\n{hist}"));
+    }
     let clean_ctx: Vec<&str> = ctx_terms
         .iter()
         .map(String::as_str)
@@ -455,5 +484,34 @@ mod tests {
         assert_eq!(compute_max_tokens(200), 564);
         assert_eq!(compute_max_tokens(1000), 2048);
         assert_eq!(compute_max_tokens(usize::MAX), 2048);
+    }
+
+    #[test]
+    fn voice_unified_polish_with_history_places_history_first_and_keeps_v12_identical() {
+        let ctx = vec!["cargo".to_string(), "clippy".to_string()];
+        let v12_base = format_voice_unified_polish_input("呃跑一下测试", &ctx, Some("上一句。"));
+        let v13_none = format_voice_unified_polish_input_with_history(
+            "呃跑一下测试",
+            &ctx,
+            Some("上一句。"),
+            None,
+        );
+        let v13_blank = format_voice_unified_polish_input_with_history(
+            "呃跑一下测试",
+            &ctx,
+            Some("上一句。"),
+            Some("   \n  "),
+        );
+        assert_eq!(v12_base, v13_none);
+        assert_eq!(v12_base, v13_blank);
+
+        let with_hist = format_voice_unified_polish_input_with_history(
+            "呃跑一下测试",
+            &ctx,
+            Some("上一句。"),
+            Some("第一轮。\n第二轮。"),
+        );
+        assert!(with_hist.starts_with("[HISTORY]\n第一轮。\n第二轮。\n"));
+        assert!(with_hist.ends_with(&v12_base));
     }
 }

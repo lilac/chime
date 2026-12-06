@@ -43,12 +43,19 @@ public struct ChimeReleaseManifest: Codable, Sendable, Equatable {
     public let voice_edit_tagger_url: String?
     public let voice_edit_tagger_sha256: String?
     public let voice_edit_tagger_bytes: UInt64?
-    /// Optional lightweight (`~2.8 MB`) Audio-Encoder-Only Rank-24 LoRA overlay for the Pro 1.7B
-    /// voice pack (`adapters/acoustic_enc_r24.{safetensors,json}` — `Wave 9` Gate-5 winner).
+    /// Optional lightweight (`~2.8 MB`) Audio-Encoder-Only Rank-24 LoRA overlay for the legacy
+    /// 3-bit Pro 1.7B voice pack (`adapters/acoustic_enc_r24.{safetensors,json}`).
     public let voice_pro_lora_version: String?
     public let voice_pro_lora_url: String?
     public let voice_pro_lora_sha256: String?
     public let voice_pro_lora_bytes: UInt64?
+    /// Optional lightweight (`~4.4 MB`) Dual-Locus Bilingual Acoustic & Context-Following LoRA
+    /// overlay for the full-vocab 4-bit `a8e4d4` Pro 1.7B voice pack
+    /// (`adapters/acoustic_enc_a8e4d4_r24.{safetensors,json}`).
+    public let voice_pro_a8e4d4_lora_version: String?
+    public let voice_pro_a8e4d4_lora_url: String?
+    public let voice_pro_a8e4d4_lora_sha256: String?
+    public let voice_pro_a8e4d4_lora_bytes: UInt64?
 
     public var effectivePacksVersion: String {
         if let v = packs_version, !v.isEmpty { return v }
