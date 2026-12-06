@@ -53,10 +53,16 @@ const ON: u8 = 1;
 const OFF: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(UNSET);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+/// The state of [`decode_switch`]: not read yet, or one of the three answers.
+const SWITCH_ON: u8 = 1;
+const SWITCH_OFF: u8 = 2;
+const SWITCH_AUTO: u8 = 3;
 static DECODE_STATE: AtomicU8 = AtomicU8::new(UNSET);
 
 thread_local! {
     static DECODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What [`scoped_decode_switch`] says on this thread, if anything.
+    static DECODE_SCOPED: std::cell::Cell<Option<DecodeSwitch>> = const { std::cell::Cell::new(None) };
 }
 
 /// How many times the fused kernel has run for a beam step in this process (diagnostics).
@@ -95,44 +101,113 @@ pub fn set_enabled(on: bool) {
     STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
 }
 
-/// Whether the decode step of a single sequence uses the one-dispatch attention (default: yes;
-/// `CHIME_CANDLE_FUSED_DECODE_ATTN` set to `0`, `off`, `false` or `none` turns it off, as does
-/// [`set_decode_enabled`]; read once). The path is only offered to a block whose policy fuses the
-/// products of one row ([`crate::ops::FusionPolicy::one_row`]: the voice decoder; the rewrite
-/// decoder, which has no block, asks for it whenever it decodes one token), so that
-/// `CHIME_CANDLE_ONE_ROW=0` is the composed step of the earlier versions, attention included, and
-/// the Pinyin engine never takes it.
+/// What `CHIME_CANDLE_FUSED_DECODE_ATTN` says about the one-dispatch attention of the decode step
+/// of a single sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeSwitch {
+    /// The default: the GPUs with the neural accelerators (the M5 family) take it, the others do
+    /// not. The product replay of the voice engine (`golden/voice/real_engine/product_*.json`,
+    /// the worker over the candle engine) is the same with and without the kernel on the first,
+    /// and moves one transcript of the 0.6B pack on the others (`mixed_codeswitch_02`, a near tie
+    /// that the rounding of the attention decides: the parity gates decide the default, and a
+    /// speed-up that moves a replay result is opt-in).
+    Auto,
+    /// `1`, `on`, `all` or `true`: every GPU takes it.
+    On,
+    /// `0`, `off`, `false` or `none`: no GPU takes it.
+    Off,
+}
+
+/// `CHIME_CANDLE_FUSED_DECODE_ATTN` as a switch: unset or `auto` is [`DecodeSwitch::Auto`], `0`,
+/// `off`, `false` and `none` are [`DecodeSwitch::Off`], anything else is [`DecodeSwitch::On`].
+fn parse_switch(value: Option<&str>) -> DecodeSwitch {
+    let Some(v) = value else {
+        return DecodeSwitch::Auto;
+    };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => DecodeSwitch::Auto,
+        "0" | "off" | "false" | "none" => DecodeSwitch::Off,
+        _ => DecodeSwitch::On,
+    }
+}
+
+/// The switch of the one-dispatch attention of the decode step of a single sequence: what
+/// [`scoped_decode_switch`] says on this thread, else what [`set_decode_enabled`] or the
+/// environment variable `CHIME_CANDLE_FUSED_DECODE_ATTN` says (read once).
+///
+/// The path is only offered to a block whose policy fuses the products of one row
+/// ([`crate::ops::FusionPolicy::one_row`]: the voice decoder; the rewrite decoder, which has no
+/// block, asks for it whenever it decodes one token), so that `CHIME_CANDLE_ONE_ROW=0` is the
+/// composed step of the earlier versions, attention included, and the Pinyin engine never takes it.
 #[must_use]
-pub fn decode_enabled() -> bool {
+pub fn decode_switch() -> DecodeSwitch {
+    if let Some(scoped) = DECODE_SCOPED.get() {
+        return scoped;
+    }
     match DECODE_STATE.load(Ordering::Relaxed) {
-        ON => true,
-        OFF => false,
+        SWITCH_ON => DecodeSwitch::On,
+        SWITCH_OFF => DecodeSwitch::Off,
+        SWITCH_AUTO => DecodeSwitch::Auto,
         _ => {
-            let on = switch_is_on(
+            let switch = parse_switch(
                 std::env::var("CHIME_CANDLE_FUSED_DECODE_ATTN")
                     .ok()
                     .as_deref(),
             );
-            DECODE_STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
-            on
+            set_decode_switch(switch);
+            switch
         }
     }
 }
 
-/// The value of `CHIME_CANDLE_FUSED_DECODE_ATTN`: on unless it says `0`, `off`, `false` or `none`.
-fn switch_is_on(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
-        !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "none"
-        )
-    })
+/// Chooses the switch for the whole process from now on.
+pub fn set_decode_switch(switch: DecodeSwitch) {
+    DECODE_STATE.store(
+        match switch {
+            DecodeSwitch::On => SWITCH_ON,
+            DecodeSwitch::Off => SWITCH_OFF,
+            DecodeSwitch::Auto => SWITCH_AUTO,
+        },
+        Ordering::Relaxed,
+    );
 }
 
-/// Turns the one-dispatch attention of the decode step of a single sequence on or off (tests and
-/// benchmarks that compare the two paths in one process; the layers read it at every step).
+/// Forces the kernel on every GPU (`true`) or on none (`false`) for the whole process from now on
+/// (benchmarks that compare the two paths in one process; the layers read it at every step).
 pub fn set_decode_enabled(on: bool) {
-    DECODE_STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
+    set_decode_switch(if on {
+        DecodeSwitch::On
+    } else {
+        DecodeSwitch::Off
+    });
+}
+
+/// Whether the decode step of a single sequence on `device` takes the one-dispatch attention as
+/// far as the switch goes (the other reasons are [`decode_exclusion`]'s).
+#[must_use]
+pub fn decode_enabled_for(device: &Device) -> bool {
+    match decode_switch() {
+        DecodeSwitch::On => true,
+        DecodeSwitch::Off => false,
+        DecodeSwitch::Auto => super::has_accelerators(device),
+    }
+}
+
+/// Puts the switch of the thread back when dropped (see [`scoped_decode_switch`]).
+#[derive(Debug)]
+pub struct ScopedDecodeSwitch(Option<DecodeSwitch>);
+
+impl Drop for ScopedDecodeSwitch {
+    fn drop(&mut self) {
+        DECODE_SCOPED.set(self.0);
+    }
+}
+
+/// Forces the switch for the calling thread until the guard is dropped, whatever the process says:
+/// the tests of one process run in parallel threads, and one that flips the switch of the process
+/// would change what the others test. The work of an engine call runs on the thread that calls it.
+pub fn scoped_decode_switch(switch: DecodeSwitch) -> ScopedDecodeSwitch {
+    ScopedDecodeSwitch(DECODE_SCOPED.replace(Some(switch)))
 }
 
 /// Shared by the two entry points: the fork's one-dispatch attention of the rows of `raw`.
@@ -193,6 +268,8 @@ pub(crate) fn apply(
 pub enum DecodeExclusion {
     /// `CHIME_CANDLE_FUSED_DECODE_ATTN=0` or [`set_decode_enabled`]`(false)`.
     Switch,
+    /// The switch is left at [`DecodeSwitch::Auto`] and the GPU has no neural accelerators.
+    NoAccelerators,
     /// The fused front half (`CHIME_CANDLE_QK_ROPE=0`) is off: the kernel takes the projections
     /// before the q / k norms and the rotation.
     FrontHalfOff,
@@ -214,6 +291,13 @@ pub enum DecodeExclusion {
     /// Projections whose shapes or dtypes disagree with each other (the composed code reports
     /// them).
     Shapes,
+    /// A cache so long that the composed attention is faster: from 1,024 keys (the fork's
+    /// `SDPA_2PASS_MIN_KEYS`) the vector kernel of `candle_nn::ops::sdpa` splits the keys over 64
+    /// blocks and two dispatches, and the one-dispatch kernel, which has one threadgroup per query
+    /// head and runs its keys one after the other, is 5 to 25 % slower than that and the front half
+    /// together (M5 Max, 16 heads of 128, f16 and f32, 1,023 to 4,000 keys), where it is 14 to 22 %
+    /// faster below.
+    LongCache,
 }
 
 /// The head sizes of the kernel.
@@ -221,34 +305,43 @@ const DECODE_HEAD_DIMS: [usize; 2] = [64, 128];
 
 /// The ONE predicate of the one-dispatch attention of the decode step of a single sequence: `None`
 /// when the step may take it, else the reason it may not. `step_tokens` is the number of tokens of
-/// the step (the KV owner's). Everything else of a decode loop keeps the path it had: beams,
-/// several rows, a prefill, the verification passes of the speculative loop, the CPU, `bf16`
-/// activations, head sizes and group sizes without a kernel, a norm on one of q and k only.
+/// the step (the KV owner's), `keys` the number of keys the token attends (its own included).
+/// Everything else of a decode loop keeps the path it had: beams, several rows, a prefill, the
+/// verification passes of the speculative loop, the CPU, `bf16` activations, head sizes and group
+/// sizes without a kernel, a norm on one of q and k only, caches that the composed attention reads
+/// faster.
 ///
 /// This is also what the fork's kernel needs: the fork composes the two ops itself for the cases
 /// it does not cover, which would be a different path than the kit's own (so the kit never asks).
 #[must_use]
-pub fn decode_exclusion(raw: &RawQkv<'_>, step_tokens: usize) -> Option<DecodeExclusion> {
+pub fn decode_exclusion(
+    raw: &RawQkv<'_>,
+    step_tokens: usize,
+    keys: usize,
+) -> Option<DecodeExclusion> {
     exclusion(
         raw,
-        step_tokens,
-        decode_enabled(),
+        (step_tokens, keys),
+        decode_switch(),
         qk_rope_append::enabled(),
+        || super::has_accelerators(raw.q.device()),
     )
 }
 
-/// [`decode_exclusion`] with the two process wide switches given: the tests of each reason do not
-/// flip a switch that the tests running beside them read.
+/// [`decode_exclusion`] with the two switches of the process and the answer about the accelerators
+/// given: the tests of each reason do not flip a switch that the tests running beside them read.
 fn exclusion(
     raw: &RawQkv<'_>,
-    step_tokens: usize,
-    decode_on: bool,
+    (step_tokens, keys): (usize, usize),
+    switch: DecodeSwitch,
     front_half_on: bool,
+    accelerators: impl FnOnce() -> bool,
 ) -> Option<DecodeExclusion> {
     use DecodeExclusion::{
-        Device as NotMetal, Dtype, FrontHalfOff, GroupSize, HeadSize, Norms, Rows, Shapes, Switch,
+        Device as NotMetal, Dtype, FrontHalfOff, GroupSize, HeadSize, LongCache, NoAccelerators,
+        Norms, Rows, Shapes, Switch,
     };
-    if !decode_on {
+    if switch == DecodeSwitch::Off {
         return Some(Switch);
     }
     if !front_half_on {
@@ -259,6 +352,9 @@ fn exclusion(
         || !raw.v.device().same_device(raw.q.device())
     {
         return Some(NotMetal);
+    }
+    if switch == DecodeSwitch::Auto && !accelerators() {
+        return Some(NoAccelerators);
     }
     if !matches!(raw.q.dtype(), DType::F16 | DType::F32) {
         return Some(Dtype);
@@ -287,7 +383,24 @@ fn exclusion(
     if raw.q_norm.is_some() != raw.k_norm.is_some() {
         return Some(Norms);
     }
+    if composed_attention_is_two_pass(keys, n_heads / n_kv, d) {
+        return Some(LongCache);
+    }
     None
+}
+
+/// Whether the composed attention (`candle_nn::ops::sdpa`) of one query over `keys` keys runs the
+/// 2-pass vector kernel of the fork, which is the faster path for the long caches (see
+/// [`DecodeExclusion::LongCache`]); the kit asks the fork, so that its threshold is the fork's.
+#[cfg(target_vendor = "apple")]
+fn composed_attention_is_two_pass(keys: usize, gqa: usize, head_dim: usize) -> bool {
+    candle_metal_kernels::sdpa_vector_2pass_blocks(keys, 1, gqa, head_dim).is_some()
+}
+
+/// Non-Apple builds have no Metal kernels, and no decode row reaches this far.
+#[cfg(not(target_vendor = "apple"))]
+fn composed_attention_is_two_pass(_keys: usize, _gqa: usize, _head_dim: usize) -> bool {
+    false
 }
 
 /// The plan of the keys of the decode row that writes the slot `slot` of its cache: the positions
@@ -320,7 +433,7 @@ pub(crate) fn apply_decode<'k>(
     keys: impl FnOnce() -> Result<&'k RaggedKeys>,
     scale: f32,
 ) -> Result<Option<Tensor>> {
-    if decode_exclusion(raw, step_tokens).is_some() {
+    if decode_exclusion(raw, step_tokens, first_slot + 1).is_some() {
         return Ok(None);
     }
     let keys = keys()?;
@@ -415,20 +528,46 @@ mod tests {
         devices().into_iter().filter(Device::is_metal).collect()
     }
 
-    /// The one-token step of a decode loop, all switches on.
+    /// The keys of the decode row of the tests: a clip of the product.
+    const KEYS: usize = 216;
+
+    /// The one-token step of a decode loop, the kernel forced on and the front half on.
     fn verdict(raw: &RawQkv<'_>, step_tokens: usize) -> Option<DecodeExclusion> {
-        exclusion(raw, step_tokens, true, true)
+        exclusion(raw, (step_tokens, KEYS), DecodeSwitch::On, true, || false)
     }
 
     #[test]
-    fn the_switch_of_the_environment_reads_off_values() {
-        assert!(switch_is_on(None));
+    fn the_switch_of_the_environment_reads_its_values() {
+        assert_eq!(parse_switch(None), DecodeSwitch::Auto);
+        for auto in ["auto", "AUTO", " Auto "] {
+            assert_eq!(parse_switch(Some(auto)), DecodeSwitch::Auto, "{auto:?}");
+        }
         for on in ["1", "on", "all", "true", "", " yes ", "anything"] {
-            assert!(switch_is_on(Some(on)), "{on:?}");
+            assert_eq!(parse_switch(Some(on)), DecodeSwitch::On, "{on:?}");
         }
         for off in ["0", "off", "OFF", "false", " False", "none", "None "] {
-            assert!(!switch_is_on(Some(off)), "{off:?}");
+            assert_eq!(parse_switch(Some(off)), DecodeSwitch::Off, "{off:?}");
         }
+    }
+
+    #[test]
+    fn the_scoped_switch_is_the_one_of_its_thread_until_it_is_dropped() {
+        let outer = decode_switch();
+        {
+            let _on = scoped_decode_switch(DecodeSwitch::On);
+            assert_eq!(decode_switch(), DecodeSwitch::On);
+            {
+                let _off = scoped_decode_switch(DecodeSwitch::Off);
+                assert_eq!(decode_switch(), DecodeSwitch::Off);
+                // another thread does not see it
+                assert_ne!(
+                    std::thread::spawn(decode_switch).join().unwrap(),
+                    DecodeSwitch::Off
+                );
+            }
+            assert_eq!(decode_switch(), DecodeSwitch::On);
+        }
+        assert_eq!(decode_switch(), outer);
     }
 
     #[test]
@@ -463,15 +602,85 @@ mod tests {
             let f = fixture((1, 1), (16, 8, 128), DType::F16, &device);
             let raw = f.raw((true, true));
             assert_eq!(
-                exclusion(&raw, 1, false, true),
+                exclusion(&raw, (1, KEYS), DecodeSwitch::Off, true, || true),
                 Some(DecodeExclusion::Switch)
             );
             // the switch is the first reason: it answers even for a step that has others
             let f = fixture((2, 1), (16, 8, 128), DType::BF16, &device);
             assert_eq!(
-                exclusion(&f.raw((true, true)), 1, false, true),
+                exclusion(
+                    &f.raw((true, true)),
+                    (1, KEYS),
+                    DecodeSwitch::Off,
+                    true,
+                    || true
+                ),
                 Some(DecodeExclusion::Switch)
             );
+        }
+    }
+
+    #[test]
+    fn by_default_only_the_accelerator_gpus_take_the_path() {
+        for device in gpus() {
+            let f = fixture((1, 1), (16, 8, 128), DType::F16, &device);
+            let raw = f.raw((true, true));
+            let auto = |accelerators: bool| {
+                exclusion(&raw, (1, KEYS), DecodeSwitch::Auto, true, move || {
+                    accelerators
+                })
+            };
+            assert_eq!(auto(false), Some(DecodeExclusion::NoAccelerators));
+            assert_eq!(auto(true), None);
+            // asked for by name, every GPU takes it
+            assert_eq!(
+                exclusion(&raw, (1, KEYS), DecodeSwitch::On, true, || false),
+                None,
+                "forced on"
+            );
+            // the question is not asked for a switch that already answers
+            for switch in [DecodeSwitch::On, DecodeSwitch::Off] {
+                exclusion(&raw, (1, KEYS), switch, true, || {
+                    panic!("asked for the accelerators")
+                });
+            }
+            // and the CPU is not "a GPU without accelerators"
+            let cpu = fixture((1, 1), (16, 8, 128), DType::F32, &Device::Cpu);
+            assert_eq!(
+                exclusion(
+                    &cpu.raw((true, true)),
+                    (1, KEYS),
+                    DecodeSwitch::Auto,
+                    true,
+                    || { false }
+                ),
+                Some(DecodeExclusion::Device)
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_of_the_process_follows_the_accelerators_of_the_gpu() {
+        // (no variable of the environment says otherwise in the runs of the gates; the scoped
+        // switch is the thread's own)
+        for device in gpus() {
+            let _auto = scoped_decode_switch(DecodeSwitch::Auto);
+            let f = fixture((1, 1), (16, 8, 128), DType::F16, &device);
+            let raw = f.raw((true, true));
+            let want = crate::ops::has_accelerators(&device) && qk_rope_append::enabled();
+            assert_eq!(decode_exclusion(&raw, 1, KEYS).is_none(), want);
+            assert_eq!(
+                decode_enabled_for(&device),
+                crate::ops::has_accelerators(&device)
+            );
+            let _off = scoped_decode_switch(DecodeSwitch::Off);
+            assert_eq!(
+                decode_exclusion(&raw, 1, KEYS),
+                Some(DecodeExclusion::Switch)
+            );
+            assert!(!decode_enabled_for(&device));
+            let _on = scoped_decode_switch(DecodeSwitch::On);
+            assert!(decode_enabled_for(&device));
         }
     }
 
@@ -482,7 +691,13 @@ mod tests {
         for device in gpus() {
             let f = fixture((1, 1), (16, 8, 128), DType::F16, &device);
             assert_eq!(
-                exclusion(&f.raw((true, true)), 1, true, false),
+                exclusion(
+                    &f.raw((true, true)),
+                    (1, KEYS),
+                    DecodeSwitch::On,
+                    false,
+                    || true
+                ),
                 Some(DecodeExclusion::FrontHalfOff)
             );
         }
@@ -542,6 +757,35 @@ mod tests {
                     verdict(&f.raw((true, true)), tokens),
                     Some(DecodeExclusion::Rows),
                     "step of {tokens}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cache_that_the_composed_attention_reads_faster_keeps_its_path() {
+        // from 1,024 keys the composed attention is the 2-pass vector kernel of the fork, which
+        // beats the one-dispatch kernel (one threadgroup per head, the keys one after the other)
+        for device in gpus() {
+            for dtype in [DType::F16, DType::F32] {
+                let f = fixture((1, 1), (16, 8, 128), dtype, &device);
+                let raw = f.raw((true, true));
+                let at = |keys: usize| exclusion(&raw, (1, keys), DecodeSwitch::On, true, || false);
+                for keys in [1, 215, 600, 1000, 1023] {
+                    assert_eq!(at(keys), None, "{keys} keys {dtype:?}");
+                }
+                for keys in [1024, 1025, 2000, 4000, 100_000] {
+                    assert_eq!(
+                        at(keys),
+                        Some(DecodeExclusion::LongCache),
+                        "{keys} keys {dtype:?}"
+                    );
+                }
+                // asked the fork's own question: the threshold is the fork's
+                #[cfg(target_vendor = "apple")]
+                assert_eq!(
+                    (1..2100).find(|&k| composed_attention_is_two_pass(k, 2, 128)),
+                    Some(candle_metal_kernels::SDPA_2PASS_MIN_KEYS)
                 );
             }
         }

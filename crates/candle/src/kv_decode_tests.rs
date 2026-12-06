@@ -25,7 +25,10 @@ use super::*;
 use crate::{
     device::testing::{devices, diff, noise, tensor, to_f32},
     norm::rms_norm_heads,
-    ops::testing::{encoders, private_gpu},
+    ops::{
+        fused_attention::{DecodeSwitch, scoped_decode_switch},
+        testing::{encoders, private_gpu},
+    },
     rope::{RopeTables, RowPositions, rope_rows},
 };
 
@@ -254,6 +257,8 @@ fn tolerance(dtype: DType) -> (f32, f32) {
 
 #[test]
 fn the_decode_row_equals_the_two_dispatch_path_and_the_composed_code() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     for device in metal_devices() {
         for c in cases() {
             let model = Model::new(c, &device);
@@ -309,6 +314,8 @@ fn the_decode_row_equals_the_two_dispatch_path_and_the_composed_code() {
 
 #[test]
 fn the_decode_row_writes_the_slot_that_the_host_gives_it_and_nothing_else() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     for device in metal_devices() {
         for c in cases() {
             let model = Model::new(c, &device);
@@ -353,6 +360,8 @@ fn the_decode_row_writes_the_slot_that_the_host_gives_it_and_nothing_else() {
 
 #[test]
 fn unwritten_positions_are_never_read() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     // Every position that no step has written holds a NaN: a kernel that read the slot before it
     // wrote it, or one position beyond it, would show it in its output.
     for device in metal_devices() {
@@ -386,6 +395,8 @@ fn unwritten_positions_are_never_read() {
 
 #[test]
 fn the_extra_step_of_a_pipelined_loop_is_read_by_nothing() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     // The loops of the voice and the rewrite decoder commit the step after the last one that the
     // host keeps (it ends the sequence one token late): the step writes one slot beyond the
     // host's length, the host rolls its length back, and the next decode starts from a shorter
@@ -438,6 +449,8 @@ fn the_extra_step_of_a_pipelined_loop_is_read_by_nothing() {
 
 #[test]
 fn a_decode_row_that_ends_the_arena_fits_and_the_next_one_grows_it() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     for device in metal_devices() {
         let c = cases()[0];
         let model = Model::new(c, &device);
@@ -467,6 +480,8 @@ fn a_decode_row_that_ends_the_arena_fits_and_the_next_one_grows_it() {
 
 #[test]
 fn a_step_of_several_tokens_a_beam_step_and_the_cpu_keep_their_paths() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     for device in devices() {
         let c = cases()[0];
         let model = Model::new(c, &device);
@@ -534,6 +549,8 @@ fn a_step_of_several_tokens_a_beam_step_and_the_cpu_keep_their_paths() {
 
 #[test]
 fn the_decode_row_is_one_dispatch_and_the_plan_is_one_upload_per_step() {
+    // the default follows the GPU: these tests are about the kernel
+    let _on = scoped_decode_switch(DecodeSwitch::On);
     let Some(device) = private_gpu() else {
         return;
     };
@@ -566,4 +583,53 @@ fn the_decode_row_is_one_dispatch_and_the_plan_is_one_upload_per_step() {
     // every layer of the step shares one plan
     assert!(s.decode_keys.get().is_some());
     drop(s);
+}
+
+#[test]
+fn a_cache_of_1024_keys_keeps_the_composed_attention_and_one_of_1023_does_not() {
+    // the one-dispatch kernel is for the caches below the 2-pass threshold of the composed
+    // attention (`DecodeExclusion::LongCache`): the token of the step is the last key
+    let _on = scoped_decode_switch(DecodeSwitch::On);
+    for device in metal_devices() {
+        for c in [cases()[0], cases()[2]] {
+            let model = Model::new(c, &device);
+            let positions = |at: usize| model.rope.offset(at, 1).unwrap();
+            for (cached, takes) in [
+                (1021usize, true),
+                (1022, true),
+                (1023, false),
+                (1030, false),
+            ] {
+                let mut arena = filled(c, cached, 8, 5, &device);
+                let tok = Token::new(c, 900, &device);
+                let pos = positions(cached);
+                let raw = model.raw(&tok, &pos);
+                let before = fused_attention::decode_calls();
+                let s = arena.begin(1).unwrap();
+                let got = s.layer(0, scale_of(c)).attend_decode(&raw).unwrap();
+                assert_eq!(
+                    got.is_some(),
+                    takes,
+                    "{c:?}: {cached} cached tokens, {} keys",
+                    cached + 1
+                );
+                assert_eq!(
+                    fused_attention::decode_calls() - before,
+                    usize::from(takes),
+                    "{c:?} {cached}"
+                );
+                // the step that does not take it is the two-dispatch path, which does
+                let two = s.layer(0, scale_of(c)).attend_raw(&raw).unwrap();
+                assert!(two.is_some());
+                if let Some(a) = got {
+                    let (max, rms) = worst(&[a], &[two.unwrap()]);
+                    let (tol_max, tol_rms) = tolerance(c.dtype);
+                    assert!(
+                        max < tol_max && rms < tol_rms,
+                        "{c:?} {cached}: {max} {rms}"
+                    );
+                }
+            }
+        }
+    }
 }

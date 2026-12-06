@@ -1763,17 +1763,11 @@ mod tests {
     /// residual adds stay separate (two more).
     #[test]
     fn a_decode_step_of_one_row_is_five_dispatches_per_layer() {
+        use crate::ops::fused_attention::{DecodeSwitch, scoped_decode_switch};
         if let Some(device) = private_gpu() {
             if !crate::ops::qk_rope_append::enabled() {
                 return; // a run that turned the fused attention off has more dispatches
             }
-            // the attention of a decode row is one dispatch, or the two of the front half and the
-            // attention
-            let attention = if crate::ops::fused_attention::decode_enabled() {
-                5u64
-            } else {
-                6
-            };
             let mut raw = layer_raw("l", false, &device);
             let mut block =
                 Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
@@ -1786,10 +1780,16 @@ mod tests {
             };
             let accelerators = crate::ops::residual_fusion_allowed(&device)
                 || crate::ops::one_row_residual_everywhere();
-            for (one_row, want) in [
-                (false, 12u64),
-                (true, attention + if accelerators { 0 } else { 2 }),
+            // the attention of a decode row is one dispatch, or the two of the front half and the
+            // attention: forced, the default follows the accelerators of the GPU (which a failing
+            // build of their kernels turns off in the middle of a run, so it is tested apart)
+            let extra = if accelerators { 0 } else { 2 };
+            for (one_row, switch, want) in [
+                (false, DecodeSwitch::On, 12u64),
+                (true, DecodeSwitch::On, 5 + extra),
+                (true, DecodeSwitch::Off, 6 + extra),
             ] {
+                let _scoped = scoped_decode_switch(switch);
                 block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();
                 let (x_all, _) = inputs(10, 8, &device);
@@ -1814,7 +1814,7 @@ mod tests {
                 // the first step may create pipelines (no dispatch), every step has the count
                 assert!(
                     counts.iter().all(|&c| c == want),
-                    "one row {one_row}: {counts:?}, want {want} per layer"
+                    "one row {one_row}, kernel {switch:?}: {counts:?}, want {want} per layer"
                 );
             }
         }
@@ -1826,7 +1826,12 @@ mod tests {
     /// (per thread), and the answers agree with the composed code.
     #[test]
     fn only_the_decode_policy_asks_for_the_one_dispatch_attention() {
-        use crate::ops::{fused_attention, qk_rope_append};
+        use crate::ops::{
+            fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+            qk_rope_append,
+        };
+        // what is tested is who asks, not which GPUs take it by default
+        let _on = scoped_decode_switch(DecodeSwitch::On);
         for device in devices() {
             let mut raw = layer_raw("l", true, &device);
             let mut block =
@@ -1839,8 +1844,7 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let on_gpu =
-                device.is_metal() && fused_attention::decode_enabled() && qk_rope_append::enabled();
+            let on_gpu = device.is_metal() && qk_rope_append::enabled();
             for one_row in [false, true] {
                 block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 // the handle, and the closure form that never fuses (the composed reference)
@@ -1891,11 +1895,74 @@ mod tests {
         }
     }
 
+    /// What the default does: the GPUs with the neural accelerators take the one-dispatch attention
+    /// of the decode step, the others keep the two dispatches (the parity gates decide: see
+    /// `fused_attention::DecodeSwitch::Auto`).
+    #[test]
+    fn by_default_the_decode_step_takes_the_one_dispatch_attention_on_accelerator_gpus_only() {
+        use crate::ops::{
+            fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+            has_accelerators, qk_rope_append,
+        };
+        let _auto = scoped_decode_switch(DecodeSwitch::Auto);
+        for device in devices() {
+            let mut raw = layer_raw("l", true, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            block.set_fusion(FusionPolicy::all().with_one_row(true));
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, _) = inputs(4, 5, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 16, &device).unwrap();
+            let accelerators_before = has_accelerators(&device);
+            let mut ran = 0;
+            for (from, to) in [(0usize, 3usize), (3, 4)] {
+                let x = x_all.narrow(1, from, to - from).unwrap();
+                let pos = rope.offset(from, 1).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &[],
+                };
+                let step = arena.begin(to - from).unwrap();
+                let before = fused_attention::decode_calls();
+                block
+                    .forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    .unwrap();
+                ran += fused_attention::decode_calls() - before;
+                arena.commit(step).unwrap();
+            }
+            // (a build of the accelerator kernels that fails turns them off in the middle of a
+            // run: the answer may be either then)
+            let allowed = |accelerators: bool| {
+                usize::from(device.is_metal() && accelerators && qk_rope_append::enabled())
+            };
+            let (first, last) = (
+                allowed(accelerators_before),
+                allowed(has_accelerators(&device)),
+            );
+            assert!(
+                ran == first || ran == last,
+                "{}: {ran} kernels, expected {first} or {last}",
+                crate::device::name(&device)
+            );
+        }
+    }
+
     /// Adapters on q, k and v (the block then splits the projections itself and the kernel gets the
     /// views of the sums): the decode attention takes the step all the same.
     #[test]
     fn a_decode_step_with_adapters_on_q_k_and_v_takes_the_one_dispatch_attention() {
-        use crate::ops::{fused_attention, qk_rope_append};
+        use crate::ops::{
+            fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+            qk_rope_append,
+        };
+        let _on = scoped_decode_switch(DecodeSwitch::On);
         for device in devices() {
             let mut raw = layer_raw("l", false, &device);
             let mut block =
@@ -1937,8 +2004,7 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let on_gpu =
-                device.is_metal() && fused_attention::decode_enabled() && qk_rope_append::enabled();
+            let on_gpu = device.is_metal() && qk_rope_append::enabled();
             let scales = [0.7f32];
             let mut arenas = [
                 KvArena::new(shape, 16, &device).unwrap(),
