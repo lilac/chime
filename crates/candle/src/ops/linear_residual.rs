@@ -18,10 +18,34 @@ use crate::{
 ///
 /// Fails on a shape, dtype or device mismatch.
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+    fused_or_composed(x, linear, residual, false)
+}
+
+/// [`linear_residual`] for the decode step of a single sequence: the product of ONE row is fused as
+/// well, with the matrix-vector kernel of the fork (`K` a multiple of 32, any `N`, every bit
+/// width, the sum formed in `f32` and rounded once), on the GPUs where [`linear_residual`] fuses
+/// the residual at all ([`super::residual_fusion_allowed`]). Two rows and more are the same as
+/// [`linear_residual`].
+///
+/// # Errors
+///
+/// Fails on a shape, dtype or device mismatch.
+pub fn linear_residual_decode(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
+    fused_or_composed(x, linear, residual, true)
+}
+
+fn fused_or_composed(
+    x: &Tensor,
+    linear: &Linear,
+    residual: &Tensor,
+    one_row: bool,
+) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
         && super::fusable(x)
-        && super::fused_rows().residual.contains(super::rows_of(x))
+        && super::fused_rows()
+            .residual
+            .wants(super::rows_of(x), one_row)
         && super::residual_fusion_allowed(x.device())
         && residual.dims().last() == Some(&w.dims().0)
     {
@@ -63,20 +87,33 @@ mod tests {
             DType,
             testing::{devices, to_f32},
         },
-        ops::testing::{activations, dense, errors, floor, linear, linear_truth},
+        ops::{
+            residual_fusion_allowed,
+            testing::{
+                activations, dense, encoders, errors, floor, linear, linear_truth, private_gpu,
+            },
+        },
     };
 
     #[test]
     fn matches_the_composed_code() {
         for device in devices() {
             let (k, n) = (384usize, 256usize);
-            for bias in [false, true] {
+            for (bias, decode) in [(false, false), (true, false), (false, true), (true, true)] {
                 let lin = linear(n, k, 9, bias, &device);
                 let dense_lin = dense(&lin, &device);
+                let op = |x: &Tensor, lin: &Linear, residual: &Tensor| {
+                    if decode {
+                        linear_residual_decode(x, lin, residual)
+                    } else {
+                        linear_residual(x, lin, residual)
+                    }
+                    .unwrap()
+                };
                 for rows in [1usize, 2, 5, 8, 12, 18, 24, 48, 49] {
                     let x = activations(rows, k, 50 + rows as u64, &device);
                     let residual = activations(rows, n, 60 + rows as u64, &device);
-                    let got = linear_residual(&x, &lin, &residual).unwrap();
+                    let got = op(&x, &lin, &residual);
                     let want = composed(&x, &lin, &residual).unwrap();
                     assert_eq!((got.dims(), got.dtype()), (&[1, rows, n][..], DType::F16));
                     if device.is_cpu() {
@@ -96,13 +133,45 @@ mod tests {
                     let (composed_max, _) = errors(&want, &truth);
                     assert!(
                         fused_max <= 1.3 * composed_max + floor(&truth),
-                        "{device:?} bias={bias} rows={rows}: fused {fused_max} composed \
-                         {composed_max}"
+                        "{device:?} bias={bias} decode={decode} rows={rows}: fused {fused_max} \
+                         composed {composed_max}"
                     );
-                    let a = linear_residual(&x, &dense_lin, &residual).unwrap();
+                    let a = op(&x, &dense_lin, &residual);
                     let b = composed(&x, &dense_lin, &residual).unwrap();
                     assert_eq!(to_f32(&a).unwrap(), to_f32(&b).unwrap());
                 }
+            }
+        }
+    }
+
+    /// The product of one row and its residual are one dispatch in the decode variant, two in the
+    /// plain op, where the GPU fuses the residual at all ([`residual_fusion_allowed`]).
+    #[test]
+    fn only_the_decode_variant_fuses_the_product_of_one_row() {
+        for device in private_gpu() {
+            let (k, n) = (384usize, 256usize);
+            let lin = linear(n, k, 9, false, &device);
+            let fused = residual_fusion_allowed(&device);
+            for (rows, plain, decode) in [(1usize, 2u64, 1u64), (2, 1, 1), (8, 1, 1)] {
+                let (plain, decode) = if fused { (plain, decode) } else { (2, 2) };
+                let x = activations(rows, k, 50 + rows as u64, &device);
+                let residual = activations(rows, n, 60 + rows as u64, &device);
+                let count = |f: &dyn Fn() -> Tensor| {
+                    let _ = f(); // the pipelines of the kernels exist from here on
+                    let before = encoders(&device);
+                    let _ = f();
+                    encoders(&device) - before
+                };
+                assert_eq!(
+                    count(&|| linear_residual(&x, &lin, &residual).unwrap()),
+                    plain,
+                    "rows={rows}: the plain op"
+                );
+                assert_eq!(
+                    count(&|| linear_residual_decode(&x, &lin, &residual).unwrap()),
+                    decode,
+                    "rows={rows}: the decode variant"
+                );
             }
         }
     }
