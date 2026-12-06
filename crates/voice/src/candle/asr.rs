@@ -45,23 +45,22 @@
 //! interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired at a load of
 //! 12 to 16, quiet gate passed, AC power; the build of that run did not yet build the tokenizer on
 //! a thread of its own): 44 ms, the Pro pack 63 ms, against 218 and 388 ms of the loader that
-//! copied every tensor twice, on one thread, and ran forward passes at the end. The final build,
-//! 5 fresh processes with the load profile on at a load of 7: 55 ms and 65 ms; at a load of 100
-//! to 190 (quiet gate passed, the CPUs are shared) 86 to 106 ms and 122 to 164 ms against 608 to
-//! 1239 ms and 1433 to 1502 ms. Most of what is left is the creation of the GPU and its first
-//! command submission (`device::start_gpu`: 25 to 75 ms of a fresh process, on a thread that
-//! starts with the load). In the harness's cold-start cell (`bin/final-bench --cells
-//! cold-start`, state W, 3 rounds, `with-bench-lock` acquired at a load of 20, 12 of 12 rounds
-//! valid under the calibration thresholds) `load + warm-up + first clip` takes 126 to 131 ms on
-//! candle and 179 to 230 ms on the shipped MLX engine. Without the system shader cache
+//! copied every tensor twice, on one thread, and ran forward passes at the end. The final build, 5
+//! fresh processes with the load profile on at a load of 12 (7 when the lock was acquired): 55 ms
+//! and 65 ms; at a load of 100 to 190 (quiet gate passed, the CPUs are shared) 86 to 106 ms and 122
+//! to 164 ms against 608 to 1239 ms and 1433 to 1502 ms. Most of what is left is the creation of
+//! the GPU and its first command submission (`device::start_gpu`: 25 to 75 ms of a fresh process,
+//! on a thread that starts with the load). In the harness's cold-start cell (`bin/final-bench
+//! --cells cold-start`, state W, 3 rounds, `with-bench-lock` acquired at a load of 20, 12 of 12
+//! rounds valid under the calibration thresholds) `load + warm-up + first clip` takes 126 to 131 ms
+//! on candle and 179 to 230 ms on the shipped MLX engine. Without the system shader cache
 //! (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees; three
-//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31,
-//! so INDICATIVE, measured before the loader read its tensors in place, with the warm-up on):
-//! 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build (the Pro pack
-//! 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
-//! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to
-//! 0.10 s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build
-//! without the Metal compiler does).
+//! loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of 31, so
+//! INDICATIVE, measured before the loader read its tensors in place, with the warm-up on): 0.55 to
+//! 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build (the Pro pack 0.80 to 0.82
+//! s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with `CHIME_CANDLE_PREWARM=0`, where the
+//! warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to 0.10 s with the libraries compiled from
+//! source (`CANDLE_METAL_ENABLE_AOT=0`: what a build without the Metal compiler does).
 //!
 //! # Provenance
 //!
