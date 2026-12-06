@@ -28,7 +28,7 @@
 use std::{
     fs,
     path::Path,
-    sync::{PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use chime_candle::{
@@ -44,7 +44,13 @@ use chime_candle::{
 use chime_nn::QuantConfig;
 use serde::Deserialize;
 
-use super::{backend_error, kv::CandleKv, layer::RewriteLayer, pack_error, sample};
+use super::{
+    ahead::{Ahead, CandleLogits},
+    backend_error,
+    kv::CandleKv,
+    layer::RewriteLayer,
+    pack_error, sample,
+};
 use crate::{ChatLm, Qwen3Config, RewriteError, SamplingConfig};
 
 /// Dtype of every activation of the network (see the module docs).
@@ -75,8 +81,8 @@ pub struct CandleChatLm {
 
 impl ChatLm for CandleChatLm {
     type Kv = CandleKv;
-    /// The last position's logits `[vocab_size]` on the device.
-    type Logits = Tensor;
+    /// The last position's logits `[vocab_size]` on the device (they dereference to the tensor).
+    type Logits = CandleLogits;
 
     fn load(model_dir: &Path, cfg: &Qwen3Config) -> Result<Self, RewriteError> {
         Self::load_on(model_dir, cfg, &device::default_device())
@@ -86,18 +92,40 @@ impl ChatLm for CandleChatLm {
         CandleKv::default()
     }
 
-    fn forward_tokens(&self, tokens: &[i32], kv: &mut CandleKv) -> Result<Tensor, RewriteError> {
+    /// One step over `tokens` after the cached positions. After a greedy `sample_next` the step
+    /// after it is launched too, before the host has the token it consumes (see `ahead.rs`).
+    fn forward_tokens(
+        &self,
+        tokens: &[i32],
+        kv: &mut CandleKv,
+    ) -> Result<CandleLogits, RewriteError> {
         let ids = token_ids(tokens)?;
-        self.forward(&ids, kv)
+        // The step that ran ahead of the host is the answer when the host's token is the one it
+        // consumed; otherwise the cache goes back to before it.
+        if let Some(ahead) = kv.ahead.take() {
+            if ids.len() == 1 && ahead.source.value() == Some(ids[0]) {
+                let result = ahead.logits;
+                self.run_ahead(&result, kv)?;
+                kv.last = Some(Arc::clone(result.slot()));
+                return Ok(result);
+            }
+            kv.rewind(ahead.base).map_err(backend_error)?;
+        }
+        let logits = CandleLogits::new(self.forward(&ids, kv)?);
+        if ids.len() == 1 && kv.last.as_ref().is_some_and(|slot| slot.was_greedy()) {
+            self.run_ahead(&logits, kv)?;
+        }
+        kv.last = Some(Arc::clone(logits.slot()));
+        Ok(logits)
     }
 
     fn sample_next(
         &self,
-        logits: &Tensor,
+        logits: &CandleLogits,
         sampling: &SamplingConfig,
         rng_state: &mut u64,
     ) -> Result<u32, RewriteError> {
-        sample::next_token(logits, sampling, rng_state)
+        sample::next_token_of(logits, sampling, rng_state)
     }
 }
 
@@ -215,18 +243,56 @@ impl CandleChatLm {
         let prompt = vec![0u32; WARM_UP_PREFILL];
         self.forward(&prompt, &mut kv)?;
         let logits = self.forward(&[0], &mut kv)?;
-        sample::next_token(&logits, &SamplingConfig::greedy(), &mut 0).map(drop)
+        sample::next_token(&logits, &SamplingConfig::greedy(), &mut 0).map(drop)?;
+        // the step that runs ahead of the host: the kernels of the device embedding, the argmax and
+        // the read of the token (a greedy decode takes this path from its second token on)
+        let mut kv = self.new_kv();
+        let mut logits = self.forward_tokens(&[0; WARM_UP_PREFILL], &mut kv)?;
+        let mut rng = 0;
+        for _ in 0..3 {
+            let token = self.sample_next(&logits, &SamplingConfig::greedy(), &mut rng)?;
+            logits = self.forward_tokens(&[i32::try_from(token).unwrap_or(0)], &mut kv)?;
+        }
+        self.sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+            .map(drop)
     }
 
     /// One step over `ids` after the positions cached in `kv`: appends their keys and values to
     /// the cache and returns the logits of the last position.
     fn forward(&self, ids: &[u32], kv: &mut CandleKv) -> Result<Tensor, RewriteError> {
-        let Some(last) = ids.len().checked_sub(1) else {
+        if ids.is_empty() {
             return Err(RewriteError::Backend {
                 backend: "candle",
                 message: "forward_tokens needs at least one token".into(),
             });
+        }
+        let hidden = self
+            .embed
+            .lookup_batch(ids, 1, ids.len())
+            .and_then(|e| e.to_dtype(ACTIVATIONS))
+            .map_err(backend_error)?;
+        self.run_layers(hidden, kv)
+    }
+
+    /// The step that embeds `token` (a `u32 [1]` tensor on the device, the `argmax` of the step
+    /// before) after the positions cached in `kv`, without the host having seen the token.
+    fn forward_device(&self, token: &Tensor, kv: &mut CandleKv) -> Result<Tensor, RewriteError> {
+        let rows = match &self.embed {
+            Embedding::Affine { w } => w.gather_dequantize_unchecked(token),
+            Embedding::Dense { .. } => self.embed.lookup_ids(token),
         };
+        let hidden = rows
+            .and_then(|e| e.to_dtype(ACTIVATIONS))
+            .and_then(|e| e.reshape((1, 1, self.block.hidden)))
+            .map_err(backend_error)?;
+        self.run_layers(hidden, kv)
+    }
+
+    /// The step of `hidden` `[1, tokens, hidden]` (the embeddings of the tokens) through the
+    /// layers, the final norm and the head of the last row.
+    fn run_layers(&self, hidden: Tensor, kv: &mut CandleKv) -> Result<Tensor, RewriteError> {
+        let ids_len = hidden.dim(1).map_err(backend_error)?;
+        let last = ids_len - 1;
         let b = &self.block;
         let shape = KvShape {
             layers: self.layers.len(),
@@ -235,12 +301,10 @@ impl CandleChatLm {
             dtype: ACTIVATIONS,
         };
         let arena = kv
-            .arena_mut(shape, ids.len(), &self.device)
+            .arena_mut(shape, ids_len, &self.device)
             .map_err(backend_error)?;
         let offset = arena.offset();
-        let rope = self
-            .rope_tables(offset + ids.len())
-            .map_err(backend_error)?;
+        let rope = self.rope_tables(offset + ids_len).map_err(backend_error)?;
         let positions = rope.offset(offset, 1).map_err(backend_error)?;
         let ctx = StepCtx {
             rope: &rope,
@@ -248,13 +312,9 @@ impl CandleChatLm {
             lora_scales: &[],
         };
         let scale = b.attn_scale();
-        let step = arena.begin(ids.len()).map_err(backend_error)?;
+        let step = arena.begin(ids_len).map_err(backend_error)?;
 
-        let mut hidden = self
-            .embed
-            .lookup_batch(ids, 1, ids.len())
-            .and_then(|e| e.to_dtype(ACTIVATIONS))
-            .map_err(backend_error)?;
+        let mut hidden = hidden;
         for (index, layer) in self.layers.iter().enumerate() {
             hidden = layer
                 .forward(&hidden, &ctx, |q, k, v| step.attend(index, q, k, v, scale))
@@ -269,6 +329,23 @@ impl CandleChatLm {
             .and_then(|h| self.lm_head.forward(&h))
             .and_then(|l| l.reshape(self.config.vocab_size))
             .map_err(backend_error)
+    }
+
+    /// Launches the step that follows `logits` before the host has the token it consumes: starts
+    /// the read of the `argmax` of `logits` (committed at once, so that the host's wait for it does
+    /// not include the step that follows), then encodes the step that embeds it where it is and
+    /// keeps it in `kv.ahead` (see `ahead.rs`).
+    fn run_ahead(&self, logits: &CandleLogits, kv: &mut CandleKv) -> Result<(), RewriteError> {
+        logits.slot().start_read(logits.tensor())?;
+        let token = logits.slot().device_token(logits.tensor())?;
+        let base = kv.offset();
+        let next = CandleLogits::new(self.forward_device(&token, kv)?);
+        kv.ahead = Some(Ahead {
+            source: Arc::clone(logits.slot()),
+            logits: next,
+            base,
+        });
+        Ok(())
     }
 
     /// `RoPE` tables covering at least `needed` positions (doubling when a request outgrows them).

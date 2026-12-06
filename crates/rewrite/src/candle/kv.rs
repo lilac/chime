@@ -7,10 +7,14 @@
 //! engine). The arena is created at the first forward, when the prompt length is known, and grows
 //! by doubling (one copy of the cached prefix) if a long generation outgrows it.
 
+use std::sync::Arc;
+
 use chime_candle::{
     device::{Device, Result},
     kv::{KvArena, KvShape},
 };
+
+use super::ahead::{Ahead, Slot};
 
 /// Positions reserved beyond the prompt when the arena is created (224 KiB each with the 28 layers
 /// of Qwen3-1.7B in `f32`): most rewrites are a few dozen tokens, so growth is the exception.
@@ -20,13 +24,39 @@ const HEADROOM: usize = 128;
 #[derive(Debug, Default)]
 pub struct CandleKv {
     arena: Option<KvArena>,
+    /// What the host did with the logits of the last `forward_tokens` (see `ahead.rs`).
+    pub(super) last: Option<Arc<Slot>>,
+    /// The step that was launched ahead of the host, which its keys and values are in `arena` for.
+    pub(super) ahead: Option<Ahead>,
 }
 
 impl CandleKv {
-    /// Number of cached positions (the `RoPE` offset of the next token).
+    /// Number of cached positions the host knows of (the `RoPE` offset of the next token): the
+    /// step that runs ahead of it is not counted.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
+        self.arena
+            .as_ref()
+            .map_or(0, KvArena::offset)
+            .saturating_sub(usize::from(self.ahead.is_some()))
+    }
+
+    /// Number of positions cached on the device (the step that runs ahead included).
+    pub(super) fn offset(&self) -> usize {
         self.arena.as_ref().map_or(0, KvArena::offset)
+    }
+
+    /// Rewinds the cache to `keep` positions (host bookkeeping: the positions beyond are
+    /// overwritten by the next step).
+    ///
+    /// # Errors
+    ///
+    /// Never fails today (the kit's `truncate` keeps its `Result`).
+    pub(super) fn rewind(&mut self, keep: usize) -> Result<()> {
+        match &mut self.arena {
+            Some(arena) => arena.truncate(keep),
+            None => Ok(()),
+        }
     }
 
     /// Whether nothing is cached yet.

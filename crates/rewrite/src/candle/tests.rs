@@ -54,6 +54,7 @@
 )]
 
 mod adapter;
+mod ahead;
 mod generic;
 mod golden;
 mod latency;
