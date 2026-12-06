@@ -105,12 +105,17 @@ pub fn set_enabled(on: bool) {
 /// of a single sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeSwitch {
-    /// The default: the GPUs with the neural accelerators (the M5 family) take it, the others do
-    /// not. The product replay of the voice engine (`golden/voice/real_engine/product_*.json`,
-    /// the worker over the candle engine) is the same with and without the kernel on the first,
-    /// and moves one transcript of the 0.6B pack on the others (`mixed_codeswitch_02`, a near tie
-    /// that the rounding of the attention decides: the parity gates decide the default, and a
-    /// speed-up that moves a replay result is opt-in).
+    /// The default: for `f16` activations (the voice decoder) the GPUs with the neural accelerators
+    /// (the M5 family) take it and the others do not; for `f32` activations (the rewrite decoder)
+    /// every GPU does. The product replay of the voice engine
+    /// (`golden/voice/real_engine/product_*.json`, the worker over the candle engine) is the same
+    /// with and without the kernel on the first, and moves one transcript of the 0.6B pack on the
+    /// others (`mixed_codeswitch_02`, a near tie that the rounding of the attention in `f16`
+    /// decides: the parity gates decide the default, and a speed-up that moves a replay result is
+    /// opt-in). In `f32` the kernel changes the logits of the rewrite decoder by 1e-6 of their
+    /// size (4e-5 at most, against margins of 0.1 and more between the greedy token and the
+    /// next), and its gates (R.1, R.2: the transcripts of the real engine) are the same with
+    /// the kernel on every GPU.
     Auto,
     /// `1`, `on`, `all` or `true`: every GPU takes it.
     On,
@@ -182,20 +187,20 @@ pub fn set_decode_enabled(on: bool) {
     });
 }
 
-/// Whether the decode step of a single sequence on `device` takes the one-dispatch attention as
-/// far as the switch goes (the other reasons are [`decode_exclusion`]'s).
+/// Whether the decode step of a single sequence on `device` with activations of `dtype` takes the
+/// one-dispatch attention as far as the switch goes (the other reasons are [`decode_exclusion`]'s).
 #[must_use]
-pub fn decode_enabled_for(device: &Device) -> bool {
-    switch_allows(decode_switch(), || super::has_accelerators(device))
+pub fn decode_enabled_for(device: &Device, dtype: DType) -> bool {
+    switch_allows(decode_switch(), dtype, || super::has_accelerators(device))
 }
 
-/// What a switch lets a GPU do, given the answer about its accelerators (asked for only by
-/// [`DecodeSwitch::Auto`]).
-fn switch_allows(switch: DecodeSwitch, accelerators: impl FnOnce() -> bool) -> bool {
+/// What a switch lets a GPU do for activations of `dtype`, given the answer about its accelerators
+/// (asked for only by [`DecodeSwitch::Auto`] with `f16` activations).
+fn switch_allows(switch: DecodeSwitch, dtype: DType, accelerators: impl FnOnce() -> bool) -> bool {
     match switch {
         DecodeSwitch::On => true,
         DecodeSwitch::Off => false,
-        DecodeSwitch::Auto => accelerators(),
+        DecodeSwitch::Auto => dtype == DType::F32 || accelerators(),
     }
 }
 
@@ -274,7 +279,8 @@ pub(crate) fn apply(
 pub enum DecodeExclusion {
     /// `CHIME_CANDLE_FUSED_DECODE_ATTN=0` or [`set_decode_enabled`]`(false)`.
     Switch,
-    /// The switch is left at [`DecodeSwitch::Auto`] and the GPU has no neural accelerators.
+    /// The switch is left at [`DecodeSwitch::Auto`], the activations are `f16` and the GPU has no
+    /// neural accelerators.
     NoAccelerators,
     /// The fused front half (`CHIME_CANDLE_QK_ROPE=0`) is off: the kernel takes the projections
     /// before the q / k norms and the rotation.
@@ -359,11 +365,11 @@ fn exclusion(
     {
         return Some(NotMetal);
     }
-    if switch == DecodeSwitch::Auto && !accelerators() {
-        return Some(NoAccelerators);
-    }
     if !matches!(raw.q.dtype(), DType::F16 | DType::F32) {
         return Some(Dtype);
+    }
+    if !switch_allows(switch, raw.q.dtype(), accelerators) {
+        return Some(NoAccelerators);
     }
     let (Ok((rows, seq, n_heads, d)), Ok((k_rows, k_seq, n_kv, k_d)), Ok(v_dims)) =
         (raw.q.dims4(), raw.k.dims4(), raw.v.dims4())
@@ -627,8 +633,9 @@ mod tests {
     }
 
     #[test]
-    fn by_default_only_the_accelerator_gpus_take_the_path() {
+    fn by_default_f16_takes_the_path_on_the_accelerator_gpus_only_and_f32_on_every_gpu() {
         for device in gpus() {
+            // f16 (the voice decoder): the accelerators decide
             let f = fixture((1, 1), (16, 8, 128), DType::F16, &device);
             let raw = f.raw((true, true));
             let auto = |accelerators: bool| {
@@ -638,6 +645,15 @@ mod tests {
             };
             assert_eq!(auto(false), Some(DecodeExclusion::NoAccelerators));
             assert_eq!(auto(true), None);
+            // f32 (the rewrite decoder): every GPU, and the question is not even asked
+            let g = fixture((1, 1), (16, 8, 128), DType::F32, &device);
+            let raw32 = g.raw((true, true));
+            assert_eq!(
+                exclusion(&raw32, (1, KEYS), DecodeSwitch::Auto, true, || {
+                    panic!("asked for the accelerators")
+                }),
+                None
+            );
             // asked for by name, every GPU takes it
             assert_eq!(
                 exclusion(&raw, (1, KEYS), DecodeSwitch::On, true, || false),
@@ -667,17 +683,24 @@ mod tests {
 
     #[test]
     fn a_switch_lets_the_gpus_do_what_it_says() {
-        assert!(switch_allows(DecodeSwitch::On, || false));
-        assert!(!switch_allows(DecodeSwitch::Off, || true));
-        assert!(switch_allows(DecodeSwitch::Auto, || true));
-        assert!(!switch_allows(DecodeSwitch::Auto, || false));
-        for fixed in [DecodeSwitch::On, DecodeSwitch::Off] {
-            switch_allows(fixed, || panic!("asked for the accelerators"));
+        for dtype in [DType::F16, DType::F32] {
+            assert!(switch_allows(DecodeSwitch::On, dtype, || false));
+            assert!(!switch_allows(DecodeSwitch::Off, dtype, || true));
+        }
+        assert!(switch_allows(DecodeSwitch::Auto, DType::F16, || true));
+        assert!(!switch_allows(DecodeSwitch::Auto, DType::F16, || false));
+        assert!(switch_allows(DecodeSwitch::Auto, DType::F32, || false));
+        for (fixed, dtype) in [
+            (DecodeSwitch::On, DType::F16),
+            (DecodeSwitch::Off, DType::F16),
+            (DecodeSwitch::Auto, DType::F32),
+        ] {
+            switch_allows(fixed, dtype, || panic!("asked for the accelerators"));
         }
     }
 
     #[test]
-    fn the_default_of_the_process_follows_the_accelerators_of_the_gpu() {
+    fn the_default_of_the_process_follows_the_accelerators_of_the_gpu_for_f16() {
         // (no variable of the environment says otherwise in the runs of the gates; the scoped
         // switch is the thread's own)
         for device in gpus() {
@@ -687,17 +710,19 @@ mod tests {
             let want = crate::ops::has_accelerators(&device) && qk_rope_append::enabled();
             assert_eq!(decode_exclusion(&raw, 1, KEYS).is_none(), want);
             assert_eq!(
-                decode_enabled_for(&device),
+                decode_enabled_for(&device, DType::F16),
                 crate::ops::has_accelerators(&device)
             );
+            assert!(decode_enabled_for(&device, DType::F32));
             let _off = scoped_decode_switch(DecodeSwitch::Off);
             assert_eq!(
                 decode_exclusion(&raw, 1, KEYS),
                 Some(DecodeExclusion::Switch)
             );
-            assert!(!decode_enabled_for(&device));
+            assert!(!decode_enabled_for(&device, DType::F16));
+            assert!(!decode_enabled_for(&device, DType::F32));
             let _on = scoped_decode_switch(DecodeSwitch::On);
-            assert!(decode_enabled_for(&device));
+            assert!(decode_enabled_for(&device, DType::F16));
         }
     }
 

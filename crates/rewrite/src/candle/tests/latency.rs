@@ -499,3 +499,102 @@ fn candle_lora_decode_attention_ab() {
         }
     }
 }
+
+/// How far the one-dispatch decode attention moves a decode step of the whole decoder (28 layers,
+/// `f32`), from the very same state, on the five dumped rewrites of the `LoRA` variant: every
+/// token of the greedy transcript is fed to the step twice (the kernel, then the composed code),
+/// the cache being rewound in between and the trajectory following the composed code. Prints the
+/// relative difference of the logits (`||new - old|| / ||old||`), the largest difference of a
+/// logit, the margin of the greedy token (top 1 minus top 2 of the composed code) and the number
+/// of steps where the argmax differs; asserts the last is zero.
+#[test]
+#[ignore = "diagnostic: prints the numerics of the one-dispatch decode attention on the dumped \
+            rewrites"]
+fn numerics_of_the_decode_attention_on_the_dumped_rewrites() {
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let device = device::default_device();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device).unwrap();
+    let host =
+        |l: &crate::candle::ahead::CandleLogits| crate::candle::sample::host_logits(l).unwrap();
+    let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+    let (mut rel, mut abs, mut margins) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut steps, mut flips, mut tight) = (0usize, 0usize, 0usize);
+    for case in golden_cases(&golden, "lora") {
+        let mut kv = lm.new_kv();
+        {
+            let _off = scoped_decode_switch(DecodeSwitch::Off);
+            lm.forward_tokens(&case.prompt_ids, &mut kv).unwrap();
+        }
+        for &token in &case.generated {
+            let base = kv.offset();
+            let new = {
+                let _on = scoped_decode_switch(DecodeSwitch::On);
+                host(&lm.forward_tokens(&[token], &mut kv).unwrap())
+            };
+            kv.rewind(base).unwrap();
+            let old = {
+                let _off = scoped_decode_switch(DecodeSwitch::Off);
+                host(&lm.forward_tokens(&[token], &mut kv).unwrap())
+            };
+            let delta: Vec<f32> = new.iter().zip(&old).map(|(a, b)| a - b).collect();
+            rel.push(norm(&delta) / norm(&old));
+            let dl = new
+                .iter()
+                .zip(&old)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            abs.push(f64::from(dl));
+            let (mut best, mut second) = (f32::MIN, f32::MIN);
+            for &v in &old {
+                if v > best {
+                    second = best;
+                    best = v;
+                } else if v > second {
+                    second = v;
+                }
+            }
+            let margin = f64::from(best - second);
+            margins.push(margin);
+            let top = |l: &[f32]| {
+                l.iter()
+                    .enumerate()
+                    .fold(
+                        (0usize, f32::MIN),
+                        |m, (i, &v)| if v > m.1 { (i, v) } else { m },
+                    )
+                    .0
+            };
+            steps += 1;
+            flips += usize::from(top(&new) != top(&old));
+            tight += usize::from(margin < 2.0 * f64::from(dl));
+        }
+    }
+    let q = |v: &mut Vec<f64>, p: f64| {
+        v.sort_by(f64::total_cmp);
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    };
+    eprintln!(
+        "NUMERICS rewrite lora {}: {steps} teacher-forced steps | relative logit difference p50 \
+         {:.2e} p90 {:.2e} max {:.2e} | max logit difference p50 {:.2e} p90 {:.2e} max {:.2e} | \
+         margin of the greedy token min {:.3} p10 {:.3} p50 {:.3} | argmax flips {flips} | steps \
+         with margin < 2 x logit difference {tight}",
+        device::name(&device),
+        q(&mut rel, 0.5),
+        q(&mut rel, 0.9),
+        q(&mut rel, 1.0),
+        q(&mut abs, 0.5),
+        q(&mut abs, 0.9),
+        q(&mut abs, 1.0),
+        q(&mut margins, 0.0),
+        q(&mut margins, 0.1),
+        q(&mut margins, 0.5),
+    );
+    assert_eq!(flips, 0, "the argmax moved");
+}

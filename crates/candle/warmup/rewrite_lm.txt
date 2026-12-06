@@ -45,5 +45,4 @@ Sdpa	sdpa_vector_float_128	20=b:0,22=b:0
 AffineQuantized	affine_qmv_fast		#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 Unary	silu_f32		
 Reduce	argmax_row_f32		
-# [nax]
 QkRopeSdpaRagged	qk_rope_sdpa_ragged_float32_128_g1	50=b:1,51=b:1	

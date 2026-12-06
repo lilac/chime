@@ -18,7 +18,7 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
 | `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 41 | 41 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on a GPU with the accelerators, `qk_rope_sdpa_ragged_float32_128_g1`) | 46 | 1 | 0 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 47 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
 
@@ -43,7 +43,7 @@ not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5
 `PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
 M5 (the accelerators switched off with the process-wide override). The rewrite model computes in
 `f32`, which reaches the accelerators only with TF32 (`CANDLE_METAL_ALLOW_TF32`, off in every
-engine): its manifest has one part, and one pipeline in `[nax]` since the decode attention (below). The tagger (`f32` too) has two small ones for another reason:
+engine): its manifest has one part. The tagger (`f32` too) has two small ones for another reason:
 the residual add is fused into the product kernel only on a GPU with the accelerators
 (`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
@@ -74,14 +74,15 @@ and more): a pipeline of every GPU, found missing by the held-out run of that fo
 
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
-with its planner's choice of one threadgroup per query head at one row, `_g1`) is taken by default on a GPU with the
-accelerators only: the worker replay of the 0.6B pack moves one transcript on the others, and a speed-up that moves a
-replay result is opt-in (`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`; it is also not used
-from 1,024 keys, where the composed attention is the fork's 2-pass kernel). Its pipelines are in the `[nax]` part of
-the voice decoder's manifest (`qk_rope_sdpa_ragged_float16_128_g1`) and of the rewrite decoder's
-(`qk_rope_sdpa_ragged_float32_128_g1`), and not in `[legacy]`: a GPU without the accelerators that asks for the kernel by
-name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first token needs it, from the precompiled library.
-The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
+with its planner's choice of one threadgroup per query head at one row, `_g1`) is taken by default by the rewrite
+decoder (`f32`) on every GPU and by the voice decoder (`f16`) on a GPU with the accelerators only: the worker replay of
+the 0.6B pack moves one transcript on the others, and a speed-up that moves a replay result is opt-in
+(`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`; it is also not used from 1,024 keys, where the
+composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of the rewrite decoder's manifest
+(`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
+(`qk_rope_sdpa_ragged_float16_128_g1`), not in `[legacy]`: a GPU without the accelerators that asks for the kernel by
+name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first token needs it, from the precompiled
+library. The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
 (`record_manifests.sh`, the voice gates of the V2 series and the rewrite goldens) that found no other difference than
 the ones that a smaller set of recorded tests leaves out.
 
