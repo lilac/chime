@@ -94,6 +94,8 @@ AffineQuantizedNax	affine_qmv_nax_wk4_bn16	1=b:0,2=h:0,3=b:0,4=b:0,7=b:0	#define
 AffineQuantizedNax	affine_qmv_nax_wk8_bn16	1=b:0,2=h:0,3=b:0,4=b:0,7=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantizedNax	affine_qmv_nax_wk8_bn32	1=b:0,2=h:0,3=b:0,4=b:0,7=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantizedNax	affine_qmm_t_nax_32x64	2=h:0,3=b:0,4=b:0,5=b:1,6=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_few_m2_r1_s2	1=b:0,2=h:0,3=b:0,4=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_few_m3_r1_s2	1=b:0,2=h:0,3=b:0,4=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 # [legacy]
 AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0,1=b:1,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
