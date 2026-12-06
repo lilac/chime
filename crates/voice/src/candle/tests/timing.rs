@@ -592,9 +592,11 @@ fn bench_o7b_loops() {
     }
 }
 
-/// How long a decode takes to return after its preview is cancelled: the flag is raised 40 ms into
-/// a long decode of the 15 s clip (about 15 tokens in) and the time to the return of `decode` is
-/// measured, for the sequential loop and for the loop that runs a step ahead, alternately.
+/// How long a decode takes to return after its preview is cancelled: the flag is raised a few
+/// tokens into a long decode of the 15 s clip (10 ms after the prefill and the first token, which
+/// a flag cannot interrupt; `CHIME_BENCH_CANCEL_MS` sets the delay from the start of the decode
+/// instead) and the time to the return of `decode` is measured, for the sequential loop and for
+/// the loop that runs a step ahead, alternately.
 #[test]
 #[ignore = "benchmark: run under with-bench-lock in release mode"]
 fn bench_o7b_cancel_latency() {
@@ -608,6 +610,20 @@ fn bench_o7b_cancel_latency() {
             let dev = load_device(fx, pack, &device);
             let (x, _) = clip_prompt(fx, pack, "zh_long_15s", &dev);
             let tag = format!("{} {}", pack.tag(), device_name(&device));
+            // the delay of the flag: the prefill and the first token (best of three), then 10 ms
+            let delay = std::env::var("CHIME_BENCH_CANCEL_MS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or_else(|| {
+                    let first = (0..3)
+                        .map(|_| {
+                            let t = Instant::now();
+                            let _ = dev.decoder().decode(&x, &[], &[], 1, None).unwrap();
+                            t.elapsed().as_secs_f64() * 1e3
+                        })
+                        .fold(f64::MAX, f64::min);
+                    first + 10.0
+                });
             let mut samples = [Vec::new(), Vec::new()];
             for round in 0..n * 2 {
                 let ahead = round % 2 == 1;
@@ -617,7 +633,7 @@ fn bench_o7b_cancel_latency() {
                 let raised = std::sync::Mutex::new(None);
                 let returned = std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(40));
+                        std::thread::sleep(Duration::from_secs_f64(delay / 1e3));
                         *raised.lock().unwrap() = Some(Instant::now());
                         generation.store(2, Ordering::Release);
                     });
