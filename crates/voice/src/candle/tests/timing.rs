@@ -641,8 +641,9 @@ fn time_decode(
 /// What each product of one row buys on its own, per model: the loop of the product (a step runs
 /// ahead of the host) with the products of one row fused one by one, interleaved in one process
 /// (the order of the variants rotates every round) on the 15 s clip of the real packs, the data of
-/// the choice of `one_row.rs`: `none` (the composed layers), `all`, each of the four alone, and
-/// `all` without each of the four. A decode of `n` tokens is timed in full and as `max_tokens = 1`,
+/// the choice of `one_row.rs`: `none` (the composed layers), `all`, each of the five alone (the
+/// four products and the attention of the step in one dispatch), `all` without each of the five,
+/// and the table's sets. A decode of `n` tokens is timed in full and as `max_tokens = 1`,
 /// the time per token is `(full - first) / (n - 1)` as in `bench_o7b_loops`. The summary lines
 /// (`ONEROW`) give the median and the tenth percentile per token and the ratio to `none` and to
 /// `all`. `CHIME_BENCH_ROUNDS` (default 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3).
@@ -680,26 +681,31 @@ fn bench_one_row_products() {
                 f(&mut ops);
                 ops
             };
-            // the table of `one_row.rs` (the products that the 0.6B decoder fuses) and without its
-            // norm + QKV product, the closest call of the rule
-            let table = |norm_linear: bool| OneRowOps {
+            // the table of `one_row.rs` for the 0.6B decoder (the three products and the attention
+            // of the step), without its attention, and without its norm + QKV product: the closest
+            // calls of the rule
+            let table = |norm_linear: bool, attention: bool| OneRowOps {
                 norm_linear,
                 head: false,
+                attention,
                 ..OneRowOps::ALL
             };
-            let variants: [(&str, OneRowOps); 12] = [
+            let variants: [(&str, OneRowOps); 15] = [
                 ("none", OneRowOps::NONE),
                 ("all", OneRowOps::ALL),
                 ("norm_linear alone", alone(|o| o.norm_linear = true)),
                 ("gate_up alone", alone(|o| o.gate_up = true)),
                 ("residual alone", alone(|o| o.residual = true)),
                 ("head alone", alone(|o| o.head = true)),
+                ("attention alone", alone(|o| o.attention = true)),
                 ("all but norm_linear", without(|o| o.norm_linear = false)),
                 ("all but gate_up", without(|o| o.gate_up = false)),
                 ("all but residual", without(|o| o.residual = false)),
                 ("all but head", without(|o| o.head = false)),
-                ("table (nl+gu+res)", table(true)),
-                ("table but norm_linear", table(false)),
+                ("all but attention", without(|o| o.attention = false)),
+                ("table products (nl+gu+res)", table(true, false)),
+                ("table (nl+gu+res+attention)", table(true, true)),
+                ("table but norm_linear", table(false, true)),
             ];
             let n = golden.len();
             for (_, ops) in &variants {
