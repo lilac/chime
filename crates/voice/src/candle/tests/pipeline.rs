@@ -35,6 +35,7 @@ use std::{
 use chime_candle::{
     device::{DType, Device, Tensor, select},
     loader::RawTensors,
+    ops::FusionPolicy,
     quant::AffineQTensor,
 };
 use chime_nn::ComputeDevice;
@@ -312,10 +313,26 @@ fn an_end_of_sequence_ends_the_decode_at_every_position_identically() {
             let got = three(&dec, &x, &[], &[], 30);
             same(&format!("seed {seed} eos at {k}"), &got);
             assert_eq!(got[2].ids, free.ids[..k], "seed {seed} eos at {k}");
-            // the same through the verification loop that hands off to the plain loop
+            // the same through the verification loop that hands off to the plain loop. The three
+            // loops agree (`same`); what they answer is the free decode up to the end of sequence
+            // when the verification passes (several rows) and the plain steps (one row) agree on
+            // every argmax, which a random model does not guarantee: its near ties move with the
+            // products that are fused (`CHIME_CANDLE_ONE_ROW`), a verified token may differ from
+            // a cold one there (the module documentation of `decoder.rs`). So the end of sequence
+            // is never emitted, and the tokens the draft covers are the free decode's.
             let drafted = three(&dec, &x, &[], &free.ids[..k.min(5)], 30);
             same(&format!("seed {seed} eos at {k}, drafted"), &drafted);
-            assert_eq!(drafted[2].ids, free.ids[..k], "seed {seed} eos at {k}");
+            let out = &drafted[2].ids;
+            assert!(
+                !out.contains(&free.ids[k]),
+                "seed {seed} eos at {k}: the end of sequence is in the output {out:?}"
+            );
+            let covered = k.min(5).min(out.len());
+            assert_eq!(
+                out[..covered],
+                free.ids[..covered],
+                "seed {seed} eos at {k}: the tokens of the draft"
+            );
         }
     }
 }
@@ -652,7 +669,18 @@ fn the_switch_of_the_head_fuses_the_head_by_itself() {
     };
     let _serial = serial();
     let _restore = RestoreOneRowOps(one_row_ops());
-    let dec = decoder(11, &[NO_EOS], &device);
+    // a decoder whose layers fuse the products of one row, whatever the environment says
+    let dec = {
+        let mut raw = raw_tensors(11, &device);
+        Decoder::load_with(
+            &mut raw,
+            &mut OverlayMap::new(),
+            &config(&[NO_EOS]),
+            &device,
+            FusionPolicy::default().with_one_row(true),
+        )
+        .unwrap()
+    };
     let mut rng = Rng(5);
     let values: Vec<f32> = (0..HIDDEN).map(|_| rng.uniform()).collect();
     let h = Tensor::from_vec(values, (1, 1, HIDDEN), &device)
