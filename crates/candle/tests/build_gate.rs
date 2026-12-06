@@ -152,3 +152,30 @@ fn the_backup_of_the_fork_config_is_ignored_by_git() {
         assert!(ignored, "{name} is not ignored by git");
     }
 }
+
+/// The two documents that a developer reads first said "without the fork nothing else breaks",
+/// which is true of the default (MLX) commands only: `--all-features` turns the engines' `candle`
+/// features on and `--all-targets` compiles this crate's tests and examples, and both need the
+/// fork. The unqualified promise must not come back, and the README names the commands that are
+/// affected.
+#[test]
+fn the_documents_do_not_promise_that_nothing_else_breaks_without_the_fork() {
+    for (name, text) in [
+        ("crates/candle/README.md", include_str!("../README.md")),
+        (
+            "tools/ci/fork-config.sh",
+            include_str!("../../../tools/ci/fork-config.sh"),
+        ),
+    ] {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !flat.contains("Without the fork nothing else breaks"),
+            "{name}: the unqualified promise is back"
+        );
+    }
+    let readme = include_str!("../README.md");
+    assert!(
+        readme.contains("--all-features"),
+        "the README does not name the commands that turn the candle features on"
+    );
+}
