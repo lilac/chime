@@ -1332,7 +1332,9 @@ mod tests {
             for device in devices() {
                 let spec = Some(QuantSpec::new(4, 64));
                 let mut plain = load_raw_tensors(&path, &device).unwrap();
-                let a = Qwen3Block::load(&mut plain, "model.layers.0", CFG, spec).unwrap();
+                let mut a = Qwen3Block::load(&mut plain, "model.layers.0", CFG, spec).unwrap();
+                // every fusion asked for, whatever `CHIME_CANDLE_FUSION` says
+                a.set_fusion(FusionPolicy::all());
                 assert!(
                     plain.is_empty(),
                     "{case}: every tensor of the layer is consumed"
@@ -1346,7 +1348,8 @@ mod tests {
                     fused.keys().collect::<Vec<_>>()
                 );
                 assert!(!fused.contains_key("model.layers.0.self_attn.q_proj.weight"));
-                let b = Qwen3Block::load(&mut fused, "model.layers.0", CFG, spec).unwrap();
+                let mut b = Qwen3Block::load(&mut fused, "model.layers.0", CFG, spec).unwrap();
+                b.set_fusion(FusionPolicy::all());
                 assert!(
                     fused.is_empty(),
                     "{case}: parts and side entries are consumed"
@@ -1781,6 +1784,8 @@ mod tests {
             let reference = Reference::from_raw("l", &raw);
             let mut block =
                 Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            // every fusion asked for, whatever `CHIME_CANDLE_FUSION` says
+            block.set_fusion(FusionPolicy::all());
             assert_eq!(block.effective_fusion(), FusionPolicy::all());
             let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
             for rows in [1usize, 4, 8, 16, 17, 24, 48] {
@@ -1872,7 +1877,11 @@ mod tests {
                 .unwrap()
             };
             let load = |raw: &mut RawTensors| {
-                Qwen3Block::load(raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap()
+                let mut block =
+                    Qwen3Block::load(raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+                // every fusion asked for, whatever `CHIME_CANDLE_FUSION` says
+                block.set_fusion(FusionPolicy::all());
+                block
             };
             // parameters of the size of the shipped packs: every fusion on
             let mut raw = layer_raw("l", false, &device);

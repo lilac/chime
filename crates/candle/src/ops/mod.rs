@@ -325,17 +325,47 @@ use crate::{
 /// within 0.01). The same query moves with another pair on the accelerators, where no query of
 /// the four suites of the gate crosses the tolerance, and the fusion buys 1 to 3 % of a decode
 /// step there. No kernel is wrong: a fused epilogue that rounds like MLX would make the
-/// restriction unnecessary. A request in the environment (`CHIME_CANDLE_FUSION` set to anything)
-/// is taken literally on every GPU, for measurements.
+/// restriction unnecessary.
+///
+/// The residual epilogue is not the only fused product that moves near ties, and the accelerators
+/// are not free of it. On a fresh query that is in no suite of the gate (`mingtianhaiyaojinhuo`,
+/// among the first 2000 rows of `test_holdout_10k`, found by the independent review of the round
+/// that introduced this restriction) the fused gate/up product and the fused norm + QKV product
+/// each move one candidate by about 0.47 (0.889 of the tolerance of a four-token query, 0.528),
+/// the residual epilogue alone does not (0.008), and neither does the composed code (0.009) or the
+/// GPU without the accelerators (0.004); the top-1 and the order of the candidates did not change.
+/// A query of three tokens with the same shift (tolerance 0.396) would cross the line, so the
+/// margin of the default on the accelerators for queries outside the four suites is about 11 %. The
+/// remedy is the same: kernels that round like MLX.
+///
+/// A request in the environment decides on every GPU, accelerators or not: when
+/// `CHIME_CANDLE_FUSION` is set, the residual add is fused where its value names the residual
+/// (`residual`, `all`, `1`, `on`, `true`, or empty: [`FusionPolicy::parse`]) and nowhere else
+/// (`none`, `0`, `off`, `false`, a list without `residual`, an unknown word), the same answer for
+/// the blocks and for the audio tower, which calls [`linear_residual`] directly.
 #[must_use]
 pub fn residual_fusion_allowed(device: &Device) -> bool {
-    residual_decision(explicit_fusion(), has_accelerators(device))
+    residual_decision(residual_requested(), has_accelerators(device))
 }
 
-/// [`residual_fusion_allowed`] from its two answers: the environment named the fusions, and the GPU
-/// has the accelerators.
-const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
-    explicit || accelerators
+/// [`residual_fusion_allowed`] from its two answers: what `CHIME_CANDLE_FUSION` says about the
+/// residual (`None` when it is not set), and whether the GPU has the accelerators.
+const fn residual_decision(requested: Option<bool>, accelerators: bool) -> bool {
+    match requested {
+        Some(requested) => requested,
+        None => accelerators,
+    }
+}
+
+/// What `CHIME_CANDLE_FUSION` says about the residual add: `None` when the variable is not set,
+/// else whether its value names the residual ([`FusionPolicy::parse`]); read once per process.
+fn residual_requested() -> Option<bool> {
+    static REQUESTED: OnceLock<Option<bool>> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_FUSION")
+            .ok()
+            .map(|v| FusionPolicy::parse(&v).residual)
+    })
 }
 
 /// Which products of ONE row the decode variants fuse ([`rms_norm_linear_decode`] and the others,
@@ -432,12 +462,6 @@ pub fn one_row_override() -> Option<OneRowOps> {
     })
 }
 
-/// Whether `CHIME_CANDLE_FUSION` is set (read once per process).
-fn explicit_fusion() -> bool {
-    static EXPLICIT: OnceLock<bool> = OnceLock::new();
-    *EXPLICIT.get_or_init(|| std::env::var_os("CHIME_CANDLE_FUSION").is_some())
-}
-
 /// Whether `device` is a GPU that the kernels for the neural accelerators run on (the M5 family on
 /// a system with Metal 4, unless `CANDLE_METAL_DISABLE_NAX` or a failure to build their kernels
 /// turned them off). Their fused kernels cover far more products than the ones that every GPU has,
@@ -468,12 +492,14 @@ const NORM_PRODUCT_LIMIT: f64 = 16384.0;
 /// `f16` on the fused kernels (see `NORM_PRODUCT_LIMIT`): the bound on the magnitude of a decoded
 /// weight (`|scale| * (2^bits - 1) + |bias|` of the largest group; no value of the matrix is
 /// larger) times the largest magnitude of the norm weight stays within the limit. A dense
-/// projection and a norm weight of another type than `f16` are not fused at all (the answer is
-/// `false`: the composed code runs); a bound that is not finite is no bound. This is a property of
-/// the parameters, read once when the layer loads: the f16 packs of Chime are 26 to 38 times inside
-/// the limit (largest bound times norm weight: 620 for the Pinyin pack, 548 and 430 for the
-/// decoders of the voice 0.6B and Pro packs; norm weights up to 192, decoded weights of a few
-/// units).
+/// projection is not fused at all (the answer is `false`: the composed code runs); a bound that is
+/// not finite is no bound. The norm weight is read as `f32` whatever its type, so the answer for a
+/// weight of another type is the one its values give (a weight of 192 is safe in `f32` as well);
+/// what keeps such a weight out of the kernel is the op's own check that the norm weight has the
+/// dtype of the activations. This is a property of the parameters, read once when the layer loads:
+/// the f16 packs of Chime are 26 to 38 times inside the limit (largest bound times norm weight: 620
+/// for the Pinyin pack, 548 and 430 for the decoders of the voice 0.6B and Pro packs; norm weights
+/// up to 192, decoded weights of a few units).
 ///
 /// # Errors
 ///
@@ -582,14 +608,26 @@ impl FusionPolicy {
 
     /// The policy of an engine that decodes a single sequence token by token: [`Self::default`]
     /// (the environment's choice of fusions for the products of more rows) with the products of
-    /// ONE row that `default` names fused, or the ones that `CHIME_CANDLE_ONE_ROW` names when it is
-    /// set ([`one_row_override`]: the choice of whoever runs the program wins over the engine's
-    /// choice for its model). Which products an engine fuses for which model is the engine's
-    /// decision (a fusion is on for a model only where it gains and the parity gates do not move;
+    /// ONE row that `default` names fused, unless whoever runs the program chose otherwise:
+    /// `CHIME_CANDLE_ONE_ROW` ([`one_row_override`]) replaces the engine's choice as a whole, and
+    /// the `one_row` of a list in `CHIME_CANDLE_FUSION` (`all,one_row`) asks for every product.
+    /// Which products an engine fuses for which model is the engine's decision (a fusion is on for
+    /// a model only where it gains and the parity gates do not move;
     /// `crates/voice/src/candle/one_row.rs` has the voice decoders'), this is the mechanism.
     #[must_use]
     pub fn decode_with(default: OneRowOps) -> Self {
-        Self::default().with_one_row_ops(one_row_override().unwrap_or(default))
+        Self::decode_choice(Self::default(), one_row_override(), default)
+    }
+
+    /// [`Self::decode_with`] from its three inputs: the policy of the environment, the override
+    /// of `CHIME_CANDLE_ONE_ROW` and the engine's choice.
+    fn decode_choice(base: Self, one_row_override: Option<OneRowOps>, engine: OneRowOps) -> Self {
+        let requested = if base.one_row.any() {
+            base.one_row
+        } else {
+            engine
+        };
+        base.with_one_row_ops(one_row_override.unwrap_or(requested))
     }
 
     /// Parses the value of `CHIME_CANDLE_FUSION`: `0` / `off` / `none` / `false` for none, `1` /
@@ -980,15 +1018,45 @@ mod tests {
         }
     }
 
-    /// The residual add is fused where the GPU has the accelerators or the environment asks for it
-    /// by name, and nowhere else (the CPU has no accelerators).
+    /// The residual add is fused where the GPU has the accelerators when the environment says
+    /// nothing, and where the environment names it when it does (a request for no fusion is no
+    /// fusion on the accelerators either); the CPU has no accelerators.
     #[test]
     fn the_residual_add_is_fused_on_the_accelerators_or_on_request() {
-        use super::{has_accelerators, residual_decision};
-        assert!(residual_decision(false, true));
-        assert!(residual_decision(true, false));
-        assert!(residual_decision(true, true));
-        assert!(!residual_decision(false, false));
+        use super::{FusionPolicy, has_accelerators, residual_decision};
+        // not set: the accelerators decide
+        assert!(residual_decision(None, true));
+        assert!(!residual_decision(None, false));
+        // set: the value decides, on every GPU
+        assert!(residual_decision(Some(true), false));
+        assert!(residual_decision(Some(true), true));
+        assert!(!residual_decision(Some(false), true));
+        assert!(!residual_decision(Some(false), false));
+        // what a value names (the request is the policy's own parse of the value)
+        let names_the_residual = |v: &str| FusionPolicy::parse(v).residual;
+        for yes in [
+            "",
+            "1",
+            "on",
+            "all",
+            "true",
+            "residual",
+            "gate_up, Residual",
+            " ALL ",
+        ] {
+            assert!(names_the_residual(yes), "{yes:?}");
+        }
+        for no in [
+            "0",
+            "off",
+            "none",
+            "false",
+            "norm_linear,gate_up",
+            "bogus",
+            "one_row",
+        ] {
+            assert!(!names_the_residual(no), "{no:?}");
+        }
         assert!(!has_accelerators(&crate::device::Device::Cpu));
     }
 
@@ -1115,6 +1183,44 @@ mod tests {
         assert_eq!(
             FusionPolicy::all().with_one_row(false).one_row,
             OneRowOps::NONE
+        );
+    }
+
+    /// The three sources of the products of one row, in order of strength: `CHIME_CANDLE_ONE_ROW`
+    /// (as a whole, `none` included), the `one_row` of `CHIME_CANDLE_FUSION`, the engine's table.
+    #[test]
+    fn the_override_beats_the_request_in_the_fusion_variable_and_that_beats_the_table() {
+        let table = OneRowOps {
+            head: true,
+            ..OneRowOps::NONE
+        };
+        let plain = FusionPolicy::all();
+        let asked = FusionPolicy::parse("all,one_row");
+        // nothing in the environment: the engine's table
+        assert_eq!(
+            FusionPolicy::decode_choice(plain, None, table).one_row,
+            table
+        );
+        // `CHIME_CANDLE_FUSION=all,one_row`: every product, over the table
+        assert_eq!(
+            FusionPolicy::decode_choice(asked, None, table).one_row,
+            OneRowOps::ALL
+        );
+        // `CHIME_CANDLE_ONE_ROW` over both, `none` included
+        let gate_up = OneRowOps::parse("gate_up");
+        for base in [plain, asked] {
+            assert_eq!(
+                FusionPolicy::decode_choice(base, Some(gate_up), table).one_row,
+                gate_up
+            );
+            assert_eq!(
+                FusionPolicy::decode_choice(base, Some(OneRowOps::NONE), OneRowOps::ALL).one_row,
+                OneRowOps::NONE
+            );
+        }
+        // the other fusions are the environment's whatever is chosen for the rows of one
+        assert!(
+            !FusionPolicy::decode_choice(FusionPolicy::none(), None, OneRowOps::ALL).norm_linear
         );
     }
 }

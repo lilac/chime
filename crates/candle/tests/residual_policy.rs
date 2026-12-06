@@ -6,7 +6,8 @@
 //!
 //! The accelerators are switched with a process-wide override, so this is one test of a file of its
 //! own (a process of its own): the tests of the other files run in parallel and must not see it
-//! flip.
+//! flip. A `CHIME_CANDLE_FUSION` in the environment decides where the residual is fused instead of
+//! the accelerators (`tests/fusion_env.rs`), so the parts that assume the default rule skip then.
 
 #![cfg(target_vendor = "apple")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -92,6 +93,11 @@ fn the_residual_add_is_fused_only_on_the_accelerators() {
     }
 
     candle_nn::affine::set_nax_override(None);
+    if std::env::var_os("CHIME_CANDLE_FUSION").is_some() {
+        // the value decides on every GPU (tests/fusion_env.rs runs every setting)
+        eprintln!("SKIP the part with the default rule: CHIME_CANDLE_FUSION decides");
+        return;
+    }
     assert_eq!(residual_fusion_allowed(&device), accelerators);
     if !accelerators {
         eprintln!("SKIP the part with accelerators: this GPU or system has none");
