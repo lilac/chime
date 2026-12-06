@@ -76,6 +76,17 @@
 //! quantized matmul where plain decoding uses the single-row ones, so a verified token can differ
 //! from a cold one only at a near-tie, exactly as in the reference device
 //! (`ARCHITECTURE.md` section 9; the tests replay every verification pass of the dumps).
+//!
+//! The products of one row (a plain decode step) run in the fused kernel that keeps every
+//! intermediate value in `f32` and rounds once, where the reference rounds the normalized
+//! activations, the product and the residual sum to `f16` one after the other. The ids of the
+//! 13 clips x 3 models of the dumps are still equal to the reference's (`V2.2`: no deviation, near
+//! tie or not), and so are the transcripts of the worker replay (14 clips x 3 styles) of the 0.6B
+//! and the Pro pack on both kinds of GPU; the Pro pack with the acoustic adapter moves one clip
+//! (`zh_tech_01`, 39 of 42 transcripts, a near tie that the same replay already moves without the
+//! accelerators) as soon as the norm + QKV product OR the residual adds of one row are fused, and
+//! keeps all 42 with only the gate/up and the head fused (`CHIME_CANDLE_ONE_ROW=gate_up,head`,
+//! the switch per product of `chime_candle::ops::OneRowOps`).
 
 use std::{
     ops::{Deref, DerefMut},

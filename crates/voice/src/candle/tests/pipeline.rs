@@ -450,28 +450,42 @@ fn a_raised_flag_cancels_the_loop_that_runs_ahead_within_a_few_tokens() {
     let mut latencies = Vec::new();
     for pipelined in [false, true] {
         dec.set_pipelined(pipelined);
-        for _ in 0..12 {
+        // a decode of the tiny model ends by itself (a repetition loop) after a few tens of
+        // milliseconds: on a machine that is busy the thread that raises the flag may come too
+        // late for some of the attempts, which then say nothing about the cancellation
+        let mut cancelled = 0;
+        for _ in 0..40 {
             let generation = AtomicU64::new(1);
             let cancel = PreviewCancel::new(&generation, 1);
             let raised = std::sync::Mutex::new(None);
-            let out = std::thread::scope(|scope| {
+            let (out, returned) = std::thread::scope(|scope| {
                 scope.spawn(|| {
                     std::thread::sleep(Duration::from_millis(3));
                     *raised.lock().unwrap() = Some(Instant::now());
                     generation.store(2, Ordering::Release);
                 });
-                // enough tokens that the decode outlasts the flag by far (a step is ~0.2 ms here)
                 let out = dec.decode(&x, &[], &[], 1_000_000, Some(cancel)).unwrap();
                 (out, Instant::now())
             });
-            let (out, returned) = out;
-            assert!(out.cancelled && out.ids.is_empty(), "pipelined {pipelined}");
+            if !out.cancelled {
+                continue;
+            }
+            assert!(out.ids.is_empty() && !out.hit_loop, "pipelined {pipelined}");
             let raised = raised.lock().unwrap().unwrap();
             latencies.push((pipelined, returned.duration_since(raised)));
             // usable at once, on the arena the cancelled decode left
             let after = dec.decode(&x, &[], &[], 48, None).unwrap();
             assert_eq!(after.ids, want.ids, "pipelined {pipelined}");
+            cancelled += 1;
+            if cancelled == 12 {
+                break;
+            }
         }
+        assert!(
+            cancelled >= 3,
+            "pipelined {pipelined}: only {cancelled} of 40 decodes were still running when the \
+             flag was raised"
+        );
     }
     for pipelined in [false, true] {
         let mut ms: Vec<f64> = latencies

@@ -411,11 +411,18 @@ fn bench_device_resident_steps() {
 
 /// How many encoders (one per kernel launch, a copy included) the Metal queue of `device` has
 /// handed out so far; zero on the CPU.
+#[cfg(target_vendor = "apple")]
 fn encoders(device: &Device) -> u64 {
     match device {
         Device::Metal(d) => d.encoders_acquired(),
         _ => 0,
     }
+}
+
+/// Non-Apple builds have no GPU queue to count.
+#[cfg(not(target_vendor = "apple"))]
+fn encoders(_device: &Device) -> u64 {
+    0
 }
 
 /// The dispatches of one decode step, per layer and for the rest of the step (the embedding, the
