@@ -15,9 +15,11 @@
 //! a tiled kernel above; both honour an additive mask, **also for `q_len == 1`**, which upstream
 //! candle gets wrong: the kit carries a mask-honouring test). On the CPU the same function runs
 //! the fork's CPU kernel (any head size; a key that a tree mask removes from every query of a
-//! task is not read). For head sizes the Metal kernels do not support, a composed implementation
-//! ([`sdpa_composed`], also the correctness reference of any fused kernel) computes the same
-//! function.
+//! task is not read), which is faster than the matrix products of the composed implementation at
+//! every size on Apple silicon and on aarch64 Linux; on any other CPU, where that was not
+//! measured, the composed implementation runs from 256 queries (see [`cpu_composed_from`]). For
+//! head sizes the Metal kernels do not support, a composed implementation ([`sdpa_composed`], also
+//! the correctness reference of any fused kernel) computes the same function.
 //!
 //! # Ragged beams with a shared prefix
 //!
@@ -247,7 +249,7 @@ const FUSED_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 /// Whether the fork's fused attention can run this problem (otherwise the composed code does).
 fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
     if q.device().is_cpu() {
-        return cpu_supported(q, d, mask);
+        return cpu_supported(q, d, mask) && !composed_beats_fused(d.q_len);
     }
     if !q.device().is_metal()
         || !FUSED_HEAD_DIMS.contains(&d.head_dim)
@@ -281,6 +283,93 @@ fn fused_supported(q: &Tensor, d: &Dims, mask: &Mask<'_>) -> bool {
                 && m.device().same_device(q.device())
         }
     }
+}
+
+/// What the matrix products of the composed attention run on: the unit of the platform for them
+/// decides whether the composed code can beat the fork's CPU kernel at some size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matmul {
+    /// Accelerate on Apple silicon (the kit always enables it on Apple targets): the matrix units
+    /// of the CPU.
+    AppleSilicon,
+    /// The `gemm` crate on aarch64 (Linux): NEON.
+    GemmAarch64,
+    /// Every other CPU (`x86_64` with the `gemm` crate, or with Accelerate on an Intel Mac): not
+    /// measured.
+    Unmeasured,
+}
+
+impl Matmul {
+    /// The one of the platform this is compiled for.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
+            Self::AppleSilicon
+        } else if cfg!(target_arch = "aarch64") {
+            Self::GemmAarch64
+        } else {
+            Self::Unmeasured
+        }
+    }
+}
+
+/// The number of queries from which the composed attention (a matrix product, a softmax, a matrix
+/// product) is used instead of the fork's CPU kernel (`candle_nn::ops::sdpa`), for `f32`, `f16`
+/// and `bf16` activations; `None`: the kernel runs at every size. The same for every mask.
+///
+/// The kernel is tiled from 64 queries per call and, for a call of a few milliseconds, spread over
+/// every core of the rayon pool where that has more threads than the barrier pool (an Apple CPU:
+/// 18 cores against 6). Measured with `cpu_bench attn-large`, which is also the gate that times
+/// it again (`f32`, the two routes alternating in one process, p10, in the quiet windows of a
+/// shared machine; the sessions and their loads are in the commit message):
+///
+/// * [`Matmul::AppleSilicon`] (an M5 Max: 6 performance cores in the barrier pool, 12 efficiency
+///   cores more in rayon's): the kernel is faster than the matrix products of Accelerate at every
+///   size. A bidirectional input (the edit tagger) 1.3 to 1.4 times at 128 queries, 1.4 to 1.7 at
+///   256, 1.5 to 1.9 at 512; a causal prefill of 128 to 512 queries 2.0 to 2.7 times; the windows
+///   of the audio tower 1.5 to 2.6 times; the Pinyin model's prefill and beam rows (`f16`) 2.7 to
+///   4.4 times. On the 6 threads of the barrier pool alone (inside `Device::with_context`, or with
+///   `CANDLE_NUM_THREADS` fixed: the wide plan is off) it is as fast as Accelerate at 256 and 512
+///   queries of a bidirectional input (1.0 to 1.1 times) and faster elsewhere; on one thread
+///   Accelerate is 1.7 to 3.4 times faster from 128 queries on;
+/// * [`Matmul::GemmAarch64`] (aarch64 Linux, 6 cores): the kernel is faster at every size, 1.7
+///   times at 47 queries, 1.8 to 2.8 times for the tagger at 128 to 512, 4.0 to 8.9 times with a
+///   causal mask, 3.7 to 5.9 times for the windows of the audio tower (`f16`: 2.2 to 8.2 times);
+/// * [`Matmul::Unmeasured`] has no measurement of the tiled kernel against its matrix products (the
+///   earlier kernel was slower than `gemm` from 256 queries on aarch64 Linux): the composed code
+///   from 256 queries, as a precaution.
+///
+/// `CHIME_CANDLE_CPU_ATTENTION=fused` or `composed` (read once) forces one route for every problem
+/// that the kernel supports, for an A/B comparison; anything else keeps the rule.
+#[must_use]
+pub const fn cpu_composed_from(matmul: Matmul) -> Option<usize> {
+    match matmul {
+        Matmul::AppleSilicon | Matmul::GemmAarch64 => None,
+        Matmul::Unmeasured => Some(256),
+    }
+}
+
+/// Whether the composed code is used instead of the fork's CPU kernel for `q_len` queries
+/// ([`cpu_composed_from`], or the route that `CHIME_CANDLE_CPU_ATTENTION` forces); the same for
+/// every float type, the composed route converts to `f32` as well.
+fn composed_beats_fused(q_len: usize) -> bool {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = FORCED.get_or_init(|| {
+        match std::env::var("CHIME_CANDLE_CPU_ATTENTION")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("composed") => Some(true),
+            Ok("fused") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(|| route_to_composed(q_len, Matmul::current()))
+}
+
+/// The rule of [`cpu_composed_from`] for the given platform.
+fn route_to_composed(q_len: usize, matmul: Matmul) -> bool {
+    cpu_composed_from(matmul).is_some_and(|from| q_len >= from)
 }
 
 /// Whether the fork's CPU attention kernel (`candle_nn::ops::sdpa` on the CPU) can run this
@@ -822,6 +911,82 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The rule of the CPU route, by platform and number of queries: the fork's kernel everywhere
+    /// it was measured (Apple silicon, aarch64 Linux), and on any other CPU the composed code from
+    /// 256 queries (a precaution: not measured). The same for every mask and float type.
+    #[test]
+    fn the_cpu_route_is_pinned_by_the_platform_and_the_number_of_queries() {
+        use Matmul::{AppleSilicon, GemmAarch64, Unmeasured};
+        assert_eq!(cpu_composed_from(AppleSilicon), None);
+        assert_eq!(cpu_composed_from(GemmAarch64), None);
+        assert_eq!(cpu_composed_from(Unmeasured), Some(256));
+        for matmul in [AppleSilicon, GemmAarch64, Unmeasured] {
+            for q_len in [1usize, 2, 12, 40, 47, 63, 64, 104, 128, 225, 255] {
+                assert!(
+                    !route_to_composed(q_len, matmul),
+                    "{q_len} queries ({matmul:?}) must stay on the kernel"
+                );
+            }
+            for q_len in [256usize, 257, 300, 512, 4096] {
+                assert_eq!(
+                    route_to_composed(q_len, matmul),
+                    cpu_composed_from(matmul).is_some(),
+                    "{q_len} queries ({matmul:?})"
+                );
+            }
+        }
+        // the platform of this build is one of the three, and is the one that the rule asks
+        let current = Matmul::current();
+        assert_eq!(
+            current == Matmul::AppleSilicon,
+            cfg!(all(target_vendor = "apple", target_arch = "aarch64"))
+        );
+        assert_eq!(
+            current == Matmul::GemmAarch64,
+            cfg!(all(not(target_vendor = "apple"), target_arch = "aarch64"))
+        );
+    }
+
+    /// `sdpa` on the CPU takes the route of the rule: where the rule says composed, the same bits
+    /// as `sdpa_composed`, elsewhere the fork's kernel (other bits: another order of summation).
+    #[test]
+    fn sdpa_on_the_cpu_takes_the_route_of_the_rule() {
+        if std::env::var_os("CHIME_CANDLE_CPU_ATTENTION").is_some() {
+            return; // a forced route: `tests/cpu_attention_route.rs`
+        }
+        let cpu = Device::Cpu;
+        let matmul = Matmul::current();
+        for (q_len, causal) in [(255usize, false), (256, false), (300, false), (300, true)] {
+            let case = Case {
+                b: 1,
+                hq: 4,
+                hkv: 2,
+                tq: q_len,
+                tk: q_len,
+                d: 64,
+            };
+            let (q, k, v) = make(&case, 21, DType::F32, &cpu);
+            let scale = 0.125;
+            let mask = if causal { Mask::Causal } else { Mask::None };
+            let routed = to_f32(&sdpa(&q, &k, &v, scale, mask).unwrap()).unwrap();
+            let by_composed = to_f32(&sdpa_composed(&q, &k, &v, scale, mask).unwrap()).unwrap();
+            let again = to_f32(&sdpa_composed(&q, &k, &v, scale, mask).unwrap()).unwrap();
+            assert_eq!(
+                by_composed, again,
+                "the composed code is not deterministic here"
+            );
+            let composed = route_to_composed(q_len, matmul);
+            assert_eq!(
+                routed == by_composed,
+                composed,
+                "{q_len} queries (causal: {causal})"
+            );
+            // and the two agree to rounding
+            let (max, _) = diff(&routed, &by_composed);
+            assert!(max < 1e-4, "{q_len} queries: {max}");
         }
     }
 
