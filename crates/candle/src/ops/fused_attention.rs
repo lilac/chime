@@ -22,7 +22,10 @@
 //!   attention splits the keys over 64 blocks ([`DecodeExclusion::LongCache`]). Its predicate is
 //!   [`decode_exclusion`]; its switch `CHIME_CANDLE_FUSED_DECODE_ATTN` ([`DecodeSwitch`]) is `auto`
 //!   by default: the rewrite decoder (`f32`) takes it on every GPU, the voice decoder (`f16`) on
-//!   the GPUs with the neural accelerators only.
+//!   the GPUs with the neural accelerators only, and only its small decoder (the 0.6B pack): the
+//!   saving is the same 2 to 3 us a layer, 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and
+//!   1.7 to 2.9 % of the 3.1 to 3.3 ms step of the Pro decoder, which is below the 3 % line
+//!   ([`crate::ops::FusionPolicy::decode_attention`]; `1` forces the kernel for every engine).
 //!
 //! # The decode row and the pipelined loops
 //!
@@ -111,7 +114,9 @@ pub fn set_enabled(on: bool) {
 pub enum DecodeSwitch {
     /// The default: for `f16` activations (the voice decoder) the GPUs with the neural accelerators
     /// (the M5 family) take it and the others do not; for `f32` activations (the rewrite decoder)
-    /// every GPU does. The product replay of the voice engine
+    /// every GPU does. An engine whose policy leaves the attention to the switch
+    /// ([`crate::ops::FusionPolicy::decode_attention`] off: the Pro voice decoder) takes it under
+    /// [`DecodeSwitch::On`] only. The product replay of the voice engine
     /// (`golden/voice/real_engine/product_*.json`, the worker over the candle engine) is the same
     /// with and without the kernel on the first, and moves one transcript of the 0.6B pack on the
     /// others (`mixed_codeswitch_02`, a near tie that the rounding of the attention in `f16`
@@ -147,7 +152,9 @@ fn parse_switch(value: Option<&str>) -> DecodeSwitch {
 /// The path is only offered to a block whose policy fuses the products of one row
 /// ([`crate::ops::FusionPolicy::one_row`]: the voice decoder; the rewrite decoder, which has no
 /// block, asks for it whenever it decodes one token), so that `CHIME_CANDLE_ONE_ROW=0` is the
-/// composed step of the earlier versions, attention included, and the Pinyin engine never takes it.
+/// composed step of the earlier versions, attention included, and the Pinyin engine never takes
+/// it; and, unless this says [`DecodeSwitch::On`], only to a block whose policy takes it by
+/// default ([`crate::ops::FusionPolicy::decode_attention`]).
 #[must_use]
 pub fn decode_switch() -> DecodeSwitch {
     if let Some(scoped) = DECODE_SCOPED.get() {

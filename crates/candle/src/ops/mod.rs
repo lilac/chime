@@ -43,9 +43,10 @@
 //! shape).
 //!
 //! The decode step of a single sequence has the attention of a layer in one dispatch as well
-//! (`fused_attention::apply_decode`, asked for by a block with [`FusionPolicy::one_row`] and by
-//! the rewrite decoder): 5 dispatches per layer with the products above. The attention ops are not
-//! part of the policy otherwise: each has a process wide switch of its own
+//! (`fused_attention::apply_decode`, asked for by a block with [`FusionPolicy::one_row`], by
+//! default when [`FusionPolicy::decode_attention`] says so (the Pro voice decoder leaves it to the
+//! switch), and by the rewrite decoder): 5 dispatches per layer with the products above. The
+//! attention ops are not part of the policy otherwise: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
 //! and the fused code in one process. Kernels that need `unsafe` would live here, with a `SAFETY`
 //! comment and a test.
@@ -558,6 +559,14 @@ pub struct FusionPolicy {
     /// for ([`Self::decode`]). Without it a product of one row is the composed code, whatever the
     /// other fields say: the ranges of [`FusedRows`] start at two rows or more.
     pub one_row: bool,
+    /// Whether an engine with [`Self::one_row`] takes the whole attention of its decode step in
+    /// ONE dispatch in the `auto` setting of `CHIME_CANDLE_FUSED_DECODE_ATTN` (every constructor
+    /// says yes). The one dispatch saves about 2 to 3 us per layer, a share of the step that is
+    /// worth the 3 % line for the small decoders only: an engine whose step is long enough that
+    /// the saving is below that line says `false` ([`Self::with_decode_attention`]) and takes the
+    /// two dispatches of `attend_raw` unless the switch is set to `1`, which forces the one
+    /// dispatch (`0` turns it off for every engine).
+    pub decode_attention: bool,
 }
 
 impl FusionPolicy {
@@ -570,6 +579,7 @@ impl FusionPolicy {
             gate_up: true,
             residual: true,
             one_row: false,
+            decode_attention: true,
         }
     }
 
@@ -581,6 +591,7 @@ impl FusionPolicy {
             gate_up: false,
             residual: false,
             one_row: false,
+            decode_attention: true,
         }
     }
 
@@ -589,6 +600,16 @@ impl FusionPolicy {
     pub const fn with_one_row(self, on: bool) -> Self {
         Self {
             one_row: on,
+            ..self
+        }
+    }
+
+    /// This policy with the one dispatch decode attention in the `auto` setting of the switch
+    /// (`on`) or only where the switch forces it (see [`Self::decode_attention`]).
+    #[must_use]
+    pub const fn with_decode_attention(self, on: bool) -> Self {
+        Self {
+            decode_attention: on,
             ..self
         }
     }
@@ -624,6 +645,7 @@ impl FusionPolicy {
                     gate_up: all || has("gate_up"),
                     residual: all || has("residual"),
                     one_row: has("one_row"),
+                    decode_attention: true,
                 }
             }
         }
@@ -1071,7 +1093,7 @@ mod tests {
                 norm_linear: false,
                 gate_up: true,
                 residual: true,
-                one_row: false
+                ..FusionPolicy::none()
             }
         );
         assert_eq!(FusionPolicy::parse("bogus"), FusionPolicy::none());
@@ -1089,6 +1111,22 @@ mod tests {
                 one_row: true,
                 ..FusionPolicy::none()
             }
+        );
+        // the one dispatch decode attention is the engine's choice, never the environment's list:
+        // every parse says what the engines' default is
+        for value in ["", "0", "all", "gate_up", "bogus", "all,one_row"] {
+            assert!(FusionPolicy::parse(value).decode_attention, "{value:?}");
+        }
+        assert!(
+            !FusionPolicy::all()
+                .with_decode_attention(false)
+                .decode_attention
+        );
+        assert_eq!(
+            FusionPolicy::all()
+                .with_decode_attention(false)
+                .with_decode_attention(true),
+            FusionPolicy::all()
         );
     }
 }

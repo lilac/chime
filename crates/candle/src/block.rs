@@ -39,9 +39,11 @@
 //! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
 //! and the layer handle of the KV owner takes the whole attention (q / k norm, rotation, cache
 //! write, attention) in ONE dispatch ([`LayerAttend::attend_decode`], which the block asks for
-//! first; with `CHIME_CANDLE_FUSED_DECODE_ATTN=0` the handle takes the two dispatches of
-//! `attend_raw`): **5 dispatches per layer** (6 with the two-dispatch attention, 12 composed; 7
-//! with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
+//! first, unless the policy leaves it to the switch ([`FusionPolicy::decode_attention`]: the Pro
+//! voice decoder) and the switch does not force it; with `CHIME_CANDLE_FUSED_DECODE_ATTN=0` the
+//! handle takes the two dispatches of `attend_raw`): **5 dispatches per layer** (6 with the
+//! two-dispatch attention, 12 composed; 7 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the
+//! accelerators).
 
 use crate::{
     attn::{LayerAttend, RawQkv},
@@ -50,9 +52,10 @@ use crate::{
     lora::{BlockLoras, LoraStack},
     norm::{add_rms_norm, rms_norm, rms_norm_heads},
     ops::{
-        FusionPolicy, linear_residual, linear_residual_decode, norm_product_is_safe,
-        rms_norm_gate_up_swiglu, rms_norm_gate_up_swiglu_decode, rms_norm_linear,
-        rms_norm_linear_decode,
+        FusionPolicy,
+        fused_attention::{self, DecodeSwitch},
+        linear_residual, linear_residual_decode, norm_product_is_safe, rms_norm_gate_up_swiglu,
+        rms_norm_gate_up_swiglu_decode, rms_norm_linear, rms_norm_linear_decode,
     },
     quant::{Linear, QuantSpec},
     rope::{RopeTables, RowPositions, rope_rows},
@@ -342,6 +345,7 @@ impl Qwen3Block {
             gate_up: self.fusion.gate_up && self.norm_safety.gate_up,
             residual: self.fusion.residual,
             one_row: self.fusion.one_row,
+            decode_attention: self.fusion.decode_attention,
         }
     }
 
@@ -531,8 +535,13 @@ impl Qwen3Block {
             };
             // The decode step of a single sequence (the policy of the engines that decode one,
             // `FusionPolicy::decode`) asks for the whole attention in ONE dispatch first; the owner
-            // decides whether the step is one that it takes (`LayerAttend::attend_decode`).
-            if self.fusion.one_row {
+            // decides whether the step is one that it takes (`LayerAttend::attend_decode`). An
+            // engine whose step is too long for that dispatch to be worth the 3 % line
+            // (`FusionPolicy::decode_attention`) asks only when the switch forces it.
+            if self.fusion.one_row
+                && (self.fusion.decode_attention
+                    || fused_attention::decode_switch() == DecodeSwitch::On)
+            {
                 fused = attend.attend_decode(&raw)?;
             }
             if fused.is_none() {
@@ -1951,6 +1960,97 @@ mod tests {
                 "{}: {ran} kernels, expected {first} or {last}",
                 crate::device::name(&device)
             );
+        }
+    }
+
+    /// An engine whose policy leaves the decode attention to the switch (`decode_attention` off:
+    /// the Pro voice decoder, whose step is too long for the saved dispatch to be worth the 3 %
+    /// line) takes the two dispatches by default and the one dispatch only where the switch
+    /// forces it; `0` turns it off for every engine, and the policy of the Pinyin engine never
+    /// asks. The answers agree with the composed code either way.
+    #[test]
+    fn an_engine_that_leaves_the_decode_attention_to_the_switch_takes_it_only_when_forced() {
+        use crate::ops::{
+            fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+            qk_rope_append,
+        };
+        assert!(
+            FusionPolicy::all().decode_attention,
+            "every constructor says yes"
+        );
+        assert!(FusionPolicy::none().decode_attention);
+        assert!(FusionPolicy::decode().decode_attention);
+        assert!(FusionPolicy::parse("all,one_row").decode_attention);
+        assert!(
+            !FusionPolicy::decode()
+                .with_decode_attention(false)
+                .decode_attention
+        );
+        for device in devices() {
+            let mut raw = layer_raw("l", true, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, _) = inputs(5, 5, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let on_gpu = device.is_metal() && qk_rope_append::enabled();
+            let mut reference: Option<Vec<Vec<f32>>> = None;
+            for (one_row, by_default, switch, takes) in [
+                (true, true, DecodeSwitch::On, true),
+                (true, false, DecodeSwitch::On, true),
+                (true, true, DecodeSwitch::Off, false),
+                (true, false, DecodeSwitch::Off, false),
+                (true, false, DecodeSwitch::Auto, false),
+                // the policy of the Pinyin engine asks for nothing, forced or not
+                (false, true, DecodeSwitch::On, false),
+                (false, false, DecodeSwitch::On, false),
+            ] {
+                let _scoped = scoped_decode_switch(switch);
+                block.set_fusion(
+                    FusionPolicy::all()
+                        .with_one_row(one_row)
+                        .with_decode_attention(by_default),
+                );
+                assert_eq!(block.effective_fusion().decode_attention, by_default);
+                let mut arena = KvArena::new(shape, 16, &device).unwrap();
+                let (mut ran, mut ys) = (0, Vec::new());
+                // a prefill of 3 tokens, then two decode tokens
+                for (from, to) in [(0usize, 3usize), (3, 4), (4, 5)] {
+                    let x = x_all.narrow(1, from, to - from).unwrap();
+                    let pos = rope.offset(from, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let step = arena.begin(to - from).unwrap();
+                    let before = fused_attention::decode_calls();
+                    let y = block
+                        .forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                        .unwrap();
+                    ran += fused_attention::decode_calls() - before;
+                    arena.commit(step).unwrap();
+                    ys.push(to_f32(&y).unwrap());
+                }
+                let name = format!(
+                    "{}: one row {one_row}, engine default {by_default}, switch {switch:?}",
+                    crate::device::name(&device)
+                );
+                assert_eq!(ran, 2 * usize::from(takes && on_gpu), "{name}: kernels run");
+                match &reference {
+                    None => reference = Some(ys),
+                    Some(first) => {
+                        for (t, (a, b)) in first.iter().zip(&ys).enumerate() {
+                            assert_close(&format!("{name}, chunk {t}"), a, b);
+                        }
+                    }
+                }
+            }
         }
     }
 
