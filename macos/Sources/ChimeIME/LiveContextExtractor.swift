@@ -25,6 +25,7 @@ public final class LiveContextExtractor {
 
     private var lastSampleAt: TimeInterval = 0
     private var lastWindowTitle: String = ""
+    private var lastFocusedSnapshotHash: Int = 0
     private var lastAppName: String = ""
     private var axInFlight: Bool = false
     private var pendingActivateWork: DispatchWorkItem?
@@ -82,13 +83,21 @@ public final class LiveContextExtractor {
                 let pid = frontApp.processIdentifier
                 axInFlight = true
                 Self.axQueue.async { [weak self] in
-                    let title = Self.readWindowTitleOffMain(pid: pid)
+                    let sample = Self.readFocusedContextOffMain(pid: pid)
                     DispatchQueue.main.async {
                         guard let self else { return }
                         self.axInFlight = false
-                        if let title, !title.isEmpty, title != self.lastWindowTitle {
+                        guard !IsSecureEventInputEnabled() else { return }
+                        if let title = sample.windowTitle, !title.isEmpty, title != self.lastWindowTitle {
                             self.lastWindowTitle = title
                             sink(title)
+                        }
+                        if let snippet = sample.focusedSnippet, !snippet.isEmpty {
+                            let h = snippet.hashValue
+                            if h != self.lastFocusedSnapshotHash {
+                                self.lastFocusedSnapshotHash = h
+                                sink(snippet)
+                            }
                         }
                     }
                 }
@@ -96,36 +105,119 @@ public final class LiveContextExtractor {
         }
     }
 
-    private nonisolated static func readWindowTitleOffMain(pid: pid_t) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    private struct OffMainAXSample: Sendable {
+        let windowTitle: String?
+        let focusedSnippet: String?
+    }
+
+    private nonisolated static func readFocusedContextOffMain(pid: pid_t) -> OffMainAXSample {
+        guard AXIsProcessTrusted() else {
+            return OffMainAXSample(windowTitle: nil, focusedSnippet: nil)
+        }
         let appEl = AXUIElementCreateApplication(pid)
         // Strict 80 ms messaging timeout so a busy/unresponsive client never stalls the utility
         // queue or accumulates AX requests.
         AXUIElementSetMessagingTimeout(appEl, 0.08)
+
+        var windowTitle: String?
+        var docHint: String?
         var winRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
+        if AXUIElementCopyAttributeValue(
             appEl,
             kAXFocusedWindowAttribute as CFString,
             &winRef
         ) == .success,
             let winRef,
             CFGetTypeID(winRef) == AXUIElementGetTypeID()
-        else {
-            return nil
+        {
+            let winEl = unsafeDowncast(winRef, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(winEl, 0.08)
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(
+                winEl,
+                kAXTitleAttribute as CFString,
+                &titleRef
+            ) == .success,
+                let title = titleRef as? String
+            {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.count >= 2 && trimmed.count <= 240 {
+                    windowTitle = trimmed
+                }
+            }
+            var docRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(
+                winEl,
+                kAXDocumentAttribute as CFString,
+                &docRef
+            ) == .success,
+                let doc = docRef as? String
+            {
+                let trimmed = doc.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.count >= 2 && trimmed.count <= 240 {
+                    docHint = trimmed
+                }
+            }
         }
-        let winEl = unsafeDowncast(winRef, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(winEl, 0.08)
-        var titleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            winEl,
-            kAXTitleAttribute as CFString,
-            &titleRef
+
+        // Read focused element tail text ONLY when strictly non-secure so L1 Working Memory sees
+        // active domain entities (`Open Library`, `ISBN`, `RFC`, `Claude Haiku`, `Synapse`, ...)
+        // in editors, browsers, and terminals without ever touching password fields.
+        var focusedParts: [String] = []
+        if let docHint {
+            focusedParts.append(docHint)
+        }
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            appEl,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
         ) == .success,
-            let title = titleRef as? String
-        else {
-            return nil
+            let focusedRef,
+            CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+        {
+            let el = unsafeDowncast(focusedRef, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(el, 0.08)
+            var roleRef: CFTypeRef?
+            var subroleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+            _ = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef)
+            let role = (roleRef as? String) ?? ""
+            let subrole = (subroleRef as? String) ?? ""
+            let isSecure = role.localizedCaseInsensitiveContains("secure")
+                || subrole.localizedCaseInsensitiveContains("secure")
+                || subrole.localizedCaseInsensitiveContains("password")
+            if !isSecure {
+                var selRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(
+                    el,
+                    kAXSelectedTextAttribute as CFString,
+                    &selRef
+                ) == .success,
+                    let sel = selRef as? String
+                {
+                    let trimmed = sel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.count >= 2 {
+                        focusedParts.append(String(trimmed.suffix(400)))
+                    }
+                }
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(
+                    el,
+                    kAXValueAttribute as CFString,
+                    &valRef
+                ) == .success,
+                    let val = valRef as? String
+                {
+                    let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.count >= 2 {
+                        focusedParts.append(String(trimmed.suffix(1200)))
+                    }
+                }
+            }
         }
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.count >= 2 && trimmed.count <= 240) ? trimmed : nil
+
+        let focusedSnippet = focusedParts.isEmpty ? nil : focusedParts.joined(separator: "\n")
+        return OffMainAXSample(windowTitle: windowTitle, focusedSnippet: focusedSnippet)
     }
 }

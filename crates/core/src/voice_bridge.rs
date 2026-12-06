@@ -29,15 +29,21 @@ impl ChimeEngine {
     ///    editor's `surrounding_text`, and
     /// 3. The session's short rolling context tail.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn voice_bias_prompt_with_context(
         &self,
-        _session_id: u64,
+        session_id: u64,
         surrounding_text: &str,
         _now_epoch_secs: u64,
     ) -> String {
         if !self.config.voice.context_biasing {
             return String::new();
         }
+        let app_id = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map_or("", |s| s.app_bundle_id.as_str());
         // 1. Pre-speech Pass 1 context (Line 1): ONLY high-information entities currently visible
         //    in the focused document (`surrounding_text`) plus the newest RAM-only live screen /
         //    window / clipboard entities (`live_context_entities`, 10-min TTL). Never dump stale
@@ -61,8 +67,13 @@ impl ChimeEngine {
         //    `瘦金体`, `基座`). `--voice-worker` keeps this line completely out of Pass 1 (zero
         //    prompt bloat / hijack) and indexes it into `PhoneticMemoryIndex` in `< 0.5 ms` for
         //    unified Pass 1 -> Pass 2 phonetic RAG.
+        let raw_entities = self.user_store.all_lifetime_personal_entities(1400);
+        let weight_by_lower: HashMap<String, f32> = raw_entities
+            .iter()
+            .map(|(s, w)| (s.to_ascii_lowercase(), *w))
+            .collect();
         let mut memory_scored: Vec<(f32, String)> = Vec::new();
-        for (surface, weight) in self.user_store.all_lifetime_personal_entities(1400) {
+        for (surface, weight) in raw_entities {
             let char_cnt = surface.chars().count();
             let is_cjk = (2..=6).contains(&char_cnt)
                 && surface
@@ -73,10 +84,37 @@ impl ChimeEngine {
             if !is_cjk && !is_ascii_entity {
                 continue;
             }
+            let app_cnt = self.user_store.app_affinity_count(app_id, &surface);
             if is_cjk && ((char_cnt == 2 && weight < 3.0) || (char_cnt == 3 && weight < 2.0)) {
                 continue;
             }
+            // Information-theoretic homophone-dominance guard: never inject a global 2-char CJK
+            // habit (`文体`) into unconditional voice RAG when an exact homophone (`问题`) is >= 8x
+            // more common in general Chinese, UNLESS it is active in this app's L2 scene memory or
+            // live L1 screen context.
+            if is_cjk
+                && char_cnt == 2
+                && app_cnt < 2
+                && !live_entities.iter().any(|l| l == &surface)
+                && has_dominant_common_homophone(&self.lexicon, &surface)
+            {
+                continue;
+            }
             if is_ascii_entity {
+                // Reject single-trailing-lowercase-letter alphanumeric typos (`A100c` when `A100`
+                // exists with stronger verified habit weight).
+                if surface.len() >= 4
+                    && surface.bytes().last().is_some_and(|b| b.is_ascii_lowercase())
+                    && surface
+                        .as_bytes()
+                        .get(surface.len() - 2)
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    let stem = surface[..surface.len() - 1].to_ascii_lowercase();
+                    if weight_by_lower.get(&stem).is_some_and(|&sw| sw > weight) {
+                        continue;
+                    }
+                }
                 let has_digit = surface.bytes().any(|b| b.is_ascii_digit());
                 let upper_cnt = surface.bytes().filter(u8::is_ascii_uppercase).count();
                 let has_internal_upper = surface.bytes().skip(1).any(|b| b.is_ascii_uppercase());
@@ -89,7 +127,8 @@ impl ChimeEngine {
                 continue;
             }
             let surprisal = entity_information_score(&self.lexicon, &surface);
-            let score = surprisal * (1.0 + weight).ln().max(0.25);
+            let app_mult = if app_cnt >= 2 { 1.35 } else { 1.0 };
+            let score = surprisal * (1.0 + weight).ln().max(0.25) * app_mult;
             memory_scored.push((score, surface));
         }
         memory_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -271,40 +310,29 @@ impl ChimeEngine {
         }
     }
 
-    /// Records a finalized voice dictation commit into the active session's rolling context,
-    /// short-window correction tracker, AND persistent lifetime personal entity memory
-    /// (`user_store`) so high-information spoken terms enjoy the exact same long-range recall as
-    /// typed words.
+    /// Records a finalized voice dictation commit into the active session's ephemeral L1 rolling
+    /// context and short-window correction tracker.
+    ///
+    /// First-principles memory hygiene: unverified ASR outputs NEVER write directly into
+    /// persistent `user_habits` (`L3`). Otherwise ASR hallucinations (`IFC`, `NAPS`, `TestFly`,
+    /// `ISDN`, `轮训`) self-poison `user_habits` and loop straight back into Phonetic RAG.
+    /// Persistent `L3` memory is updated strictly by explicit keyboard commits and explicit user
+    /// corrections (`record_voice_correction`).
     pub fn record_voice_commit(&mut self, session_id: u64, committed: &str, now_epoch_secs: u64) {
         let trimmed = committed.trim();
         if trimmed.is_empty() {
             return;
         }
-        let mut app_id = String::new();
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-            app_id.clone_from(&sess.app_bundle_id);
             sess.record_emitted_text(trimmed);
             sess.last_voice_commit = Some((trimmed.to_string(), now_epoch_secs));
-        }
-        // Persist high-information entities from spoken text into unified SQLite lifetime memory,
-        // while refusing to auto-learn unverified lowercase ASCII OOV ASR hallucinations (such as
-        // `cineapps`, `cannap`, `cappies`, `safaray`) that would otherwise self-pollute `user_habits`!
-        let live_entities = self.active_live_entities();
-        for ent in extract_surrounding_entities(&self.lexicon, trimmed, 6) {
-            if is_unverified_ascii_oov_voice_token(&self.lexicon, &live_entities, &ent) {
-                continue;
-            }
-            if let Some(reading) = derive_entity_reading(&ent) {
-                self.user_store
-                    .record_commit(&reading, &ent, &app_id, now_epoch_secs);
-            }
         }
     }
 
     /// Unified closed-loop voice correction funnel invoked on pure-voice `[REPLACE]` repairs or
-    /// Selection-as-Replace overrides (`old_text -> new_text`). Extracts the minimal changed span
-    /// and promotes it directly into personal entity memory so subsequent utterances carry it in
-    /// context biasing automatically.
+    /// Selection-as-Replace overrides (`old_text -> new_text`). Extracts the minimal changed span,
+    /// demotes/purges the mistaken `old_span` from `user_habits`, and promotes `new_span` directly
+    /// into verified personal entity memory so subsequent utterances carry it automatically.
     pub fn record_voice_correction(
         &mut self,
         session_id: u64,
@@ -328,6 +356,13 @@ impl ChimeEngine {
         }
         let (old_span, new_span) = extract_correction_diff(old_text, new_text)?;
         let reading = derive_entity_reading(&new_span)?;
+        if !old_span.is_empty()
+            && old_span != new_span
+            && let Some(old_reading) = derive_entity_reading(&old_span)
+        {
+            self.user_store
+                .demote_or_purge_misrecognition(&old_reading, &old_span);
+        }
         // Direct user correction receives a 2x initial boost so it immediately surfaces in
         // `active_personal_entities` on the very next utterance, and records a cross-modal
         // preference (`old_span -> new_span`) in `user_store` when both spans are concise.
@@ -600,11 +635,40 @@ fn is_common_cjk_discourse_stopword(s: &str) -> bool {
     false
 }
 
+/// Returns `true` when `surface` has an exact-reading homophone in `core.imedict` that is at least
+/// `~8x` (`delta_lp >= 2.1`) more frequent in general Chinese (e.g. `问题` dominates `文体`), so
+/// injecting `surface` into global unconditional voice RAG would systematically hijack the far
+/// more common word outside its home app.
+fn has_dominant_common_homophone(lexicon: &Lexicon, surface: &str) -> bool {
+    let empty_overrides: HashMap<&str, &str> = HashMap::new();
+    let Some(py) = chime_lexicon::annotate_chinese_word(surface, &empty_overrides) else {
+        return false;
+    };
+    let syls: Vec<chime_phonetics::SyllableId> = py
+        .split_whitespace()
+        .filter_map(chime_phonetics::lookup_syllable)
+        .collect();
+    if syls.len() != surface.chars().count() {
+        return false;
+    }
+    let candidates = lexicon.lookup_exact(&syls);
+    let Some(self_lp) = candidates
+        .iter()
+        .find(|e| e.surface == surface)
+        .map(|e| e.log_prob)
+    else {
+        return false;
+    };
+    candidates
+        .iter()
+        .any(|e| e.surface != surface && e.log_prob - self_lp >= 2.1 && e.log_prob > -5.5)
+}
+
 /// Returns `true` when an OOV 2..=3 char CJK sequence is composed exclusively of ultra-frequent
 /// characters (e.g. `是要`, `给它`, `用的是`, `先发`, `做得`), using the lexicon's own single-char
 /// unigram probabilities rather than any hardcoded character list.
 fn is_low_surprisal_oov_composition(lexicon: &Lexicon, surface: &str) -> bool {
-    const HIGH_FREQ_CHAR_LOG_PROB: f32 = -4.35;
+    const HIGH_FREQ_CHAR_LOG_PROB: f32 = -5.45;
     let mut min_char_lp = f32::INFINITY;
     let mut single_buf = [0u8; 4];
     for ch in surface.chars() {
@@ -906,29 +970,6 @@ pub(crate) fn derive_entity_reading(surface: &str) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// Returns `true` when `ent` is an unverified ASCII OOV token from raw voice output (e.g.
-/// `cineapps`, `cannap`, `cappies`, `Phlour`, `Cilera`, `Ligan`, `safaray`) that is neither in
-/// `lexicon` nor in `live_entities` and lacks deliberate technical casing (ALLCAPS / CamelCase).
-/// Blocking these stops ASR hallucinations from self-polluting persistent `user_habits`.
-fn is_unverified_ascii_oov_voice_token(
-    lexicon: &Lexicon,
-    live_entities: &[String],
-    ent: &str,
-) -> bool {
-    if !ent.is_ascii() || !ent.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    let upper_cnt = ent.bytes().filter(u8::is_ascii_uppercase).count();
-    let internal_upper = ent.bytes().skip(1).any(|b| b.is_ascii_uppercase());
-    if upper_cnt >= 2 || internal_upper {
-        return false;
-    }
-    if live_entities.iter().any(|l| l.eq_ignore_ascii_case(ent)) {
-        return false;
-    }
-    lexicon.lookup_english(&ent.to_ascii_lowercase()).is_none()
-}
-
 fn ascii_consonant_skeleton(word: &str) -> String {
     let bytes: Vec<u8> = word
         .bytes()
@@ -1006,20 +1047,78 @@ fn ascii_levenshtein(a: &str, b: &str) -> usize {
 
 fn find_ascii_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option<String> {
     let target_lower = typed_word.to_ascii_lowercase();
+    let is_short_acronym = typed_word.len() == 3
+        && typed_word.bytes().all(|b| b.is_ascii_uppercase());
     let target_skel = ascii_consonant_skeleton(&target_lower);
-    if target_skel.len() < 2 {
+    if !is_short_acronym && target_skel.len() < 2 {
         return None;
     }
-    for tok in voice_text
+
+    // Collect single ASCII alphabetic tokens PLUS adjacent 2-token pairs (e.g. `C NAPS` -> `CNAPS`
+    // for `Synapse`, `Z Maps` -> `ZMaps`) so space-split ASR misrecognitions are captured cleanly.
+    let raw_tokens: Vec<&str> = voice_text
         .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| w.len() >= 4)
-    {
-        let tok_lower = tok.to_ascii_lowercase();
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut candidates: Vec<(String, String)> = Vec::with_capacity(raw_tokens.len() * 2);
+    for &tok in &raw_tokens {
+        if tok.len() >= 2 {
+            candidates.push((tok.to_string(), tok.to_ascii_lowercase()));
+        }
+    }
+    for pair in raw_tokens.windows(2) {
+        if pair[0].len() <= 3 && pair[1].len() >= 2 && pair[0].len() + pair[1].len() >= 4 {
+            let display = format!("{} {}", pair[0], pair[1]);
+            // Standalone English letter "C" before a consonant is pronounced /siː/ (`s`), not /k/.
+            let p0 = if pair[0].eq_ignore_ascii_case("c") {
+                "si"
+            } else {
+                pair[0]
+            };
+            let merged = format!("{p0}{}", pair[1]).to_ascii_lowercase();
+            candidates.push((display, merged));
+        }
+    }
+
+    for (display, tok_lower) in candidates {
         if tok_lower == target_lower {
             continue;
         }
+        // 1. Short 3-letter uppercase acronyms (`IFC`/`FC` -> `RFC`, `ISDN` -> `ISBN`)
+        if is_short_acronym {
+            let is_upper_tok = display
+                .bytes()
+                .filter(u8::is_ascii_alphabetic)
+                .all(|b| b.is_ascii_uppercase());
+            if is_upper_tok
+                && (2..=4).contains(&tok_lower.len())
+                && ascii_levenshtein(&tok_lower, &target_lower) == 1
+            {
+                return Some(display);
+            }
+            continue;
+        }
+        if tok_lower.len() < 4 {
+            continue;
+        }
+        // 2. Shared >= 5-char prefix on compound technical words (`TestFly` -> `TestFlight`)
+        if target_lower.len() >= 7
+            && tok_lower.len() >= 6
+            && tok_lower.as_bytes()[..5] == target_lower.as_bytes()[..5]
+            && ascii_levenshtein(&tok_lower, &target_lower) <= 4
+        {
+            return Some(display);
+        }
         let tok_skel = ascii_consonant_skeleton(&tok_lower);
-        if tok_skel.len() < 2 || tok_skel.as_bytes()[0] != target_skel.as_bytes()[0] {
+        if tok_skel.len() < 2 {
+            continue;
+        }
+        let same_onset = tok_skel.as_bytes()[0] == target_skel.as_bytes()[0]
+            || matches!(
+                (tok_skel.as_bytes()[0], target_skel.as_bytes()[0]),
+                (b'c' | b'z', b's') | (b's', b'c' | b'z')
+            );
+        if !same_onset {
             continue;
         }
         let skel_dist = ascii_levenshtein(&tok_skel, &target_skel);
@@ -1030,21 +1129,21 @@ fn find_ascii_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option
             && (target_skel.len() >= 4 || char_dist <= 4);
         if exact_long_skel || (skel_dist == 0 && char_dist <= 3) || (skel_dist <= 1 && char_dist <= 2)
         {
-            return Some(tok.to_string());
+            return Some(display);
         }
     }
     None
 }
 
 /// Returns the misheard span inside `voice_text` when `typed_word` (either a 2..=6 char CJK word
-/// or a 4..=24 char ASCII technical entity typed by keyboard / re-spoken shortly after a voice
+/// or a 3..=24 char ASCII technical entity typed by keyboard / re-spoken shortly after a voice
 /// commit) phonetically matches a different span inside `voice_text` (e.g. `受精体` -> `瘦金体`,
-/// `cineapps`/`Cinaps` -> `Synapse`, `Phlour`/`Flare` -> `Fluor`, `Cilera`/`Celia` -> `Cilia`,
-/// `Ligan`/`Ligang` -> `ligand`).
+/// `cineapps`/`C NAPS` -> `Synapse`, `IFC`/`FC` -> `RFC`, `ISDN` -> `ISBN`, `TestFly` ->
+/// `TestFlight`, `Phlour` -> `Fluor`, `Cilera` -> `Cilia`, `Ligan` -> `ligand`).
 pub(crate) fn find_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option<String> {
     let trimmed = typed_word.trim();
     if trimmed.is_ascii()
-        && (4..=24).contains(&trimmed.len())
+        && (3..=24).contains(&trimmed.len())
         && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
     {
         return find_ascii_phonetic_repair_span(voice_text, trimmed);

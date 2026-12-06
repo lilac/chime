@@ -28,12 +28,13 @@ pub use model::{
 };
 pub use prompt::{
     FollowUpTurn, REWRITE_SYSTEM_PROMPT, SELECTION_INTENT_INSTRUCTION,
-    VOICE_SELF_REPAIR_INSTRUCTION, build_qwen3_chatml_prompt, compute_max_tokens,
-    format_selection_intent_input, format_voice_self_repair_input, has_repetition_loop,
-    strip_conversational_wrapper,
+    VOICE_SELF_REPAIR_INSTRUCTION, VOICE_UNIFIED_POLISH_INSTRUCTION, build_qwen3_chatml_prompt,
+    compute_max_tokens, format_selection_intent_input, format_voice_self_repair_input,
+    format_voice_unified_polish_input, has_repetition_loop, strip_conversational_wrapper,
 };
 pub use worker::{
     DEFAULT_IDLE_EXIT_SECS, InboundRewriteCommand, OutboundRewriteEvent, VoiceRepairRpcRequest,
     VoiceRepairRpcResponse, default_repair_socket_path, run_worker_main,
     try_remote_selection_intent_gate, try_remote_voice_repair_gate,
+    try_remote_voice_unified_polish,
 };

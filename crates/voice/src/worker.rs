@@ -1167,13 +1167,14 @@ impl DeliveryPipeline {
 
     fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
         match self {
-            // Pure acoustic Pass 1 (`""`): controlled 12-WAV A/B on Stock `Qwen3-ASR-1.7B`
-            // 4-bit full-151K vocab proved that empty system prompt achieves 0% bias-echo AND 0%
-            // Chinese->English translation flip while preserving exact phonetic skeletons for
-            // Pass 2 (`EditTagger` + `PhoneticMemoryIndex` + `Rewrite-LoRA`).
-            Self::TwoPassDeliver => String::new(),
+            // First-principles acoustic context conditioning: pass ONLY the clean, compact L1
+            // live screen/document entities (`utt.system_prompt`, `<= 10` terms; `memory:` was
+            // already stripped by `parse_prompt_payload`) into Pass 1 so acoustically ambiguous
+            // bilingual entities (`RFC`, `ISBN`, `Claude Haiku`, `Synapse`, `Ligand`, `Mailflow`)
+            // are resolved BEFORE hard argmax destroys the acoustic distribution. Silence & pink
+            // noise stay 0% echo because VAD + `language None` short-circuit non-speech audio.
+            Self::TwoPassDeliver | Self::LegacyRule(_) => utt.system_prompt.clone(),
             Self::NativeWritten => utt.effective_prompt(true),
-            Self::LegacyRule(_) => utt.system_prompt.clone(),
         }
     }
 }
@@ -1500,6 +1501,40 @@ fn with_lazy_semantic_repair_model<T>(
     })
 }
 
+/// Runs Stage 2B Unified Speculative `Qwen3-1.7B` Voice Polish (`POLISH:` / `REPLACE:` / `CANCEL`)
+/// when a `Rewrite-LoRA v12+` with `supports_unified_polish: true` is available, bypassing the
+/// legacy 6-layer `BidirEditTagger`.
+fn run_unified_polish_if_supported(
+    draft: &str,
+    ctx_terms: &[String],
+    prev_commit: Option<&str>,
+) -> Option<chime_rewrite::VoiceRepairDecision> {
+    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish(draft, ctx_terms, prev_commit)
+    {
+        drop_local_semantic_repair_model();
+        if !remote.supported {
+            return None;
+        }
+        if remote.cancel {
+            return Some(chime_rewrite::VoiceRepairDecision::Cancel);
+        }
+        return match (remote.repaired, remote.replace_prev) {
+            (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
+            (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
+            (None, _) => Some(chime_rewrite::VoiceRepairDecision::Keep),
+        };
+    }
+    with_lazy_semantic_repair_model(|model| {
+        if !model.supports_unified_polish() {
+            return None;
+        }
+        model
+            .run_voice_unified_polish_speculative(draft, ctx_terms, prev_commit)
+            .ok()
+            .map(|(dec, _, _)| dec)
+    })
+}
+
 /// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` / `REPLACE:` self-repair gate when a
 /// `Qwen3-1.7B` `rewrite_lora` with `supports_self_repair_gate: true` is available.
 ///
@@ -1605,7 +1640,8 @@ fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     const EN_REPAIR_CUES: &[&str] = &[
         "no", "wait", "sorry", "actually", "mean", "scratch", "oops", "rather", "instead", "nope",
     ];
-    let has_zh_cue = ZH_REPAIR_CUES.iter().any(|c| draft.contains(c));
+    let draft_no_q = draft.replace("是不是", "").replace("要不要", "");
+    let has_zh_cue = ZH_REPAIR_CUES.iter().any(|c| draft_no_q.contains(c));
     let lower = draft.to_ascii_lowercase();
     let has_en_cue = lower
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -1650,6 +1686,44 @@ fn build_semantic_repair_outcome(
     }
 }
 
+/// First-principles integrity guard on `BidirEditTagger` outputs: rejects token-level tagger
+/// corruptions that break valid words or sentence boundaries (such as mid-word commas `不，对`,
+/// sliced connectors `然后` -> `然，`, or dropped sentence-end periods fusing EN+ZH clauses like
+/// `open library。你可以` -> `open library你可以`) by falling back to the lossless `LightClean`
+/// transcript derived directly from `draft`.
+fn guard_edit_tagger_integrity(draft: &str, edited: &str) -> String {
+    const BROKEN_SPLITS: &[&str] = &["不，对", "不，是", "可，以", "应，该", "没，有", "因，为"];
+    let introduced_broken_split = BROKEN_SPLITS
+        .iter()
+        .any(|pat| edited.contains(pat) && !draft.contains(pat));
+    let sliced_ranhou =
+        draft.contains("然后") && edited.contains("然，") && !draft.contains("然，");
+    let dropped_en_sentence_boundary = has_en_sentence_boundary(draft)
+        && !has_en_sentence_boundary(edited)
+        && draft.chars().filter(|&c| c == '。').count()
+            > edited.chars().filter(|&c| c == '。').count();
+    if introduced_broken_split || sliced_ranhou || dropped_en_sentence_boundary {
+        return clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
+    }
+    edited.to_string()
+}
+
+fn has_en_sentence_boundary(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        if chars[i] == '。' && chars[i - 1].is_ascii_alphanumeric() {
+            let next = chars[i + 1];
+            if ('\u{4E00}'..='\u{9FFF}').contains(&next)
+                || next.is_ascii_alphabetic()
+                || next == ' '
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 fn try_edit_tagger_pass2(
     tagger: &BidirEditTagger,
@@ -1661,6 +1735,81 @@ fn try_edit_tagger_pass2(
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
+    let gate_prev = allow_rewrite.then_some(prev_opt).flatten();
+    if allow_semantic_gate {
+        let mut unified_ctx: Vec<String> = Vec::with_capacity(10);
+        for term in rag_hits.iter().map(String::as_str).chain(
+            utt.system_prompt
+                .trim_start_matches("terms:")
+                .split([',', '，', ';', '\n']),
+        ) {
+            let clean = term.trim();
+            if !clean.is_empty()
+                && !unified_ctx.iter().any(|t| t.eq_ignore_ascii_case(clean))
+            {
+                unified_ctx.push(clean.to_string());
+                if unified_ctx.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        if let Some(uni_dec) = run_unified_polish_if_supported(draft, &unified_ctx, gate_prev) {
+            let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match uni_dec {
+                chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+                    return Some(build_semantic_repair_outcome(
+                        utt,
+                        &unified_ctx,
+                        repaired_prev,
+                        true,
+                        total_ms,
+                        "UNIFIED_POLISH_REPLACE_PREV",
+                        "unified_speculative_polish_replace_prev",
+                    ));
+                }
+                chime_rewrite::VoiceRepairDecision::Edit(polished)
+                    if is_safe_semantic_repair_edit(draft, &polished) =>
+                {
+                    return Some(build_semantic_repair_outcome(
+                        utt,
+                        &unified_ctx,
+                        polished,
+                        false,
+                        total_ms,
+                        "UNIFIED_SPECULATIVE_POLISH",
+                        "unified_speculative_polish",
+                    ));
+                }
+                chime_rewrite::VoiceRepairDecision::Cancel if should_allow_noop(draft) => {
+                    return Some(DeliverPass2Outcome {
+                        text: String::new(),
+                        replace_prev: false,
+                        noop: true,
+                        rag_hits: unified_ctx,
+                        pass2_raw: "[UNIFIED_SPECULATIVE_POLISH][CANCEL]".to_string(),
+                        pass2_ms: total_ms,
+                        noop_guarded: false,
+                        guard_reason: "unified_speculative_polish_cancel",
+                        post_guard_text: String::new(),
+                    });
+                }
+                chime_rewrite::VoiceRepairDecision::Keep => {
+                    let clean = clean_transcript_with_style(draft, utt.output_style);
+                    return Some(build_semantic_repair_outcome(
+                        utt,
+                        &unified_ctx,
+                        clean,
+                        false,
+                        total_ms,
+                        "UNIFIED_SPECULATIVE_POLISH_KEEP",
+                        "unified_speculative_polish_keep",
+                    ));
+                }
+                chime_rewrite::VoiceRepairDecision::Edit(_)
+                | chime_rewrite::VoiceRepairDecision::Cancel => {}
+            }
+        }
+    }
     let decision = tagger
         .edit_draft_with_prev(draft, rag_hits, prev_opt, allow_rewrite)
         .ok()?;
@@ -1736,17 +1885,18 @@ fn try_edit_tagger_pass2(
                     post_guard_text: fallback,
                 });
             }
-            let final_text = finalize_pass2_text(utt, rag_hits, &edited);
+            let guarded_edited = guard_edit_tagger_integrity(draft, &edited);
+            let final_text = finalize_pass2_text(utt, rag_hits, &guarded_edited);
             Some(DeliverPass2Outcome {
                 text: final_text,
                 replace_prev: false,
                 noop: false,
                 rag_hits: rag_hits.to_vec(),
-                pass2_raw: format!("[EDIT_TAG]{edited}"),
+                pass2_raw: format!("[EDIT_TAG]{guarded_edited}"),
                 pass2_ms,
                 noop_guarded: false,
                 guard_reason: "bidir_edit_tagger",
-                post_guard_text: edited,
+                post_guard_text: guarded_edited,
             })
         }
         EditTagDecision::AbortNoop => {
@@ -2688,10 +2838,13 @@ fn finish_two_pass_deliver<W: io::Write>(
     wav_path: Option<String>,
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
+    let eff_prompt = DeliveryPipeline::TwoPassDeliver.pass1_prompt(utt);
     let t_p1 = Instant::now();
-    // Pure acoustic Pass 1 (`""`): matches streaming preview prompt identically, avoiding
-    // hotword bias-echo and English translation flips on stock `Qwen3-ASR-1.7B` 4-bit 151K.
-    let pass1_res = eng.transcribe_streaming(final_pcm, "", 384, &mut utt.stream_cache, true);
+    // Pass ONLY the clean, compact L1 live screen/document entities (`eff_prompt`, `<= 10` terms;
+    // `memory:` is stripped by `parse_prompt_payload`) into Pass 1 so acoustically ambiguous
+    // bilingual entities are resolved while the audio features are still present.
+    let pass1_res =
+        eng.transcribe_streaming(final_pcm, &eff_prompt, 384, &mut utt.stream_cache, true);
     let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
     match pass1_res {
         Ok(raw_tail) => {

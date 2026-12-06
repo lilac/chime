@@ -530,6 +530,45 @@ impl UserStore {
         }
     }
 
+    /// Demotes or purges a misrecognized surface from `user_habits` when the user explicitly
+    /// corrects it (`old_span -> new_span`), preventing ASR hallucinations or typos from
+    /// self-poisoning future Pinyin or Voice context biasing.
+    pub fn demote_or_purge_misrecognition(&mut self, reading: &str, surface: &str) {
+        if reading.is_empty() || surface.is_empty() {
+            return;
+        }
+        let should_purge = self
+            .habits
+            .get(&(reading, surface) as &dyn PairKeyRef)
+            .is_some_and(|h| h.commit_count <= 3 || h.weight <= 3.5);
+        if should_purge {
+            self.habits.remove(&(reading, surface) as &dyn PairKeyRef);
+            if let Some(list) = self.custom_words.get_mut(reading) {
+                list.retain(|(s, _)| s != surface);
+            }
+            if let Some(conn) = &self.conn
+                && let Ok(mut stmt) = conn
+                    .prepare_cached("DELETE FROM user_habits WHERE reading = ?1 AND surface = ?2")
+            {
+                let _ = stmt.execute(params![reading, surface]);
+            }
+        } else {
+            self.revert_commit(reading, surface);
+        }
+    }
+
+    /// Returns the observed commit count for `surface` inside `app_bundle_id` (`L2` scene memory).
+    #[must_use]
+    pub fn app_affinity_count(&self, app_bundle_id: &str, surface: &str) -> u32 {
+        if app_bundle_id.is_empty() || surface.is_empty() {
+            return 0;
+        }
+        self.app_affinity
+            .get(&(app_bundle_id, surface) as &dyn PairKeyRef)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Records that the user rejected `rejected` and chose `preferred` for `reading`.
     pub fn record_negative_feedback(&mut self, reading: &str, rejected: &str, preferred: &str) {
         if rejected == preferred || reading.is_empty() {
@@ -717,20 +756,36 @@ impl UserStore {
                 .get(&(app_bundle_id, surface) as &dyn PairKeyRef)
         {
             #[allow(clippy::cast_precision_loss)]
-            let app_bonus = (1.0 + app_cnt as f32).ln() * 0.45;
+            let app_bonus = ((1.0 + app_cnt as f32).ln() * 0.85).min(3.4);
             delta += app_bonus;
         }
 
         if let Some(entries) = self.negative_overrides.get(reading) {
             for (rej, pref, count) in entries {
                 if !(rej.chars().count() <= 1 && pref.chars().count() <= 1) {
+                    // L2 Scene Memory isolation: if the user strongly prefers `rej` inside the
+                    // current app (e.g. `问题` 50x in Ghostty vs `文体` 0x in Ghostty), dampen
+                    // cross-app negative feedback recorded in another app (e.g. Chrome) so domain
+                    // vocabularies never fight across apps.
+                    let scene_scale = if app_bundle_id.is_empty() {
+                        1.0_f32
+                    } else {
+                        let rej_app = self.app_affinity_count(app_bundle_id, rej);
+                        let pref_app = self.app_affinity_count(app_bundle_id, pref);
+                        if rej_app >= 3 && rej_app >= pref_app.saturating_mul(3) {
+                            0.25_f32
+                        } else {
+                            1.0_f32
+                        }
+                    };
                     #[allow(clippy::cast_precision_loss)]
-                    let pref_bonus = 1.45 + ((*count).min(6) as f32) * 0.75;
+                    let pref_bonus = (1.45 + ((*count).min(6) as f32) * 0.75) * scene_scale;
                     // Keep the negative penalty bounded so a single rejection demotes the
                     // rejected word below the preferred choice without banishing it off every
                     // candidate page (GitHub #49).
                     #[allow(clippy::cast_precision_loss)]
-                    let rej_penalty = (0.75 + ((*count).min(4) as f32) * 0.35).min(2.15);
+                    let rej_penalty =
+                        (0.75 + ((*count).min(4) as f32) * 0.35).min(2.15) * scene_scale;
                     if surface == pref {
                         delta += pref_bonus;
                     } else if surface == rej {

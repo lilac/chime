@@ -281,16 +281,25 @@ public final class ChimeInputController: IMKInputController {
             return false
         }
 
+        let isAsciiAlnum = (input.ascii >= 0x30 && input.ascii <= 0x39)
+            || (input.ascii >= 0x41 && input.ascii <= 0x5A)
+            || (input.ascii >= 0x61 && input.ascii <= 0x7A)
         let shouldQueryLeftContext: Bool = if secure || !input.shouldReadSurroundingContext {
             false
         } else {
             MainActor.assumeIsolated {
-                // Only read surrounding document text at the start of a fresh composition.
-                // Mid-composition (`hadMarkedPreedit == true`) left context never changes, and
-                // inline English mode does not use Chinese left context — skipping avoids 2 slow
-                // synchronous cross-process IMK XPC round-trips on every keystroke!
-                !ChimeEngineBridge.shared.hadMarkedPreedit(for: key)
-                    && !ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key)
+                // Read surrounding document text at the start of a fresh Chinese composition OR on
+                // the first alphanumeric keystroke of a new inline-English token (0 XPC mid-word!)
+                // so Pangu spacing strictly sees the true character before the cursor (never stale
+                // CJK after clicking/navigating into English text or after an existing space).
+                if ChimeEngineBridge.shared.hadMarkedPreedit(for: key) {
+                    return false
+                }
+                if ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key) {
+                    return isAsciiAlnum
+                        && !ChimeEngineBridge.shared.isMidInlineEnglishWord(controllerKey: key)
+                }
+                return true
             }
         }
 
@@ -299,12 +308,16 @@ public final class ChimeInputController: IMKInputController {
                 return nil
             }
             let sel = client.selectedRange()
-            guard sel.location != NSNotFound, sel.location > 0 else {
+            guard sel.location != NSNotFound else {
                 return nil
+            }
+            if sel.location == 0 {
+                // Explicitly clear stale `left_context` at start of field/line.
+                return ""
             }
             let takeLen = min(sel.location, 96)
             let range = NSRange(location: sel.location - takeLen, length: takeLen)
-            if let attr = client.attributedSubstring(from: range), !attr.string.isEmpty {
+            if let attr = client.attributedSubstring(from: range) {
                 return attr.string
             }
             return nil
@@ -330,11 +343,20 @@ public final class ChimeInputController: IMKInputController {
                 )
                 if toggled != nil {
                     isModeToggleToast = true
+                    ChimeEngineBridge.shared.setInInlineEnglishWord(controllerKey: key, value: false)
                 }
                 return toggled
             }
             guard type == .keyDown else {
                 return nil
+            }
+            if ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key) {
+                ChimeEngineBridge.shared.setInInlineEnglishWord(
+                    controllerKey: key,
+                    value: isAsciiAlnum
+                )
+            } else {
+                ChimeEngineBridge.shared.setInInlineEnglishWord(controllerKey: key, value: false)
             }
             if input.isControlPeriod {
                 isPunctToggleToast = true

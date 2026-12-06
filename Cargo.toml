@@ -4,7 +4,7 @@ default-members = ["crates/*", "apps/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.31.0"
+version = "0.32.0"
 authors = ["Tian Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -43,14 +43,14 @@ rstest = "0.29"
 tempfile = "3.27"
 
 # Workspace crates
-chime-mlx = { version = "0.31.0", path = "crates/mlx" }
-chime-phonetics = { version = "0.31.0", path = "crates/phonetics" }
-chime-lexicon = { version = "0.31.0", path = "crates/lexicon" }
-chime-neural = { version = "0.31.0", path = "crates/neural" }
-chime-decoder = { version = "0.31.0", path = "crates/decoder" }
-chime-core = { version = "0.31.0", path = "crates/core" }
-chime-voice = { version = "0.31.0", path = "crates/voice" }
-chime-rewrite = { version = "0.31.0", path = "crates/rewrite" }
+chime-mlx = { version = "0.32.0", path = "crates/mlx" }
+chime-phonetics = { version = "0.32.0", path = "crates/phonetics" }
+chime-lexicon = { version = "0.32.0", path = "crates/lexicon" }
+chime-neural = { version = "0.32.0", path = "crates/neural" }
+chime-decoder = { version = "0.32.0", path = "crates/decoder" }
+chime-core = { version = "0.32.0", path = "crates/core" }
+chime-voice = { version = "0.32.0", path = "crates/voice" }
+chime-rewrite = { version = "0.32.0", path = "crates/rewrite" }
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }

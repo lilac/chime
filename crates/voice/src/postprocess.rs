@@ -728,11 +728,87 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
 ///    leaving ordinary English prose (`one of them`, `two people`) completely untouched.
 #[must_use]
 pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
-    let dotted = normalize_spoken_dotted_numbers(input);
+    let acronyms = collapse_spaced_acronyms(input);
+    let dotted = normalize_spoken_dotted_numbers(&acronyms);
     let pct = normalize_spoken_chinese_percents(&dotted);
     let zh_tech = normalize_chinese_int_before_ascii_unit(&pct);
     let ascii_pref = normalize_ascii_prefix_zh_digits(&zh_tech);
-    normalize_english_int_before_clock_or_unit(&ascii_pref)
+    let en_units = normalize_english_int_before_clock_or_unit(&ascii_pref);
+    dedup_cjk_single_char_stutter(&en_units)
+}
+
+/// Collapses runs of 3+ space-separated single uppercase ASCII letters (`A T P` -> `ATP`,
+/// `I S B N` -> `ISBN`, `R F C` -> `RFC`) emitted when ASR spells out an acronym letter-by-letter.
+/// Strictly requires >= 3 single uppercase letters so 2-letter prose (`I A`, `A B test`) stays
+/// untouched.
+fn collapse_spaced_acronyms(input: &str) -> String {
+    if !input.contains(' ') || !input.bytes().any(|b| b.is_ascii_uppercase()) {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        let prev_is_ascii_word = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+        if !prev_is_ascii_word && chars[i].is_ascii_uppercase() {
+            let mut end = i;
+            let mut letters = String::new();
+            letters.push(chars[i]);
+            let mut pos = i + 1;
+            while pos + 1 < n && chars[pos] == ' ' && chars[pos + 1].is_ascii_uppercase() {
+                let after = pos + 2;
+                if after < n && chars[after].is_ascii_alphanumeric() {
+                    break;
+                }
+                letters.push(chars[pos + 1]);
+                end = pos + 1;
+                pos += 2;
+            }
+            if letters.len() >= 3 {
+                out.push_str(&letters);
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Collapses unnatural single-character CJK onset stutters inside multi-character words
+/// (`测测试集` -> `测试集`, `按按钮` -> `按钮`, `跟跟在` -> `跟在`) while strictly preserving
+/// legitimate Chinese AA verb/adjective/noun reduplications (`看看`, `想想`, `好好`, `慢慢`,
+/// `等等`, `试试`, `谢谢`, `微微`, `渐渐`, etc.).
+fn dedup_cjk_single_char_stutter(input: &str) -> String {
+    const LEGIT_AA_CHARS: &str = "看想说试聊问听走停改写读查算比做用点慢快好多少早晚高低长短\
+        轻重真假明暗清白干整简详仔认踏稳顺完实刚常往渐偏统纷仅淡悄默紧狠远近深浅久处天年次步人\
+        个家户事物时方密断陆前后上下左右里外进出反原妈爸姐哥弟妹爷奶叔婆姑舅嫂娃宝哈哈呵呵嘿嘿\
+        嘻嘻呜呜咚咚啪啪叮叮嗡嗡呼呼哇哇呀呀啦啦啧啧哦哦嗯嗯谢谢拜拜微微略略稍稍等等";
+    let chars: Vec<char> = input.chars().collect();
+    if chars.len() < 3 {
+        return input.to_string();
+    }
+    let is_cjk = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 2 < chars.len()
+            && is_cjk(chars[i])
+            && chars[i] == chars[i + 1]
+            && is_cjk(chars[i + 2])
+            && chars[i + 2] != chars[i]
+            && !LEGIT_AA_CHARS.contains(chars[i])
+        {
+            // Skip the duplicated stutter onset (`测测试集` -> `测试集`).
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Converts single-letter uppercase/version ASCII technical designators followed by spoken Chinese
@@ -1655,6 +1731,18 @@ mod tests {
         assert_eq!(
             super::normalize_bilingual_technical_itn("P零、P一都可以做，M五 Pro和H一百也行，A一下B一个不动。"),
             "P0、P1都可以做，M5 Pro和H100也行，A一下B一个不动。"
+        );
+        // Spaced uppercase acronyms & single-char CJK stutters (`A T P` -> `ATP`, `测测试集` -> `测试集`)
+        // while keeping 2-letter English prose (`A B test`) and legitimate Chinese AA reduplications intact.
+        assert_eq!(
+            super::normalize_bilingual_technical_itn(
+                "A T P的首页加载很慢，I S B N数据库和测测试集，还有按按钮，好好看看慢慢想想等等。"
+            ),
+            "ATP的首页加载很慢，ISBN数据库和测试集，还有按钮，好好看看慢慢想想等等。"
+        );
+        assert_eq!(
+            super::normalize_bilingual_technical_itn("We ran an A B test on this."),
+            "We ran an A B test on this."
         );
         // Natural prose & idiomatic Chinese/English numbers must stay untouched.
         assert_eq!(

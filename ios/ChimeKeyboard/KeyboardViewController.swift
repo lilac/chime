@@ -304,12 +304,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func syncSurroundingContext() {
         guard !isSecureTextField else { return }
-        if let left = textDocumentProxy.documentContextBeforeInput, !left.isEmpty {
-            let tail = String(left.suffix(64))
-            if tail != lastSyncedContext {
-                lastSyncedContext = tail
-                engineBridge?.syncContext(tail)
-            }
+        let left = textDocumentProxy.documentContextBeforeInput ?? ""
+        let tail = String(left.suffix(64))
+        if tail != lastSyncedContext {
+            lastSyncedContext = tail
+            engineBridge?.syncContext(tail)
         }
     }
 

@@ -311,7 +311,7 @@ fn append_dynamic_entity_surface(prefix: &str, surface: &str, pangu_spacing: boo
         let n_cjk = ('\u{4E00}'..='\u{9FA5}').contains(&n);
         let p_alnum = p.is_ascii_alphanumeric();
         let n_alnum = n.is_ascii_alphanumeric();
-        if (p_cjk && n_alnum) || (p_alnum && n_cjk) || (p_alnum && n_alnum) {
+        if (p_cjk && n_alnum) || (p_alnum && n_cjk) {
             out.push(' ');
         }
     }
@@ -348,10 +348,7 @@ fn append_token_surface(
             let n_cjk = ('\u{4E00}'..='\u{9FA5}').contains(&n);
             let p_alnum = p.is_ascii_alphanumeric();
             let n_alnum = n.is_ascii_alphanumeric();
-            if (p_cjk && n_alnum)
-                || (p_alnum && n_cjk)
-                || (p_alnum && n_alnum && (is_english || tok_str.starts_with(' ')))
-            {
+            if (p_cjk && n_alnum) || (p_alnum && n_cjk) {
                 out.push(' ');
             }
         }

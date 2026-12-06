@@ -690,7 +690,7 @@ impl LatticeDecoder {
                     );
                     let needs_space = st.char_count > 0
                         && ctx.pangu_spacing
-                        && (st.last_is_english || edge.is_english);
+                        && (st.last_is_english != edge.is_english);
 
                     let mut h = st.text_hash;
                     let mut p1 = st.prev1_hash;
@@ -1782,8 +1782,26 @@ impl LatticeDecoder {
                         && end == n
                         && classify_code_switch(raw_sub) != CodeSwitchSignal::AmbiguousAscii
                     {
+                        // First-principles OOV intact-word guard: when a standalone 4..=16 char
+                        // ASCII token (`plasma`, `qwen`, `synapse`) is phonotactically English and
+                        // begins with NEITHER a valid 2-char Pinyin syllable (`kan`, `yong`) NOR a
+                        // known >= 3-char English word (`fix` in `fixdiao`), keep it intact instead
+                        // of shattering it into nonsense 2-letter fragments + trailing Hanzi
+                        // (`pl as 码`).
+                        let has_pinyin_prefix = (2..=6.min(lower_sub.len()))
+                            .any(|k| chime_phonetics::lookup_syllable(&lower_sub[..k]).is_some());
+                        let has_en_word_prefix = (3..lower_sub.len())
+                            .any(|k| lexicon.lookup_english(&lower_sub[..k]).is_some());
+                        let is_intact_oov_en = !full_is_canonical
+                            && (4..=16).contains(&raw_sub.len())
+                            && classify_code_switch(raw_sub)
+                                == CodeSwitchSignal::PhonotacticEnglish
+                            && !has_pinyin_prefix
+                            && !has_en_word_prefix;
                         #[allow(clippy::cast_precision_loss)]
-                        let per_char_cost = if raw_sub == lower_sub {
+                        let per_char_cost = if is_intact_oov_en {
+                            -5.20 - 0.55 * (raw_sub.len() as f32)
+                        } else if raw_sub == lower_sub {
                             -3.20 - 1.95 * (raw_sub.len() as f32)
                         } else {
                             -1.95 * (raw_sub.len() as f32)
@@ -2622,7 +2640,12 @@ fn materialize_node_text(
     let mut out = String::with_capacity(chain.len() * 6);
     let mut prev_is_english = false;
     for (idx, edge) in chain.iter().rev().enumerate() {
-        if idx > 0 && pangu_spacing && (prev_is_english || edge.is_english) {
+        if idx > 0
+            && pangu_spacing
+            && (prev_is_english != edge.is_english)
+            && !out.ends_with(' ')
+            && !edge.surface.starts_with(' ')
+        {
             out.push(' ');
         }
         out.push_str(&edge.surface);

@@ -65,7 +65,18 @@ def convert(
     t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_weights = mx.load(str(src_dir / "model.safetensors"))
+    single_path = src_dir / "model.safetensors"
+    index_path = src_dir / "model.safetensors.index.json"
+    if single_path.is_file():
+        raw_weights = mx.load(str(single_path))
+    elif index_path.is_file():
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        shard_files = sorted(set(idx["weight_map"].values()))
+        raw_weights = {}
+        for sf in shard_files:
+            raw_weights.update(mx.load(str(src_dir / sf)))
+    else:
+        raise FileNotFoundError(f"Neither model.safetensors nor model.safetensors.index.json found in {src_dir}")
     src_cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
 
     # Verify tie_word_embeddings before dropping lm_head.weight.
@@ -130,9 +141,11 @@ def convert(
         if isinstance(im_end, int) and isinstance(eot, int):
             eos_ids = [im_end, eot]
 
+    is_17b = int(text.get("hidden_size", 1024)) >= 2048
+    source_model_name = "Qwen/Qwen3-ASR-1.7B" if is_17b else "Qwen/Qwen3-ASR-0.6B"
     voice_cfg = {
         "format": "chime-qwen3-asr-mlx-v1",
-        "source_model": "Qwen/Qwen3-ASR-0.6B",
+        "source_model": source_model_name,
         "supports_written_style": bool(src_cfg.get("supports_written_style", False)),
         "supports_deliver_mode": bool(src_cfg.get("supports_deliver_mode", False)),
         "quantization": {

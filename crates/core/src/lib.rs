@@ -883,20 +883,27 @@ impl ChimeEngine {
     }
 
     /// Synchronizes the session's sliding context window (`left_context`, up to 128 chars) with
-    /// real surrounding document text observed via `IMKTextInput.attributedSubstring` when idle!
+    /// real surrounding document text observed via `IMKTextInput.attributedSubstring` when idle.
+    /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
+    /// field/line or after `Cmd+A/V/X/Z`) so Pangu auto-spacing never fires against stale CJK.
     pub fn sync_surrounding_context(&mut self, session_id: u64, surrounding_left: &str) {
-        if surrounding_left.is_empty() {
-            return;
-        }
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id)
             && !sess.is_composing()
         {
-            let chars: Vec<char> = surrounding_left.chars().collect();
-            let start = chars.len().saturating_sub(128);
-            sess.left_context = chars[start..].iter().collect();
-            sess.last_committed_char = sess.left_context.chars().last();
+            if surrounding_left.is_empty() {
+                sess.left_context.clear();
+                sess.last_committed_char = None;
+                sess.clear_en_tracking();
+            } else {
+                let chars: Vec<char> = surrounding_left.chars().collect();
+                let start = chars.len().saturating_sub(128);
+                sess.left_context = chars[start..].iter().collect();
+                sess.last_committed_char = sess.left_context.chars().last();
+            }
         }
-        let _ = self.ingest_live_context_text(surrounding_left);
+        if !surrounding_left.is_empty() {
+            let _ = self.ingest_live_context_text(surrounding_left);
+        }
     }
 
     /// Ingests sanitized, RAM-only entities from live macOS screen context (active window title,
@@ -1565,6 +1572,20 @@ impl ChimeEngine {
                     self.sessions[idx].record_emitted_text("\n");
                     self.sessions[idx].last_auto_committed = None;
                     self.sessions[idx].ghost_suggestion = None;
+                }
+                VirtualKey::Left
+                | VirtualKey::Right
+                | VirtualKey::Up
+                | VirtualKey::Down
+                | VirtualKey::PageUp
+                | VirtualKey::PageDown
+                | VirtualKey::Other(0x73 | 0x77) => {
+                    // Cursor moved to an unknown document offset; clear cached `left_context` so
+                    // stale trailing CJK never injects a stray Pangu space after English/whitespace.
+                    self.sessions[idx].left_context.clear();
+                    self.sessions[idx].last_committed_char = None;
+                    self.sessions[idx].ghost_suggestion = None;
+                    self.sessions[idx].ghost_dismissed = false;
                 }
                 _ => {
                     self.sessions[idx].ghost_suggestion = None;
@@ -2980,8 +3001,13 @@ impl ChimeEngine {
             && now_epoch_secs.saturating_sub(voice_ts) <= 60
             && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, &final_text)
         {
-            // 1-correction instant cross-modal promotion: boost SQLite weight 3x AND push into
-            // the shared live entity bus so the next voice utterance recalls the exact fix at 0 ms!
+            // 1-correction instant cross-modal promotion: purge the misrecognized span, boost
+            // SQLite weight 3x, AND push into the shared live entity bus so the next voice
+            // utterance recalls the exact fix at 0 ms!
+            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
+                self.user_store
+                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
+            }
             self.user_store
                 .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
             self.user_store
@@ -3391,7 +3417,7 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 2. Navigation / special keys clear token tracking.
+        // 2. Navigation / special keys clear token tracking and stale left_context.
         if ch == 0 {
             if event.virtual_key() == VirtualKey::Return {
                 let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -3400,6 +3426,18 @@ impl ChimeEngine {
                     self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
                 }
                 self.sessions[idx].record_emitted_text("\n");
+            } else if matches!(
+                event.virtual_key(),
+                VirtualKey::Left
+                    | VirtualKey::Right
+                    | VirtualKey::Up
+                    | VirtualKey::Down
+                    | VirtualKey::PageUp
+                    | VirtualKey::PageDown
+                    | VirtualKey::Other(0x73 | 0x77)
+            ) {
+                self.sessions[idx].left_context.clear();
+                self.sessions[idx].last_committed_char = None;
             }
             self.sessions[idx].clear_en_tracking();
             return base_unhandled;
@@ -3511,6 +3549,10 @@ impl ChimeEngine {
             && now_epoch_secs.saturating_sub(voice_ts) <= 60
             && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, trimmed)
         {
+            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
+                self.user_store
+                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
+            }
             self.user_store
                 .record_commit(&reading, trimmed, &app_id, now_epoch_secs);
             self.user_store
@@ -4030,6 +4072,51 @@ mod tests {
     }
 
     #[test]
+    fn test_pangu_spacing_strictly_cjk_english_boundary_only() {
+        let mut engine = ChimeEngine::default();
+        let sid = engine.create_session("com.mitchellh.ghostty");
+
+        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after space!
+        assert_eq!(apply_boundary_pangu_spacing("你好", "Rust", true), " Rust");
+        assert_eq!(apply_boundary_pangu_spacing("Rust", "你好", true), " 你好");
+        assert_eq!(apply_boundary_pangu_spacing("hello", "world", true), "world");
+        assert_eq!(apply_boundary_pangu_spacing("你好 ", "Rust", true), "Rust");
+        assert_eq!(apply_boundary_pangu_spacing("Rust ", "你好", true), "你好");
+        assert_eq!(apply_boundary_pangu_spacing("", "Rust", true), "Rust");
+
+        // 2. Typing Chinese then moving cursor (`Left` arrow) or clearing context (`""`) must NOT
+        //    insert a stray leading space before an English letter in inline English mode.
+        engine.sync_surrounding_context(sid, "你好");
+        let _ = engine.toggle_inline_english(sid);
+        let _ = engine.process_key(sid, key(0, 0x7B), 300); // Left arrow clears stale CJK
+        let after_arrow = engine.process_key(sid, key(b'a', 0), 300);
+        assert!(!after_arrow.handled);
+        assert_eq!(after_arrow.committed_text, "");
+
+        // 3. After `sync_surrounding_context("hello")` (cursor right after English letter), typing
+        //    another English letter NEVER prepends a space!
+        engine.sync_surrounding_context(sid, "hello");
+        let after_en = engine.process_key(sid, key(b'x', 0), 300);
+        assert!(!after_en.handled);
+        assert_eq!(after_en.committed_text, "");
+
+        // 4. After `sync_surrounding_context("你好 ")` (space already present), typing English
+        //    NEVER inserts a second space!
+        engine.sync_surrounding_context(sid, "你好 ");
+        let after_space = engine.process_key(sid, key(b'y', 0), 300);
+        assert!(!after_space.handled);
+        assert_eq!(after_space.committed_text, "");
+
+        // 5. After `sync_surrounding_context("")` (empty field / start of line), typing English
+        //    clears stale CJK and NEVER inserts a leading space!
+        engine.sync_surrounding_context(sid, "你好");
+        engine.sync_surrounding_context(sid, "");
+        let at_start = engine.process_key(sid, key(b'z', 0), 300);
+        assert!(!at_start.handled);
+        assert_eq!(at_start.committed_text, "");
+    }
+
+    #[test]
     fn test_should_support_sogou_doubao_usability_settings_pangu_numbers_shift_and_paging() {
         let mut engine = ChimeEngine::default();
         let sid = engine.create_session("md.obsidian");
@@ -4454,6 +4541,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
         let mut engine = ChimeEngine::new(ChimeConfig::default());
         engine
@@ -4564,6 +4652,43 @@ mod tests {
             "另外，Phlour应用还没有注册到Cilera里面。",
             "Cilia"
         ));
+        // Acronym, split-token, and compound-word phonetic repair capture (Stage 1B):
+        assert!(is_phonetic_repair_of_voice("写到IFC里面去。", "RFC"));
+        assert!(is_phonetic_repair_of_voice("写个FC文档。", "RFC"));
+        assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
+        assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
+        assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
+        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison `user_habits`:
+        engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
+        let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
+        assert!(
+            !after_raw_voice.contains("IFC")
+                && !after_raw_voice.contains("TestFly")
+                && !after_raw_voice.contains("ISDN"),
+            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_voice}"
+        );
+        // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
+        for _ in 0..20 {
+            engine.user_store.record_commit(
+                "wenti",
+                "问题",
+                "com.mitchellh.ghostty",
+                1_710_000_018,
+            );
+        }
+        engine
+            .user_store
+            .record_negative_feedback("wenti", "问题", "文体");
+        let ghostty_wenti = engine
+            .user_store
+            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
+        let ghostty_wenti_alt = engine
+            .user_store
+            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
+        assert!(
+            ghostty_wenti > ghostty_wenti_alt,
+            "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 ({ghostty_wenti_alt})"
+        );
         engine.inline_english_mode = true;
         for &b in b"Synapse " {
             let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
