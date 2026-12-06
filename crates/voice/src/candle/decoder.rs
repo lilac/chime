@@ -444,8 +444,8 @@ impl Decoder {
         .map_err(|e| backend_err("RoPE tables", e))?;
         drop(rope_span);
         let head = embed.to_tied_linear();
-        let head_norm_safe = head_norm_is_safe(raw, &final_norm, &head)
-            .map_err(|e| pack("model.norm.weight", e))?;
+        let head_norm_safe =
+            head_norm_is_safe(raw, &final_norm, &head).map_err(|e| pack("model.norm.weight", e))?;
         Ok(Self {
             device: device.clone(),
             dtype,
