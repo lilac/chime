@@ -48,6 +48,8 @@ pub mod norm;
 #[cfg(chime_fork)]
 pub mod ops;
 #[cfg(chime_fork)]
+pub mod profile;
+#[cfg(chime_fork)]
 pub mod quant;
 #[cfg(chime_fork)]
 pub mod rope;
