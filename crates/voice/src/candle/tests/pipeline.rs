@@ -618,3 +618,69 @@ fn the_argmax_of_the_loop_takes_the_lowest_index_among_equal_logits() {
         }
     }
 }
+
+/// How many encoders (one per kernel launch) the Metal queue of `device` has handed out so far.
+#[cfg(target_vendor = "apple")]
+fn encoders(device: &Device) -> u64 {
+    match device {
+        Device::Metal(d) => d.encoders_acquired(),
+        _ => 0,
+    }
+}
+
+/// Puts the products of one row back as they were, whatever happens in a test.
+#[cfg(target_vendor = "apple")]
+struct RestoreOneRowOps(chime_candle::ops::OneRowOps);
+
+#[cfg(target_vendor = "apple")]
+impl Drop for RestoreOneRowOps {
+    fn drop(&mut self) {
+        chime_candle::ops::set_one_row_ops(self.0);
+    }
+}
+
+/// The final norm and the head of a decode step are one dispatch when the switch of the head
+/// says so, by itself (`CHIME_CANDLE_ONE_ROW=gate_up,head` leaves the input norm + QKV product of
+/// the layers composed), and two when it does not: the switch of the head is not the one of the
+/// norm + QKV product.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn the_switch_of_the_head_fuses_the_head_by_itself() {
+    use chime_candle::ops::{OneRowOps, one_row_ops, set_one_row_ops};
+    let Some(device) = gpu() else {
+        return;
+    };
+    let _serial = serial();
+    let _restore = RestoreOneRowOps(one_row_ops());
+    let dec = decoder(11, &[NO_EOS], &device);
+    let mut rng = Rng(5);
+    let values: Vec<f32> = (0..HIDDEN).map(|_| rng.uniform()).collect();
+    let h = Tensor::from_vec(values, (1, 1, HIDDEN), &device)
+        .unwrap()
+        .to_dtype(dec.dtype())
+        .unwrap();
+    let count = |ops: OneRowOps| {
+        set_one_row_ops(ops);
+        let _ = dec.argmax_last_device(&h).unwrap(); // the pipelines exist from here on
+        let before = encoders(&device);
+        let _ = dec.argmax_last_device(&h).unwrap();
+        encoders(&device) - before
+    };
+    let all = count(OneRowOps::ALL);
+    let head_by_itself = count(OneRowOps {
+        norm_linear: false,
+        gate_up: false,
+        residual: false,
+        ..OneRowOps::ALL
+    });
+    let no_head = count(OneRowOps {
+        head: false,
+        ..OneRowOps::ALL
+    });
+    assert_eq!(head_by_itself, all, "the head is fused by its own switch");
+    assert_eq!(
+        no_head,
+        all + 1,
+        "without it the norm and the product are two dispatches"
+    );
+}
