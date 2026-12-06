@@ -46,6 +46,7 @@ use std::path::Path;
 use chime_candle::{
     device::{Device, Tensor, default_device},
     loader::load_raw_tensors,
+    ops::FusionPolicy,
 };
 
 use super::{
@@ -125,6 +126,21 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
+        Self::load_on_with(dir, cfg, device, FusionPolicy::decode())
+    }
+
+    /// [`Self::load_on`] with the fusions of the decoder chosen by the caller (tests and
+    /// benchmarks that compare them; the product's choice is [`FusionPolicy::decode`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_on`].
+    pub(super) fn load_on_with(
+        dir: &Path,
+        cfg: &VoiceModelConfig,
+        device: &Device,
+        fusion: FusionPolicy,
+    ) -> Result<(Self, AsrLoadInfo), VoiceError> {
         // The GPU memory that the engine keeps idle after a call is bounded (the cache of the
         // allocator is shared by every engine of the process: a lower ceiling of another stays).
         chime_candle::device::cap_gpu_cache(cache_cap());
@@ -148,7 +164,7 @@ impl CandleAsrDevice {
         // `load_lora_overlays`).
         let mut loaded = load_overlays(dir, activation_dtype(device), device, |_| true)?;
         let tower = AudioTower::load(&mut raw, &mut loaded.overlays, cfg)?;
-        let decoder = Decoder::load(&mut raw, &mut loaded.overlays, cfg, device)?;
+        let decoder = Decoder::load_with(&mut raw, &mut loaded.overlays, cfg, device, fusion)?;
         if tower.output_dim() != decoder.hidden() {
             return Err(VoiceError::InvalidPack(format!(
                 "audio tower output is {} wide, the decoder hidden size is {}",

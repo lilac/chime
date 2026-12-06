@@ -27,18 +27,25 @@
     missing_docs
 )]
 
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
-use chime_candle::device::{Device, Tensor, select, synchronize};
+use chime_candle::{
+    device::{Device, Tensor, select, synchronize},
+    ops::FusionPolicy,
+};
 use chime_nn::ComputeDevice;
 
 use super::{
     super::{asr::CandleAsrDevice, decoder::Decoder},
     fixtures::{
-        Pack, asr_json, asr_tensors, clip_pcm, device_name, fixtures, ids_of, load_device, serial,
+        Pack, asr_json, clip_pcm, clip_prompt, device_name, fixtures, ids_of, load_device, serial,
+        voice_config,
     },
 };
-use crate::AsrDevice;
+use crate::{AsrDevice, model_config::PreviewCancel};
 
 fn iters() -> usize {
     std::env::var("CHIME_BENCH_ITERS")
@@ -87,33 +94,6 @@ fn time_ms(device: &Device, mut f: impl FnMut()) -> f64 {
     f();
     synchronize(device).unwrap();
     t.elapsed().as_secs_f64() * 1e3
-}
-
-/// The prompt embeddings of a clip from the golden features, and its golden ids.
-fn clip_prompt(
-    fx: &super::fixtures::Fixtures,
-    pack: Pack,
-    clip: &str,
-    dev: &CandleAsrDevice,
-) -> (Tensor, Vec<i32>) {
-    let asr = asr_json(fx, pack);
-    let c = &asr["clips"][clip];
-    let tensors = asr_tensors(fx, pack);
-    let feats = tensors[&format!("{clip}.audio.proj_out")]
-        .to_device(dev.device())
-        .unwrap()
-        .to_dtype(dev.decoder().dtype())
-        .unwrap();
-    let x = dev
-        .decoder()
-        .prompt_embeds(
-            &ids_of(&c["prefix_ids"]),
-            &feats,
-            &ids_of(&c["suffix_ids"]),
-            &[],
-        )
-        .unwrap();
-    (x, ids_of(&c["out_ids"]))
 }
 
 /// Decoder step, prefill and verification pass times on the 15 s clip's prompt.
@@ -416,6 +396,222 @@ fn bench_device_resident_steps() {
             );
             report(&format!("{tag}: step, a readback per token (now)"), synced);
             let _ = &ids;
+        }
+    }
+}
+
+/// How many encoders (one per kernel launch, a copy included) the Metal queue of `device` has
+/// handed out so far; zero on the CPU.
+fn encoders(device: &Device) -> u64 {
+    match device {
+        Device::Metal(d) => d.encoders_acquired(),
+        _ => 0,
+    }
+}
+
+/// The dispatches of one decode step, per layer and for the rest of the step (the embedding, the
+/// final norm and head, the argmax): the difference of the encoder counter of the queue around
+/// every part of `step_token`.
+#[test]
+#[ignore = "diagnostic: prints the dispatch counts of one decode step (Metal)"]
+fn count_step_dispatches() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    for device in bench_devices().into_iter().filter(Device::is_metal) {
+        for pack in bench_packs() {
+            let dev = load_device(fx, pack, &device);
+            let dec = dev.decoder();
+            let (x, ids) = clip_prompt(fx, pack, "zh_long_15s", &dev);
+            let (_, prompt_len, _) = x.dims3().unwrap();
+            let mut arena = dec
+                .lease(Decoder::arena_positions(prompt_len, 512))
+                .unwrap();
+            let _ = dec.prefill(&x, &mut arena).unwrap();
+            // a few steps first: the kernels of the step exist from here on
+            for &t in ids.iter().take(3) {
+                let _ = dec.step_token(t, &mut arena).unwrap();
+            }
+            let e0 = encoders(&device);
+            let emb = dec.text_embeds(&[ids[3]]).unwrap();
+            let e1 = encoders(&device);
+            let h = dec.forward(&emb, &mut arena).unwrap();
+            let e2 = encoders(&device);
+            let _ = dec.argmax_last(&h).unwrap();
+            let e3 = encoders(&device);
+            let layers = dec.layer_count();
+            eprintln!(
+                "DISPATCHES {} {}: embedding {}, {layers} layers {} ({:.2} per layer), head + \
+                 argmax {}, whole step {}",
+                pack.tag(),
+                device_name(&device),
+                e1 - e0,
+                e2 - e1,
+                (e2 - e1) as f64 / layers as f64,
+                e3 - e2,
+                e3 - e0
+            );
+        }
+    }
+}
+
+/// The decode loops of the product against the loops that it replaces, interleaved in one process
+/// (the order of the variants rotates every round) on the 15 s clip of the real packs:
+///
+/// * `before`: the composed layers (twelve dispatches per layer), every token read back before the
+///   next step is encoded (the integrated tree at `candle/int3`);
+/// * `fused`: the products of one row fused (six dispatches per layer), the same sequential loop;
+/// * `ahead`: the composed layers, the loop that encodes a step before it has read the token;
+/// * `now`: both (the product).
+///
+/// A decode of `n` tokens is timed in full and as `max_tokens = 1` (the prefill and the first token
+/// only); the time per token is `(full - first) / (n - 1)`, and the whole decode is reported too.
+/// `CHIME_BENCH_ROUNDS` sets the rounds (default 8), `CHIME_BENCH_ITERS` the decodes per round and
+/// variant (default 3, then the best of them is the sample of the round).
+#[test]
+#[ignore = "benchmark: run under with-bench-lock in release mode"]
+fn bench_o7b_loops() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let rounds: usize = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let reps = std::env::var("CHIME_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    for device in bench_devices().into_iter().filter(Device::is_metal) {
+        for pack in bench_packs() {
+            let new = load_device(fx, pack, &device);
+            let dir = fx.pack_dir(pack);
+            let (old, _) = CandleAsrDevice::load_on_with(
+                &dir,
+                &voice_config(&dir),
+                &device,
+                FusionPolicy::default(),
+            )
+            .unwrap();
+            let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &new);
+            let x_old = x.clone();
+            let tag = format!("{} {}", pack.tag(), device_name(&device));
+            // (name, device of the layers, run a step ahead)
+            let variants: [(&str, &CandleAsrDevice, bool); 4] = [
+                ("before (composed, sequential)", &old, false),
+                ("fused rows, sequential", &new, false),
+                ("composed, ahead", &old, true),
+                ("now (fused rows, ahead)", &new, true),
+            ];
+            let n = golden.len();
+            let time = |dev: &CandleAsrDevice, ahead: bool, tokens: usize| -> (f64, usize) {
+                dev.decoder().set_pipelined(ahead);
+                let mut best = f64::MAX;
+                let mut got = 0;
+                for _ in 0..reps {
+                    let t = Instant::now();
+                    let out = dev
+                        .decoder()
+                        .decode(&x_old, &[], &[], tokens, None)
+                        .unwrap();
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    got = out.ids.len();
+                }
+                (best, got)
+            };
+            // warm up every variant (kernels, arena, the first call of a path)
+            for (_, dev, ahead) in &variants {
+                for _ in 0..3 {
+                    let _ = time(dev, *ahead, 256);
+                }
+            }
+            let mut per_token = vec![Vec::new(); variants.len()];
+            let mut whole = vec![Vec::new(); variants.len()];
+            let mut first = vec![Vec::new(); variants.len()];
+            for round in 0..rounds {
+                for j in 0..variants.len() {
+                    let i = (j + round) % variants.len();
+                    let (_, dev, ahead) = &variants[i];
+                    let (one, _) = time(dev, *ahead, 1);
+                    let (full, got) = time(dev, *ahead, 256);
+                    assert_eq!(
+                        got, n,
+                        "{tag}: the variant {i} decoded {got} tokens, golden {n}"
+                    );
+                    first[i].push(one);
+                    whole[i].push(full);
+                    per_token[i].push((full - one) / (n - 1) as f64);
+                }
+            }
+            for (i, (name, _, _)) in variants.iter().enumerate() {
+                report(
+                    &format!("{tag}: {name}: ms per token ({n} tokens)"),
+                    per_token[i].clone(),
+                );
+                report(&format!("{tag}: {name}: whole decode"), whole[i].clone());
+                report(
+                    &format!("{tag}: {name}: prefill + first token"),
+                    first[i].clone(),
+                );
+            }
+        }
+    }
+}
+
+/// How long a decode takes to return after its preview is cancelled: the flag is raised 40 ms into
+/// a long decode of the 15 s clip (about 15 tokens in) and the time to the return of `decode` is
+/// measured, for the sequential loop and for the loop that runs a step ahead, alternately.
+#[test]
+#[ignore = "benchmark: run under with-bench-lock in release mode"]
+fn bench_o7b_cancel_latency() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let n = iters().max(10);
+    for device in bench_devices().into_iter().filter(Device::is_metal) {
+        for pack in bench_packs() {
+            let dev = load_device(fx, pack, &device);
+            let (x, _) = clip_prompt(fx, pack, "zh_long_15s", &dev);
+            let tag = format!("{} {}", pack.tag(), device_name(&device));
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..n * 2 {
+                let ahead = round % 2 == 1;
+                dev.decoder().set_pipelined(ahead);
+                let generation = AtomicU64::new(1);
+                let cancel = PreviewCancel::new(&generation, 1);
+                let raised = std::sync::Mutex::new(None);
+                let returned = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(40));
+                        *raised.lock().unwrap() = Some(Instant::now());
+                        generation.store(2, Ordering::Release);
+                    });
+                    // the first decode cannot end before the flag (the 15 s clip has 42 tokens, and
+                    // a pipelined token takes more than 1 ms)
+                    let out = dev
+                        .decoder()
+                        .decode(&x, &[], &[], 256, Some(cancel))
+                        .unwrap();
+                    (out.cancelled, Instant::now())
+                });
+                let (cancelled, at) = returned;
+                if cancelled {
+                    let raised = raised.lock().unwrap().unwrap();
+                    samples[usize::from(ahead)].push(at.duration_since(raised).as_secs_f64() * 1e3);
+                }
+            }
+            dev.decoder().set_pipelined(true);
+            for (ahead, s) in samples.into_iter().enumerate() {
+                if !s.is_empty() {
+                    report(
+                        &format!("{tag}: flag raised to return, lookahead {}", ahead == 1),
+                        s,
+                    );
+                }
+            }
         }
     }
 }
