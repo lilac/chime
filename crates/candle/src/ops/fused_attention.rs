@@ -13,12 +13,17 @@
 //! * the **decode step of a single sequence** ([`apply_decode`]): one row of one token over the
 //!   cache of its sequence, the step of the voice and of the rewrite decoder. The kernel runs one
 //!   threadgroup per query head when the step has few rows (the planner of the fork,
-//!   `qk_rope_sdpa_ragged_heads_per_group`), which spreads the keys of the one row over 16
-//!   threadgroups instead of the 8 of the key / value heads: 9.2 instead of 10.2 us for 215 keys,
-//!   14 instead of 18 for 500 and 21 instead of 32 for 1000 (an M5 Max, f16, 16 heads of 128), and
-//!   it replaces the two dispatches of the front half and the attention: **5 dispatches per layer**
-//!   of a decode step instead of 6. Its predicate is [`decode_exclusion`], its switch
-//!   `CHIME_CANDLE_FUSED_DECODE_ATTN=0` ([`set_decode_enabled`]).
+//!   `qk_rope_sdpa_ragged_heads_per_group`), and it replaces the two dispatches of the front half
+//!   (q / k norm, rotation, cache write) and of the attention: **5 dispatches per layer** of a
+//!   decode step instead of 6 (the voice decoder; 1 instead of 7 for the rewrite decoder, whose
+//!   layer is composed). GPU time of that part of a layer, in a dependent chain (the fork's
+//!   `sdpa_ragged_benchmarks`, an M5 Max, 16 heads over 8 of 128, one row; indicative: the machine
+//!   was loaded): 2 to 3 us (15 to 24 %) less than the two dispatches for 100 to 950 keys, in `f16`
+//!   and in `f32`, and 2 to 22 us MORE from 1,024 keys, where the vector kernel of the composed
+//!   attention splits the keys over 64 blocks ([`DecodeExclusion::LongCache`]). Its predicate is
+//!   [`decode_exclusion`]; its switch `CHIME_CANDLE_FUSED_DECODE_ATTN` ([`DecodeSwitch`]) is `auto`
+//!   by default: the rewrite decoder (`f32`) takes it on every GPU, the voice decoder (`f16`) on
+//!   the GPUs with the neural accelerators only.
 //!
 //! # The decode row and the pipelined loops
 //!
