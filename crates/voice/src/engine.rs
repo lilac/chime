@@ -543,23 +543,22 @@ mod tests {
 
     const TAG: i32 = 151_704;
 
-    fn cfg() -> VoiceModelConfig {
-        serde_json::from_str(
-            r#"{"format":"t","quantization":{"mode":"affine","group_size":64,"audio_bits":4,
+    const CFG_JSON: &str = r#"{"format":"t","quantization":{"mode":"affine","group_size":64,"audio_bits":4,
             "embed_bits":8,"decoder_bits":4},"eos_token_ids":[151645,151643],
             "audio":{"num_mel_bins":128,"d_model":896,"downsample_hidden_size":480,
             "encoder_attention_heads":14,"encoder_ffn_dim":3584,"encoder_layers":18,
             "max_source_positions":1500,"n_window":50,"n_window_infer":800,"output_dim":1024},
             "text":{"vocab_size":151936,"hidden_size":1024,"intermediate_size":3072,
             "num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,
-            "head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0}}"#,
-        )
-        .unwrap_or_else(|_| std::process::abort())
+            "head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0}}"#;
+
+    fn cfg() -> VoiceModelConfig {
+        serde_json::from_str(CFG_JSON).unwrap_or_else(|_| std::process::abort())
     }
 
-    /// Byte-level tokenizer over a 256-symbol vocabulary with no merges (id == byte value).
-    fn tokenizer() -> Qwen3Tokenizer {
-        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+    /// Writes the files of a byte-level tokenizer over a 256-symbol vocabulary with no merges
+    /// (id == byte value).
+    fn write_tokenizer_files(dir: &Path) {
         let enc = chime_nn::build_gpt2_byte_encoder();
         let vocab: std::collections::HashMap<String, u32> = enc
             .iter()
@@ -567,13 +566,61 @@ mod tests {
             .map(|(i, c)| (c.to_string(), u32::try_from(i).unwrap_or(0)))
             .collect();
         std::fs::write(
-            dir.path().join("vocab.json"),
+            dir.join("vocab.json"),
             serde_json::to_vec(&vocab).unwrap_or_default(),
         )
         .unwrap_or_else(|_| std::process::abort());
-        std::fs::write(dir.path().join("merges.txt"), "#version: 0.2\n")
+        std::fs::write(dir.join("merges.txt"), "#version: 0.2\n")
             .unwrap_or_else(|_| std::process::abort());
+    }
+
+    /// Byte-level tokenizer over a 256-symbol vocabulary with no merges (id == byte value).
+    fn tokenizer() -> Qwen3Tokenizer {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        write_tokenizer_files(dir.path());
         Qwen3Tokenizer::from_dir(dir.path()).unwrap_or_else(|_| std::process::abort())
+    }
+
+    /// The directory of a pack that `load_from_dir` gets as far as the tokenizer and the device
+    /// with: a valid `voice_config.json` and a `model.safetensors` that the mock device never
+    /// reads, and the tokenizer files only when asked for.
+    fn pack_dir(with_tokenizer: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        std::fs::write(dir.path().join("voice_config.json"), CFG_JSON)
+            .unwrap_or_else(|_| std::process::abort());
+        std::fs::write(dir.path().join("model.safetensors"), b"")
+            .unwrap_or_else(|_| std::process::abort());
+        if with_tokenizer {
+            write_tokenizer_files(dir.path());
+        }
+        dir
+    }
+
+    /// The tokenizer and the device are built side by side, and when both fail the error of the
+    /// tokenizer is the one that comes back, as when the tokenizer was built first.
+    #[test]
+    fn load_reports_the_error_of_the_tokenizer_when_the_tokenizer_and_the_device_both_fail() {
+        let dir = pack_dir(false);
+        let err = AsrEngine::<MockBackend>::load_from_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(&err, VoiceError::InvalidPack(m) if m.contains("vocab.json")),
+            "{err:?}"
+        );
+    }
+
+    /// With a tokenizer that loads, the error of the device is the one that comes back.
+    #[test]
+    fn load_reports_the_error_of_the_device_when_only_the_device_fails() {
+        let dir = pack_dir(true);
+        let err = AsrEngine::<MockBackend>::load_from_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(&err, VoiceError::InvalidPack(m) if m == "mock device cannot load"),
+            "{err:?}"
+        );
     }
 
     fn tone(secs: f32) -> Vec<f32> {
