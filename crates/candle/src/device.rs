@@ -46,6 +46,8 @@
 //! [`select`] treat both as "no GPU": the default device is then the CPU and an explicit GPU
 //! request is an error. See [`gpu_available`].
 
+#[cfg(target_vendor = "apple")]
+use std::sync::Mutex;
 use std::{
     sync::{
         OnceLock,
@@ -86,6 +88,21 @@ static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
 /// started.
 static GPU_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// A directory for the file of compiled pipelines.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CacheDirectory {
+    /// The user's caches directory.
+    Default,
+    /// The directory that `CHIME_CANDLE_PIPELINE_CACHE_DIR` names.
+    Path(std::path::PathBuf),
+}
+
+/// The directory that the file of compiled pipelines was last asked for (`None`: not yet), see
+/// `apply_pipeline_cache`.
+#[cfg(target_vendor = "apple")]
+static CACHE_ASKED: Mutex<Option<CacheDirectory>> = Mutex::new(None);
+
 /// Forces (`true`) or releases (`false`) the CPU for every device resolved afterwards by
 /// [`default_device`] and [`select`].
 ///
@@ -124,9 +141,12 @@ fn gpu() -> Option<&'static Device> {
 /// else: nothing of the kit exists yet that an unwind could leave inconsistent (the result is
 /// cached by the caller, so the failed creation is not retried).
 fn create_gpu(create: impl FnOnce() -> Result<Device>) -> Option<Device> {
-    let device = std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
-        .ok()?
-        .ok()?;
+    let device = {
+        let _span = profile::span("new_metal");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(create))
+            .ok()?
+            .ok()?
+    };
     apply_cache_limit(&device);
     apply_pipeline_cache(&device);
     Some(device)
@@ -206,7 +226,23 @@ fn apply_pipeline_cache(device: &Device) {
         if !off && from_env.is_none() {
             // (when the variable names a directory the kernels use it by themselves)
             let directory = pipeline_cache_directory(|name| std::env::var_os(name));
-            let _ = metal.enable_pipeline_cache(directory.as_deref());
+            let wanted = directory
+                .clone()
+                .map_or(CacheDirectory::Default, CacheDirectory::Path);
+            // every engine that loads asks again: a directory is asked for once
+            let mut asked = CACHE_ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if asked.as_ref() != Some(&wanted) {
+                // Reading the file takes about 2 ms per MB (40 ms for the 23 MB that all the
+                // engines of a build fill it with), which the engine that is loading does not
+                // wait for: it allocates and reads its weights meanwhile. A pipeline that is
+                // created before the file is open waits for it, so none is compiled outside the
+                // cache.
+                let _span = profile::span("pipeline_cache");
+                metal.enable_pipeline_cache_in_background(directory);
+                *asked = Some(wanted);
+            }
         }
     }
 }
@@ -238,11 +274,14 @@ fn apply_pipeline_cache(_device: &Device) {}
 /// the file). `CANDLE_METAL_PIPELINE_CACHE=off` turns it off again, a path chooses the directory.
 /// A no-op without a GPU.
 ///
-/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and the cache that
-/// is open is kept (its counters and the pipelines it has not written yet are not lost, no thread
-/// is started), see `Kernels::enable_pipeline_cache` in the candle fork. The directory is the
-/// user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR` names another one (the
-/// repository's cargo configuration does, for the processes that cargo starts).
+/// Idempotent: every engine calls it when it loads (`CandleBackend::configure`), and a directory is
+/// asked for once per process. The file is read on a thread of its own (about 2 ms per MB, 40 ms
+/// for the 23 MB that the engines of a build fill it with): this function returns at once, the GPU
+/// is there before the file is, and a pipeline that is created meanwhile waits for it, so none
+/// is compiled outside the cache (`MetalDevice::enable_pipeline_cache_in_background` in the candle
+/// fork). The directory is the user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR`
+/// names another one (the repository's cargo configuration does, for the processes that cargo
+/// starts).
 pub fn enable_pipeline_cache() {
     PIPELINE_CACHE.store(true, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
@@ -271,8 +310,13 @@ pub fn start_gpu() {
         .spawn(|| {
             let _span = profile::span("gpu_start");
             if let Some(device) = gpu() {
-                // the first encoder and the first round trip of the queue: a blit of one byte
-                let _ = Tensor::zeros(1, DType::U8, device).and_then(|_| device.synchronize());
+                // the first encoder (15 to 20 ms: the first command buffer of a process) and the
+                // first round trip of the queue (5 ms): a blit of one byte
+                let encode = profile::span("first_encode");
+                let zeros = Tensor::zeros(1, DType::U8, device);
+                drop(encode);
+                let _sync = profile::span("first_sync");
+                let _ = zeros.and_then(|_| device.synchronize());
             }
         });
     if started.is_err() {
@@ -907,8 +951,6 @@ mod tests {
         set_gpu_cache_limit(400 << 20);
     }
 
-    /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest
-    /// without markers is all common.
     /// `start_gpu` starts the thread once, never while the CPU is forced, and leaves the device
     /// usable by the thread that asks for it next.
     #[test]
@@ -940,6 +982,8 @@ mod tests {
         }
     }
 
+    /// A manifest is cut into the part every GPU creates and the part for its kind, and a manifest
+    /// without markers is all common.
     #[test]
     fn a_manifest_is_cut_into_the_parts_of_the_gpu_that_uses_it() {
         use manifests::{pipelines, select};
