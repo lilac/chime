@@ -553,7 +553,7 @@ fn the_engine_matches_an_independent_f64_decoder_through_prefill_and_decode() {
             // (unless the switch is off in the environment of the run).
             let ran = fused_attention::decode_calls() - kernel_before;
             let steps = tokens.len() - 9;
-            let want = if device.is_metal() && fused_attention::decode_enabled() {
+            let want = if device.is_metal() && fused_attention::decode_enabled_for(&device) {
                 LAYERS * steps
             } else {
                 0

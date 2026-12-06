@@ -34,7 +34,11 @@ use std::{
 
 use chime_candle::{
     device::{Device, Tensor, select, synchronize},
-    ops::{FusionPolicy, OneRowOps, fused_attention, set_one_row_ops},
+    ops::{
+        FusionPolicy, OneRowOps,
+        fused_attention::{DecodeSwitch, scoped_decode_switch},
+        set_one_row_ops,
+    },
 };
 use chime_nn::ComputeDevice;
 
@@ -452,10 +456,13 @@ fn count_step_dispatches() {
                 .lease(Decoder::arena_positions(prompt_len, 512))
                 .unwrap();
             let _ = dec.prefill(&x, &mut arena).unwrap();
-            let was = fused_attention::decode_enabled();
             // the attention of the step in one dispatch, then in the two of the earlier versions
             for (on, &t) in [true, false].into_iter().zip(ids.iter().skip(3)) {
-                fused_attention::set_decode_enabled(on);
+                let _scoped = scoped_decode_switch(if on {
+                    DecodeSwitch::On
+                } else {
+                    DecodeSwitch::Off
+                });
                 // a few steps first: the kernels of the step exist from here on
                 for &t in ids.iter().take(3) {
                     let _ = dec.step_token(t, &mut arena).unwrap();
@@ -480,7 +487,6 @@ fn count_step_dispatches() {
                     e3 - e0
                 );
             }
-            fused_attention::set_decode_enabled(was);
         }
     }
 }
@@ -617,7 +623,8 @@ fn bench_o7b_loops() {
 ///
 /// `CHIME_BENCH_ROUNDS` sets the rounds (default 10), `CHIME_BENCH_ITERS` the decodes per round and
 /// variant of the first part (default 3, the best is the sample), `CHIME_BENCH_KV` the cache
-/// lengths (default `400,700,1000`; `0` skips the second part), `CHIME_BENCH_STEPS` the steps per
+/// lengths (default `400,700,900,1500`, the last above the 1,024 keys from which the kernel is not
+/// used; `0` skips the second part), `CHIME_BENCH_STEPS` the steps per
 /// sample.
 #[test]
 #[ignore = "benchmark: run under with-bench-lock in release mode"]
@@ -636,12 +643,18 @@ fn bench_o7c_attention() {
     let reps = env_usize("CHIME_BENCH_ITERS", 3);
     let steps = env_usize("CHIME_BENCH_STEPS", 48);
     let lengths: Vec<usize> = std::env::var("CHIME_BENCH_KV")
-        .unwrap_or_else(|_| "400,700,1000".into())
+        .unwrap_or_else(|_| "400,700,900,1500".into())
         .split(',')
         .filter_map(|v| v.trim().parse().ok())
         .filter(|&n| n > 0)
         .collect();
-    let was = fused_attention::decode_enabled();
+    let switch = |on: bool| {
+        if on {
+            DecodeSwitch::On
+        } else {
+            DecodeSwitch::Off
+        }
+    };
     for device in bench_devices().into_iter().filter(Device::is_metal) {
         for pack in bench_packs() {
             let dev = load_device(fx, pack, &device);
@@ -651,7 +664,7 @@ fn bench_o7c_attention() {
             let name = |on: bool| if on { "one dispatch" } else { "two dispatches" };
             let n = golden.len();
             let time = |on: bool, tokens: usize| {
-                fused_attention::set_decode_enabled(on);
+                let _scoped = scoped_decode_switch(switch(on));
                 let mut best = f64::MAX;
                 let mut got = 0;
                 for _ in 0..reps {
@@ -703,7 +716,7 @@ fn bench_o7c_attention() {
                     .unwrap();
                 let mut arena = dec.lease(Decoder::arena_positions(len, steps + 8)).unwrap();
                 let mut run = |on: bool| -> f64 {
-                    fused_attention::set_decode_enabled(on);
+                    let _scoped = scoped_decode_switch(switch(on));
                     arena.reset().unwrap();
                     let first = dec.prefill(&tiled, &mut arena).unwrap();
                     synchronize(&device).unwrap();
@@ -743,7 +756,6 @@ fn bench_o7c_attention() {
             }
         }
     }
-    fused_attention::set_decode_enabled(was);
 }
 
 /// How long a decode takes to return after its preview is cancelled: the flag is raised a few

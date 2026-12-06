@@ -25,7 +25,10 @@
 
 use std::time::Instant;
 
-use chime_candle::{CandleBackend, device, ops::fused_attention};
+use chime_candle::{
+    CandleBackend, device,
+    ops::fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+};
 
 use super::{apply_device_request, golden::golden_cases, model_pack, voice_golden_dir};
 use crate::{
@@ -331,8 +334,9 @@ fn candle_lora_ahead_ab() {
 ///
 /// * the five dumped prompts through `generate_stream` (the time to the first token, the interval
 ///   between the tokens, the decode rate), which must give the same texts;
-/// * greedy decode steps after a prompt of `CHIME_BENCH_KV` tokens (default `118,500,1000,2000`;
-///   random ids), `CHIME_BENCH_STEPS` of them (default 64) per sample: milliseconds per token.
+/// * greedy decode steps after a prompt of `CHIME_BENCH_KV` tokens (default `118,500,900,1500`, the
+///   last above the 1,024 keys from which the kernel is not used; random ids), `CHIME_BENCH_STEPS`
+///   of them (default 64) per sample: milliseconds per token.
 #[test]
 #[ignore = "R.3 timing: run by hand under with-bench-lock"]
 fn candle_lora_decode_attention_ab() {
@@ -345,7 +349,7 @@ fn candle_lora_decode_attention_ab() {
         .and_then(|r| r.parse().ok())
         .unwrap_or(64);
     let lengths: Vec<usize> = std::env::var("CHIME_BENCH_KV")
-        .unwrap_or_else(|_| "118,500,1000,2000".into())
+        .unwrap_or_else(|_| "118,500,900,1500".into())
         .split(',')
         .filter_map(|v| v.trim().parse().ok())
         .filter(|&n| n > 0)
@@ -357,7 +361,13 @@ fn candle_lora_decode_attention_ab() {
         return;
     };
     apply_device_request();
-    let was = fused_attention::decode_enabled();
+    let switch = |on: bool| {
+        if on {
+            DecodeSwitch::On
+        } else {
+            DecodeSwitch::Off
+        }
+    };
     let name = |on: bool| if on { "one dispatch" } else { "composed" };
     let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
     let sampling = SamplingConfig {
@@ -369,10 +379,12 @@ fn candle_lora_decode_attention_ab() {
     let mut tok_ms = [Vec::new(), Vec::new()];
     let mut tps = [Vec::new(), Vec::new()];
     let mut texts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    let mut kernels = [0usize; 2];
     for round in 0..=rounds {
         for j in 0..2 {
             let on = (j + round) % 2 == 1;
-            fused_attention::set_decode_enabled(on);
+            let _scoped = scoped_decode_switch(switch(on));
+            let before = fused_attention::decode_calls();
             for case in &cases {
                 let mut stamps = Vec::new();
                 let start = Instant::now();
@@ -401,8 +413,18 @@ fn candle_lora_decode_attention_ab() {
                     );
                 }
             }
+            kernels[usize::from(on)] += fused_attention::decode_calls() - before;
         }
     }
+    eprintln!(
+        "R3 DA kernel runs on the thread of the test: composed {}, one dispatch {}",
+        kernels[0], kernels[1]
+    );
+    assert_eq!(kernels[0], 0, "the composed variant ran the kernel");
+    assert!(
+        kernels[1] > 0,
+        "the one-dispatch variant never ran the kernel"
+    );
     assert_eq!(texts[0], texts[1], "the two decodes give the same text");
     for on in [false, true] {
         let i = usize::from(on);
@@ -433,7 +455,7 @@ fn candle_lora_decode_attention_ab() {
             .map(|i| i32::try_from((i * 7919 + 13) % 100_000).unwrap() % vocab)
             .collect();
         let mut run = |on: bool| -> f64 {
-            fused_attention::set_decode_enabled(on);
+            let _scoped = scoped_decode_switch(switch(on));
             let mut kv = lm.new_kv();
             let mut logits = lm.forward_tokens(&prompt, &mut kv).unwrap();
             let mut rng = 0u64;
@@ -476,5 +498,4 @@ fn candle_lora_decode_attention_ab() {
             );
         }
     }
-    fused_attention::set_decode_enabled(was);
 }
