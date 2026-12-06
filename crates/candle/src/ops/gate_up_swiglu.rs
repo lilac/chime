@@ -42,7 +42,9 @@ pub fn rms_norm_gate_up_swiglu(
             .rms_norm(norm_weight, eps)
             .activation(Activation::GatedSilu);
         if w.fused_kernel_available(x, &fusion) {
-            return w.matmul_t_fused(x, &fusion);
+            let y = w.matmul_t_fused(x, &fusion)?;
+            super::record(super::FusedOp::GateUp);
+            return Ok(y);
         }
     }
     composed(x, norm_weight, eps, gate_up, intermediate)
@@ -82,9 +84,12 @@ mod tests {
             DType,
             testing::{devices, noise, tensor, to_f32},
         },
-        ops::testing::{
-            activations, activations_with_outliers, dense, errors, floor, linear, linear_truth,
-            norm_truth,
+        ops::{
+            FusedCalls, fused_rows,
+            testing::{
+                activations, activations_with_outliers, counted, dense, errors, floor, linear,
+                linear_truth, norm_truth,
+            },
         },
     };
 
@@ -131,6 +136,46 @@ mod tests {
                      {composed_max}"
                 );
             }
+        }
+    }
+
+    /// On a GPU the fused kernel is what runs (see the same test of `rms_norm_linear`): one per
+    /// call from 2 rows (`FusedRows`) up to the 24 rows that the kernels of every GPU cover, none
+    /// for one row, on the CPU, for a dense projection or for a norm weight of another dtype.
+    #[test]
+    fn the_fused_kernel_runs_where_it_covers_the_product() {
+        for device in devices() {
+            let (k, inter) = (256usize, 192usize);
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            let lin = linear(2 * inter, k, 8, false, &device);
+            for rows in [1usize, 2, 3, 5, 8, 12, 18, 24] {
+                let x = activations(rows, k, 30 + rows as u64, &device);
+                let run = counted(&device, || {
+                    rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter).unwrap()
+                });
+                let want = usize::from(device.is_metal() && fused_rows().gate_up.contains(rows));
+                assert_eq!(
+                    run.calls,
+                    FusedCalls {
+                        gate_up: want,
+                        ..FusedCalls::default()
+                    },
+                    "{device:?} rows={rows}"
+                );
+            }
+            let x = activations(8, k, 40, &device);
+            let f32_weight = tensor(&noise(k, 4, 0.3), &[k], DType::F32, &device).unwrap();
+            let run = counted(&device, || {
+                rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &dense(&lin, &device), inter).unwrap();
+                rms_norm_gate_up_swiglu(&x, &f32_weight, 1e-6, &lin, inter).unwrap();
+            });
+            assert_eq!(run.calls, FusedCalls::default(), "{device:?}");
         }
     }
 

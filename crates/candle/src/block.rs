@@ -702,6 +702,7 @@ mod tests {
         },
         kv::{KvArena, KvShape, RaggedStep},
         lora::{LoraAdapterLayer, LoraOverlay},
+        ops::{fused_rows, testing::counted},
         quant::AffineQTensor,
     };
 
@@ -714,6 +715,18 @@ mod tests {
         rms_eps: 1e-6,
     };
     const THETA: f32 = 1e4;
+
+    /// A layer whose every product has a K that is a multiple of 128 (the widths of the real
+    /// models): the fused kernels of every GPU generation cover all seven projections, which `CFG`
+    /// (an intermediate size of 192) does not for the second residual product.
+    const COVERED: BlockConfig = BlockConfig {
+        hidden: 128,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        intermediate: 256,
+        rms_eps: 1e-6,
+    };
 
     fn quantized(raw: &mut RawTensors, name: &str, n: usize, k: usize, seed: u64, device: &Device) {
         let w = tensor(&noise(n * k, seed, 0.4), &[n, k], DType::F16, &Device::Cpu).unwrap();
@@ -740,9 +753,13 @@ mod tests {
         );
     }
 
-    /// The raw tensors of one layer (`bias` adds Qwen2.5-style q/k/v biases).
+    /// The raw tensors of one layer of `CFG` (`bias` adds Qwen2.5-style q/k/v biases).
     fn layer_raw(prefix: &str, bias: bool, device: &Device) -> RawTensors {
-        let c = &CFG;
+        layer_raw_for(&CFG, prefix, bias, device)
+    }
+
+    /// The raw tensors of one layer of the configuration `c`.
+    fn layer_raw_for(c: &BlockConfig, prefix: &str, bias: bool, device: &Device) -> RawTensors {
         let mut raw = RawTensors::new();
         vector(
             &mut raw,
@@ -1150,6 +1167,262 @@ mod tests {
                         &to_f32(&y).unwrap(),
                         &want,
                     );
+                }
+            }
+        }
+    }
+
+    /// `rows` rows of activations of the layer `c` as `[1, rows, hidden]`.
+    fn layer_input(c: &BlockConfig, rows: usize, device: &Device) -> Tensor {
+        tensor(
+            &noise(rows * c.hidden, 300 + rows as u64, 1.5),
+            &[1, rows, c.hidden],
+            DType::F16,
+            device,
+        )
+        .unwrap()
+    }
+
+    /// One pass of `block` over `x` (a sequence of its rows) in the closure form, or through the
+    /// layer handle of a KV arena, with the adapter scales `lora_scales`.
+    fn layer_pass(
+        block: &Qwen3Block,
+        x: &Tensor,
+        rope: &RopeTables,
+        handle: bool,
+        lora_scales: &[f32],
+    ) -> Tensor {
+        let c = block.config();
+        let rows = x.dim(1).unwrap();
+        let pos = rope.offset(0, 1).unwrap();
+        let ctx = StepCtx {
+            rope,
+            positions: &pos,
+            lora_scales,
+        };
+        if handle {
+            let shape = KvShape {
+                layers: 1,
+                n_kv: c.n_kv_heads,
+                head_dim: c.head_dim,
+                dtype: DType::F16,
+            };
+            let mut arena = KvArena::new(shape, 4, x.device()).unwrap();
+            let step = arena.begin(rows).unwrap();
+            block
+                .forward_layer(x, &ctx, step.layer(0, c.attn_scale()))
+                .unwrap()
+        } else {
+            block
+                .forward(x, &ctx, |q, k, v| {
+                    sdpa(
+                        q,
+                        k,
+                        v,
+                        c.attn_scale(),
+                        if rows > 1 { Mask::Causal } else { Mask::None },
+                    )
+                })
+                .unwrap()
+        }
+    }
+
+    /// The fused ops are what a layer runs (the point of `FusionPolicy`): on a GPU each policy runs
+    /// the kernels it asks for, for the rows that `FusedRows` fuses, in the closure form and
+    /// through the layer handle of the KV owner, and none of them on the CPU or for one row. The
+    /// composed layer gives the same output up to rounding, which is why no other test notices a
+    /// hook that has stopped reaching its op (the merge of the three branches that edit this
+    /// function is what this protects; `ops::fused_calls` is what it reads).
+    #[test]
+    fn the_layer_runs_the_fused_kernels_its_policy_asks_for() {
+        let policies = [
+            FusionPolicy::all(),
+            FusionPolicy::none(),
+            FusionPolicy {
+                norm_linear: true,
+                ..FusionPolicy::none()
+            },
+            FusionPolicy {
+                gate_up: true,
+                ..FusionPolicy::none()
+            },
+            FusionPolicy {
+                residual: true,
+                ..FusionPolicy::none()
+            },
+        ];
+        for device in devices() {
+            let mut raw = layer_raw_for(&COVERED, "l", false, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", COVERED, Some(QuantSpec::new(4, 64))).unwrap();
+            // (the policy of the environment is not what is tested)
+            block.set_fusion(FusionPolicy::all());
+            assert_eq!(block.effective_fusion(), FusionPolicy::all());
+            let rope = RopeTables::new(COVERED.head_dim, THETA, 64, &device).unwrap();
+            let in_rows = fused_rows();
+            for t in [1usize, 4, 8, 18] {
+                let x = layer_input(&COVERED, t, &device);
+                for policy in policies {
+                    block.set_fusion(policy);
+                    for handle in [false, true] {
+                        if handle && policy != FusionPolicy::all() {
+                            continue;
+                        }
+                        let run = counted(&device, || layer_pass(&block, &x, &rope, handle, &[]));
+                        let on = device.is_metal();
+                        // the kernels of the policy: the input norm with the QKV product, the post
+                        // norm with the gate/up product, and the residual of o_proj and of
+                        // down_proj
+                        let want = (
+                            usize::from(
+                                on && policy.norm_linear && in_rows.norm_linear.contains(t),
+                            ),
+                            usize::from(on && policy.gate_up && in_rows.gate_up.contains(t)),
+                        );
+                        let residual = if policy.residual && in_rows.residual.contains(t) {
+                            2
+                        } else {
+                            0
+                        };
+                        assert!(
+                            (run.calls.norm_linear, run.calls.gate_up, run.calls.gelu)
+                                == (want.0, want.1, 0)
+                                && run.residual_is(residual),
+                            "{} {policy:?} rows={t} handle={handle}: ran {:?}, expected \
+                             norm_linear {} gate_up {} residual {residual}",
+                            crate::device::name(&device),
+                            run.calls,
+                            want.0,
+                            want.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A mounted adapter keeps the fused op of its projection out, and only that one: q, k or v
+    /// run the norm on its own (the adapter reads its output), gate or up the composed gate/up
+    /// product, o and down the composed residual add; an adapter whose scale is zero is not active
+    /// and every fusion runs.
+    #[test]
+    fn an_active_adapter_keeps_the_fused_op_of_its_projection_out() {
+        let c = COVERED;
+        let dims = |which: &str| match which {
+            "q" => (c.hidden, c.q_dim()),
+            "k" | "v" => (c.hidden, c.kv_dim()),
+            "o" => (c.q_dim(), c.hidden),
+            "gate" | "up" => (c.hidden, c.intermediate),
+            _ => (c.intermediate, c.hidden),
+        };
+        for device in devices() {
+            let mut raw = layer_raw_for(&c, "l", false, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", c, Some(QuantSpec::new(4, 64))).unwrap();
+            block.set_fusion(FusionPolicy::all());
+            let rope = RopeTables::new(c.head_dim, THETA, 64, &device).unwrap();
+            let x = layer_input(&c, 8, &device);
+            for which in ["q", "k", "v", "o", "gate", "up", "down"] {
+                let (n_in, n_out) = dims(which);
+                let a = tensor(&noise(4 * n_in, 7, 0.2), &[4, n_in], DType::F16, &device).unwrap();
+                let b =
+                    tensor(&noise(n_out * 4, 8, 0.2), &[n_out, 4], DType::F16, &device).unwrap();
+                let overlay = LoraOverlay::from_raw(&a, &b, DType::F16).unwrap();
+                let mut layer = LoraAdapterLayer::default();
+                match which {
+                    "q" => layer.q = Some(overlay),
+                    "k" => layer.k = Some(overlay),
+                    "v" => layer.v = Some(overlay),
+                    "o" => layer.o = Some(overlay),
+                    "gate" => layer.gate = Some(overlay),
+                    "up" => layer.up = Some(overlay),
+                    _ => layer.down = Some(overlay),
+                }
+                block.set_loras(BlockLoras::stack(&[&layer]).unwrap());
+                for (scale, active) in [(0.5f32, true), (0.0, false)] {
+                    let run = counted(&device, || layer_pass(&block, &x, &rope, false, &[scale]));
+                    let on = usize::from(device.is_metal());
+                    let want_norm = on * usize::from(!(active && matches!(which, "q" | "k" | "v")));
+                    let want_gate_up =
+                        on * usize::from(!(active && matches!(which, "gate" | "up")));
+                    let residual = 2 - usize::from(active && matches!(which, "o" | "down"));
+                    assert!(
+                        (run.calls.norm_linear, run.calls.gate_up) == (want_norm, want_gate_up)
+                            && run.residual_is(residual),
+                        "{} adapter on {which} (scale {scale}): ran {:?}, expected norm_linear \
+                         {want_norm} gate_up {want_gate_up} residual {residual}",
+                        crate::device::name(&device),
+                        run.calls
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fused norm products are guarded where the layer calls them and not only in the answer of
+    /// `effective_fusion`: a layer whose input norm weight is beyond the bound of `f16` never sends
+    /// its QKV product to the fused kernel (it runs the composed norm), and the same for the
+    /// post-attention norm and the gate/up product, with every fusion asked for, and the products
+    /// of the other norm are unaffected.
+    #[test]
+    fn a_norm_weight_beyond_the_bound_keeps_its_product_out_of_the_fused_kernel() {
+        let c = COVERED;
+        let with_large_channel = |norm: &str, device: &Device| {
+            let mut raw = layer_raw_for(&c, "l", false, device);
+            let mut v: Vec<f32> = noise(c.hidden, 5, 0.3).iter().map(|x| x + 1.0).collect();
+            v[5] = 20000.0;
+            raw.insert(
+                format!("l.{norm}.weight"),
+                tensor(&v, &[c.hidden], DType::F16, device).unwrap(),
+            );
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", c, Some(QuantSpec::new(4, 64))).unwrap();
+            block.set_fusion(FusionPolicy::all());
+            block
+        };
+        for device in devices() {
+            let rope = RopeTables::new(c.head_dim, THETA, 64, &device).unwrap();
+            let x = layer_input(&c, 8, &device);
+            let on = usize::from(device.is_metal());
+            for (norm, safe) in [
+                (
+                    "input_layernorm",
+                    FusionPolicy {
+                        norm_linear: false,
+                        ..FusionPolicy::all()
+                    },
+                ),
+                (
+                    "post_attention_layernorm",
+                    FusionPolicy {
+                        gate_up: false,
+                        ..FusionPolicy::all()
+                    },
+                ),
+            ] {
+                let block = with_large_channel(norm, &device);
+                assert_eq!(block.fusion(), FusionPolicy::all(), "what was asked");
+                assert_eq!(block.effective_fusion(), safe, "{norm}");
+                let want_norm = on * usize::from(safe.norm_linear);
+                let want_gate_up = on * usize::from(safe.gate_up);
+                for handle in [false, true] {
+                    let run = counted(&device, || layer_pass(&block, &x, &rope, handle, &[]));
+                    assert!(
+                        (run.calls.norm_linear, run.calls.gate_up) == (want_norm, want_gate_up)
+                            && run.residual_is(2),
+                        "{} large channel in {norm}, handle={handle}: ran {:?}, expected \
+                         norm_linear {want_norm} gate_up {want_gate_up} residual 2",
+                        crate::device::name(&device),
+                        run.calls
+                    );
+                    // (a channel of 20000 in the input norm is something the composed layer
+                    // survives: the normalized activation of the channel is of unit size; in the
+                    // post-attention norm the output is not finite even though no fused kernel
+                    // ran, the composed code itself leaves the range of `f16` there, which is why
+                    // the bound exists)
+                    if norm == "input_layernorm" {
+                        assert!(to_f32(&run.out).unwrap().iter().all(|v| v.is_finite()));
+                    }
                 }
             }
         }

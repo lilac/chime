@@ -28,6 +28,7 @@ use chime_candle::{
     device::{DType, Tensor},
     kv::{BeamKvHandle, KvArena, RaggedStep},
     norm::rms_norm,
+    ops::{fused_calls, residual_fusion_allowed},
 };
 use chime_golden::{Golden, Group, judge_top1, judge_topk};
 use common::{
@@ -414,6 +415,8 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
         for (label, build) in BUILDS {
             let Some(gold) = golden(build) else { return };
             let mut v = Verdicts::default();
+            let fused_before = fused_calls();
+            let residual_allowed = residual_fusion_allowed(&device);
             forward_seqs(&model, &gold, label, &mut v);
             let forward_count = v.judged.len();
             beam_steps(&model, &gold, &mut v);
@@ -447,6 +450,44 @@ fn the_kit_reproduces_the_forward_and_beam_step_goldens() {
                         || fused_attention::calls() > 0,
                     "the one-dispatch attention never ran"
                 );
+                // and so are the fused norm, gate/up and residual products of the layers (the
+                // policy of the environment: all of them by default): what a layer computes is the
+                // same with the composed code up to rounding, so only the count can tell
+                let ran = fused_calls().since(fused_before);
+                let asked = model.blocks[0].fusion();
+                assert_eq!(
+                    (ran.norm_linear > 0, ran.gate_up > 0, ran.gelu),
+                    (asked.norm_linear, asked.gate_up, 0),
+                    "fused products of the layers on {} vs {label}: {ran:?} (asked: {asked:?})",
+                    chime_candle::device::name(&device),
+                );
+                // the residual add is fused where the GPU allows it (the neural accelerators); the
+                // first products of a process whose accelerator kernels cannot be built may go
+                // either way
+                let allowed = (residual_allowed, residual_fusion_allowed(&device));
+                if !allowed.0 || !asked.residual {
+                    assert_eq!(
+                        ran.residual, 0,
+                        "{ran:?}: the residual add is not fused here"
+                    );
+                } else if allowed.1 {
+                    assert!(
+                        ran.residual > 0,
+                        "{ran:?}: the fused residual add never ran"
+                    );
+                    // o_proj and down_proj of every layer pass that ran the fused gate/up product
+                    // (the accelerators cover the same passes with all three): the loss of the hook
+                    // of one of the two would halve it. A request in the environment fuses the
+                    // residual on GPUs whose kernels cover fewer rows for gate/up than for it.
+                    if std::env::var_os("CHIME_CANDLE_FUSION").is_none() {
+                        assert!(
+                            ran.residual >= 2 * ran.gate_up,
+                            "{ran:?}: a layer pass ran its fused gate/up product without both of \
+                             its fused residual products"
+                        );
+                    }
+                }
+                eprintln!("fused products of the layers: {ran:?}");
             }
             assert!(
                 v.failures.is_empty(),

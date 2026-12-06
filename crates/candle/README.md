@@ -50,6 +50,16 @@ because the CPU kernels of candle are far too slow unoptimized for the kit's tes
 another configuration, a CI job on an arm64 Linux runner for instance, needs the same setting
 (or `--release`).
 
+The fused ops of `src/ops/` fall back to the composed code and give the same numbers up to rounding,
+so a test of the results cannot tell that a block, a hook or an op has stopped reaching its kernel
+(and the speed that the kernel exists for goes with it). `chime_candle::ops::fused_calls()` counts,
+per thread, the fused kernels that the four block ops ran; the tests assert on it: each op on its own
+(`ops/*.rs`), the layer under every fusion policy, with an adapter on each projection and with a norm
+weight beyond the bound of `f16` (`block.rs`), the real-model goldens (`tests/model_goldens.rs`) and
+the audio tower (`crates/voice/src/candle/audio_tower.rs`, one encoder layer without model files and
+the golden tests with them). The attention ops count process wide with their own `calls()`.
+`examples/kit_bench.rs ab` prints the count of every policy it compares.
+
 The tests that need the model packs and goldens read `CHIME_MODELS`, `CHIME_GOLDEN_DIR` (and
 `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` for the voice crate) and skip without them, unless
 `CHIME_REQUIRE_FIXTURES=1`. On macOS the Metal kernels are compiled when the build runs, with

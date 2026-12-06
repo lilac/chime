@@ -37,7 +37,9 @@ pub fn rms_norm_linear(
             None => fusion,
         };
         if w.fused_kernel_available(x, &fusion) {
-            return w.matmul_t_fused(x, &fusion);
+            let y = w.matmul_t_fused(x, &fusion)?;
+            super::record(super::FusedOp::NormLinear);
+            return Ok(y);
         }
     }
     composed(x, norm_weight, eps, linear)
@@ -71,9 +73,12 @@ mod tests {
             DType,
             testing::{devices, noise, tensor, to_f32},
         },
-        ops::testing::{
-            activations, activations_with_outliers, dense, errors, floor, linear, linear_truth,
-            norm_truth,
+        ops::{
+            FusedCalls, fused_rows,
+            testing::{
+                activations, activations_with_outliers, counted, dense, errors, floor, linear,
+                linear_truth, norm_truth,
+            },
         },
     };
 
@@ -156,6 +161,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// On a GPU the fused kernel is what runs: one per call for the rows of `FusedRows` (K = 256 is
+    /// covered by the kernels of every GPU up to 48 rows), none outside them, none on the CPU, for
+    /// a dense projection or for a norm weight of another dtype. The composed code gives the same
+    /// answer up to rounding, so no comparison of results can tell an op that has stopped reaching
+    /// its kernel.
+    #[test]
+    fn the_fused_kernel_runs_where_it_covers_the_product() {
+        for device in devices() {
+            let (k, n) = (256usize, 512usize);
+            let weight = tensor(
+                &noise(k, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
+                &[k],
+                DType::F16,
+                &device,
+            )
+            .unwrap();
+            for bias in [false, true] {
+                let lin = linear(n, k, 5, bias, &device);
+                for rows in [1usize, 2, 3, 4, 8, 16, 17, 24, 48] {
+                    let x = activations(rows, k, 10 + rows as u64, &device);
+                    let run = counted(&device, || {
+                        rms_norm_linear(&x, &weight, 1e-6, &lin).unwrap()
+                    });
+                    let want =
+                        usize::from(device.is_metal() && fused_rows().norm_linear.contains(rows));
+                    assert_eq!(
+                        run.calls,
+                        FusedCalls {
+                            norm_linear: want,
+                            ..FusedCalls::default()
+                        },
+                        "{device:?} bias={bias} rows={rows}"
+                    );
+                }
+            }
+            // dense weights and a norm weight of another dtype are the composed code
+            let lin = linear(n, k, 5, false, &device);
+            let x = activations(8, k, 20, &device);
+            let f32_weight = tensor(&noise(k, 4, 0.3), &[k], DType::F32, &device).unwrap();
+            let run = counted(&device, || {
+                rms_norm_linear(&x, &weight, 1e-6, &dense(&lin, &device)).unwrap();
+                rms_norm_linear(&x, &f32_weight, 1e-6, &lin).unwrap();
+            });
+            assert_eq!(run.calls, FusedCalls::default(), "{device:?}");
         }
     }
 
