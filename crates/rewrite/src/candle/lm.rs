@@ -45,7 +45,7 @@ use chime_nn::QuantConfig;
 use serde::Deserialize;
 
 use super::{
-    ahead::{Ahead, CandleLogits},
+    ahead::{self, Ahead, CandleLogits},
     backend_error,
     kv::CandleKv,
     layer::RewriteLayer,
@@ -112,7 +112,10 @@ impl ChatLm for CandleChatLm {
             kv.rewind(ahead.base).map_err(backend_error)?;
         }
         let logits = CandleLogits::new(self.forward(&ids, kv)?);
-        if ids.len() == 1 && kv.last.as_ref().is_some_and(|slot| slot.was_greedy()) {
+        if ids.len() == 1
+            && ahead::enabled()
+            && kv.last.as_ref().is_some_and(|slot| slot.was_greedy())
+        {
             self.run_ahead(&logits, kv)?;
         }
         kv.last = Some(Arc::clone(logits.slot()));

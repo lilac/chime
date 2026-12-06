@@ -30,7 +30,7 @@ use chime_candle::{CandleBackend, device};
 use super::{apply_device_request, golden::golden_cases, model_pack, voice_golden_dir};
 use crate::{
     ChatLm, Qwen3Config, Qwen3RewriteModel, RewriteBackend, SamplingConfig,
-    candle::lm::CandleChatLm,
+    candle::{ahead, lm::CandleChatLm},
 };
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -226,4 +226,88 @@ fn candle_step_split() {
     line("forward_tokens (host encode)", &encode);
     line("sample_next (wait + readback)", &wait);
     line("token total", &total);
+}
+
+/// The greedy decode with and without the step that runs ahead of the host (`ahead.rs`),
+/// interleaved in one process over the five dumped prompts of the LoRA variant: the order of the
+/// two alternates every round. The time to the first token, the interval between consecutive tokens
+/// and the decode rate of every request are reported for both.
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_lora_ahead_ab() {
+    let rounds: usize = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(6);
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
+    let sampling = SamplingConfig {
+        max_tokens: Some(160),
+        ..SamplingConfig::greedy()
+    };
+    let cases = golden_cases(&golden, "lora");
+    let mut ttft = [Vec::new(), Vec::new()];
+    let mut tok_ms = [Vec::new(), Vec::new()];
+    let mut tps = [Vec::new(), Vec::new()];
+    let mut texts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for round in 0..rounds + 1 {
+        for j in 0..2 {
+            let ahead = (j + round) % 2 == 1;
+            ahead::set_enabled(ahead);
+            for case in &cases {
+                let mut stamps = Vec::new();
+                let start = Instant::now();
+                let r = model
+                    .generate_stream(
+                        &case.selected,
+                        &case.instruction,
+                        &case.history,
+                        &sampling,
+                        |_| {
+                            stamps.push(start.elapsed().as_secs_f64() * 1e3);
+                            true
+                        },
+                    )
+                    .unwrap();
+                if round == 0 {
+                    // the first round warms up both variants (kernels, arenas); its texts are the
+                    // check that both give the same transcripts
+                    texts[usize::from(ahead)].push(r.raw_text);
+                    continue;
+                }
+                let first = stamps.first().copied().unwrap_or(0.0);
+                ttft[usize::from(ahead)].push(first);
+                tok_ms[usize::from(ahead)].extend(stamps.windows(2).map(|w| w[1] - w[0]));
+                if stamps.len() > 1 {
+                    tps[usize::from(ahead)].push(
+                        (stamps.len() - 1) as f64 / ((stamps[stamps.len() - 1] - first) / 1e3),
+                    );
+                }
+            }
+        }
+    }
+    ahead::set_enabled(true);
+    assert_eq!(texts[0], texts[1], "the two decodes give the same text");
+    for (i, name) in ["sequential", "step ahead"].into_iter().enumerate() {
+        ttft[i].sort_by(f64::total_cmp);
+        tok_ms[i].sort_by(f64::total_cmp);
+        tps[i].sort_by(f64::total_cmp);
+        let q = |v: &[f64]| [0.0, 0.1, 0.5, 0.9].map(|p| percentile(v, p));
+        let [t0, t10, t50, t90] = q(&ttft[i]);
+        let [k0, k10, k50, k90] = q(&tok_ms[i]);
+        eprintln!(
+            "R3 AB {name}: TTFT min/p10/p50/p90 {t0:.1}/{t10:.1}/{t50:.1}/{t90:.1} ms | per-token \
+             min/p10/p50/p90 {k0:.2}/{k10:.2}/{k50:.2}/{k90:.2} ms | decode {:.0} tok/s p50 ({} \
+             requests, {} tokens)",
+            percentile(&tps[i], 0.5),
+            ttft[i].len(),
+            tok_ms[i].len(),
+        );
+    }
 }

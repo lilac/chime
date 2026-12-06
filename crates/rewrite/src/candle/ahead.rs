@@ -59,6 +59,35 @@ const GREEDY: u8 = 1;
 /// `sample_next` drew from the distribution.
 const SAMPLED: u8 = 2;
 
+/// The switch of the step ahead: 0 not read yet, 1 on, 2 off.
+static SWITCH: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a greedy decode launches the step after the next one ahead of the host (the default):
+/// `CHIME_CANDLE_REWRITE_AHEAD=0` / `off` / `false` / `none` in the environment turns it off, so
+/// does [`set_enabled`] (tests and benchmarks that alternate the two decodes in one process).
+pub(super) fn enabled() -> bool {
+    match SWITCH.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("CHIME_CANDLE_REWRITE_AHEAD").map_or(true, |v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "none"
+                )
+            });
+            SWITCH.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Turns the step ahead on or off for the whole process.
+#[cfg(test)]
+pub(super) fn set_enabled(on: bool) {
+    SWITCH.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
 /// What `forward_tokens` and `sample_next` share about one set of logits.
 #[derive(Debug, Default)]
 pub(super) struct Slot {
