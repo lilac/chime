@@ -34,7 +34,7 @@ use std::{
 
 use chime_candle::{
     device::{Device, Tensor, select, synchronize},
-    ops::{FusionPolicy, OneRowOps, set_one_row_ops},
+    ops::{FusionPolicy, OneRowOps, fused_attention, set_one_row_ops},
 };
 use chime_nn::ComputeDevice;
 
@@ -452,29 +452,35 @@ fn count_step_dispatches() {
                 .lease(Decoder::arena_positions(prompt_len, 512))
                 .unwrap();
             let _ = dec.prefill(&x, &mut arena).unwrap();
-            // a few steps first: the kernels of the step exist from here on
-            for &t in ids.iter().take(3) {
-                let _ = dec.step_token(t, &mut arena).unwrap();
+            let was = fused_attention::decode_enabled();
+            // the attention of the step in one dispatch, then in the two of the earlier versions
+            for (on, &t) in [true, false].into_iter().zip(ids.iter().skip(3)) {
+                fused_attention::set_decode_enabled(on);
+                // a few steps first: the kernels of the step exist from here on
+                for &t in ids.iter().take(3) {
+                    let _ = dec.step_token(t, &mut arena).unwrap();
+                }
+                let e0 = encoders(&device);
+                let emb = dec.text_embeds(&[t]).unwrap();
+                let e1 = encoders(&device);
+                let h = dec.forward(&emb, &mut arena).unwrap();
+                let e2 = encoders(&device);
+                let _ = dec.argmax_last(&h).unwrap();
+                let e3 = encoders(&device);
+                let layers = dec.layer_count();
+                eprintln!(
+                    "DISPATCHES {} {} (decode attention in one dispatch: {on}): embedding {}, \
+                     {layers} layers {} ({:.2} per layer), head + argmax {}, whole step {}",
+                    pack.tag(),
+                    device_name(&device),
+                    e1 - e0,
+                    e2 - e1,
+                    (e2 - e1) as f64 / layers as f64,
+                    e3 - e2,
+                    e3 - e0
+                );
             }
-            let e0 = encoders(&device);
-            let emb = dec.text_embeds(&[ids[3]]).unwrap();
-            let e1 = encoders(&device);
-            let h = dec.forward(&emb, &mut arena).unwrap();
-            let e2 = encoders(&device);
-            let _ = dec.argmax_last(&h).unwrap();
-            let e3 = encoders(&device);
-            let layers = dec.layer_count();
-            eprintln!(
-                "DISPATCHES {} {}: embedding {}, {layers} layers {} ({:.2} per layer), head + \
-                 argmax {}, whole step {}",
-                pack.tag(),
-                device_name(&device),
-                e1 - e0,
-                e2 - e1,
-                (e2 - e1) as f64 / layers as f64,
-                e3 - e2,
-                e3 - e0
-            );
+            fused_attention::set_decode_enabled(was);
         }
     }
 }
@@ -597,6 +603,147 @@ fn bench_o7b_loops() {
             }
         }
     }
+}
+
+/// The attention of the decode step in one dispatch against the two dispatches that it replaces
+/// (`CHIME_CANDLE_FUSED_DECODE_ATTN=0`), interleaved in one process on the real packs, the order of
+/// the two alternating every round:
+///
+/// * the whole greedy decode of the 15 s clip through the loop of the product (the loop that runs a
+///   step ahead): milliseconds per token, `(full - first) / (n - 1)` as in `bench_o7b_loops`;
+/// * `n` steps of the decode loop at cache lengths of the product and beyond (the prompt of that
+///   clip, tiled to `CHIME_BENCH_KV` rows: a 22 s window is about 400, a long dictation 1,000): the
+///   ids stay on the device, one readback at the end, milliseconds per step.
+///
+/// `CHIME_BENCH_ROUNDS` sets the rounds (default 10), `CHIME_BENCH_ITERS` the decodes per round and
+/// variant of the first part (default 3, the best is the sample), `CHIME_BENCH_KV` the cache
+/// lengths (default `400,700,1000`; `0` skips the second part), `CHIME_BENCH_STEPS` the steps per
+/// sample.
+#[test]
+#[ignore = "benchmark: run under with-bench-lock in release mode"]
+fn bench_o7c_attention() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let env_usize = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let rounds = env_usize("CHIME_BENCH_ROUNDS", 10);
+    let reps = env_usize("CHIME_BENCH_ITERS", 3);
+    let steps = env_usize("CHIME_BENCH_STEPS", 48);
+    let lengths: Vec<usize> = std::env::var("CHIME_BENCH_KV")
+        .unwrap_or_else(|_| "400,700,1000".into())
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .collect();
+    let was = fused_attention::decode_enabled();
+    for device in bench_devices().into_iter().filter(Device::is_metal) {
+        for pack in bench_packs() {
+            let dev = load_device(fx, pack, &device);
+            let dec = dev.decoder();
+            let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &dev);
+            let tag = format!("{} {}", pack.tag(), device_name(&device));
+            let name = |on: bool| if on { "one dispatch" } else { "two dispatches" };
+            let n = golden.len();
+            let time = |on: bool, tokens: usize| {
+                fused_attention::set_decode_enabled(on);
+                let mut best = f64::MAX;
+                let mut got = 0;
+                for _ in 0..reps {
+                    let t = Instant::now();
+                    let out = dec.decode(&x, &[], &[], tokens, None).unwrap();
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    got = out.ids.len();
+                }
+                (best, got)
+            };
+            for on in [true, false] {
+                for _ in 0..3 {
+                    let _ = time(on, 256);
+                }
+            }
+            let mut per_token = [Vec::new(), Vec::new()];
+            let mut whole = [Vec::new(), Vec::new()];
+            let mut ids_agree = true;
+            for round in 0..rounds {
+                for j in 0..2 {
+                    let on = (j + round) % 2 == 1;
+                    let (one, _) = time(on, 1);
+                    let (full, got) = time(on, 256);
+                    ids_agree &= got == n;
+                    per_token[usize::from(on)].push((full - one) / (got.max(2) - 1) as f64);
+                    whole[usize::from(on)].push(full);
+                }
+            }
+            for on in [false, true] {
+                let i = usize::from(on);
+                report(
+                    &format!("{tag}: {}: ms per token ({n} tokens)", name(on)),
+                    per_token[i].clone(),
+                );
+                report(
+                    &format!("{tag}: {}: whole decode", name(on)),
+                    whole[i].clone(),
+                );
+            }
+            eprintln!("BENCH {tag}: every decode of the clip had {n} tokens: {ids_agree}");
+
+            // the steps at longer caches
+            let (_, prompt_len, _) = x.dims3().unwrap();
+            for &len in &lengths {
+                let copies = len.div_ceil(prompt_len);
+                let refs: Vec<&Tensor> = (0..copies).map(|_| &x).collect();
+                let tiled = Tensor::cat(&refs, 1)
+                    .and_then(|t| t.narrow(1, 0, len))
+                    .unwrap();
+                let mut arena = dec.lease(Decoder::arena_positions(len, steps + 8)).unwrap();
+                let mut run = |on: bool| -> f64 {
+                    fused_attention::set_decode_enabled(on);
+                    arena.reset().unwrap();
+                    let first = dec.prefill(&tiled, &mut arena).unwrap();
+                    synchronize(&device).unwrap();
+                    let t = Instant::now();
+                    let mut tok =
+                        Tensor::from_vec(vec![u32::try_from(first).unwrap()], 1, &device).unwrap();
+                    for _ in 0..steps {
+                        let emb = dec.embed_device_ids(&tok).unwrap();
+                        let h = dec.forward(&emb, &mut arena).unwrap();
+                        tok = dec.argmax_last_device(&h).unwrap();
+                    }
+                    let _ = tok.to_vec1::<u32>().unwrap();
+                    t.elapsed().as_secs_f64() * 1e3 / steps as f64
+                };
+                for on in [true, false] {
+                    for _ in 0..2 {
+                        let _ = run(on);
+                    }
+                }
+                let mut samples = [Vec::new(), Vec::new()];
+                for round in 0..rounds * 2 {
+                    for j in 0..2 {
+                        let on = (j + round) % 2 == 1;
+                        samples[usize::from(on)].push(run(on));
+                    }
+                }
+                for on in [false, true] {
+                    report(
+                        &format!(
+                            "{tag}: {}: ms per step, cache {len}..{}",
+                            name(on),
+                            len + steps
+                        ),
+                        samples[usize::from(on)].clone(),
+                    );
+                }
+            }
+        }
+    }
+    fused_attention::set_decode_enabled(was);
 }
 
 /// How long a decode takes to return after its preview is cancelled: the flag is raised a few

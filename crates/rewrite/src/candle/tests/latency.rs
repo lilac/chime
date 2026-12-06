@@ -25,7 +25,7 @@
 
 use std::time::Instant;
 
-use chime_candle::{CandleBackend, device};
+use chime_candle::{CandleBackend, device, ops::fused_attention};
 
 use super::{apply_device_request, golden::golden_cases, model_pack, voice_golden_dir};
 use crate::{
@@ -323,4 +323,158 @@ fn candle_lora_ahead_ab() {
             tok_ms[i].len(),
         );
     }
+}
+
+/// The attention of the decode step in one dispatch against the composed one (the seven dispatches
+/// of the closure form: `CHIME_CANDLE_FUSED_DECODE_ATTN=0`), interleaved in one process on the
+/// `LoRA` variant, the order of the two alternating every round:
+///
+/// * the five dumped prompts through `generate_stream` (the time to the first token, the interval
+///   between the tokens, the decode rate), which must give the same texts;
+/// * greedy decode steps after a prompt of `CHIME_BENCH_KV` tokens (default `118,500,1000,2000`;
+///   random ids), `CHIME_BENCH_STEPS` of them (default 64) per sample: milliseconds per token.
+#[test]
+#[ignore = "R.3 timing: run by hand under with-bench-lock"]
+fn candle_lora_decode_attention_ab() {
+    let rounds: usize = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(6);
+    let steps: usize = std::env::var("CHIME_BENCH_STEPS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(64);
+    let lengths: Vec<usize> = std::env::var("CHIME_BENCH_KV")
+        .unwrap_or_else(|_| "118,500,1000,2000".into())
+        .split(',')
+        .filter_map(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .collect();
+    let Some(golden) = voice_golden_dir() else {
+        return;
+    };
+    let Some(pack) = model_pack(&golden, "rewrite-run-lora") else {
+        return;
+    };
+    apply_device_request();
+    let was = fused_attention::decode_enabled();
+    let name = |on: bool| if on { "one dispatch" } else { "composed" };
+    let model = Qwen3RewriteModel::<CandleBackend>::load(&pack).unwrap();
+    let sampling = SamplingConfig {
+        max_tokens: Some(160),
+        ..SamplingConfig::greedy()
+    };
+    let cases = golden_cases(&golden, "lora");
+    let mut ttft = [Vec::new(), Vec::new()];
+    let mut tok_ms = [Vec::new(), Vec::new()];
+    let mut tps = [Vec::new(), Vec::new()];
+    let mut texts: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for round in 0..=rounds {
+        for j in 0..2 {
+            let on = (j + round) % 2 == 1;
+            fused_attention::set_decode_enabled(on);
+            for case in &cases {
+                let mut stamps = Vec::new();
+                let start = Instant::now();
+                let r = model
+                    .generate_stream(
+                        &case.selected,
+                        &case.instruction,
+                        &case.history,
+                        &sampling,
+                        |_| {
+                            stamps.push(start.elapsed().as_secs_f64() * 1e3);
+                            true
+                        },
+                    )
+                    .unwrap();
+                if round == 0 {
+                    texts[usize::from(on)].push(r.raw_text);
+                    continue;
+                }
+                let first = stamps.first().copied().unwrap_or(0.0);
+                ttft[usize::from(on)].push(first);
+                tok_ms[usize::from(on)].extend(stamps.windows(2).map(|w| w[1] - w[0]));
+                if stamps.len() > 1 {
+                    tps[usize::from(on)].push(
+                        (stamps.len() - 1) as f64 / ((stamps[stamps.len() - 1] - first) / 1e3),
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(texts[0], texts[1], "the two decodes give the same text");
+    for on in [false, true] {
+        let i = usize::from(on);
+        ttft[i].sort_by(f64::total_cmp);
+        tok_ms[i].sort_by(f64::total_cmp);
+        tps[i].sort_by(f64::total_cmp);
+        let q = |v: &[f64]| [0.0, 0.1, 0.5, 0.9].map(|p| percentile(v, p));
+        let [t0, t10, t50, t90] = q(&ttft[i]);
+        let [k0, k10, k50, k90] = q(&tok_ms[i]);
+        eprintln!(
+            "R3 DA {}: TTFT min/p10/p50/p90 {t0:.1}/{t10:.1}/{t50:.1}/{t90:.1} ms | per-token \
+             min/p10/p50/p90 {k0:.2}/{k10:.2}/{k50:.2}/{k90:.2} ms | decode {:.0} tok/s p50 ({} \
+             requests, {} tokens)",
+            name(on),
+            percentile(&tps[i], 0.5),
+            ttft[i].len(),
+            tok_ms[i].len(),
+        );
+    }
+
+    // greedy steps at longer caches
+    let cfg: Qwen3Config =
+        serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+    let lm = CandleChatLm::load_on(&pack, &cfg, &device::default_device()).unwrap();
+    let vocab = i32::try_from(cfg.vocab_size).unwrap();
+    for &len in &lengths {
+        let prompt: Vec<i32> = (0..len)
+            .map(|i| i32::try_from((i * 7919 + 13) % 100_000).unwrap() % vocab)
+            .collect();
+        let mut run = |on: bool| -> f64 {
+            fused_attention::set_decode_enabled(on);
+            let mut kv = lm.new_kv();
+            let mut logits = lm.forward_tokens(&prompt, &mut kv).unwrap();
+            let mut rng = 0u64;
+            let mut tok = lm
+                .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                .unwrap();
+            let t = Instant::now();
+            for _ in 0..steps {
+                logits = lm
+                    .forward_tokens(&[i32::try_from(tok).unwrap()], &mut kv)
+                    .unwrap();
+                tok = lm
+                    .sample_next(&logits, &SamplingConfig::greedy(), &mut rng)
+                    .unwrap();
+            }
+            t.elapsed().as_secs_f64() * 1e3 / steps as f64
+        };
+        for on in [true, false] {
+            let _ = run(on);
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..rounds * 2 {
+            for j in 0..2 {
+                let on = (j + round) % 2 == 1;
+                samples[usize::from(on)].push(run(on));
+            }
+        }
+        for on in [false, true] {
+            let v = &mut samples[usize::from(on)];
+            v.sort_by(f64::total_cmp);
+            eprintln!(
+                "R3 DA {}: ms per token after a prompt of {len} tokens: min {:.2} p10 {:.2} p50 \
+                 {:.2} p90 {:.2} ({} samples of {steps} steps)",
+                name(on),
+                percentile(v, 0.0),
+                percentile(v, 0.1),
+                percentile(v, 0.5),
+                percentile(v, 0.9),
+                v.len()
+            );
+        }
+    }
+    fused_attention::set_decode_enabled(was);
 }
