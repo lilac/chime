@@ -31,16 +31,20 @@
 //!
 //! The kernels that [`FusedRows`] chooses for two rows and more waste most of their tile on one
 //! row, so the three block ops leave the product of ONE row to the composed code unless the policy
-//! asks for it ([`FusionPolicy::one_row`], set by the engines that decode a single sequence, voice
-//! and rewrite: [`FusionPolicy::decode`]). The ops take the matrix-vector kernel of the fork
-//! (`affine_qmv_few`: the RMS norm of the activations, the gated `SiLU`, the bias and the residual
-//! add run inside the product, every intermediate value in `f32`, rounded once) for that row: 6
-//! dispatches per layer of a decode step instead of 12, see [`rms_norm_linear_decode`],
-//! [`rms_norm_gate_up_swiglu_decode`] and [`linear_residual_decode`]. The Pinyin engine, whose
-//! steps have one row only when a beam search has one beam, keeps the default (off), so that its
-//! numbers do not depend on how many beams are alive. The guards are the same as for every other
-//! row count (`bf16`, the safety of the norm product, adapters, kernels that do not cover the
-//! shape).
+//! asks for it ([`FusionPolicy::one_row`], product by product: [`OneRowOps`]). The engines that
+//! decode a single sequence (voice and rewrite) make that choice for their model
+//! ([`FusionPolicy::decode_with`]; `CHIME_CANDLE_ONE_ROW` replaces it as a whole), because the
+//! fused products gain where the step is bound by the number of dispatches (a small decoder) and
+//! nothing where it is bound by the weights it reads, and because the single rounding of a fused
+//! product moves a near tie of a greedy decode that the composed code decides the other way. The
+//! ops take the matrix-vector kernel of the fork (`affine_qmv_few`: the RMS norm of the
+//! activations, the gated `SiLU`, the bias and the residual add run inside the product, every
+//! intermediate value in `f32`, rounded once) for that row: 6 dispatches per layer of a decode step
+//! instead of 12, see [`rms_norm_linear_decode`], [`rms_norm_gate_up_swiglu_decode`] and
+//! [`linear_residual_decode`]. The Pinyin engine, whose steps have one row only when a beam search
+//! has one beam, keeps the default (none), so that its numbers do not depend on how many beams are
+//! alive. The guards are the same as for every other row count (`bf16`, the safety of the norm
+//! product, adapters, kernels that do not cover the shape).
 //!
 //! The three attention ops are not part of that policy: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
@@ -300,10 +304,7 @@ fn record(op: FusedOp) {
     CALLS.set(calls);
 }
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicU32, Ordering},
-};
+use std::sync::OnceLock;
 
 use crate::{
     device::{DType, Device, Result, Tensor},
@@ -338,9 +339,11 @@ const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
 }
 
 /// Which products of ONE row the decode variants fuse ([`rms_norm_linear_decode`] and the others,
-/// the head of the voice decoder), and on which GPUs: the value of `CHIME_CANDLE_ONE_ROW`.
+/// the head of the voice decoder), and on which GPUs: carried by [`FusionPolicy::one_row`], chosen
+/// by an engine for its model ([`FusionPolicy::decode_with`]) and, as a whole, by the value of
+/// `CHIME_CANDLE_ONE_ROW` ([`one_row_override`]).
 ///
-/// Unset, `1`, `on`, `all` or `true`: every product, the residual add on every GPU (the
+/// The value: `1`, `on`, `all`, `true` or empty: every product, the residual add on every GPU (the
 /// matrix-vector kernel of one row is the same on all of them, and the reason for which
 /// [`residual_fusion_allowed`] keeps the residual of more rows composed on the GPUs without the
 /// accelerators, the near ties of the beam search of the Pinyin model, is not one of a greedy
@@ -348,7 +351,7 @@ const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
 /// GPUs with the accelerators like the products of more rows. A comma separated list of
 /// `norm_linear`, `gate_up`, `residual`, `head` (and `nax`) fuses only the products it names: an
 /// A/B switch per product, for the measurements that say which fused epilogue moves a greedy
-/// decision.
+/// decision. Not set: what the engine chose for its model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one switch per fused product
 pub struct OneRowOps {
@@ -414,56 +417,19 @@ impl OneRowOps {
     }
 }
 
-impl OneRowOps {
-    const fn bits(self) -> u32 {
-        (self.norm_linear as u32)
-            | (self.gate_up as u32) << 1
-            | (self.residual as u32) << 2
-            | (self.head as u32) << 3
-            | (self.residual_everywhere as u32) << 4
-            | 1 << 31
-    }
-
-    const fn from_bits(bits: u32) -> Self {
-        Self {
-            norm_linear: bits & 1 != 0,
-            gate_up: bits & 2 != 0,
-            residual: bits & 4 != 0,
-            head: bits & 8 != 0,
-            residual_everywhere: bits & 16 != 0,
-        }
-    }
-}
-
-/// The products of one row in force: the environment, read once per process, until
-/// [`set_one_row_ops`] says otherwise.
+/// What the environment says about the products of ONE row: [`OneRowOps::parse`] of
+/// `CHIME_CANDLE_ONE_ROW` (read once per process), `None` when the variable is not set. It is the
+/// choice of whoever runs the program and replaces the choice of an engine for its model
+/// ([`FusionPolicy::decode_with`]); it is read when the policy is made, never later, so that a
+/// layer's products do not change under a running decode.
 #[must_use]
-pub fn one_row_ops() -> OneRowOps {
-    let bits = ONE_ROW_OPS.load(Ordering::Relaxed);
-    if bits != 0 {
-        return OneRowOps::from_bits(bits);
-    }
-    let ops =
-        std::env::var("CHIME_CANDLE_ONE_ROW").map_or(OneRowOps::ALL, |v| OneRowOps::parse(&v));
-    // (a race between two first calls stores the same value)
-    ONE_ROW_OPS.store(ops.bits(), Ordering::Relaxed);
-    ops
-}
-
-/// Chooses the products of one row for the whole process from now on (tests and benchmarks that
-/// compare the subsets in one process; the layers read the choice at every step).
-pub fn set_one_row_ops(ops: OneRowOps) {
-    ONE_ROW_OPS.store(ops.bits(), Ordering::Relaxed);
-}
-
-/// The products of one row in force, as bits (`1 << 31` set once the environment was read).
-static ONE_ROW_OPS: AtomicU32 = AtomicU32::new(0);
-
-/// Whether the residual add of a product of ONE row is fused on every GPU
-/// ([`OneRowOps::residual_everywhere`]).
-#[must_use]
-pub fn one_row_residual_everywhere() -> bool {
-    one_row_ops().residual_everywhere
+pub fn one_row_override() -> Option<OneRowOps> {
+    static OVERRIDE: OnceLock<Option<OneRowOps>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("CHIME_CANDLE_ONE_ROW")
+            .ok()
+            .map(|v| OneRowOps::parse(&v))
+    })
 }
 
 /// Whether `CHIME_CANDLE_FUSION` is set (read once per process).
@@ -570,11 +536,12 @@ pub struct FusionPolicy {
     pub gate_up: bool,
     /// [`linear_residual`] for `o_proj` and `down_proj` with their residual connections.
     pub residual: bool,
-    /// The products of ONE row are fused as well, with the matrix-vector kernel of the decode step
-    /// (see the [module documentation](self)): what an engine that decodes a single sequence asks
-    /// for ([`Self::decode`]). Without it a product of one row is the composed code, whatever the
-    /// other fields say: the ranges of [`FusedRows`] start at two rows or more.
-    pub one_row: bool,
+    /// The products of ONE row that are fused as well, with the matrix-vector kernel of the decode
+    /// step (see the [module documentation](self)): what an engine that decodes a single sequence
+    /// asks for ([`Self::decode_with`]), product by product. Without them a product of one row is
+    /// the composed code, whatever the other fields say: the ranges of [`FusedRows`] start at two
+    /// rows or more.
+    pub one_row: OneRowOps,
 }
 
 impl FusionPolicy {
@@ -586,7 +553,7 @@ impl FusionPolicy {
             norm_linear: true,
             gate_up: true,
             residual: true,
-            one_row: false,
+            one_row: OneRowOps::NONE,
         }
     }
 
@@ -597,29 +564,32 @@ impl FusionPolicy {
             norm_linear: false,
             gate_up: false,
             residual: false,
-            one_row: false,
+            one_row: OneRowOps::NONE,
         }
     }
 
-    /// This policy with the products of one row fused too (or not: `on == false`).
+    /// This policy with every product of one row fused (or none: `on == false`).
     #[must_use]
     pub const fn with_one_row(self, on: bool) -> Self {
-        Self {
-            one_row: on,
-            ..self
-        }
+        self.with_one_row_ops(if on { OneRowOps::ALL } else { OneRowOps::NONE })
     }
 
-    /// The policy of an engine that decodes a single sequence token by token (the voice and the
-    /// rewrite decoder): [`Self::default`] (the environment's choice of fusions) with the
-    /// products of one row fused as `CHIME_CANDLE_ONE_ROW` says ([`OneRowOps`]: all of them by
-    /// default, none with `0`).
+    /// This policy with the products of one row that `one_row` names fused.
     #[must_use]
-    pub fn decode() -> Self {
-        Self {
-            one_row: one_row_ops().any(),
-            ..Self::default()
-        }
+    pub const fn with_one_row_ops(self, one_row: OneRowOps) -> Self {
+        Self { one_row, ..self }
+    }
+
+    /// The policy of an engine that decodes a single sequence token by token: [`Self::default`]
+    /// (the environment's choice of fusions for the products of more rows) with the products of
+    /// ONE row that `default` names fused, or the ones that `CHIME_CANDLE_ONE_ROW` names when it is
+    /// set ([`one_row_override`]: the choice of whoever runs the program wins over the engine's
+    /// choice for its model). Which products an engine fuses for which model is the engine's
+    /// decision (a fusion is on for a model only where it gains and the parity gates do not move;
+    /// `crates/voice/src/candle/one_row.rs` has the voice decoders'), this is the mechanism.
+    #[must_use]
+    pub fn decode_with(default: OneRowOps) -> Self {
+        Self::default().with_one_row_ops(one_row_override().unwrap_or(default))
     }
 
     /// Parses the value of `CHIME_CANDLE_FUSION`: `0` / `off` / `none` / `false` for none, `1` /
@@ -640,7 +610,11 @@ impl FusionPolicy {
                     norm_linear: all || has("norm_linear"),
                     gate_up: all || has("gate_up"),
                     residual: all || has("residual"),
-                    one_row: has("one_row"),
+                    one_row: if has("one_row") {
+                        OneRowOps::ALL
+                    } else {
+                        OneRowOps::NONE
+                    },
                 }
             }
         }
@@ -869,8 +843,9 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{
-        FusedCalls, FusedRows, FusionPolicy, Rows, fused_calls, gate_up_swiglu, linear_gelu,
-        linear_residual, norm_product_is_safe, rms_norm_gate_up_swiglu, rms_norm_linear, testing,
+        FusedCalls, FusedRows, FusionPolicy, OneRowOps, Rows, fused_calls, gate_up_swiglu,
+        linear_gelu, linear_residual, norm_product_is_safe, one_row_override,
+        rms_norm_gate_up_swiglu, rms_norm_linear, testing,
     };
     use crate::device::{
         DType,
@@ -1055,7 +1030,6 @@ mod tests {
 
     #[test]
     fn the_products_of_one_row_parse_the_environment_value() {
-        use super::OneRowOps;
         for on in ["", "1", " On ", "ALL", "true"] {
             assert_eq!(OneRowOps::parse(on), OneRowOps::ALL, "{on:?}");
         }
@@ -1088,13 +1062,15 @@ mod tests {
                 norm_linear: false,
                 gate_up: true,
                 residual: true,
-                one_row: false
+                one_row: OneRowOps::NONE
             }
         );
         assert_eq!(FusionPolicy::parse("bogus"), FusionPolicy::none());
         // the products of one row are a switch of their own: never part of "all"
-        assert!(!FusionPolicy::all().one_row && !FusionPolicy::none().one_row);
-        assert!(!FusionPolicy::parse("all").one_row && !FusionPolicy::parse("1").one_row);
+        assert!(!FusionPolicy::all().one_row.any() && !FusionPolicy::none().one_row.any());
+        assert!(
+            !FusionPolicy::parse("all").one_row.any() && !FusionPolicy::parse("1").one_row.any()
+        );
         assert_eq!(
             FusionPolicy::parse("all,one_row"),
             FusionPolicy::all().with_one_row(true)
@@ -1103,9 +1079,42 @@ mod tests {
             FusionPolicy::parse("residual, one_row"),
             FusionPolicy {
                 residual: true,
-                one_row: true,
+                one_row: OneRowOps::ALL,
                 ..FusionPolicy::none()
             }
+        );
+    }
+
+    /// The choice of an engine for its model is the policy's, `CHIME_CANDLE_ONE_ROW` replaces it
+    /// as a whole, and the policy of the Pinyin engine (`Default`) fuses no product of one row
+    /// whatever the engine's choices are.
+    #[test]
+    fn the_engines_choice_of_the_products_of_one_row_is_the_default_of_the_decode_policy() {
+        let some = OneRowOps {
+            gate_up: true,
+            head: true,
+            ..OneRowOps::NONE
+        };
+        // (the environment of the test run: the variable decides when it is set)
+        let expected = one_row_override().unwrap_or(some);
+        assert_eq!(FusionPolicy::decode_with(some).one_row, expected);
+        assert_eq!(
+            FusionPolicy::decode_with(some).norm_linear,
+            FusionPolicy::default().norm_linear
+        );
+        assert!(!FusionPolicy::default().one_row.any());
+        assert_eq!(
+            FusionPolicy::all().with_one_row_ops(some).one_row,
+            some,
+            "the switches are carried as they are"
+        );
+        assert_eq!(
+            FusionPolicy::all().with_one_row(true).one_row,
+            OneRowOps::ALL
+        );
+        assert_eq!(
+            FusionPolicy::all().with_one_row(false).one_row,
+            OneRowOps::NONE
         );
     }
 }

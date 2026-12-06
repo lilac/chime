@@ -34,7 +34,7 @@ use std::{
 
 use chime_candle::{
     device::{Device, Tensor, select, synchronize},
-    ops::{FusionPolicy, OneRowOps, set_one_row_ops},
+    ops::{FusionPolicy, OneRowOps},
 };
 use chime_nn::ComputeDevice;
 
@@ -514,53 +514,39 @@ fn bench_o7b_loops() {
         .unwrap_or(3);
     for device in bench_devices().into_iter().filter(Device::is_metal) {
         for pack in bench_packs() {
-            let new = load_device(fx, pack, &device);
             let dir = fx.pack_dir(pack);
-            let (old, _) = CandleAsrDevice::load_on_with(
-                &dir,
-                &voice_config(&dir),
-                &device,
-                FusionPolicy::default(),
-            )
-            .unwrap();
+            let cfg = voice_config(&dir);
+            // the layers of `old` stay composed; those of `new` get the products of one row of the
+            // variant before every call
+            let (old, _) =
+                CandleAsrDevice::load_on_with(&dir, &cfg, &device, FusionPolicy::default())
+                    .unwrap();
+            let (new, _) =
+                CandleAsrDevice::load_on_with(&dir, &cfg, &device, FusionPolicy::default())
+                    .unwrap();
             let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &new);
-            let x_old = x.clone();
             let tag = format!("{} {}", pack.tag(), device_name(&device));
             let some = |norm_linear, residual| OneRowOps {
                 norm_linear,
                 residual,
                 ..OneRowOps::ALL
             };
-            // (name, device of the layers, run a step ahead, products of one row)
-            let variants: [(&str, &CandleAsrDevice, bool, OneRowOps); 6] = [
-                ("before (composed, sequential)", &old, false, OneRowOps::ALL),
-                ("fused rows, sequential", &new, false, OneRowOps::ALL),
-                ("composed, ahead", &old, true, OneRowOps::ALL),
-                ("now (fused rows, ahead)", &new, true, OneRowOps::ALL),
-                ("now, gate_up + head only", &new, true, some(false, false)),
-                ("now, no residual fused", &new, true, some(true, false)),
+            // (name, 0 = the composed layers, 1 = the layers that get the products of one row of
+            // the variant, run a step ahead, products of one row)
+            let variants: [(&str, usize, bool, OneRowOps); 6] = [
+                ("before (composed, sequential)", 0, false, OneRowOps::ALL),
+                ("fused rows, sequential", 1, false, OneRowOps::ALL),
+                ("composed, ahead", 0, true, OneRowOps::ALL),
+                ("now (fused rows, ahead)", 1, true, OneRowOps::ALL),
+                ("now, gate_up + head only", 1, true, some(false, false)),
+                ("now, no residual fused", 1, true, some(true, false)),
             ];
+            let mut devs = [old, new];
             let n = golden.len();
-            let time = |dev: &CandleAsrDevice, ahead: bool, ops: OneRowOps, tokens: usize| {
-                set_one_row_ops(ops);
-                dev.decoder().set_pipelined(ahead);
-                let mut best = f64::MAX;
-                let mut got = 0;
-                for _ in 0..reps {
-                    let t = Instant::now();
-                    let out = dev
-                        .decoder()
-                        .decode(&x_old, &[], &[], tokens, None)
-                        .unwrap();
-                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
-                    got = out.ids.len();
-                }
-                (best, got)
-            };
             // warm up every variant (kernels, arena, the first call of a path)
             for (_, dev, ahead, ops) in &variants {
                 for _ in 0..3 {
-                    let _ = time(dev, *ahead, *ops, 256);
+                    let _ = time_decode(&mut devs[*dev], *ops, *ahead, &x, reps, 256);
                 }
             }
             let mut per_token = vec![Vec::new(); variants.len()];
@@ -570,8 +556,8 @@ fn bench_o7b_loops() {
                 for j in 0..variants.len() {
                     let i = (j + round) % variants.len();
                     let (_, dev, ahead, ops) = &variants[i];
-                    let (one, _) = time(dev, *ahead, *ops, 1);
-                    let (full, got) = time(dev, *ahead, *ops, 256);
+                    let (one, _) = time_decode(&mut devs[*dev], *ops, *ahead, &x, reps, 1);
+                    let (full, got) = time_decode(&mut devs[*dev], *ops, *ahead, &x, reps, 256);
                     // a near tie may move with the products that are fused: only the count is
                     // asserted
                     assert!(
@@ -583,7 +569,6 @@ fn bench_o7b_loops() {
                     per_token[i].push((full - one) / (got.max(2) - 1) as f64);
                 }
             }
-            set_one_row_ops(OneRowOps::ALL);
             for (i, (name, ..)) in variants.iter().enumerate() {
                 report(
                     &format!("{tag}: {name}: ms per token ({n} tokens)"),
@@ -593,6 +578,127 @@ fn bench_o7b_loops() {
                 report(
                     &format!("{tag}: {name}: prefill + first token"),
                     first[i].clone(),
+                );
+            }
+        }
+    }
+}
+
+/// One decode of the clip `x` with the products of one row `ops` fused in the layers of `dev` (and
+/// in its head), the loop that runs ahead or the sequential one: the best of `reps` wall times in
+/// ms and the number of tokens decoded.
+fn time_decode(
+    dev: &mut CandleAsrDevice,
+    ops: OneRowOps,
+    ahead: bool,
+    x: &Tensor,
+    reps: usize,
+    tokens: usize,
+) -> (f64, usize) {
+    dev.decoder_mut()
+        .set_fusion(FusionPolicy::default().with_one_row_ops(ops));
+    dev.decoder().set_pipelined(ahead);
+    let mut best = f64::MAX;
+    let mut got = 0;
+    for _ in 0..reps {
+        let t = Instant::now();
+        let out = dev.decoder().decode(x, &[], &[], tokens, None).unwrap();
+        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        got = out.ids.len();
+    }
+    (best, got)
+}
+
+/// What each product of one row buys on its own, per model: the loop of the product (a step runs
+/// ahead of the host) with the products of one row fused one by one, interleaved in one process
+/// (the order of the variants rotates every round) on the 15 s clip of the real packs, the data of
+/// the choice of `one_row.rs`: `none` (the composed layers), `all`, each of the four alone, and
+/// `all` without each of the four. A decode of `n` tokens is timed in full and as `max_tokens = 1`,
+/// the time per token is `(full - first) / (n - 1)` as in `bench_o7b_loops`. The summary lines
+/// (`ONEROW`) give the median and the tenth percentile per token and the ratio to `none` and to
+/// `all`. `CHIME_BENCH_ROUNDS` (default 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3).
+#[test]
+#[ignore = "benchmark: run under with-bench-lock in release mode"]
+fn bench_one_row_products() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    let rounds: usize = std::env::var("CHIME_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let reps = std::env::var("CHIME_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    for device in bench_devices().into_iter().filter(Device::is_metal) {
+        for pack in bench_packs() {
+            let dir = fx.pack_dir(pack);
+            let cfg = voice_config(&dir);
+            let (mut dev, _) =
+                CandleAsrDevice::load_on_with(&dir, &cfg, &device, FusionPolicy::default())
+                    .unwrap();
+            let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &dev);
+            let tag = format!("{} {}", pack.tag(), device_name(&device));
+            let alone = |f: fn(&mut OneRowOps)| {
+                let mut ops = OneRowOps::NONE;
+                f(&mut ops);
+                ops
+            };
+            let without = |f: fn(&mut OneRowOps)| {
+                let mut ops = OneRowOps::ALL;
+                f(&mut ops);
+                ops
+            };
+            let variants: [(&str, OneRowOps); 10] = [
+                ("none", OneRowOps::NONE),
+                ("all", OneRowOps::ALL),
+                ("norm_linear alone", alone(|o| o.norm_linear = true)),
+                ("gate_up alone", alone(|o| o.gate_up = true)),
+                ("residual alone", alone(|o| o.residual = true)),
+                ("head alone", alone(|o| o.head = true)),
+                ("all but norm_linear", without(|o| o.norm_linear = false)),
+                ("all but gate_up", without(|o| o.gate_up = false)),
+                ("all but residual", without(|o| o.residual = false)),
+                ("all but head", without(|o| o.head = false)),
+            ];
+            let n = golden.len();
+            for (_, ops) in &variants {
+                for _ in 0..3 {
+                    let _ = time_decode(&mut dev, *ops, true, &x, reps, 256);
+                }
+            }
+            let mut per_token = vec![Vec::new(); variants.len()];
+            for round in 0..rounds {
+                for j in 0..variants.len() {
+                    let i = (j + round) % variants.len();
+                    let (_, ops) = &variants[i];
+                    let (one, _) = time_decode(&mut dev, *ops, true, &x, reps, 1);
+                    let (full, got) = time_decode(&mut dev, *ops, true, &x, reps, 256);
+                    assert!(
+                        got.abs_diff(n) <= 3,
+                        "{tag}: variant {i} decoded {got} tokens, golden {n}"
+                    );
+                    per_token[i].push((full - one) / (got.max(2) - 1) as f64);
+                }
+            }
+            let quantile = |v: &[f64], q: f64| {
+                let mut s = v.to_vec();
+                s.sort_by(f64::total_cmp);
+                s[((s.len() - 1) as f64 * q).round() as usize]
+            };
+            let (none50, all50) = (quantile(&per_token[0], 0.5), quantile(&per_token[1], 0.5));
+            let (none10, all10) = (quantile(&per_token[0], 0.1), quantile(&per_token[1], 0.1));
+            for (i, (name, _)) in variants.iter().enumerate() {
+                let (p50, p10) = (quantile(&per_token[i], 0.5), quantile(&per_token[i], 0.1));
+                eprintln!(
+                    "ONEROW {tag} {name:22} p50 {p50:7.3} p10 {p10:7.3} ms/token  p50 vs none \
+                     {:+6.1} % vs all {:+6.1} %   p10 vs none {:+6.1} % vs all {:+6.1} %",
+                    (p50 / none50 - 1.0) * 100.0,
+                    (p50 / all50 - 1.0) * 100.0,
+                    (p10 / none10 - 1.0) * 100.0,
+                    (p10 / all10 - 1.0) * 100.0,
                 );
             }
         }

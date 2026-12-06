@@ -2,6 +2,7 @@
 
 use candle_nn::affine::{Activation, Fusion};
 
+use super::OneRowOps;
 use crate::{
     block::silu_mul,
     device::{Error, Result, Tensor},
@@ -30,10 +31,11 @@ pub fn rms_norm_gate_up_swiglu(
     fused_or_composed(x, norm_weight, eps, gate_up, intermediate, false)
 }
 
-/// [`rms_norm_gate_up_swiglu`] for the decode step of a single sequence: the product of ONE row is
-/// fused as well, with the matrix-vector kernel of the fork (the norm, both halves of the product
-/// and `silu(gate) * up` in one dispatch, `K` a multiple of 32, every bit width, the activations
-/// kept in `f32` and rounded once). Two rows and more are the same as [`rms_norm_gate_up_swiglu`].
+/// [`rms_norm_gate_up_swiglu`] for the decode step of a single sequence: when `one_row` fuses the
+/// products of one row (`OneRowOps::gate_up`) the product of ONE row is fused as well, with the
+/// matrix-vector kernel of the fork (the norm, both halves of the product and `silu(gate) * up` in
+/// one dispatch, `K` a multiple of 32, every bit width, the activations kept in `f32` and rounded
+/// once). Two rows and more are the same as [`rms_norm_gate_up_swiglu`].
 ///
 /// # Errors
 ///
@@ -45,15 +47,9 @@ pub fn rms_norm_gate_up_swiglu_decode(
     eps: f32,
     gate_up: &Linear,
     intermediate: usize,
+    one_row: OneRowOps,
 ) -> Result<Tensor> {
-    fused_or_composed(
-        x,
-        norm_weight,
-        eps,
-        gate_up,
-        intermediate,
-        super::one_row_ops().gate_up,
-    )
+    fused_or_composed(x, norm_weight, eps, gate_up, intermediate, one_row.gate_up)
 }
 
 fn fused_or_composed(
@@ -158,7 +154,7 @@ mod tests {
             {
                 let x = activations_with_outliers(rows, k, 30 + rows as u64, size, &device);
                 let got = if decode {
-                    rms_norm_gate_up_swiglu_decode(&x, &weight, 1e-6, &lin, inter)
+                    rms_norm_gate_up_swiglu_decode(&x, &weight, 1e-6, &lin, inter, OneRowOps::ALL)
                 } else {
                     rms_norm_gate_up_swiglu(&x, &weight, 1e-6, &lin, inter)
                 }
@@ -214,7 +210,15 @@ mod tests {
                 );
                 assert_eq!(
                     count(&|| {
-                        rms_norm_gate_up_swiglu_decode(&x, &weight, 1e-6, &lin, inter).unwrap()
+                        rms_norm_gate_up_swiglu_decode(
+                            &x,
+                            &weight,
+                            1e-6,
+                            &lin,
+                            inter,
+                            OneRowOps::ALL,
+                        )
+                        .unwrap()
                     }),
                     decode,
                     "rows={rows}: the decode variant"
@@ -282,7 +286,7 @@ mod tests {
             {
                 let op = |x: &Tensor, lin: &Linear| {
                     if decode {
-                        rms_norm_gate_up_swiglu_decode(x, &weight, 1e-6, lin, inter)
+                        rms_norm_gate_up_swiglu_decode(x, &weight, 1e-6, lin, inter, OneRowOps::ALL)
                     } else {
                         rms_norm_gate_up_swiglu(x, &weight, 1e-6, lin, inter)
                     }

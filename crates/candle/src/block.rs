@@ -31,13 +31,15 @@
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
 //!
-//! The decode step of a single sequence (one row, [`FusionPolicy::decode`]: the voice and the
-//! rewrite engines) fuses the products of that row as well, which the policy of the Pinyin engine
-//! does not (a beam step has one row only when one beam is alive, and its numbers must not depend
-//! on that): the input norm inside the QKV product, the residual add inside `o_proj` and
-//! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
-//! and the layer handle of the KV owner takes the attention in two dispatches: **6 dispatches per
-//! layer** (12 composed; 8 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
+//! The decode step of a single sequence (one row; [`FusionPolicy::decode_with`]: the voice decoder
+//! chooses per model) fuses the products of that row as well when its policy says so, which the
+//! policy of the Pinyin engine never does (a beam step has one row only when one beam is alive, and
+//! its numbers must not depend on that): the input norm inside the QKV product, the residual add
+//! inside `o_proj` and `down_proj`, the post-attention norm, the gate/up product and
+//! `silu(gate) * up` in one kernel, and the layer handle of the KV owner takes the attention in
+//! two dispatches: **6 dispatches per layer** with every product fused (12 composed; 8 with the
+//! residual adds fused only where the accelerators are, `CHIME_CANDLE_ONE_ROW=nax`, on a GPU
+//! without them; 9 with the gate/up product alone).
 
 use std::collections::HashSet;
 
@@ -487,10 +489,11 @@ impl Qwen3Block {
         }
     }
 
-    /// `linear_residual` or, when the policy fuses the products of one row, its decode variant.
+    /// `linear_residual` or, when the policy fuses the residual products of one row, its decode
+    /// variant.
     fn residual_product(&self, x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
-        if self.fusion.one_row {
-            linear_residual_decode(x, linear, residual)
+        if self.fusion.one_row.residual {
+            linear_residual_decode(x, linear, residual, self.fusion.one_row)
         } else {
             linear_residual(x, linear, residual)
         }
@@ -586,18 +589,24 @@ impl Qwen3Block {
 
         // Feed-forward: gate/up, silu(gate) * up, down_proj and the residual connection.
         let act = if gate_up_fused {
-            let gate_up_product = if self.fusion.one_row {
-                rms_norm_gate_up_swiglu_decode
+            if self.fusion.one_row.gate_up {
+                rms_norm_gate_up_swiglu_decode(
+                    &resid,
+                    &self.post_norm,
+                    c.rms_eps,
+                    &self.gate_up,
+                    c.intermediate,
+                    self.fusion.one_row,
+                )?
             } else {
-                rms_norm_gate_up_swiglu
-            };
-            gate_up_product(
-                &resid,
-                &self.post_norm,
-                c.rms_eps,
-                &self.gate_up,
-                c.intermediate,
-            )?
+                rms_norm_gate_up_swiglu(
+                    &resid,
+                    &self.post_norm,
+                    c.rms_eps,
+                    &self.gate_up,
+                    c.intermediate,
+                )?
+            }
         } else {
             let post = match post {
                 Some(p) => p,
@@ -643,15 +652,18 @@ impl Qwen3Block {
         // adapters of q, k and v read the normalized hidden state: with one active the norm runs
         // on its own.
         let (qkv, normed) = if self.effective_fusion().norm_linear && !adapters {
-            let qkv_product = if self.fusion.one_row {
-                rms_norm_linear_decode
+            let qkv = if self.fusion.one_row.norm_linear {
+                rms_norm_linear_decode(
+                    x,
+                    &self.input_norm,
+                    c.rms_eps,
+                    &self.qkv,
+                    self.fusion.one_row,
+                )?
             } else {
-                rms_norm_linear
+                rms_norm_linear(x, &self.input_norm, c.rms_eps, &self.qkv)?
             };
-            (
-                qkv_product(x, &self.input_norm, c.rms_eps, &self.qkv)?,
-                None,
-            )
+            (qkv, None)
         } else {
             let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
             (self.qkv.forward(&normed)?, Some(normed))
@@ -878,7 +890,7 @@ mod tests {
         kv::{KvArena, KvShape, RaggedStep},
         lora::{LoraAdapterLayer, LoraOverlay},
         ops::{
-            fused_rows,
+            OneRowOps, fused_rows,
             testing::{counted, encoders, private_gpu},
         },
         quant::AffineQTensor,
@@ -2011,8 +2023,9 @@ mod tests {
     /// (the input norm and the QKV product, the fused q / k norm + rope + cache write, the
     /// attention, `o_proj` and its residual, the post-attention norm with the gate/up product and
     /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; with
-    /// `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two residual adds stay
-    /// separate (eight).
+    /// the residual adds fused only where the accelerators are (`OneRowOps::residual_everywhere`
+    /// off, `CHIME_CANDLE_ONE_ROW=nax`) they stay separate on a GPU without them (eight), and with
+    /// only the gate/up product fused it is nine (measured).
     #[test]
     fn a_decode_step_of_one_row_is_six_dispatches_per_layer() {
         if let Some(device) = private_gpu() {
@@ -2029,10 +2042,25 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let accelerators = crate::ops::residual_fusion_allowed(&device)
-                || crate::ops::one_row_residual_everywhere();
-            for (one_row, want) in [(false, 12u64), (true, if accelerators { 6 } else { 8 })] {
-                block.set_fusion(FusionPolicy::all().with_one_row(one_row));
+            let accelerators = crate::ops::residual_fusion_allowed(&device);
+            let only_where_the_accelerators_are = OneRowOps {
+                residual_everywhere: false,
+                ..OneRowOps::ALL
+            };
+            let gate_up_only = OneRowOps {
+                gate_up: true,
+                ..OneRowOps::NONE
+            };
+            for (one_row, want) in [
+                (OneRowOps::NONE, 12u64),
+                (OneRowOps::ALL, 6),
+                (
+                    only_where_the_accelerators_are,
+                    if accelerators { 6 } else { 8 },
+                ),
+                (gate_up_only, 9),
+            ] {
+                block.set_fusion(FusionPolicy::all().with_one_row_ops(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();
                 let (x_all, _) = inputs(10, 8, &device);
                 let mut counts = Vec::new();
@@ -2056,7 +2084,7 @@ mod tests {
                 // the first step may create pipelines (no dispatch), every step has the count
                 assert!(
                     counts.iter().all(|&c| c == want),
-                    "one row {one_row}: {counts:?}, want {want} per layer"
+                    "one row {one_row:?}: {counts:?}, want {want} per layer"
                 );
             }
         }

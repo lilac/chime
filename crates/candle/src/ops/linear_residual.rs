@@ -2,6 +2,7 @@
 
 use candle_nn::affine::Fusion;
 
+use super::OneRowOps;
 use crate::{
     device::{Result, Tensor},
     quant::Linear,
@@ -18,22 +19,34 @@ use crate::{
 ///
 /// Fails on a shape, dtype or device mismatch.
 pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
-    fused_or_composed(x, linear, residual, false)
+    fused_or_composed(x, linear, residual, false, false)
 }
 
-/// [`linear_residual`] for the decode step of a single sequence: the product of ONE row is fused as
-/// well, with the matrix-vector kernel of the fork (`K` a multiple of 32, any `N`, every bit
-/// width, the sum formed in `f32` and rounded once), on every GPU
-/// ([`super::one_row_residual_everywhere`]: the matrix-vector kernel is the same on the GPUs
-/// without accelerators, and the reason for which [`super::residual_fusion_allowed`] keeps the
-/// residual of more rows composed there, the near ties of the beam search of the Pinyin model, is
-/// not one of a greedy decode). Two rows and more are the same as [`linear_residual`].
+/// [`linear_residual`] for the decode step of a single sequence: when `one_row` fuses the
+/// products of one row (`OneRowOps::residual`) the product of ONE row is fused as well, with the
+/// matrix-vector kernel of the fork (`K` a multiple of 32, any `N`, every bit width, the sum formed
+/// in `f32` and rounded once), on every GPU when `OneRowOps::residual_everywhere` says so (the
+/// matrix-vector kernel is the same on the GPUs without accelerators, and the reason for which
+/// [`super::residual_fusion_allowed`] keeps the residual of more rows composed there, the near ties
+/// of the beam search of the Pinyin model, is not one of a greedy decode). Two rows and more are
+/// the same as [`linear_residual`].
 ///
 /// # Errors
 ///
 /// Fails on a shape, dtype or device mismatch.
-pub fn linear_residual_decode(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result<Tensor> {
-    fused_or_composed(x, linear, residual, super::one_row_ops().residual)
+pub fn linear_residual_decode(
+    x: &Tensor,
+    linear: &Linear,
+    residual: &Tensor,
+    one_row: OneRowOps,
+) -> Result<Tensor> {
+    fused_or_composed(
+        x,
+        linear,
+        residual,
+        one_row.residual,
+        one_row.residual_everywhere,
+    )
 }
 
 fn fused_or_composed(
@@ -41,6 +54,7 @@ fn fused_or_composed(
     linear: &Linear,
     residual: &Tensor,
     one_row: bool,
+    one_row_everywhere: bool,
 ) -> Result<Tensor> {
     if let Linear::Affine { w, bias } = linear
         && residual.dtype() == x.dtype()
@@ -48,7 +62,7 @@ fn fused_or_composed(
         && super::fused_rows()
             .residual
             .wants(super::rows_of(x), one_row)
-        && ((one_row && super::rows_of(x) == 1 && super::one_row_residual_everywhere())
+        && ((one_row && super::rows_of(x) == 1 && one_row_everywhere)
             || super::residual_fusion_allowed(x.device()))
         && residual.dims().last() == Some(&w.dims().0)
     {
@@ -93,7 +107,7 @@ mod tests {
             testing::{devices, to_f32},
         },
         ops::{
-            FusedCalls, fused_rows, one_row_residual_everywhere, residual_fusion_allowed,
+            FusedCalls, fused_rows, residual_fusion_allowed,
             testing::{
                 activations, counted, dense, encoders, errors, floor, linear, linear_truth,
                 private_gpu,
@@ -142,7 +156,7 @@ mod tests {
                 let dense_lin = dense(&lin, &device);
                 let op = |x: &Tensor, lin: &Linear, residual: &Tensor| {
                     if decode {
-                        linear_residual_decode(x, lin, residual)
+                        linear_residual_decode(x, lin, residual, OneRowOps::ALL)
                     } else {
                         linear_residual(x, lin, residual)
                     }
@@ -183,7 +197,7 @@ mod tests {
     }
 
     /// The product of one row and its residual are one dispatch in the decode variant (on every
-    /// GPU, unless the environment asks for the rule of more rows), two in the plain op; from two
+    /// GPU with `OneRowOps::ALL`), two in the plain op; from two
     /// rows on both are one dispatch where the GPU fuses the residual at all
     /// ([`residual_fusion_allowed`]).
     #[test]
@@ -192,11 +206,8 @@ mod tests {
             let (k, n) = (384usize, 256usize);
             let lin = linear(n, k, 9, false, &device);
             let fused = residual_fusion_allowed(&device);
-            let one_row = if one_row_residual_everywhere() || fused {
-                1
-            } else {
-                2
-            };
+            // (`OneRowOps::ALL` fuses the residual of one row on every GPU)
+            let one_row = 1;
             for (rows, plain, decode) in [
                 (1usize, 2u64, one_row),
                 (2, if fused { 1 } else { 2 }, if fused { 1 } else { 2 }),
@@ -216,7 +227,7 @@ mod tests {
                     "rows={rows}: the plain op"
                 );
                 assert_eq!(
-                    count(&|| linear_residual_decode(&x, &lin, &residual).unwrap()),
+                    count(&|| linear_residual_decode(&x, &lin, &residual, OneRowOps::ALL).unwrap()),
                     decode,
                     "rows={rows}: the decode variant"
                 );

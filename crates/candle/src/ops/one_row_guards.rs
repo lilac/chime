@@ -15,8 +15,8 @@
 )]
 
 use super::{
-    gate_up_swiglu, linear_residual, linear_residual_decode, rms_norm_gate_up_swiglu_decode,
-    rms_norm_linear, rms_norm_linear_decode,
+    OneRowOps, gate_up_swiglu, linear_residual, linear_residual_decode,
+    rms_norm_gate_up_swiglu_decode, rms_norm_linear, rms_norm_linear_decode,
     testing::{activations, dense, linear},
 };
 use crate::device::{
@@ -56,19 +56,19 @@ fn all_three_equal_the_composed_code(
 ) {
     same(
         "rms_norm_linear_decode",
-        &rms_norm_linear_decode(x, weight, EPS, qkv).unwrap(),
+        &rms_norm_linear_decode(x, weight, EPS, qkv, OneRowOps::ALL).unwrap(),
         &rms_norm_linear::composed(x, weight, EPS, qkv).unwrap(),
         rows,
     );
     same(
         "rms_norm_gate_up_swiglu_decode",
-        &rms_norm_gate_up_swiglu_decode(x, weight, EPS, gate_up, INTER).unwrap(),
+        &rms_norm_gate_up_swiglu_decode(x, weight, EPS, gate_up, INTER, OneRowOps::ALL).unwrap(),
         &gate_up_swiglu::composed(x, weight, EPS, gate_up, INTER).unwrap(),
         rows,
     );
     same(
         "linear_residual_decode",
-        &linear_residual_decode(act, down, residual).unwrap(),
+        &linear_residual_decode(act, down, residual, OneRowOps::ALL).unwrap(),
         &linear_residual::composed(act, down, residual).unwrap(),
         rows,
     );
@@ -143,13 +143,21 @@ fn dense_weights_and_another_norm_dtype_at_one_row_run_the_composed_code() {
             // a norm weight of another dtype (the residual add has no norm weight)
             same(
                 "rms_norm_linear_decode, f32 norm weight",
-                &rms_norm_linear_decode(&x, &weight_f32, EPS, &qkv).unwrap(),
+                &rms_norm_linear_decode(&x, &weight_f32, EPS, &qkv, OneRowOps::ALL).unwrap(),
                 &rms_norm_linear::composed(&x, &weight_f32, EPS, &qkv).unwrap(),
                 rows,
             );
             same(
                 "rms_norm_gate_up_swiglu_decode, f32 norm weight",
-                &rms_norm_gate_up_swiglu_decode(&x, &weight_f32, EPS, &gate_up, INTER).unwrap(),
+                &rms_norm_gate_up_swiglu_decode(
+                    &x,
+                    &weight_f32,
+                    EPS,
+                    &gate_up,
+                    INTER,
+                    OneRowOps::ALL,
+                )
+                .unwrap(),
                 &gate_up_swiglu::composed(&x, &weight_f32, EPS, &gate_up, INTER).unwrap(),
                 rows,
             );

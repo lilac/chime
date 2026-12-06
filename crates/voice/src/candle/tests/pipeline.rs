@@ -45,9 +45,11 @@ use super::{
     super::{
         audio_lora::OverlayMap,
         decoder::{Decoded, Decoder},
+        one_row,
     },
     fixtures::{
         Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, speech_clips,
+        voice_config,
     },
 };
 use crate::{VoiceModelConfig, model_config::PreviewCancel};
@@ -645,14 +647,38 @@ fn encoders(device: &Device) -> u64 {
     }
 }
 
-/// Puts the products of one row back as they were, whatever happens in a test.
-#[cfg(target_vendor = "apple")]
-struct RestoreOneRowOps(chime_candle::ops::OneRowOps);
-
-#[cfg(target_vendor = "apple")]
-impl Drop for RestoreOneRowOps {
-    fn drop(&mut self) {
-        chime_candle::ops::set_one_row_ops(self.0);
+/// The product loads each shipped pack with the products of one row that the table of `one_row.rs`
+/// names for its decoder: every one for the 0.6B pack, none for the Pro pack (with or without the
+/// acoustic adapter, which touches the encoder only), and `CHIME_CANDLE_ONE_ROW` replaces the
+/// table as a whole.
+#[test]
+fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
+    use chime_candle::ops::{OneRowOps, one_row_override};
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let _serial = serial();
+    for pack in Pack::ALL {
+        let dir = fx.pack_dir(pack);
+        let cfg = voice_config(&dir);
+        let table = match pack {
+            Pack::Base => OneRowOps::ALL,
+            Pack::Pro | Pack::ProLora => OneRowOps::NONE,
+        };
+        let device = Device::Cpu;
+        let dev = load_device(fx, pack, &device);
+        assert_eq!(
+            dev.decoder().fusion().one_row,
+            one_row_override().unwrap_or(table),
+            "{}: the policy of the loaded decoder",
+            pack.tag()
+        );
+        assert_eq!(
+            one_row::default_for(&cfg),
+            table,
+            "{}: the table",
+            pack.tag()
+        );
     }
 }
 
@@ -663,14 +689,14 @@ impl Drop for RestoreOneRowOps {
 #[cfg(target_vendor = "apple")]
 #[test]
 fn the_switch_of_the_head_fuses_the_head_by_itself() {
-    use chime_candle::ops::{OneRowOps, one_row_ops, set_one_row_ops};
+    use chime_candle::ops::OneRowOps;
     let Some(device) = gpu() else {
         return;
     };
     let _serial = serial();
-    let _restore = RestoreOneRowOps(one_row_ops());
-    // a decoder whose layers fuse the products of one row, whatever the environment says
-    let dec = {
+    // a decoder whose layers fuse the products of one row (the policy is the decoder's own, no
+    // process-wide switch: the environment is not consulted)
+    let mut dec = {
         let mut raw = raw_tensors(11, &device);
         Decoder::load_with(
             &mut raw,
@@ -687,8 +713,8 @@ fn the_switch_of_the_head_fuses_the_head_by_itself() {
         .unwrap()
         .to_dtype(dec.dtype())
         .unwrap();
-    let count = |ops: OneRowOps| {
-        set_one_row_ops(ops);
+    let mut count = |ops: OneRowOps| {
+        dec.set_fusion(FusionPolicy::default().with_one_row_ops(ops));
         let _ = dec.argmax_last_device(&h).unwrap(); // the pipelines exist from here on
         let before = encoders(&device);
         let _ = dec.argmax_last_device(&h).unwrap();

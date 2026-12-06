@@ -98,7 +98,7 @@ use super::{
     audio_lora::load_overlays,
     audio_tower::{AudioTower, activation_dtype, backend_err, mel_tensor},
     decoder::{Decoded, Decoder},
-    spec,
+    one_row, spec,
     stream::CandleAudioCache,
 };
 use crate::{
@@ -171,11 +171,11 @@ impl CandleAsrDevice {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<(Self, AsrLoadInfo), VoiceError> {
-        Self::load_on_with(dir, cfg, device, FusionPolicy::decode())
+        Self::load_on_with(dir, cfg, device, one_row::policy(cfg))
     }
 
     /// [`Self::load_on`] with the fusions of the decoder chosen by the caller (tests and
-    /// benchmarks that compare them; the product's choice is [`FusionPolicy::decode`]).
+    /// benchmarks that compare them; the product's choice is [`one_row::policy`]).
     ///
     /// # Errors
     ///
@@ -308,6 +308,13 @@ impl CandleAsrDevice {
     #[cfg(test)]
     pub(super) const fn decoder(&self) -> &Decoder {
         &self.decoder
+    }
+
+    /// The decoder, to choose the fusions of its layers and head between the calls of a benchmark
+    /// that compares them in one process (`Decoder::set_fusion`).
+    #[cfg(test)]
+    pub(super) const fn decoder_mut(&mut self) -> &mut Decoder {
+        &mut self.decoder
     }
 }
 

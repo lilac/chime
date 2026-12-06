@@ -50,7 +50,7 @@
 //!
 //! # One row per step
 //!
-//! The layers run the products of one row fused ([`FusionPolicy::decode`]): the input norm inside
+//! The layers run the products of one row fused ([`one_row::policy`]): the input norm inside
 //! the QKV product, the residual add inside the `o_proj` and `down_proj` products, the
 //! post-attention norm, the gate/up product and `silu(gate) * up` in one kernel, and the final
 //! norm inside the head product: six dispatches per layer (twelve composed), `f32` inside, one
@@ -103,10 +103,7 @@ use chime_candle::{
     kv::{KvArena, KvShape},
     loader::{RawTensors, take, take_bound},
     norm::rms_norm,
-    ops::{
-        FusionPolicy, norm_product_is_safe, norm_product_is_safe_from, one_row_ops,
-        rms_norm_head_decode,
-    },
+    ops::{FusionPolicy, norm_product_is_safe, norm_product_is_safe_from, rms_norm_head_decode},
     profile,
     quant::{Linear, QuantSpec},
     rope::RopeTables,
@@ -116,6 +113,7 @@ use super::{
     audio_lora::OverlayMap,
     audio_tower::{activation_dtype, backend_err},
     dec_lora::{LayerDims, layer_overlays, unit_scales},
+    one_row,
 };
 use crate::{
     VoiceError,
@@ -174,7 +172,7 @@ pub(super) struct Decoder {
     /// The norm weight and the head are safe in `f16` for the fused norm product
     /// ([`norm_product_is_safe`], read once at load, like the layers' own).
     head_norm_safe: bool,
-    /// The fusions of the layers and of the head ([`FusionPolicy::decode`]).
+    /// The fusions of the layers and of the head ([`one_row::policy`]).
     fusion: FusionPolicy,
     /// Whether [`Self::decode`] encodes a step before it has read the token that the step before
     /// it made (a GPU, unless `CHIME_CANDLE_VOICE_PIPELINE=0`). An atomic so that a test or a
@@ -341,11 +339,11 @@ impl Decoder {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<Self, VoiceError> {
-        Self::load_with(raw, overlays, cfg, device, FusionPolicy::decode())
+        Self::load_with(raw, overlays, cfg, device, one_row::policy(cfg))
     }
 
     /// [`Self::load`] with the fusions of the layers and of the head chosen by the caller (tests
-    /// and benchmarks that compare them: the policy of the product is [`FusionPolicy::decode`]).
+    /// and benchmarks that compare them: the policy of the product is [`one_row::policy`]).
     ///
     /// # Errors
     ///
@@ -481,6 +479,12 @@ impl Decoder {
     #[cfg(test)]
     pub(super) fn layer_count(&self) -> usize {
         self.layers.len()
+    }
+
+    /// The fusions of the layers and of the head ([`one_row::policy`] for the product).
+    #[cfg(test)]
+    pub(super) const fn fusion(&self) -> FusionPolicy {
+        self.fusion
     }
 
     /// Chooses the fusions of the layers and of the head (tests and benchmarks that compare them
@@ -762,13 +766,15 @@ impl Decoder {
         let last = h
             .narrow(1, seq - 1, 1)
             .map_err(|e| backend_err("decoder head", e))?;
-        if self.fusion.one_row
-            && self.fusion.norm_linear
-            && self.head_norm_safe
-            && one_row_ops().head
-        {
-            return rms_norm_head_decode(&last, &self.final_norm, self.block.rms_eps, &self.head)
-                .map_err(|e| backend_err("decoder head", e));
+        if self.fusion.one_row.head && self.fusion.norm_linear && self.head_norm_safe {
+            return rms_norm_head_decode(
+                &last,
+                &self.final_norm,
+                self.block.rms_eps,
+                &self.head,
+                self.fusion.one_row,
+            )
+            .map_err(|e| backend_err("decoder head", e));
         }
         self.logits(&last)
     }

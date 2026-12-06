@@ -2,6 +2,7 @@
 
 use candle_nn::affine::Fusion;
 
+use super::OneRowOps;
 use crate::{
     device::{Result, Tensor},
     norm::rms_norm,
@@ -28,10 +29,11 @@ pub fn rms_norm_linear(
     fused_or_composed(x, norm_weight, eps, linear, false)
 }
 
-/// [`rms_norm_linear`] for the decode step of a single sequence: the product of ONE row is fused
-/// as well, with the matrix-vector kernel of the fork (the norm inside the product, `K` a multiple
-/// of 32, any `N`, every bit width, the activations kept in `f32` and rounded once). Two and three
-/// rows are the composed code (the fused norm is slower there), four to sixteen rows the same as
+/// [`rms_norm_linear`] for the decode step of a single sequence: when `one_row` fuses the products
+/// of one row (`OneRowOps::norm_linear`) the product of ONE row is fused as well, with the
+/// matrix-vector kernel of the fork (the norm inside the product, `K` a multiple of 32, any `N`,
+/// every bit width, the activations kept in `f32` and rounded once). Two and three rows are the
+/// composed code (the fused norm is slower there), four to sixteen rows the same as
 /// [`rms_norm_linear`].
 ///
 /// # Errors
@@ -42,14 +44,9 @@ pub fn rms_norm_linear_decode(
     norm_weight: &Tensor,
     eps: f32,
     linear: &Linear,
+    one_row: OneRowOps,
 ) -> Result<Tensor> {
-    fused_or_composed(
-        x,
-        norm_weight,
-        eps,
-        linear,
-        super::one_row_ops().norm_linear,
-    )
+    fused_or_composed(x, norm_weight, eps, linear, one_row.norm_linear)
 }
 
 /// [`rms_norm_linear_decode`] for the final norm and the head of a decoder (the tied embedding as a
@@ -64,8 +61,9 @@ pub fn rms_norm_head_decode(
     norm_weight: &Tensor,
     eps: f32,
     head: &Linear,
+    one_row: OneRowOps,
 ) -> Result<Tensor> {
-    fused_or_composed(x, norm_weight, eps, head, super::one_row_ops().head)
+    fused_or_composed(x, norm_weight, eps, head, one_row.head)
 }
 
 fn fused_or_composed(
@@ -153,7 +151,7 @@ mod tests {
                 // the decode variant also fuses the product of one row
                 let op = |x: &Tensor, lin: &Linear| {
                     if decode {
-                        rms_norm_linear_decode(x, &weight, 1e-6, lin)
+                        rms_norm_linear_decode(x, &weight, 1e-6, lin, OneRowOps::ALL)
                     } else {
                         rms_norm_linear(x, &weight, 1e-6, lin)
                     }
@@ -209,7 +207,7 @@ mod tests {
                     for rows in [1usize, 4, 8, 12, 16, 18] {
                         let x = activations_with_outliers(rows, k, 10 + rows as u64, size, &device);
                         let got = if decode {
-                            rms_norm_linear_decode(&x, &weight, 1e-6, &lin)
+                            rms_norm_linear_decode(&x, &weight, 1e-6, &lin, OneRowOps::ALL)
                         } else {
                             rms_norm_linear(&x, &weight, 1e-6, &lin)
                         }
@@ -306,7 +304,10 @@ mod tests {
                     "rows={rows}: the plain op"
                 );
                 assert_eq!(
-                    count(&|| rms_norm_linear_decode(&x, &weight, 1e-6, &lin).unwrap()),
+                    count(
+                        &|| rms_norm_linear_decode(&x, &weight, 1e-6, &lin, OneRowOps::ALL)
+                            .unwrap()
+                    ),
                     decode,
                     "rows={rows}: the decode variant"
                 );
