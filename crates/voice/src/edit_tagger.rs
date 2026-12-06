@@ -1614,4 +1614,54 @@ mod tests {
             "你再看一下debug，我不是这么说的。"
         );
     }
+
+    /// The directory of a tagger pack that `load_from_dir` gets as far as the tokenizer and the
+    /// network with: a valid `config.json`, and the files of a byte-level tokenizer over a
+    /// 256-symbol vocabulary with no merges only when asked for.
+    fn tagger_dir(with_tokenizer: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8}"#,
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        if with_tokenizer {
+            let vocab: std::collections::HashMap<String, u32> = chime_nn::build_gpt2_byte_encoder()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.to_string(), u32::try_from(i).unwrap_or(0)))
+                .collect();
+            std::fs::write(
+                dir.path().join("vocab.json"),
+                serde_json::to_vec(&vocab).unwrap_or_default(),
+            )
+            .unwrap_or_else(|_| std::process::abort());
+            std::fs::write(dir.path().join("merges.txt"), "#version: 0.2\n")
+                .unwrap_or_else(|_| std::process::abort());
+        }
+        dir
+    }
+
+    /// The tokenizer is built beside the network, and a tokenizer that does not load is an error
+    /// of the load whatever the network does (the mock network loads).
+    #[test]
+    fn load_reports_the_error_of_the_tokenizer_even_when_the_network_loads() {
+        let dir = tagger_dir(false);
+        let err = EditTagger::<crate::testing::MockBackend>::load_from_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(err.to_string().contains("vocab.json"), "{err:?}");
+    }
+
+    /// With both loaded the tagger is complete: its beginning-of-text id is the default one for
+    /// a vocabulary that does not hold the token, and the network answers.
+    #[test]
+    fn load_returns_the_tagger_when_the_tokenizer_and_the_network_load() {
+        let dir = tagger_dir(true);
+        let tagger = EditTagger::<crate::testing::MockBackend>::load_from_dir(dir.path())
+            .unwrap_or_else(|_| std::process::abort());
+        assert_eq!(tagger.bos_id, 151_643);
+        assert!(tagger.edit_draft("你好。", &[], false).is_ok());
+    }
 }

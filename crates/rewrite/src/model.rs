@@ -1174,6 +1174,51 @@ mod tests {
         }
     }
 
+    /// The directory of a model that `load` gets as far as the tokenizer and the decoder with: a
+    /// valid `config.json`, and the files of a tiny tokenizer only when asked for.
+    fn model_dir(with_tokenizer: bool) -> tempfile::TempDir {
+        let tmp = tempdir().unwrap_or_else(|_| std::process::abort());
+        assert!(
+            fs::write(
+                tmp.path().join("config.json"),
+                r#"{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":2,
+                "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"vocab_size":264}"#,
+            )
+            .is_ok()
+        );
+        if with_tokenizer {
+            write_tiny_tokenizer_files(tmp.path(), false);
+        }
+        tmp
+    }
+
+    /// The tokenizer is built beside the decoder, and when both fail the error of the tokenizer is
+    /// the one that comes back, as when the tokenizer was built first.
+    #[test]
+    fn load_reports_the_error_of_the_tokenizer_when_the_tokenizer_and_the_decoder_both_fail() {
+        let tmp = model_dir(false);
+        let err = Qwen3RewriteModel::<crate::testing::MockBackend>::load(tmp.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(&err, RewriteError::InvalidPack(m) if m.contains("missing tokenizer files")),
+            "{err:?}"
+        );
+    }
+
+    /// With a tokenizer that loads, the error of the decoder is the one that comes back.
+    #[test]
+    fn load_reports_the_error_of_the_decoder_when_only_the_decoder_fails() {
+        let tmp = model_dir(true);
+        let err = Qwen3RewriteModel::<crate::testing::MockBackend>::load(tmp.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(&err, RewriteError::InvalidPack(m) if m == "mock lm cannot load"),
+            "{err:?}"
+        );
+    }
+
     /// Instantiates each generic backend test once per compiled-in engine. The candle arm is
     /// added by the PR that lands `CandleChatLm` (the skeleton cannot pass these tests, and
     /// `--all-features` must stay green until then):
