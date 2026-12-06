@@ -58,8 +58,9 @@
 //! rotation, the cache write and the attention) is ONE dispatch as well (WS-O7C,
 //! `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`) in the decoder of the 0.6B pack:
 //! **five dispatches per layer**, 144 for a step of 28 layers with the embedding and the head. The
-//! Pro decoder keeps the two dispatches by default (the one dispatch saves 2 to 3 us a layer,
-//! below the 3 % line of its 3.1 ms step: `DECODE_ATTENTION_MAX_HIDDEN`; `1` forces it), the
+//! Pro decoder keeps the two dispatches by default (the one dispatch saves 2 to 3 us a layer, 1.7
+//! to 3.0 % of its 3.1 ms step, not shown to be above the 3 % line: `DECODE_ATTENTION_MAX_HIDDEN`;
+//! `1` forces it), the
 //! other GPUs keep them for every model (the kernel moves one transcript of the product replay of
 //! the 0.6B pack there, see `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A
 //! verification pass of 8 rows and a prefill keep the kernels they had.
@@ -146,9 +147,12 @@ const ARENA_BUDGET_HINT: usize = 1024;
 /// The widest decoder (hidden size) whose decode step takes the attention in ONE dispatch by
 /// default (`CHIME_CANDLE_FUSED_DECODE_ATTN` unset or `auto`): the 0.6B pack (1,024). The one
 /// dispatch saves 2 to 3 us per layer whatever the width (locked kernel measurement, 100 to 950
-/// keys), which is 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and 1.7 to 2.9 % of the
-/// 3.1 to 3.3 ms step of the Pro decoder (2,048): below the 3 % line that decides what a default
-/// is worth the risk of a flipped near tie (WS-O7C). `1` forces it for every width.
+/// keys), which is 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and 1.7 to 3.0 % of the
+/// 3.1 to 3.3 ms step of the Pro decoder (2,048). The A/B of the whole decoder agrees for the 0.6B
+/// pack (5 to 7 % less per token in two loaded sessions) and does not decide for the Pro pack (0
+/// to 5 % per token in the same two): the 3 % line that makes a default (WS-O7C) is not shown to
+/// be crossed there, so the Pro decoder keeps the two dispatches until a quiet session says
+/// otherwise (then this is 2048). `1` forces the kernel for every width.
 const DECODE_ATTENTION_MAX_HIDDEN: usize = 1024;
 
 /// Whether a decoder of `hidden` channels takes the one dispatch decode attention in the `auto`

@@ -24,8 +24,9 @@
 //!   by default: the rewrite decoder (`f32`) takes it on every GPU, the voice decoder (`f16`) on
 //!   the GPUs with the neural accelerators only, and only its small decoder (the 0.6B pack): the
 //!   saving is the same 2 to 3 us a layer, 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and
-//!   1.7 to 2.9 % of the 3.1 to 3.3 ms step of the Pro decoder, which is below the 3 % line
-//!   ([`crate::ops::FusionPolicy::decode_attention`]; `1` forces the kernel for every engine).
+//!   1.7 to 3.0 % of the 3.1 to 3.3 ms step of the Pro decoder, which the A/B of the whole decoder
+//!   does not show to be above the 3 % line ([`crate::ops::FusionPolicy::decode_attention`]; `1`
+//!   forces the kernel for every engine).
 //!
 //! # The decode row and the pipelined loops
 //!

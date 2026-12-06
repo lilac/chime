@@ -77,7 +77,7 @@ write and the attention over the cache of a layer in ONE dispatch, `candle_nn::a
 with its planner's choice of one threadgroup per query head at one row, `_g1`) is taken by default by the rewrite
 decoder (`f32`) on every GPU and by the 0.6B voice decoder (`f16`) on a GPU with the accelerators only: the worker replay
 of the 0.6B pack moves one transcript on the others, and a speed-up that moves a replay result is opt-in; the Pro voice
-decoder takes it only when asked for by name, its step being long enough that the saved dispatch is below the 3 % line
+decoder takes it only when asked for by name, its step being long enough that the saved dispatch is not shown to be above the 3 % line
 (`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`, `FusionPolicy::decode_attention`; it is also not
 used from 1,024 keys, where the composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of
 the rewrite decoder's manifest (`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's

@@ -562,10 +562,10 @@ pub struct FusionPolicy {
     /// Whether an engine with [`Self::one_row`] takes the whole attention of its decode step in
     /// ONE dispatch in the `auto` setting of `CHIME_CANDLE_FUSED_DECODE_ATTN` (every constructor
     /// says yes). The one dispatch saves about 2 to 3 us per layer, a share of the step that is
-    /// worth the 3 % line for the small decoders only: an engine whose step is long enough that
-    /// the saving is below that line says `false` ([`Self::with_decode_attention`]) and takes the
-    /// two dispatches of `attend_raw` unless the switch is set to `1`, which forces the one
-    /// dispatch (`0` turns it off for every engine).
+    /// shown to be above the 3 % line (what makes a default) for the small decoders only: an
+    /// engine whose step is so long that it is not says `false`
+    /// ([`Self::with_decode_attention`]) and takes the two dispatches of `attend_raw` unless the
+    /// switch is set to `1`, which forces the one dispatch (`0` turns it off for every engine).
     pub decode_attention: bool,
 }
 
