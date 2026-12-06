@@ -75,14 +75,15 @@ and more): a pipeline of every GPU, found missing by the held-out run of that fo
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
 with its planner's choice of one threadgroup per query head at one row, `_g1`) is taken by default by the rewrite
-decoder (`f32`) on every GPU and by the voice decoder (`f16`) on a GPU with the accelerators only: the worker replay of
-the 0.6B pack moves one transcript on the others, and a speed-up that moves a replay result is opt-in
-(`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`; it is also not used from 1,024 keys, where the
-composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of the rewrite decoder's manifest
-(`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
-(`qk_rope_sdpa_ragged_float16_128_g1`), not in `[legacy]`: a GPU without the accelerators that asks for the kernel by
-name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first token needs it, from the precompiled
-library. The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
+decoder (`f32`) on every GPU and by the 0.6B voice decoder (`f16`) on a GPU with the accelerators only: the worker replay
+of the 0.6B pack moves one transcript on the others, and a speed-up that moves a replay result is opt-in; the Pro voice
+decoder takes it only when asked for by name, its step being long enough that the saved dispatch is below the 3 % line
+(`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`, `FusionPolicy::decode_attention`; it is also not
+used from 1,024 keys, where the composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of
+the rewrite decoder's manifest (`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
+(`qk_rope_sdpa_ragged_float16_128_g1`, shared by the 0.6B and the Pro pack), not in `[legacy]`: a GPU without the
+accelerators that asks for the kernel by name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first
+token needs it, from the precompiled library. The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
 (`record_manifests.sh`, the voice gates of the V2 series and the rewrite goldens) that found no other difference than
 the ones that a smaller set of recorded tests leaves out.
 

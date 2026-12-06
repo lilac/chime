@@ -48,7 +48,7 @@ use serde_json::json;
 use super::{
     super::{
         audio_lora::OverlayMap,
-        decoder::{Decoded, Decoder},
+        decoder::{Decoded, Decoder, decode_attention_by_default},
     },
     fixtures::{
         Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, speech_clips,
@@ -600,16 +600,56 @@ fn real_clips_through_both_loops_pro() {
     run_real_clips(Pack::Pro);
 }
 
-/// Whether the product takes the one-dispatch attention on `device` under `switch`: the layers of
-/// the decoder ask for it when they fuse the products of one row (`CHIME_CANDLE_ONE_ROW` not `0`),
-/// and the switch lets the GPU have it.
-fn takes_the_kernel(switch: DecodeSwitch, device: &Device) -> bool {
+/// Whether the decoder `dec` takes the one-dispatch attention on `device` under `switch`: its
+/// layers ask for it when they fuse the products of one row (`CHIME_CANDLE_ONE_ROW` not `0`), and
+/// the switch lets the decoder have it: forced on every GPU, by default only when the decoder is
+/// one of those that take it by default (`decode_attention_by_default`: not the Pro pack) and the
+/// GPU has the neural accelerators.
+fn takes_the_kernel(switch: DecodeSwitch, device: &Device, dec: &Decoder) -> bool {
     one_row_ops().any()
         && match switch {
             DecodeSwitch::On => true,
             DecodeSwitch::Off => false,
-            DecodeSwitch::Auto => chime_candle::ops::has_accelerators(device),
+            DecodeSwitch::Auto => {
+                dec.fusion().decode_attention && chime_candle::ops::has_accelerators(device)
+            }
         }
+}
+
+/// The decoders of the packs choose their decode attention by their width: the 0.6B decoder (1,024
+/// channels) takes the one dispatch by default, the Pro decoder (2,048) only where the switch
+/// forces it (its step is twice as long and the dispatch saves the same 2 to 3 us a layer: below
+/// the 3 % line).
+#[test]
+fn the_decoder_of_a_pack_takes_the_one_dispatch_attention_by_default_by_its_width() {
+    assert!(decode_attention_by_default(HIDDEN), "the tiny decoder");
+    assert!(decode_attention_by_default(1024), "the 0.6B pack");
+    assert!(!decode_attention_by_default(2048), "the Pro pack");
+    assert!(
+        decode_attention_by_default(0),
+        "a degenerate width is not a reason to turn the kernel off"
+    );
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    let Some(device) = gpu() else {
+        return;
+    };
+    let _serial = serial();
+    for pack in Pack::ALL {
+        if !fx.has_pack(pack) {
+            continue;
+        }
+        let dev = load_device(fx, pack, &device);
+        let policy = dev.decoder().fusion();
+        assert_eq!(
+            policy.decode_attention,
+            pack == Pack::Base,
+            "{}: what the load of the pack chose",
+            pack.tag()
+        );
+        assert_eq!(policy.one_row, one_row_ops().any(), "{}", pack.tag());
+    }
 }
 
 /// The decode steps of the loops are the ones that take the one-dispatch attention (a kernel per
@@ -635,7 +675,7 @@ fn the_decode_steps_of_the_loops_run_the_one_dispatch_attention() {
         (DecodeSwitch::Auto, true, false),
     ] {
         let _scoped = scoped_decode_switch(switch);
-        let asks = takes_the_kernel(switch, &device);
+        let asks = takes_the_kernel(switch, &device, &dec);
         dec.set_pipelined(pipelined);
         let before = fused_attention::decode_calls();
         let out = dec
@@ -664,10 +704,11 @@ fn the_decode_steps_of_the_loops_run_the_one_dispatch_attention() {
 }
 
 /// The ids of the 13 clips of the dumps with the default of the product (the one-dispatch decode
-/// attention on a GPU with the neural accelerators, the two dispatches on the others) and without
-/// the kernel are the same bit for bit, and the golden ones (both through the loop that runs a
-/// step ahead and the sequential one): the fused kernel changes the rounding of the attention at
-/// the `1e-3` level, and no clip of the dumps sits on a tie that it moves.
+/// attention in the 0.6B decoder on a GPU with the neural accelerators, the two dispatches in the
+/// Pro decoder and on the other GPUs) and without the kernel are the same bit for bit, and the
+/// golden ones (both through the loop that runs a step ahead and the sequential one): the fused
+/// kernel changes the rounding of the attention at the `1e-3` level, and no clip of the dumps sits
+/// on a tie that it moves.
 fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: DecodeSwitch) {
     let Some(fx) = fixtures() else {
         return;
@@ -683,7 +724,7 @@ fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: Deco
     let dec = dev.decoder();
     let asr = asr_json(fx, pack);
     let tag = format!("{} {} {switch:?}", pack.tag(), device_name(&device));
-    let asks = takes_the_kernel(switch, &device);
+    let asks = takes_the_kernel(switch, &device, dec);
     for clip in speech_clips(asr) {
         let (x, golden) = clip_prompt(fx, pack, &clip, &dev);
         for pipelined in [true, false] {
@@ -718,24 +759,22 @@ fn real_clips_with_and_without_the_decode_attention_0_6b() {
     run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::Auto);
 }
 
+/// The Pro decoder takes the two dispatches by default (no kernel runs, the golden ids), and the
+/// ids with the one dispatch forced are the same bit for bit (forced on every GPU, with or without
+/// the accelerators: the rounding of the one dispatch moves no clip of the dumps).
 #[test]
 fn real_clips_with_and_without_the_decode_attention_pro() {
     run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::Auto);
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::On);
 }
 
-/// The same with the kernel forced on every GPU (the default leaves it off on the GPUs without
-/// the accelerators: the product replay of the 0.6B pack moves one transcript there, see
-/// `DecodeSwitch::Auto`); a diagnostic of what asking for it by name does.
+/// The same for the 0.6B pack with the kernel forced on every GPU (the default leaves it off on
+/// the GPUs without the accelerators: the product replay of the 0.6B pack moves one transcript
+/// there, see `DecodeSwitch::Auto`); a diagnostic of what asking for it by name does.
 #[test]
 #[ignore = "diagnostic: the kernel forced on every GPU"]
 fn real_clips_with_the_decode_attention_forced_on_0_6b() {
     run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::On);
-}
-
-#[test]
-#[ignore = "diagnostic: the kernel forced on every GPU"]
-fn real_clips_with_the_decode_attention_forced_on_pro() {
-    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::On);
 }
 
 /// How far the one-dispatch decode attention moves a step of the whole decoder (28 layers), from

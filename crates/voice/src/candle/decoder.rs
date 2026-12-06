@@ -56,11 +56,13 @@
 //! norm inside the head product: six dispatches per layer (twelve composed), `f32` inside, one
 //! rounding. On a GPU with the neural accelerators the attention of the step (the q / k norm, the
 //! rotation, the cache write and the attention) is ONE dispatch as well (WS-O7C,
-//! `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`): **five dispatches per layer**, 144
-//! for a step of 28 layers with the embedding and the head; the other GPUs keep the two dispatches
-//! (the kernel moves one transcript of the product replay of the 0.6B pack there, see
-//! `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A verification pass of 8 rows
-//! and a prefill keep the kernels they had.
+//! `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`) in the decoder of the 0.6B pack:
+//! **five dispatches per layer**, 144 for a step of 28 layers with the embedding and the head. The
+//! Pro decoder keeps the two dispatches by default (the one dispatch saves 2 to 3 us a layer,
+//! below the 3 % line of its 3.1 ms step: `DECODE_ATTENTION_MAX_HIDDEN`; `1` forces it), the
+//! other GPUs keep them for every model (the kernel moves one transcript of the product replay of
+//! the 0.6B pack there, see `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A
+//! verification pass of 8 rows and a prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
@@ -140,6 +142,20 @@ const POOLED_ARENA_POSITIONS: usize = 1024;
 
 /// The most generated tokens an arena reserves room for up front (`arena_positions`).
 const ARENA_BUDGET_HINT: usize = 1024;
+
+/// The widest decoder (hidden size) whose decode step takes the attention in ONE dispatch by
+/// default (`CHIME_CANDLE_FUSED_DECODE_ATTN` unset or `auto`): the 0.6B pack (1,024). The one
+/// dispatch saves 2 to 3 us per layer whatever the width (locked kernel measurement, 100 to 950
+/// keys), which is 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and 1.7 to 2.9 % of the
+/// 3.1 to 3.3 ms step of the Pro decoder (2,048): below the 3 % line that decides what a default
+/// is worth the risk of a flipped near tie (WS-O7C). `1` forces it for every width.
+const DECODE_ATTENTION_MAX_HIDDEN: usize = 1024;
+
+/// Whether a decoder of `hidden` channels takes the one dispatch decode attention in the `auto`
+/// setting ([`FusionPolicy::decode_attention`]).
+pub(super) const fn decode_attention_by_default(hidden: usize) -> bool {
+    hidden <= DECODE_ATTENTION_MAX_HIDDEN
+}
 
 /// The outcome of a decode loop: the ids, the loop flag and the cancellation flag (the triple of
 /// `decode_greedy_from_embeds_inner`).
@@ -323,7 +339,9 @@ impl Decoder {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<Self, VoiceError> {
-        Self::load_with(raw, overlays, cfg, device, FusionPolicy::decode())
+        let policy = FusionPolicy::decode()
+            .with_decode_attention(decode_attention_by_default(cfg.text.hidden_size));
+        Self::load_with(raw, overlays, cfg, device, policy)
     }
 
     /// [`Self::load`] with the fusions of the layers and of the head chosen by the caller (tests
@@ -455,6 +473,12 @@ impl Decoder {
     #[cfg(test)]
     pub(super) fn layer_count(&self) -> usize {
         self.layers.len()
+    }
+
+    /// The fusions the layers and the head run.
+    #[cfg(test)]
+    pub(super) const fn fusion(&self) -> FusionPolicy {
+        self.fusion
     }
 
     /// Chooses the fusions of the layers and of the head (tests and benchmarks that compare them
