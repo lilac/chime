@@ -30,6 +30,7 @@
 //! The scale of the adapter is folded into `B` by the loader (`lm.rs`), so there is none here.
 
 use chime_candle::{
+    attn::{LayerAttend, RawQkv},
     block::{BlockConfig, StepCtx, silu_mul},
     device::{DType, Device, Error, Result, Tensor},
     loader::{RawTensors, take},
@@ -182,6 +183,9 @@ pub(super) struct RewriteLayer {
     /// head_dim]`: the q and k norms run as one unweighted norm over all their heads followed by
     /// one broadcast product, then one rotation covers both (the kit block's fused path).
     qk_norm: Option<(Tensor, Tensor)>,
+    /// The `[head_dim]` weights of the q and k norms themselves (the layers that have both): what
+    /// the one-dispatch attention of a decode step takes instead of the fused form above.
+    norms: Option<(Tensor, Tensor)>,
     o_proj: Linear,
     post_norm: Tensor,
     /// Fused `[gate | up]` projection, `hidden -> 2 * intermediate`.
@@ -228,6 +232,8 @@ impl RewriteLayer {
             (Some(q_w), Some(k_w)) => Some(fuse_qk_norm(&cfg, q_w, k_w)?),
             _ => None,
         };
+        // (a layer with one of the two norms applies none, here and in the decode attention)
+        let norms = query_norm.clone().zip(key_norm.clone());
         let lora = match lora {
             Some(raw) => Self::load_lora(raw, prefix, &cfg, dtype, device)?,
             None => LayerLora::default(),
@@ -237,6 +243,7 @@ impl RewriteLayer {
             input_norm,
             qkv: Linear::concat_outputs(&[&q, &k, &v])?,
             qk_norm,
+            norms,
             o_proj,
             post_norm,
             gate_up: Linear::concat_outputs(&[&gate, &up])?,
@@ -345,6 +352,26 @@ impl RewriteLayer {
     where
         A: FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     {
+        self.forward_layer(x, ctx, attend)
+    }
+
+    /// [`Self::forward`] for any [`LayerAttend`]: a closure, or the layer handle of the KV owner
+    /// (`CachedStep::layer`), which takes the decode step of one token in ONE dispatch (the q / k
+    /// norm, the rotation, the cache write and the attention: the kit's `attend_decode`, whose
+    /// predicate says which steps take it) where the closure form runs the seven dispatches of
+    /// the composed attention. A step that the owner does not take (a prefill, another device, the
+    /// switch `CHIME_CANDLE_FUSED_DECODE_ATTN=0`) runs the composed code and the owner's
+    /// `attend`: the same as the closure form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward`].
+    pub(super) fn forward_layer<A: LayerAttend>(
+        &self,
+        x: &Tensor,
+        ctx: &StepCtx<'_>,
+        attend: A,
+    ) -> Result<Tensor> {
         let (batch, seq, _) = x.dims3()?;
         let c = &self.cfg;
         let normed = rms_norm(x, &self.input_norm, c.rms_eps)?;
@@ -355,23 +382,29 @@ impl RewriteLayer {
             qkv = qkv.add(&adapter.delta(&normed)?)?;
         }
         let all = qkv.reshape((batch, seq, c.n_heads + 2 * c.n_kv_heads, c.head_dim))?;
-        let qk = all
-            .narrow(2, 0, c.n_heads + c.n_kv_heads)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let qk = match &self.qk_norm {
-            Some((ones, weight)) => rms_norm_heads(&qk, ones, c.rms_eps)?.broadcast_mul(weight)?,
-            None => qk,
+        let attn = if let Some(attn) = self.decode_attention(&attend, &all, ctx, (batch, seq))? {
+            attn
+        } else {
+            let qk = all
+                .narrow(2, 0, c.n_heads + c.n_kv_heads)?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let qk = match &self.qk_norm {
+                Some((ones, weight)) => {
+                    rms_norm_heads(&qk, ones, c.rms_eps)?.broadcast_mul(weight)?
+                }
+                None => qk,
+            };
+            let qk = rope_rows(&qk, ctx.positions, ctx.rope)?;
+            let v = all
+                .narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?
+                .transpose(1, 2)?;
+            attend.attend(
+                &qk.narrow(1, 0, c.n_heads)?,
+                &qk.narrow(1, c.n_heads, c.n_kv_heads)?,
+                &v,
+            )?
         };
-        let qk = rope_rows(&qk, ctx.positions, ctx.rope)?;
-        let v = all
-            .narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?
-            .transpose(1, 2)?;
-        let attn = attend(
-            &qk.narrow(1, 0, c.n_heads)?,
-            &qk.narrow(1, c.n_heads, c.n_kv_heads)?,
-            &v,
-        )?;
 
         let flat = attn
             .transpose(1, 2)?
@@ -392,6 +425,37 @@ impl RewriteLayer {
             down = down.add(&adapter.delta(&act)?)?;
         }
         resid.add(&down)
+    }
+
+    /// The whole attention of the decode step of one token in one dispatch, when the KV owner takes
+    /// the step (`LayerAttend::attend_decode`): from the projections `all` `[1, 1, n_heads + 2 *
+    /// n_kv_heads, head_dim]` (the adapter's delta already added), before the q / k norms and the
+    /// rotation. `None` when it does not (the caller runs the composed code).
+    fn decode_attention<A: LayerAttend>(
+        &self,
+        attend: &A,
+        all: &Tensor,
+        ctx: &StepCtx<'_>,
+        (batch, seq): (usize, usize),
+    ) -> Result<Option<Tensor>> {
+        if batch != 1 || seq != 1 || !attend.fuses() {
+            return Ok(None);
+        }
+        let c = &self.cfg;
+        let (q_norm, k_norm) = match &self.norms {
+            Some((q, k)) => (Some(q), Some(k)),
+            None => (None, None),
+        };
+        attend.attend_decode(&RawQkv {
+            q: &all.narrow(2, 0, c.n_heads)?,
+            k: &all.narrow(2, c.n_heads, c.n_kv_heads)?,
+            v: &all.narrow(2, c.n_heads + c.n_kv_heads, c.n_kv_heads)?,
+            q_norm,
+            k_norm,
+            eps: c.rms_eps,
+            rope: ctx.rope,
+            positions: ctx.positions,
+        })
     }
 }
 

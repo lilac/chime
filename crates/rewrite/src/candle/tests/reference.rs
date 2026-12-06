@@ -7,6 +7,7 @@ use chime_candle::{
     device::{self, DType, Device, Tensor},
     embedding::Embedding,
     loader,
+    ops::fused_attention,
     quant::{AffineQTensor, Linear, QuantSpec},
 };
 use tempfile::tempdir;
@@ -22,7 +23,9 @@ const INTERMEDIATE: usize = 256;
 const LAYERS: usize = 2;
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 32;
+/// A head size that the kit's one-dispatch decode attention covers (64 and 128 are the sizes of its
+/// kernel): the tests of the engine run its decode steps through it on a GPU.
+const HEAD_DIM: usize = 64;
 const VOCAB: usize = 160;
 const RANK: usize = 4;
 const THETA: f32 = 10_000.0;
@@ -520,6 +523,7 @@ fn the_engine_matches_an_independent_f64_decoder_through_prefill_and_decode() {
             let mut kv = lm.new_kv();
             // A 9-token prefill, then single-token steps: every row against the reference.
             let mut at = 9;
+            let kernel_before = fused_attention::decode_calls();
             let mut logits = lm.forward_tokens(&to_i32(&tokens[..at]), &mut kv).unwrap();
             loop {
                 let got = sample::host_logits(&logits).unwrap();
@@ -544,6 +548,17 @@ fn the_engine_matches_an_independent_f64_decoder_through_prefill_and_decode() {
                 logits = lm.forward_tokens(&[tokens[at] as i32], &mut kv).unwrap();
                 at += 1;
             }
+            // Every single-token step of every layer ran the one-dispatch attention on a GPU
+            // (the prefill and the CPU never do): the reference above judged that kernel's result
+            // (unless the switch is off in the environment of the run).
+            let ran = fused_attention::decode_calls() - kernel_before;
+            let steps = tokens.len() - 9;
+            let want = if device.is_metal() && fused_attention::decode_enabled() {
+                LAYERS * steps
+            } else {
+                0
+            };
+            assert_eq!(ran, want, "{spec:?} on {}", device::name(&device));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

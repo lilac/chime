@@ -320,9 +320,15 @@ impl CandleChatLm {
 
         let mut hidden = hidden;
         for (index, layer) in self.layers.iter().enumerate() {
-            hidden = layer
-                .forward(&hidden, &ctx, |q, k, v| step.attend(index, q, k, v, scale))
-                .map_err(backend_error)?;
+            // The decode step of one token takes the layer handle: the kit offers the whole
+            // attention in ONE dispatch (a prefill and every step that the kit does not take run
+            // the composed attention through `step.attend`, like the closure form).
+            hidden = if ids_len == 1 {
+                layer.forward_layer(&hidden, &ctx, step.layer(index, scale))
+            } else {
+                layer.forward(&hidden, &ctx, |q, k, v| step.attend(index, q, k, v, scale))
+            }
+            .map_err(backend_error)?;
         }
         arena.commit(step).map_err(backend_error)?;
 
