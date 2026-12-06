@@ -651,7 +651,14 @@ fn bench_one_row_products() {
                 f(&mut ops);
                 ops
             };
-            let variants: [(&str, OneRowOps); 10] = [
+            // the table of `one_row.rs` (the products that the 0.6B decoder fuses) and without its
+            // norm + QKV product, the closest call of the rule
+            let table = |norm_linear: bool| OneRowOps {
+                norm_linear,
+                head: false,
+                ..OneRowOps::ALL
+            };
+            let variants: [(&str, OneRowOps); 12] = [
                 ("none", OneRowOps::NONE),
                 ("all", OneRowOps::ALL),
                 ("norm_linear alone", alone(|o| o.norm_linear = true)),
@@ -662,6 +669,8 @@ fn bench_one_row_products() {
                 ("all but gate_up", without(|o| o.gate_up = false)),
                 ("all but residual", without(|o| o.residual = false)),
                 ("all but head", without(|o| o.head = false)),
+                ("table (nl+gu+res)", table(true)),
+                ("table but norm_linear", table(false)),
             ];
             let n = golden.len();
             for (_, ops) in &variants {

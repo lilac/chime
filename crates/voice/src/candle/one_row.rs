@@ -8,16 +8,19 @@
 //! `o_proj` and `down_proj`, the final norm inside the head) save dispatches (twelve per layer
 //! composed, six fused) and round once where the composed code rounds twice, and they sum over `K`
 //! in the order of the matrix-vector kernel, not the order of the composed products. That is
-//! enough to move a near tie of a greedy decode. So a fusion is **on by default for a model only
-//! if both hold**:
+//! enough to move a near tie of a greedy decode, and which clip moves depends on the exact set of
+//! the fused products (see below). So the products that a model fuses by default are the set that
+//! satisfies both:
 //!
-//! 1. it gains at least 3 % per token on that model in a locked, interleaved A/B
-//!    (`bench_one_row_products` in the timing tests: the products fused one by one against the
-//!    composed layers, in one process, the order of the variants rotated every round), and
-//! 2. it leaves every result of the product replay (the real worker loop over the 42 clips of
-//!    `golden/voice/real_engine`) as the composed code leaves it.
+//! 1. **it pays**: every product of the set gains at least 3 % per token in the set, measured as
+//!    what taking it out of the set costs (p50 and p10 of `bench_one_row_products`: the variants in
+//!    one process, interleaved, the order rotated every round, under `with-bench-lock`; the product
+//!    alone against the composed layers is in the same table);
+//! 2. **it is parity neutral**: the set leaves every result of the product replay as the composed
+//!    code leaves it (the real worker loop over the 42 transcripts of `golden/voice/real_engine`
+//!    per pack) with the neural accelerators, without them and with their kernels failing to build.
 //!
-//! A fusion that moves a replay result that the composed code kept is **opt-in** for that model
+//! A product that moves a replay result that the composed code kept is **opt-in** for that model
 //! (`CHIME_CANDLE_ONE_ROW`), whatever it gains.
 //!
 //! # The key
@@ -27,11 +30,21 @@
 //! of dispatches and their dependent latency, which the fused products cut in half; a step of the
 //! Pro decoder (hidden size 2048, three-bit weights) is bound by reading the weights, which fusing
 //! does not change. A decoder of any other size is not in the table: it gets none until the A/B
-//! and the replay above have been run for it and the table says so.
+//! and the replay above have been run for it and the table says so. (The acoustic adapter of the
+//! Pro pack touches the encoder only: its decoder is the Pro decoder, and the Pro pack with the
+//! adapter is the configuration that the product ships.)
+//!
+//! # The table
+//!
+//! | decoder | fused by default | why |
+//! |---|---|---|
+//! | hidden 1024 (voice 0.6B) | norm + QKV, gate/up, residual adds | the three gain 4 to 14 % each in the set (together 16 to 18 % per token); the head did not (one dispatch of 172); the replay is 42 of 42 with them and without the accelerators |
+//! | any other (voice Pro) | none | no product gains 3 % on Pro (all of them together -2.2 % at p50, +1.0 % at p10: bandwidth bound); and the norm + QKV and the residual products move `zh_tech_01` of the Pro pack with the adapter (39 of 42) where the composed code keeps 42 |
 //!
 //! The environment variable `CHIME_CANDLE_ONE_ROW` replaces the table as a whole (a list of
 //! `norm_linear`, `gate_up`, `residual`, `head`, or `all` / `none`: [`OneRowOps::parse`]), for the
 //! measurements that compare the products and for a field report that needs the other behaviour.
+//! The measurements, with their conditions, are in the docs of `decoder.rs` (Numerics).
 
 use chime_candle::ops::{FusionPolicy, OneRowOps};
 
@@ -40,13 +53,26 @@ use crate::model_config::VoiceModelConfig;
 /// The hidden size of the text decoder of the 0.6B pack, the one decoder that the table fuses.
 const SMALL_DECODER_HIDDEN: usize = 1024;
 
+/// What the table fuses for the decoder of the 0.6B pack: the input norm with the QKV product, the
+/// post-attention norm with the gate/up product and `silu(gate) * up`, and the residual adds of
+/// `o_proj` and `down_proj` (each of them on every GPU: the matrix-vector kernel of one row is the
+/// same on all of them). **Not the head** (the final norm with the head product): it is one
+/// dispatch of 172 per step and did not gain 3 % there.
+pub(super) const SMALL_DECODER: OneRowOps = OneRowOps {
+    norm_linear: true,
+    gate_up: true,
+    residual: true,
+    head: false,
+    residual_everywhere: true,
+};
+
 /// The products of one row that the decoder of the model `cfg` describes fuses unless
-/// `CHIME_CANDLE_ONE_ROW` says otherwise: every product for the decoder of the 0.6B pack (hidden
-/// size 1024), none for the others (the Pro decoder, hidden size 2048, and any size that has not
-/// been measured).
+/// `CHIME_CANDLE_ONE_ROW` says otherwise: [`SMALL_DECODER`] for the decoder of the 0.6B pack
+/// (hidden size 1024), none for the others (the Pro decoder, hidden size 2048, and any size that
+/// has not been measured).
 pub(super) fn default_for(cfg: &VoiceModelConfig) -> OneRowOps {
     match cfg.text.hidden_size {
-        SMALL_DECODER_HIDDEN => OneRowOps::ALL,
+        SMALL_DECODER_HIDDEN => SMALL_DECODER,
         _ => OneRowOps::NONE,
     }
 }
@@ -63,7 +89,7 @@ pub(super) fn policy(cfg: &VoiceModelConfig) -> FusionPolicy {
 mod tests {
     use chime_candle::ops::one_row_override;
 
-    use super::{OneRowOps, VoiceModelConfig, default_for, policy};
+    use super::{OneRowOps, SMALL_DECODER, VoiceModelConfig, default_for, policy};
 
     /// The configuration of a text decoder of `hidden` units (the other fields are those of the
     /// shipped packs).
@@ -85,11 +111,18 @@ mod tests {
         .unwrap()
     }
 
-    /// The table: the decoder of the 0.6B pack (1024) fuses every product of one row, the Pro
-    /// decoder (2048) and a size that was never measured fuse none.
+    /// The table: the decoder of the 0.6B pack (1024) fuses the norm + QKV, the gate/up and the
+    /// residual products of one row and not the head, the Pro decoder (2048) and a size that was
+    /// never measured fuse none.
     #[test]
     fn the_table_fuses_the_small_decoder_and_nothing_else() {
-        assert_eq!(default_for(&config(1024)), OneRowOps::ALL);
+        assert_eq!(default_for(&config(1024)), SMALL_DECODER);
+        assert!(
+            SMALL_DECODER.norm_linear
+                && SMALL_DECODER.gate_up
+                && SMALL_DECODER.residual
+                && !SMALL_DECODER.head
+        );
         assert_eq!(default_for(&config(2048)), OneRowOps::NONE);
         for hidden in [512, 768, 1536, 2560, 4096] {
             assert_eq!(default_for(&config(hidden)), OneRowOps::NONE, "{hidden}");

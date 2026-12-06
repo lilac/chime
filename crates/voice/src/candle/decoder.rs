@@ -50,11 +50,13 @@
 //!
 //! # One row per step
 //!
-//! The layers run the products of one row fused ([`one_row::policy`]): the input norm inside
-//! the QKV product, the residual add inside the `o_proj` and `down_proj` products, the
-//! post-attention norm, the gate/up product and `silu(gate) * up` in one kernel, and the final
-//! norm inside the head product: six dispatches per layer (twelve composed), `f32` inside, one
-//! rounding. A verification pass of 8 rows and a prefill keep the kernels they had.
+//! The layers can run the products of one row fused (the table of [`one_row`] says which for which
+//! model): the input norm inside the QKV product, the residual add inside the `o_proj` and
+//! `down_proj` products, the post-attention norm, the gate/up product and `silu(gate) * up` in one
+//! kernel, and the final norm inside the head product: six dispatches per layer (twelve composed),
+//! `f32` inside, one rounding. The 0.6B decoder fuses all but the head by default and the Pro
+//! decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. A verification pass of 8 rows and a
+//! prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
@@ -77,17 +79,30 @@
 //! from a cold one only at a near-tie, exactly as in the reference device
 //! (`ARCHITECTURE.md` section 9; the tests replay every verification pass of the dumps).
 //!
-//! The products of one row (a plain decode step) run in the fused kernel that keeps every
+//! The products of one row (a plain decode step) that are fused run in the kernel that keeps every
 //! intermediate value in `f32` and rounds once, where the reference rounds the normalized
-//! activations, the product and the residual sum to `f16` one after the other. The ids of the
-//! 13 clips x 3 models of the dumps are still equal to the reference's (`V2.2`: no deviation, near
-//! tie or not), and so are the transcripts of the worker replay (14 clips x 3 styles) of the 0.6B
-//! and the Pro pack on both kinds of GPU; the Pro pack with the acoustic adapter moves one clip
-//! (`zh_tech_01`, 39 of 42 transcripts, a near tie that the same replay already moves without the
-//! accelerators) as soon as the norm + QKV product OR the residual adds of one row are fused, and
-//! keeps all 42 with only the gate/up and the head fused (`CHIME_CANDLE_ONE_ROW=gate_up,head`,
-//! the switch per product of `chime_candle::ops::OneRowOps`). The single rounding is not what
-//! moves that tie (a copy of the kernel that rounds the product to `f16` before the residual add
+//! activations, the product and the residual sum to `f16` one after the other, and that sums over
+//! `K` in another order than the composed products. The ids of the 13 clips x 3 models of the dumps
+//! are still equal to the reference's with every product fused (`V2.2`: no deviation, near tie or
+//! not). The transcripts of the worker replay (14 clips x 3 styles = 42 per pack, M5 Max, final
+//! fork) are where the choice of the set shows, because the near ties of a greedy decode move with
+//! it (`CHIME_CANDLE_ONE_ROW`, accelerators on; each row is the same replay):
+//!
+//! | pack | none | all | norm + QKV only | gate/up only | residual only | head only | gate/up + head |
+//! |---|---|---|---|---|---|---|---|
+//! | 0.6B | 42 | 42 | 42 | 42 | 42 | 42 | 42 |
+//! | Pro | 42 | 42 | 42 | 42 | 42 | 42 | 42 |
+//! | Pro with the acoustic adapter | 42 | **39** | **39** | 42 | **39** | 42 | 42 |
+//!
+//! The clip that moves is `zh_tech_01` of the Pro pack with the adapter (`candle` says `4D 简化`
+//! where the real engine says `4D 算量化`: a near tie of two ids), in all three styles. Without the
+//! accelerators (and with their kernels failing to build) the same clip moves with the composed
+//! code already (39 of 42 in every setting: the replay of the composed code does not keep it
+//! there), so no setting is worse there. The 0.6B pack is 42 of 42 with every set that was run
+//! and without the accelerators too, except for the gate/up and residual products WITHOUT the
+//! norm + QKV product, which move `mixed_codeswitch_02` there (39 of 42): which clip moves depends
+//! on the exact set, and a set is safe only as a set. The single rounding is not what moves the tie
+//! of the Pro pack (a copy of the kernel that rounds the product to `f16` before the residual add
 //! moves it as well, measured on the replay): another kernel divides the sum over `K` differently
 //! (the lanes of a simdgroup take consecutive chunks of 32 values) than the one of the composed
 //! code, and a different order of the `f32` sum is presumably enough to move a near tie.
