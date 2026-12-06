@@ -27,7 +27,8 @@
 //! paths keep the composed code). Through [`Qwen3Block::forward_layer`] with the layer handle of
 //! the KV owner (`step.layer(l, scale)`) the seven attention dispatches become two
 //! ([`crate::ops::qk_rope_append`] and [`crate::ops::ragged_sdpa`]) or, for the rows of a beam
-//! step, one ([`crate::ops::fused_attention`]). Every call site is a function of the kit (`norm`,
+//! step and for the decode step of a single sequence, one ([`crate::ops::fused_attention`]). Every
+//! call site is a function of the kit (`norm`,
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
 //!
@@ -36,8 +37,11 @@
 //! does not (a beam step has one row only when one beam is alive, and its numbers must not depend
 //! on that): the input norm inside the QKV product, the residual add inside `o_proj` and
 //! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
-//! and the layer handle of the KV owner takes the attention in two dispatches: **6 dispatches per
-//! layer** (12 composed; 8 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
+//! and the layer handle of the KV owner takes the whole attention (q / k norm, rotation, cache
+//! write, attention) in ONE dispatch ([`LayerAttend::attend_decode`], which the block asks for
+//! first; with `CHIME_CANDLE_FUSED_DECODE_ATTN=0` the handle takes the two dispatches of
+//! `attend_raw`): **5 dispatches per layer** (6 with the two-dispatch attention, 12 composed; 7
+//! with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
 
 use crate::{
     attn::{LayerAttend, RawQkv},
@@ -515,7 +519,7 @@ impl Qwen3Block {
         let mut split = None;
         if attend.fuses() {
             let (q4, k4, v4) = self.split_qkv(&qkv, normed.as_ref(), scales, (batch, seq))?;
-            fused = attend.attend_raw(&RawQkv {
+            let raw = RawQkv {
                 q: &q4,
                 k: &k4,
                 v: &v4,
@@ -524,7 +528,16 @@ impl Qwen3Block {
                 eps: c.rms_eps,
                 rope: ctx.rope,
                 positions: ctx.positions,
-            })?;
+            };
+            // The decode step of a single sequence (the policy of the engines that decode one,
+            // `FusionPolicy::decode`) asks for the whole attention in ONE dispatch first; the owner
+            // decides whether the step is one that it takes (`LayerAttend::attend_decode`).
+            if self.fusion.one_row {
+                fused = attend.attend_decode(&raw)?;
+            }
+            if fused.is_none() {
+                fused = attend.attend_raw(&raw)?;
+            }
             split = Some((q4, k4, v4));
         }
         let attn = match (fused, split) {
@@ -1741,18 +1754,26 @@ mod tests {
         }
     }
 
-    /// A decode step of one row is six dispatches per layer with the products of one row fused
-    /// (the input norm and the QKV product, the fused q / k norm + rope + cache write, the
-    /// attention, `o_proj` and its residual, the post-attention norm with the gate/up product and
-    /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; with
-    /// `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two residual adds stay
-    /// separate (eight).
+    /// A decode step of one row is five dispatches per layer with the products of one row fused
+    /// (the input norm and the QKV product, the whole attention: q / k norm, rope, cache write and
+    /// attention in one dispatch, `o_proj` and its residual, the post-attention norm with the
+    /// gate/up product and `silu(gate) * up`, `down_proj` and its residual), six when the
+    /// attention takes two (`CHIME_CANDLE_FUSED_DECODE_ATTN=0`) and twelve without the fused
+    /// products, on Metal; with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two
+    /// residual adds stay separate (two more).
     #[test]
-    fn a_decode_step_of_one_row_is_six_dispatches_per_layer() {
+    fn a_decode_step_of_one_row_is_five_dispatches_per_layer() {
         if let Some(device) = private_gpu() {
             if !crate::ops::qk_rope_append::enabled() {
                 return; // a run that turned the fused attention off has more dispatches
             }
+            // the attention of a decode row is one dispatch, or the two of the front half and the
+            // attention
+            let attention = if crate::ops::fused_attention::decode_enabled() {
+                5u64
+            } else {
+                6
+            };
             let mut raw = layer_raw("l", false, &device);
             let mut block =
                 Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
@@ -1765,7 +1786,10 @@ mod tests {
             };
             let accelerators = crate::ops::residual_fusion_allowed(&device)
                 || crate::ops::one_row_residual_everywhere();
-            for (one_row, want) in [(false, 12u64), (true, if accelerators { 6 } else { 8 })] {
+            for (one_row, want) in [
+                (false, 12u64),
+                (true, attention + if accelerators { 0 } else { 2 }),
+            ] {
                 block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();
                 let (x_all, _) = inputs(10, 8, &device);
@@ -1793,6 +1817,163 @@ mod tests {
                     "one row {one_row}: {counts:?}, want {want} per layer"
                 );
             }
+        }
+    }
+
+    /// The policy of an engine that decodes one sequence (`one_row`) asks the layer handle for the
+    /// attention of a decode token in one dispatch; the policy of the Pinyin engine, a prefill, a
+    /// step of several tokens and the closure form never do. The count is the kernel's own
+    /// (per thread), and the answers agree with the composed code.
+    #[test]
+    fn only_the_decode_policy_asks_for_the_one_dispatch_attention() {
+        use crate::ops::{fused_attention, qk_rope_append};
+        for device in devices() {
+            let mut raw = layer_raw("l", true, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, _) = inputs(8, 5, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let on_gpu =
+                device.is_metal() && fused_attention::decode_enabled() && qk_rope_append::enabled();
+            for one_row in [false, true] {
+                block.set_fusion(FusionPolicy::all().with_one_row(one_row));
+                // the handle, and the closure form that never fuses (the composed reference)
+                let mut arenas = [
+                    KvArena::new(shape, 16, &device).unwrap(),
+                    KvArena::new(shape, 16, &device).unwrap(),
+                ];
+                // a prefill of 5 tokens, a decode token, a chunk of 2 (a verification pass)
+                for (from, to) in [(0usize, 5usize), (5, 6), (6, 8)] {
+                    let x = x_all.narrow(1, from, to - from).unwrap();
+                    let pos = rope.offset(from, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let mut ys = Vec::new();
+                    for (i, arena) in arenas.iter_mut().enumerate() {
+                        let step = arena.begin(to - from).unwrap();
+                        let before = fused_attention::decode_calls();
+                        let y = if i == 0 {
+                            block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                        } else {
+                            block.forward(&x, &ctx, |q, k, v| {
+                                step.attend(0, q, k, v, CFG.attn_scale())
+                            })
+                        }
+                        .unwrap();
+                        let ran = fused_attention::decode_calls() - before;
+                        let want = usize::from(i == 0 && on_gpu && one_row && to - from == 1);
+                        assert_eq!(
+                            ran,
+                            want,
+                            "one row {one_row}, tokens {from}..{to}, {}: the kernel ran {ran} \
+                             times",
+                            ["handle", "closure"][i]
+                        );
+                        arena.commit(step).unwrap();
+                        ys.push(to_f32(&y).unwrap());
+                    }
+                    assert_close(
+                        &format!("one row {one_row}, tokens {from}..{to}"),
+                        &ys[0],
+                        &ys[1],
+                    );
+                }
+            }
+        }
+    }
+
+    /// Adapters on q, k and v (the block then splits the projections itself and the kernel gets the
+    /// views of the sums): the decode attention takes the step all the same.
+    #[test]
+    fn a_decode_step_with_adapters_on_q_k_and_v_takes_the_one_dispatch_attention() {
+        use crate::ops::{fused_attention, qk_rope_append};
+        for device in devices() {
+            let mut raw = layer_raw("l", false, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let mut layer = LoraAdapterLayer::default();
+            for (name, n_out, seed) in [
+                ("q", CFG.q_dim(), 610u64),
+                ("k", CFG.kv_dim(), 620),
+                ("v", CFG.kv_dim(), 630),
+            ] {
+                let a = tensor(
+                    &noise(8 * CFG.hidden, seed, 0.2),
+                    &[8, CFG.hidden],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let b = tensor(
+                    &noise(n_out * 8, seed + 1, 0.2),
+                    &[n_out, 8],
+                    DType::F16,
+                    &device,
+                )
+                .unwrap();
+                let overlay = LoraOverlay::from_raw(&a, &b, DType::F16).unwrap();
+                match name {
+                    "q" => layer.q = Some(overlay),
+                    "k" => layer.k = Some(overlay),
+                    _ => layer.v = Some(overlay),
+                }
+            }
+            block.set_loras(BlockLoras::stack(&[&layer]).unwrap());
+            block.set_fusion(FusionPolicy::all().with_one_row(true));
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, _) = inputs(7, 6, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let on_gpu =
+                device.is_metal() && fused_attention::decode_enabled() && qk_rope_append::enabled();
+            let scales = [0.7f32];
+            let mut arenas = [
+                KvArena::new(shape, 16, &device).unwrap(),
+                KvArena::new(shape, 16, &device).unwrap(),
+            ];
+            let mut ran_total = 0;
+            for (from, to) in [(0usize, 4usize), (4, 5), (5, 6), (6, 7)] {
+                let x = x_all.narrow(1, from, to - from).unwrap();
+                let pos = rope.offset(from, 1).unwrap();
+                let ctx = StepCtx {
+                    rope: &rope,
+                    positions: &pos,
+                    lora_scales: &scales,
+                };
+                let mut ys = Vec::new();
+                for (i, arena) in arenas.iter_mut().enumerate() {
+                    let step = arena.begin(to - from).unwrap();
+                    let before = fused_attention::decode_calls();
+                    let y = if i == 0 {
+                        block.forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                    } else {
+                        block.forward(&x, &ctx, |q, k, v| {
+                            step.attend(0, q, k, v, CFG.attn_scale())
+                        })
+                    }
+                    .unwrap();
+                    if i == 0 {
+                        ran_total += fused_attention::decode_calls() - before;
+                    }
+                    arena.commit(step).unwrap();
+                    ys.push(to_f32(&y).unwrap());
+                }
+                assert_close(&format!("adapters, tokens {from}..{to}"), &ys[0], &ys[1]);
+            }
+            assert_eq!(ran_total, if on_gpu { 3 } else { 0 });
         }
     }
 

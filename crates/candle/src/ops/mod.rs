@@ -14,7 +14,7 @@
 //! | [`linear_gelu`] | `Linear::forward` + `conv::gelu` | the first projection of a GELU feed-forward (audio tower): bias + exact GELU |
 //! | [`qk_rope_append`] | q / k norm, rotation, KV append (six dispatches) | one dispatch (reached through [`crate::attn::LayerAttend`]) |
 //! | [`ragged_sdpa`] | `attn::sdpa_ragged` over the arena with a dense mask | one ragged decode attention kernel |
-//! | [`fused_attention`] | the two ops above | the whole attention of a beam step in one dispatch |
+//! | [`fused_attention`] | the two ops above | the whole attention of a beam step, and of the decode step of a single sequence (one row of one token), in one dispatch |
 //!
 //! The residual epilogue is fused only on a GPU with the neural accelerators
 //! ([`residual_fusion_allowed`]).
@@ -42,7 +42,10 @@
 //! row count (`bf16`, the safety of the norm product, adapters, kernels that do not cover the
 //! shape).
 //!
-//! The three attention ops are not part of that policy: each has a process wide switch of its own
+//! The decode step of a single sequence has the attention of a layer in one dispatch as well
+//! ([`fused_attention::apply_decode`], asked for by a block with [`FusionPolicy::one_row`] and by
+//! the rewrite decoder): 5 dispatches per layer with the products above. The attention ops are not
+//! part of the policy otherwise: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
 //! and the fused code in one process. Kernels that need `unsafe` would live here, with a `SAFETY`
 //! comment and a test.
