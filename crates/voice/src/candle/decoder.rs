@@ -86,7 +86,11 @@
 //! (`zh_tech_01`, 39 of 42 transcripts, a near tie that the same replay already moves without the
 //! accelerators) as soon as the norm + QKV product OR the residual adds of one row are fused, and
 //! keeps all 42 with only the gate/up and the head fused (`CHIME_CANDLE_ONE_ROW=gate_up,head`,
-//! the switch per product of `chime_candle::ops::OneRowOps`).
+//! the switch per product of `chime_candle::ops::OneRowOps`). The single rounding is not what
+//! moves that tie (a copy of the kernel that rounds the product to `f16` before the residual add
+//! moves it as well, measured on the replay): another kernel divides the sum over `K` differently
+//! (the lanes of a simdgroup take consecutive chunks of 32 values) than the one of the composed
+//! code, and a different order of the `f32` sum is presumably enough to move a near tie.
 
 use std::{
     ops::{Deref, DerefMut},
