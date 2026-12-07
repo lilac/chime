@@ -1058,8 +1058,9 @@ fn encoders(device: &Device) -> u64 {
 
 /// The product loads each shipped pack with the products of one row that the table of `one_row.rs`
 /// names for its decoder: those of `SMALL_DECODER` (the products and the attention of the step)
-/// for the 0.6B pack, none for the Pro pack (with or without the acoustic adapter, which touches
-/// the encoder only), and `CHIME_CANDLE_ONE_ROW` replaces the table as a whole.
+/// for the 0.6B pack, those of `PRO_DECODER` (the gate/up product) for the Pro pack (with or
+/// without the acoustic adapter, which touches the encoder only), and `CHIME_CANDLE_ONE_ROW`
+/// replaces the table as a whole.
 #[test]
 fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
     use chime_candle::ops::one_row_override;
@@ -1072,7 +1073,7 @@ fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
         let cfg = voice_config(&dir);
         let table = match pack {
             Pack::Base => one_row::SMALL_DECODER,
-            Pack::Pro | Pack::ProLora => OneRowOps::NONE,
+            Pack::Pro | Pack::ProLora => one_row::PRO_DECODER,
         };
         let device = Device::Cpu;
         let dev = load_device(fx, pack, &device);

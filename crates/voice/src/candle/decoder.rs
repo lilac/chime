@@ -55,19 +55,21 @@
 //! `down_proj` products, the post-attention norm, the gate/up product and `silu(gate) * up` in one
 //! kernel, and the final norm inside the head product: six dispatches per layer (twelve composed),
 //! `f32` inside, one rounding. The 0.6B decoder fuses the three products of the layers by default
-//! (not the head) and the Pro decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. The
+//! (not the head), the Pro decoder the gate/up product only (nine dispatches per layer, 257 for a
+//! step: the norm + QKV and the residual products move a near tie of its replay with the acoustic
+//! adapter, see the table of `one_row.rs`); `CHIME_CANDLE_ONE_ROW` chooses otherwise. The
 //! attention of the step (the q / k norm, the rotation, the cache write and the attention) is ONE
 //! dispatch as well (WS-O7C, `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`, the
 //! `attention` of the table) in the 0.6B decoder on a GPU with the neural accelerators: **five
 //! dispatches per layer**, 145 for a step of 28 layers with the embedding and the head (counted:
 //! `tests/timing.rs`, `count_step_dispatches`; the head is not fused by the table, 4 dispatches
-//! with the argmax). The Pro decoder keeps the composed layers (12 dispatches per layer, 341 for a
-//! step): the one-dispatch attention would save 2 to 3 us a layer, 1.7 to 3.0 % of its 3.1 to
-//! 3.3 ms step, which is not shown to be above the 3 % line (it is asked for with
-//! `CHIME_CANDLE_ONE_ROW=attention`). The other GPUs keep the two dispatches of the attention for
-//! every model (the kernel moves one transcript of the product replay of the 0.6B pack there, see
-//! `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A verification pass of 8 rows
-//! and a prefill keep the kernels they had.
+//! with the argmax). The Pro decoder does not take it by default (12 dispatches per layer
+//! composed, 341 for a step): the kernel saves 2 to 3 us a layer, 2.9 to 3.6 % of its 2.7 ms step
+//! alone and 2.0 to 3.1 % on top of the gate/up product, which is not shown to be above the 3 %
+//! line (it is asked for with `CHIME_CANDLE_ONE_ROW=gate_up,attention`). The other GPUs keep the
+//! two dispatches of the attention for every model (the kernel moves one transcript of the product
+//! replay of the 0.6B pack there, see `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or
+//! more. A verification pass of 8 rows and a prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
