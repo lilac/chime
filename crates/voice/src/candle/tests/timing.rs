@@ -647,10 +647,12 @@ fn time_decode(
 /// and the table's sets. A decode of `n` tokens is timed in full and as `max_tokens = 1`,
 /// the time per token is `(full - first) / (n - 1)` as in `bench_o7b_loops`. The summary lines
 /// (`ONEROW`) give the median and the tenth percentile per token and the ratio to `none` and to
-/// `all`. `CHIME_BENCH_ROUNDS` (default 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3),
-/// `CHIME_BENCH_VARIANTS` (a comma-separated list of the names above, exactly as the summary prints
-/// them: only those and the two references `none` and `all` run, which spends the time of a session
-/// on more rounds of the few variants of one question).
+/// `all`, and the median of the per-round ratios (`paired`: the variants of a round run back to
+/// back, so what the machine does between two rounds cancels in it). `CHIME_BENCH_ROUNDS` (default
+/// 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3), `CHIME_BENCH_VARIANTS` (a
+/// comma-separated list of the names above, exactly as the summary prints them: only those and the
+/// two references `none` and `all` run, which spends the time of a session on more rounds of the
+/// few variants of one question).
 #[test]
 #[ignore = "benchmark: run under with-bench-lock in release mode"]
 fn bench_one_row_products() {
@@ -686,15 +688,27 @@ fn bench_one_row_products() {
                 ops
             };
             // the table of `one_row.rs` for the 0.6B decoder (the three products and the attention
-            // of the step), without its attention, and without its norm + QKV product: the closest
-            // calls of the rule
-            let table = |norm_linear: bool, attention: bool| OneRowOps {
-                norm_linear,
-                head: false,
+            // of the step), and the table without each of its four members, the calls of the rule
+            // ("what taking it out of the set costs")
+            let table =
+                |norm_linear: bool, gate_up: bool, residual: bool, attention: bool| OneRowOps {
+                    norm_linear,
+                    gate_up,
+                    residual,
+                    head: false,
+                    attention,
+                    ..OneRowOps::ALL
+                };
+            // the sets that keep the replay of the Pro pack with its acoustic adapter where the
+            // composed code has it (`one_row.rs`): subsets of the three products that do not move
+            // its near tie
+            let safe = |gate_up: bool, head: bool, attention: bool| OneRowOps {
+                gate_up,
+                head,
                 attention,
-                ..OneRowOps::ALL
+                ..OneRowOps::NONE
             };
-            let every: [(&str, OneRowOps); 15] = [
+            let every: [(&str, OneRowOps); 20] = [
                 ("none", OneRowOps::NONE),
                 ("all", OneRowOps::ALL),
                 ("norm_linear alone", alone(|o| o.norm_linear = true)),
@@ -707,9 +721,14 @@ fn bench_one_row_products() {
                 ("all but residual", without(|o| o.residual = false)),
                 ("all but head", without(|o| o.head = false)),
                 ("all but attention", without(|o| o.attention = false)),
-                ("table products (nl+gu+res)", table(true, false)),
-                ("table (nl+gu+res+attention)", table(true, true)),
-                ("table but norm_linear", table(false, true)),
+                ("table products (nl+gu+res)", table(true, true, true, false)),
+                ("table (nl+gu+res+attention)", table(true, true, true, true)),
+                ("table but norm_linear", table(false, true, true, true)),
+                ("table but gate_up", table(true, false, true, true)),
+                ("table but residual", table(true, true, false, true)),
+                ("gate_up + attention", safe(true, false, true)),
+                ("gate_up + head", safe(true, true, false)),
+                ("gate_up + head + attention", safe(true, true, true)),
             ];
             // the variants a session asks for (all of them by default); `none` and `all` are the
             // references of the columns and always run
@@ -774,15 +793,28 @@ fn bench_one_row_products() {
                 quantile(&per_token[none_at], 0.1),
                 quantile(&per_token[all_at], 0.1),
             );
+            // the median of the ratios of the samples of ONE round (the variants of a round run
+            // back to back, so what the machine does between rounds cancels): `paired`
+            let paired = |i: usize, reference: usize| {
+                let ratios: Vec<f64> = per_token[i]
+                    .iter()
+                    .zip(&per_token[reference])
+                    .map(|(a, b)| a / b)
+                    .collect();
+                (quantile(&ratios, 0.5) - 1.0) * 100.0
+            };
             for (i, (name, _)) in variants.iter().enumerate() {
                 let (p50, p10) = (quantile(&per_token[i], 0.5), quantile(&per_token[i], 0.1));
                 eprintln!(
                     "ONEROW {tag} {name:22} p50 {p50:7.3} p10 {p10:7.3} ms/token  p50 vs none \
-                     {:+6.1} % vs all {:+6.1} %   p10 vs none {:+6.1} % vs all {:+6.1} %",
+                     {:+6.1} % vs all {:+6.1} %   p10 vs none {:+6.1} % vs all {:+6.1} %   paired \
+                     vs none {:+6.1} % vs all {:+6.1} %",
                     (p50 / none50 - 1.0) * 100.0,
                     (p50 / all50 - 1.0) * 100.0,
                     (p10 / none10 - 1.0) * 100.0,
                     (p10 / all10 - 1.0) * 100.0,
+                    paired(i, none_at),
+                    paired(i, all_at),
                 );
             }
         }
