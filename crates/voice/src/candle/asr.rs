@@ -41,6 +41,17 @@
 //! interleaved fresh processes each, M5 Max, loads of 130 to 150 with the quiet gate passed, AC
 //! power: INDICATIVE; the same ordering at a load of 40: 248 and 295 ms, 441 and 761 ms).
 //!
+//! That is the state of a process that finds the GPU code of the kernels in the system's shader
+//! cache (the second run of a program; "state W" of the cold-start measurements). With the cache
+//! cold (`MTL_SHADER_CACHE_SIZE=0` and no file of compiled pipelines: the first launch after an
+//! update of the system or a change of the set of kernels) the pipelines that the prewarm threads
+//! have not finished when the first request arrives are compiled by the request: the independent
+//! review of the load work measured 229 ms (131 to 428) for the first clip against 71 ms with the
+//! passes (5 rounds, load 89 to 109, INDICATIVE; the rewrite model's first token about 300 against
+//! 51 ms), while `load + warm-up + first clip` together are still shorter without them (1,148
+//! against 1,313 ms). The first dictation after such an event pays about 0.15 to 0.5 s more than
+//! the ones after it, and `CHIME_CANDLE_WARMUP=1` restores the passes.
+//!
 //! What a load of the 0.6B pack costs, system shader cache warm: 7 fresh processes of each build,
 //! interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired at a load of
 //! 13 (quiet gate passed, GPU round trip 92 us, AC power; the file of compiled pipelines was the 22

@@ -382,9 +382,22 @@ pub fn start_gpu() {
 ///
 /// The passes were meant to create the Metal pipelines before the first request and to touch every
 /// weight once. The pipelines of an engine are created by [`prewarm`] while its weights load, and
-/// the first request pays nothing for what the passes did: measured on the 0.6B voice pack, the
-/// first clip (5 s or 15 s) takes the same time with or without them, and the load of the pack is
-/// 47 to 74 ms shorter (the Pro pack 226 to 320 ms, the rewrite model 34 to 119 ms), see `asr.rs`.
+/// with the system's shader cache warm (the second run of a program: the GPU code of the kernels is
+/// there already) the first request pays nothing for what the passes did: measured on the 0.6B
+/// voice pack, the first clip (5 s or 15 s) takes the same time with or without them, and the load
+/// of the pack is 47 to 74 ms shorter (the Pro pack 226 to 320 ms, the rewrite model 34 to 119 ms),
+/// see `asr.rs`.
+///
+/// That holds in that state only. With the shader cache cold (`MTL_SHADER_CACHE_SIZE=0` and no file
+/// of compiled pipelines: what the first launch after an update of the system, or after a change
+/// of the set of kernels, sees) the pipelines that the prewarm threads have not finished when the
+/// first request arrives are compiled by the request: the independent review of the load work
+/// measured 229 ms (131 to 428) for the first voice clip against 71 ms with the passes, and about
+/// 300 against 51 ms for the first token of the rewrite model (load 89 to 109, 5 rounds,
+/// INDICATIVE), while `load + warm-up + first request` together are still shorter without the
+/// passes (1,148 against 1,313 ms for the voice engine, 990 against 2,558 ms for the rewrite
+/// model). The first dictation after such an event pays about 0.15 to 0.5 s more than the ones
+/// after it; `CHIME_CANDLE_WARMUP=1` restores the passes and the cost profile of the earlier loads.
 #[must_use]
 pub fn forward_warmup_requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
