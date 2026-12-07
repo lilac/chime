@@ -211,12 +211,16 @@ mod tests {
             "fail" => panic!("the child fails on purpose"),
             "sleep" => std::thread::sleep(Duration::from_secs(120)),
             "allocate" => {
-                // 100 MiB at a time, every page touched, held until the parent has seen enough
+                // 32 MiB every 40 ms with every page touched (0.8 GB a second), held until the
+                // parent has seen enough. The child stops at 1 GiB whatever happens to the parent
+                // (a parent that is not scheduled for a while must not see a test that eats the
+                // machine), and waits for the kill.
                 let mut held: Vec<Vec<u8>> = Vec::new();
-                loop {
-                    held.push(vec![1_u8; 100 << 20]);
-                    std::thread::sleep(Duration::from_millis(20));
+                while held.len() < 32 {
+                    held.push(vec![1_u8; 32 << 20]);
+                    std::thread::sleep(Duration::from_millis(40));
                 }
+                std::thread::sleep(Duration::from_secs(120));
             }
             other => panic!("unknown instruction {other}"),
         }
@@ -244,22 +248,23 @@ mod tests {
         assert!(run.stderr.contains("the child fails on purpose"), "{run}");
     }
 
-    /// A child that allocates without end is killed once it is past the cap, long before the
-    /// machine feels it: the cap is what keeps a test of a runaway allocation safe.
+    /// A child that allocates fast is killed once it is past the cap, long before the machine
+    /// feels it: the cap is what keeps a test of a runaway allocation safe (this child would stop
+    /// at 1 GiB by itself, a runaway one would not).
     #[test]
-    fn a_child_that_allocates_without_end_is_killed_at_the_cap() {
-        let run = run("allocate", 300, Duration::from_secs(60));
+    fn a_child_that_allocates_fast_is_killed_at_the_cap() {
+        let run = run("allocate", 256, Duration::from_secs(60));
         if run.peak_rss_kib.is_none() {
             eprintln!("SKIP: no `ps` to read the memory of a child with");
             return;
         }
         assert!(
-            matches!(run.killed, Some(Killed::Memory(kib)) if kib > 300 * 1024),
+            matches!(run.killed, Some(Killed::Memory(kib)) if kib > 256 * 1024),
             "{run}"
         );
         assert!(!run.passed(), "{run}");
-        // (well under what it would have held in the time it had: 100 MiB every 20 ms)
-        assert!(run.peak_rss_kib.unwrap() < 3 * 1024 * 1024, "{run}");
+        // (what it holds at most is the 1 GiB that it stops at, and a baseline of tens of MiB)
+        assert!(run.peak_rss_kib.unwrap() < 1536 * 1024, "{run}");
     }
 
     #[test]
