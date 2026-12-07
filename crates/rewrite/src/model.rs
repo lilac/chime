@@ -435,45 +435,21 @@ fn load_bpe_from_tokenizer_json(
     Ok(ByteLevelBpe::from_parts(token_to_id, &merges_raw))
 }
 
-/// Adds the `{content, id}` entries of the `added_tokens` of a `tokenizer.json` to `special_map`.
-///
-/// Only that field is parsed. For the `tokenizer.json` of the packs, and for any document that has
-/// the key once and numbers that fit an `f64`, the entries are the ones that
-/// [`extract_added_tokens`] finds in the `serde_json::Value` of the whole file (the test
-/// `added_tokens_are_read_without_a_value_of_the_whole_file`). The two differ for a document with
-/// the key twice (the value keeps the last one, this read fails) and for one with a number outside
-/// the range of an `f64` (the value fails, this read skips it); the `tokenizers` library writes
-/// neither, and `load_dir` ignores the error.
 fn ingest_added_tokens_from_tokenizer_json(
     path: &Path,
     special_map: &mut HashMap<String, u32>,
 ) -> Result<(), RewriteError> {
-    /// The one field of `tokenizer.json` that is read here. The rest of the file (the vocabulary
-    /// and the merges: 11 MB for Qwen3) is skipped without building a value for it, which takes
-    /// 9 ms where the `serde_json::Value` of the whole file took 60 ms.
-    #[derive(Deserialize)]
-    struct AddedTokensOnly {
-        #[serde(default)]
-        added_tokens: Option<serde_json::Value>,
-    }
     let raw = fs::read_to_string(path)?;
-    let root: AddedTokensOnly = serde_json::from_str(&raw)?;
-    if let Some(added) = root.added_tokens {
-        extract_added_token_entries(&added, special_map);
-    }
+    let root: serde_json::Value = serde_json::from_str(&raw)?;
+    extract_added_tokens(&root, special_map);
     Ok(())
 }
 
 fn extract_added_tokens(root: &serde_json::Value, special_map: &mut HashMap<String, u32>) {
-    if let Some(added) = root.get("added_tokens") {
-        extract_added_token_entries(added, special_map);
-    }
-}
-
-/// The `{content, id}` entries of the `added_tokens` value of a `tokenizer.json` (anything else is
-/// skipped: a value that is not an array, an entry without a string `content` or a `u32` `id`).
-fn extract_added_token_entries(added: &serde_json::Value, special_map: &mut HashMap<String, u32>) {
-    if let Some(added) = added.as_array() {
+    if let Some(added) = root
+        .get("added_tokens")
+        .and_then(serde_json::Value::as_array)
+    {
         for entry in added {
             if let (Some(content), Some(id_u64)) = (
                 entry.get("content").and_then(serde_json::Value::as_str),
@@ -523,20 +499,8 @@ impl<B: RewriteBackend> Qwen3RewriteModel<B> {
             ));
         }
 
-        // The tokenizer and the weights do not depend on each other: the tokenizer (60 to 120 ms
-        // for Qwen3's 150k tokens) is built on a thread of its own while the backend loads the
-        // model, which a backend that reads its weights eagerly takes as long over. An error of
-        // the tokenizer is the one that is reported when both fail, as when it was built first.
-        let (tokenizer, lm) = std::thread::scope(|scope| {
-            let tokenizer = scope.spawn(|| RewriteTokenizer::load_dir(model_dir, &config));
-            let lm = B::Lm::load(model_dir, &config);
-            (tokenizer.join(), lm)
-        });
-        let tokenizer = match tokenizer {
-            Ok(tokenizer) => tokenizer?,
-            Err(panic) => std::panic::resume_unwind(panic),
-        };
-        let lm = lm?;
+        let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
+        let lm = B::Lm::load(model_dir, &config)?;
         Ok(Self {
             config,
             tokenizer,
@@ -1130,71 +1094,6 @@ mod tests {
         );
     }
 
-    /// The added tokens that the typed read of `tokenizer.json` finds are the ones that the value
-    /// of the whole file gave, entry by entry (an entry that has no string `content` or no `u32`
-    /// `id` is skipped, a value that is not an array gives nothing).
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn added_tokens_are_read_without_a_value_of_the_whole_file() {
-        let cases = [
-            r#"{"added_tokens":[{"id":151643,"content":"<|endoftext|>"},{"id":151644,"content":"<|im_start|>"},
-                {"id":-1,"content":"negative"},{"id":2.5,"content":"float"},{"content":"no id"},{"id":7},
-                {"id":4294967296,"content":"too big"},{"id":8,"content":5},{"id":4294967295,"content":"last"},"text",null],
-                "model":{"vocab":{"a":0,"b":1},"merges":[["a","b"]],"unk":null},"normalizer":{"x":[1,2,{"y":"z"}]}}"#,
-            r#"{"model":{"vocab":{}}}"#,
-            r#"{"added_tokens":null}"#,
-            r#"{"added_tokens":{"id":1,"content":"object"}}"#,
-            r#"{"added_tokens":"string"}"#,
-            r#"{"added_tokens":[]}"#,
-            r#"{"added_tokens":[{"id":1,"content":"a"},{"id":2,"content":"a"}],"added_tokens_decoder":{}}"#,
-        ];
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("tokenizer.json");
-        for text in cases {
-            fs::write(&path, text).unwrap();
-            let mut typed = HashMap::new();
-            ingest_added_tokens_from_tokenizer_json(&path, &mut typed).unwrap();
-            let mut value = HashMap::new();
-            extract_added_tokens(&serde_json::from_str(text).unwrap(), &mut value);
-            assert_eq!(typed, value, "{text}");
-        }
-        // what is not JSON is an error, as before (`load_dir` ignores the result)
-        fs::write(&path, r#"{"added_tokens":[{"id":1,"content":"a"}"#).unwrap();
-        assert!(ingest_added_tokens_from_tokenizer_json(&path, &mut HashMap::new()).is_err());
-    }
-
-    /// The two documents on which the typed read of `added_tokens` and the value of the whole file
-    /// do not agree (see `ingest_added_tokens_from_tokenizer_json`), pinned down: neither is
-    /// written by a tokenizer, and an error of the typed read is ignored by `load_dir`.
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn added_tokens_are_read_differently_only_from_documents_no_tokenizer_writes() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("tokenizer.json");
-        let both = |text: &str| {
-            fs::write(&path, text).unwrap();
-            let mut typed = HashMap::new();
-            let typed_ok = ingest_added_tokens_from_tokenizer_json(&path, &mut typed).is_ok();
-            let mut value = HashMap::new();
-            let value_ok = serde_json::from_str::<serde_json::Value>(text)
-                .map(|root| extract_added_tokens(&root, &mut value))
-                .is_ok();
-            (typed_ok, typed, value_ok, value)
-        };
-        // the key twice: the value keeps the last one, the typed read fails and adds nothing
-        let (typed_ok, typed, value_ok, value) = both(
-            r#"{"added_tokens":[{"id":1,"content":"a"}],"added_tokens":[{"id":2,"content":"b"}]}"#,
-        );
-        assert!(!typed_ok && typed.is_empty());
-        assert!(value_ok && value == HashMap::from([("b".to_owned(), 2)]));
-        // a number that is not an `f64` outside `added_tokens`: the value fails, the typed read
-        // skips it
-        let (typed_ok, typed, value_ok, value) =
-            both(r#"{"model":{"x":1e999},"added_tokens":[{"id":1,"content":"a"}]}"#);
-        assert!(typed_ok && typed == HashMap::from([("a".to_owned(), 1)]));
-        assert!(!value_ok && value.is_empty());
-    }
-
     fn sharded_safetensors_and_tokenizer_json_load_end_to_end<B: RewriteBackend>() {
         let Ok(tmp) = tempdir() else {
             return;
@@ -1233,8 +1132,9 @@ mod tests {
         tmp
     }
 
-    /// The tokenizer is built beside the decoder, and when both fail the error of the tokenizer is
-    /// the one that comes back, as when the tokenizer was built first.
+    /// When the tokenizer and the decoder both fail, the error of the tokenizer is the one that
+    /// comes back: the tokenizer is built first, and a load that builds the two side by side (the
+    /// load work of the candle backend did, see the history of this file) must keep that.
     #[test]
     fn load_reports_the_error_of_the_tokenizer_when_the_tokenizer_and_the_decoder_both_fail() {
         let tmp = model_dir(false);
