@@ -119,7 +119,7 @@ const I18N_EN = {
   "arch.c4Title": "Dual-Tier Same-Model Voice: 75/75 Deliver & 2–3x Lower Code-Switch Error",
   "arch.c4Body": "Default Wave 15 Standard (0.6B, 460 MB) is distilled from Pro 1.7B with Joint Encoder-Decoder QAT, slashing real-speech ASCEND CER 2.1x to 8.10%; optional Mac Pro 1.7B (1.16 GB) reaches 4.71% FLEURS and 5.79% ASCEND — both with 75/75 Deliver-75, lifetime Phonetic RAG, and pluggable MLX LoRA.",
   "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Pinyin + Full Voice Ablation Matrix)",
-  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.35.0 · Keyboard, Live Cadence & Dual-Tier Voice)",
+  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.36.0 · Zero-MLX Native Metal 3.1 & Dual-Tier Voice)",
   "bench.desc": "Keyboard suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain); voice suites span FLEURS, real-speech ASCEND code-switching, Bilingual-Tech-30, Deliver-75, and W12-Grad24.",
   "packs.eyebrow": "Prebuilt .imepack, Tier-2 & Dual-Tier Voice Hub",
   "packs.title": "Official 12L SNLM Cartridges, <500 MB Tier-2 & Dual-Tier Voice Packs",

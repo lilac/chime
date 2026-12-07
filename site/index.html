@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.35.0 · 键盘拼音、真实节拍上屏 + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.36.0 · 原生 Metal 3.1 零 MLX + 双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -235,12 +235,20 @@
                 <td class="num">—</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.35.0</code> · <strong>RFC-64 融合权重校准 + Shared Prefix KV + 推送唤醒 + 多音字先验</strong>（纯单模型）</td>
+                <td><code>v0.35.0</code> · RFC-64 融合权重校准 + Shared Prefix KV + 推送唤醒 + 多音字先验（MLX）</td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.47%</strong> (MRR 0.9711)</td>
                 <td class="num"><strong>95.54%</strong> (多音字 100%)</td>
                 <td class="num"><strong>88.0 ms</strong> (-3.5 ms)</td>
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
+              </tr>
+              <tr class="highlight">
+                <td><code>v0.36.0</code> · <strong>原生 Metal 3.1 零 MLX 引擎（分页 KV + 融合 SwiGLU + 单权重 Arena）</strong></td>
+                <td class="num"><strong>139.6 MB</strong></td>
+                <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
+                <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
+                <td class="num"><strong>67.5 ms</strong> (-19.4%, p99 -31.2%)</td>
+                <td class="num"><strong>82.07%</strong> (CPU -89.7%)</td>
               </tr>
             </tbody>
           </table>
@@ -250,36 +258,36 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.35.0 真实体验与内存实测（Apple Silicon 本机对比）</th>
-                <th class="num">v0.34.0 基线</th>
-                <th class="num">v0.35.0 实测</th>
+                <th>v0.36.0 原生 Metal 3.1 零 MLX vs MLX 实测对比（Apple Silicon 本机）</th>
+                <th class="num">v0.35.0 MLX 基线</th>
+                <th class="num">v0.36.0 原生 Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
             <tbody>
               <tr class="highlight">
-                <td>真实快打上屏（<code>test_holdout</code> 60 句，85 ms/key + 110 ms 空格）Committed Top-1</td>
-                <td class="num">55.00%</td>
-                <td class="num"><strong>90.00%</strong></td>
-                <td class="num"><strong>+35.00%</strong>（占位上屏 66.7% → 11.7%）</td>
+                <td>盲测 <code>test_holdout</code> (1,010 条, <code>beam=6</code>) 延迟 <code>p50 / p95 / p99</code></td>
+                <td class="num">83.8 / 302.2 / 383.8 ms</td>
+                <td class="num"><strong>67.5 / 226.3 / 264.1 ms</strong></td>
+                <td class="num"><strong>-19.4% / -25.1% / -31.2%</strong>（dev p50 40.7 ms）</td>
               </tr>
               <tr class="highlight">
-                <td>个人真实打字回放（1,000 条保留集）1–2 字独立输入 / 单字 / 整体 Top-1</td>
-                <td class="num">80.06% / 72.26% / 85.00%</td>
-                <td class="num"><strong>84.42% / 75.68% / 86.20%</strong></td>
-                <td class="num"><strong>+4.36% / +3.42% / +1.20%</strong>（Hit@5 96.7%）</td>
+                <td>活跃峰值物理内存（<code>phys_footprint</code>）与常驻空闲 <code>footprint</code></td>
+                <td class="num">486.7 MiB / 263 MB（893 区域）</td>
+                <td class="num"><strong>306.3 MiB / 239 MB（26 区域）</strong></td>
+                <td class="num"><strong>峰值 -180.4 MiB (-37.1%)</strong> · 零 <code>mlx.metallib</code></td>
+              </tr>
+              <tr class="highlight">
+                <td>总 CPU 耗时（user+sys）与退休 CPU 指令数（<code>test_holdout</code> 全量）</td>
+                <td class="num">104.77 s / 1,317.7B</td>
+                <td class="num"><strong>10.75 s / 121.9B</strong></td>
+                <td class="num"><strong>-89.7%（9.75× 降耗）</strong> · 指令减少 10.81×</td>
               </tr>
               <tr>
-                <td>语音 + 改写全开峰值 RSS（单 <code>1.7B</code> 归属，消除第二份 1.7B 副本）</td>
-                <td class="num">~2.8–3.0 GiB（双 1.7B 峰值）</td>
-                <td class="num"><strong>1.72 GiB</strong>（空闲 150s → 159 MiB）</td>
-                <td class="num"><strong>-1.1～1.2 GiB</strong>（冷启动宿主 43 MiB）</td>
-              </tr>
-              <tr>
-                <td>Stage-1 增量词图微基准（挂载全量 40 万词 <code>core.imedict</code>）</td>
-                <td class="num">&lt; 800 μs</td>
-                <td class="num"><strong>p50 31.2 μs</strong>（p99 755 μs）</td>
-                <td class="num">单事务 SQLite 写入 + GPU 推送唤醒</td>
+                <td>真实快打上屏（85 ms/key）Committed Top-1 &amp; 个人回放（1,000 条）Top-1</td>
+                <td class="num">55.00% / 85.00%（v0.34 基线）</td>
+                <td class="num"><strong>90.00% / 86.20%</strong></td>
+                <td class="num"><strong>+35.00% / +1.20%</strong>（延续 RFC-64 校准与推送唤醒）</td>
               </tr>
             </tbody>
           </table>
