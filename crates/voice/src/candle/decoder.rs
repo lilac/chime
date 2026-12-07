@@ -140,7 +140,7 @@ use chime_candle::{
     device::{DType, Device, PendingVec, Tensor, argmax_last_dim, cast},
     embedding::Embedding,
     kv::{KvArena, KvShape},
-    loader::{RawTensors, take, take_bound},
+    loader::{RawTensors, layer_keys, take, take_bound},
     norm::rms_norm,
     ops::{FusionPolicy, norm_product_is_safe, norm_product_is_safe_from, rms_norm_head_decode},
     profile,
@@ -260,18 +260,25 @@ impl Drop for ArenaLease<'_> {
 /// Converts the norm weights of the pack to the activation dtype (a no-op for `f16` on a GPU):
 /// the fused q/k norm of the kit block multiplies the activations by them, which needs equal
 /// dtypes.
+///
+/// The weights are the ones that the FILE has below the configured layer count
+/// ([`layer_keys`]), never a key per number up to the count: `voice_config.json` can say any
+/// count, and 4 keys of 50 bytes for each of 10^9 layers are the gigabytes that this function
+/// once asked for before the first error of a load that was bound to fail at the first layer the
+/// file lacks.
 fn cast_norms(raw: &mut RawTensors, layers: usize, dtype: DType) -> Result<(), VoiceError> {
-    let mut keys = vec!["model.norm.weight".to_string()];
-    for index in 0..layers {
-        for name in [
-            "input_layernorm",
-            "post_attention_layernorm",
-            "self_attn.q_norm",
-            "self_attn.k_norm",
-        ] {
-            keys.push(format!("model.layers.{index}.{name}.weight"));
-        }
-    }
+    let mut keys = layer_keys(
+        raw,
+        "model.layers",
+        layers,
+        &[
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+        ],
+    );
+    keys.push("model.norm.weight".to_string());
     for key in keys {
         if let Some(weight) = raw.get_mut(&key)
             && weight.dtype() != dtype
@@ -449,7 +456,9 @@ impl Decoder {
         };
         let layers_span = profile::span("layers");
         let mut depth = 0;
-        let mut layers = Vec::with_capacity(text.num_hidden_layers);
+        // (no capacity from the count, which `voice_config.json` can set to anything: the loop ends
+        // at the first layer that the file lacks)
+        let mut layers = Vec::new();
         for index in 0..text.num_hidden_layers {
             let prefix = format!("model.layers.{index}");
             // The kit block takes the q and k norms as optional (other Qwen families have none); a

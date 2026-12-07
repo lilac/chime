@@ -862,6 +862,53 @@ fn a_pack_with_a_missing_or_misshaped_tensor_is_an_invalid_pack_error() {
     assert!(load(&mut raw, &cfg).contains("positive"));
 }
 
+/// What the child of `a_hostile_layer_count_is_an_error_at_once` is told: the layer count.
+const HOSTILE_LAYERS: &str = "CHIME_VOICE_HOSTILE_LAYERS";
+
+/// The child: a load of the decoder of a file of `LAYERS` layers whose configuration says another
+/// count (nothing in the normal run of the test binary).
+#[test]
+fn child_loads_the_decoder_with_a_hostile_layer_count() {
+    let Some(count) = chime_candle::hostile::child_value(HOSTILE_LAYERS) else {
+        return;
+    };
+    let layers: usize = count.parse().unwrap();
+    let mut cfg = config(&[NO_EOS]);
+    cfg.text.num_hidden_layers = layers;
+    let mut raw = raw_tensors(1, |_, _| {});
+    let started = std::time::Instant::now();
+    let err = Decoder::load(&mut raw, &mut OverlayMap::new(), &cfg, &Device::Cpu)
+        .unwrap_err()
+        .to_string();
+    // the first layer that the file lacks, not a count that the file does not back
+    assert!(err.contains(&format!("model.layers.{LAYERS}")), "{err}");
+    eprintln!(
+        "HOSTILE {layers} layers: `{err}` in {:?}",
+        started.elapsed()
+    );
+}
+
+/// The layer count of `voice_config.json` is what a hostile pack says it is: the decoder's load
+/// with 50 million, 10^9 or `usize::MAX` layers is the error of the first layer that the file
+/// lacks, at once and with the memory of the file, like the MLX decoder's (it built four keys for
+/// every counted layer before it looked at the first: 2 GB a second, until a daemon killed the
+/// worker). The load runs in a child that is killed past 1 GiB or 20 s.
+#[test]
+fn a_hostile_layer_count_is_an_error_at_once() {
+    for count in ["50000000", "1000000000", &usize::MAX.to_string()] {
+        let run = chime_candle::hostile::run_test(
+            "candle::tests::synthetic::child_loads_the_decoder_with_a_hostile_layer_count",
+            &[(HOSTILE_LAYERS, count)],
+            chime_candle::hostile::Limits {
+                rss_mib: 1024,
+                time: std::time::Duration::from_secs(20),
+            },
+        );
+        eprintln!("decoder, {count} layers: {run}");
+        assert!(run.passed(), "{count} layers: {run}");
+    }
+}
+
 /// The engine of the candle backend moves between threads and is shared behind a lock, like the
 /// MLX one (`chime-ffi` keeps its engine in a `Mutex` inside a handle the host may call from any
 /// thread): the device must be `Send` and `Sync`, its audio cache and the engine `Send`.

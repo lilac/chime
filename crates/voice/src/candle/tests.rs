@@ -970,6 +970,7 @@ mod tagger {
 
 mod fixtures;
 mod gates;
+mod hostile;
 mod invariants;
 mod memory;
 mod pipeline;
