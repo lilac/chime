@@ -161,6 +161,14 @@ pub(super) const fn decode_attention_by_default(hidden: usize) -> bool {
     hidden <= DECODE_ATTENTION_MAX_HIDDEN
 }
 
+/// The policy a decoder of `hidden` channels runs when it is asked to run `fusion`: the same, with
+/// the one dispatch decode attention in the `auto` setting only if both the policy and the width
+/// say so (the product loads every pack with [`FusionPolicy::decode`], which says so for every
+/// width: the width is known here).
+pub(super) const fn policy_for_width(fusion: FusionPolicy, hidden: usize) -> FusionPolicy {
+    fusion.with_decode_attention(fusion.decode_attention && decode_attention_by_default(hidden))
+}
+
 /// The outcome of a decode loop: the ids, the loop flag and the cancellation flag (the triple of
 /// `decode_greedy_from_embeds_inner`).
 #[derive(Debug, Default)]
@@ -343,13 +351,13 @@ impl Decoder {
         cfg: &VoiceModelConfig,
         device: &Device,
     ) -> Result<Self, VoiceError> {
-        let policy = FusionPolicy::decode()
-            .with_decode_attention(decode_attention_by_default(cfg.text.hidden_size));
-        Self::load_with(raw, overlays, cfg, device, policy)
+        Self::load_with(raw, overlays, cfg, device, FusionPolicy::decode())
     }
 
     /// [`Self::load`] with the fusions of the layers and of the head chosen by the caller (tests
     /// and benchmarks that compare them: the policy of the product is [`FusionPolicy::decode`]).
+    /// Whatever the policy says, the one dispatch decode attention is taken in the `auto` setting
+    /// by the decoders of up to `DECODE_ATTENTION_MAX_HIDDEN` channels only.
     ///
     /// # Errors
     ///
@@ -363,6 +371,7 @@ impl Decoder {
     ) -> Result<Self, VoiceError> {
         let text = &cfg.text;
         check_dimensions(text)?;
+        let fusion = policy_for_width(fusion, text.hidden_size);
         let block = BlockConfig {
             hidden: text.hidden_size,
             n_heads: text.num_attention_heads,
@@ -486,9 +495,10 @@ impl Decoder {
     }
 
     /// Chooses the fusions of the layers and of the head (tests and benchmarks that compare them
-    /// in one process).
+    /// in one process; the width of the decoder narrows the decode attention as at the load).
     #[cfg(test)]
     pub(super) fn set_fusion(&mut self, fusion: FusionPolicy) {
+        let fusion = policy_for_width(fusion, self.hidden);
         for layer in &mut self.layers {
             layer.set_fusion(fusion);
         }

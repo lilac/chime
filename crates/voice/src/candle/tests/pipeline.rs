@@ -48,7 +48,7 @@ use serde_json::json;
 use super::{
     super::{
         audio_lora::OverlayMap,
-        decoder::{Decoded, Decoder, decode_attention_by_default},
+        decoder::{Decoded, Decoder, decode_attention_by_default, policy_for_width},
     },
     fixtures::{
         Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, speech_clips,
@@ -628,6 +628,20 @@ fn the_decoder_of_a_pack_takes_the_one_dispatch_attention_by_default_by_its_widt
     assert!(
         decode_attention_by_default(0),
         "a degenerate width is not a reason to turn the kernel off"
+    );
+    // the product loads every pack with `FusionPolicy::decode()`: the width narrows it
+    let product = FusionPolicy::decode();
+    assert!(product.decode_attention);
+    assert!(policy_for_width(product, 1024).decode_attention);
+    assert!(!policy_for_width(product, 2048).decode_attention);
+    assert!(
+        !policy_for_width(product.with_decode_attention(false), 1024).decode_attention,
+        "a policy that leaves the kernel to the switch stays so at any width"
+    );
+    assert_eq!(
+        policy_for_width(product, 2048).with_decode_attention(true),
+        product,
+        "nothing else of the policy changes"
     );
     let Some(fx) = fixtures() else {
         return;
