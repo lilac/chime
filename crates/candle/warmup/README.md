@@ -311,5 +311,11 @@ the decoder's draft verification, `affine_qmv_wide_5` of the tagger, which the 1
 now: the Pro+LoRA gates (variants of the dense GEMM tile `gemm_nn_f16_f16_32_32_16_2_2` with an
 unaligned K or N) and the edge-input test (a clip of a few samples: a one-row `gemv` and
 simdgroup-matrix variants of the decoder).
+The held-out runs of the integration round WS-INT5C on the final tree (binaries of `9ab8643`, warm-up on, the
+Pinyin ranges above and the reviewers' ranges, the 17 decisions of `ab_tagger`, the rewrite tests, the CER gates
+and twelve clip lengths from 1 to 30 s for each of the two ASR packs) were complete in both modes, 46 of 46 runs
+each: with the accelerators the Pinyin runs created 100 pipelines, the tagger 71, the rewrite engine 44 and the ASR
+runs 164; without them 97, 69, 44 and 143. The worker replay of the three packs created 231 distinct pipelines
+(208 without the accelerators), none outside the manifests of the tower, the decoder and the tagger.
 What a manifest lacks is created when it is first used (a few milliseconds from the GPU-code file or
 the system cache, tens when neither has it): never an error.
