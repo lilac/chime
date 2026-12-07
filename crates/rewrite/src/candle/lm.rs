@@ -444,7 +444,27 @@ fn mount_adapters(
     Ok(())
 }
 
-/// `f(0)` .. `f(n - 1)` on up to eight threads (the calling one included), in order.
+/// Starts a helper thread of [`parallel`] in `scope`: `false` when it cannot be started (the
+/// system has no thread to give, or, in the tests, the thread-local switch below says so).
+fn start_helper<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    index: usize,
+    work: impl FnOnce() + Send + 'scope,
+) -> bool {
+    #[cfg(test)]
+    if parallel_tests::SPAWNS_FAIL.with(std::cell::Cell::get) {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name(format!("chime-rewrite-load-{index}"))
+        .spawn_scoped(scope, work)
+        .is_ok()
+}
+
+/// `f(0)` .. `f(n - 1)` on up to eight threads (the calling one included), in order. A thread
+/// that cannot be started is a thread fewer, as in the loader of the kit: the calling thread takes
+/// the jobs that the others have not (it runs them all when none could be started), and the result
+/// is the same.
 fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -463,8 +483,8 @@ fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         .min(8)
         .min(n);
     std::thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(work);
+        for index in 1..threads {
+            let _ = start_helper(scope, index, work);
         }
         work();
     });
@@ -601,4 +621,53 @@ fn load_optional_lora(model_dir: &Path) -> Result<Option<RawTensors>, RewriteErr
         };
     }
     Ok(Some(tensors))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod parallel_tests {
+    use std::{cell::Cell, collections::HashSet, sync::Mutex, thread::ThreadId};
+
+    use super::parallel;
+
+    thread_local! {
+        /// Set by a test: the helper threads of [`parallel`] started from this thread "cannot be
+        /// created" (the system's answer to a thread limit).
+        pub(super) static SPAWNS_FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The jobs `0..n` give their results in order, and the threads that ran them: with the
+    /// helpers failing to start, every job runs on the calling thread and nothing panics (a
+    /// `Scope::spawn` panics when the thread cannot be created).
+    fn run(n: usize, spawns_fail: bool) -> (Vec<usize>, HashSet<ThreadId>) {
+        SPAWNS_FAIL.with(|fail| fail.set(spawns_fail));
+        let seen = Mutex::new(HashSet::new());
+        let out = parallel(n, |i| {
+            seen.lock().unwrap().insert(std::thread::current().id());
+            // enough work that a started helper gets a job before the caller has taken them all
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            i * 3
+        });
+        SPAWNS_FAIL.with(|fail| fail.set(false));
+        (out, seen.into_inner().unwrap())
+    }
+
+    #[test]
+    fn the_jobs_run_in_order_whether_or_not_the_helper_threads_could_be_started() {
+        let want: Vec<usize> = (0..40).map(|i| i * 3).collect();
+        let (out, threads) = run(40, false);
+        assert_eq!(out, want);
+        assert!(
+            threads.len() > 1 || std::thread::available_parallelism().is_ok_and(|n| n.get() == 1),
+            "the helpers started: more than one thread ran the jobs"
+        );
+        // no helper could be started: the calling thread does everything, and the answer is the
+        // same
+        let (out, threads) = run(40, true);
+        assert_eq!(out, want);
+        assert_eq!(threads, HashSet::from([std::thread::current().id()]));
+        // nothing to do, one job
+        assert_eq!(run(0, true).0, Vec::<usize>::new());
+        assert_eq!(run(1, true).0, vec![0]);
+    }
 }
