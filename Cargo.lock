@@ -260,6 +260,7 @@ dependencies = [
  "chime-mlx",
  "chime-phonetics",
  "flume",
+ "half",
  "mlx-rs",
  "safetensors",
  "serde",

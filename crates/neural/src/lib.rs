@@ -12,12 +12,12 @@ pub mod worker;
 
 use std::{cell::RefCell, collections::HashMap, path::Path};
 
-use chime_metal::MetalBi12lModel;
+use chime_metal::{MetalBi12lModel, MetalEagleHead, MetalLoraRouterHead, MetalSmartPunctHead};
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use half::f16;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::beam_decoder::{BeamLmBackend, decode_constrained_beam_with_backend};
 pub use crate::{
     beam_decoder::{
         BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
@@ -36,6 +36,10 @@ pub use crate::{
         AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
         RouteADecodeRequest, RouteAResult,
     },
+};
+use crate::{
+    beam_decoder::{BeamLmBackend, decode_constrained_beam_with_backend},
+    mlx_backend::is_clean_ghost_piece,
 };
 
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.
@@ -81,23 +85,146 @@ impl From<chime_metal::MetalError> for NeuralError {
 }
 
 #[derive(Debug)]
+struct MetalEngineState {
+    model: RefCell<MetalBi12lModel>,
+    lora_meta: Vec<(String, f32, LoraRouting)>,
+    smart_punct: Option<MetalSmartPunctHead>,
+    lora_router: Option<MetalLoraRouterHead>,
+    eagle_ghost: Option<MetalEagleHead>,
+}
+
+impl MetalEngineState {
+    fn compute_lora_scales_with_probs(
+        &self,
+        app_bundle_id: &str,
+        left_context: &str,
+        candidate_texts: &[String],
+        domain_probs: Option<[f32; 3]>,
+    ) -> Vec<f32> {
+        let mut raw: Vec<f32> = self
+            .lora_meta
+            .iter()
+            .map(|(_, base_scale, routing)| {
+                routing
+                    .effective_scale_with_probs(
+                        *base_scale,
+                        app_bundle_id,
+                        left_context,
+                        candidate_texts,
+                        domain_probs,
+                    )
+                    .clamp(0.0, 0.80)
+            })
+            .collect();
+        let total: f32 = raw.iter().copied().sum();
+        if total > 0.90 {
+            let norm_factor = 0.90 / total;
+            for s in &mut raw {
+                *s *= norm_factor;
+            }
+        }
+        raw
+    }
+
+    fn draft_eagle_phrase(
+        &self,
+        prompt_ids: &[u32],
+        h_seq: &[f16],
+        vocab_tokens: &[String],
+    ) -> Option<String> {
+        const MIN_FIRST_PROB: f32 = 0.12;
+        const MIN_STEP_PROB: f32 = 0.20;
+        const MIN_AVG_PROB: f32 = 0.18;
+        const MAX_EXTRA_STEPS: usize = 3;
+        const MAX_CHARS: usize = 10;
+
+        let eagle = self.eagle_ghost.as_ref()?;
+        let mut model = self.model.borrow_mut();
+        let d = model.config().hidden_size;
+        let seq_len = h_seq.len() / d.max(1);
+        if seq_len < 2 || prompt_ids.len() < 2 {
+            return None;
+        }
+        let h_last = &h_seq[(seq_len - 1) * d..seq_len * d];
+        let (first_tid, p0) = model.lm_head_top1_from_hidden(h_last).ok()?;
+        if p0 < MIN_FIRST_PROB {
+            return None;
+        }
+        let first_piece = vocab_tokens.get(first_tid as usize)?;
+        if !is_clean_ghost_piece(first_piece) {
+            return None;
+        }
+
+        let mut drafted_ids = vec![first_tid];
+        let mut out = first_piece.clone();
+        let mut prob_sum = p0;
+
+        let mut init_toks: Vec<u32> = Vec::with_capacity(prompt_ids.len());
+        init_toks.extend_from_slice(&prompt_ids[1..]);
+        init_toks.push(first_tid);
+        let mut pending_h: Vec<f16> = h_seq.to_vec();
+        let mut pending_toks: Vec<u32> = init_toks;
+        let mut kv_offset = 0usize;
+
+        for _ in 0..MAX_EXTRA_STEPS {
+            if out.chars().count() >= MAX_CHARS {
+                break;
+            }
+            let step_len = pending_toks.len();
+            let Ok(h_new) = model.step_eagle_draft(eagle, &pending_h, &pending_toks, kv_offset)
+            else {
+                break;
+            };
+            kv_offset += step_len;
+            let Ok((nxt_tid, p_step)) = model.lm_head_top1_from_hidden(&h_new) else {
+                break;
+            };
+            if p_step < MIN_STEP_PROB || drafted_ids.contains(&nxt_tid) {
+                break;
+            }
+            let Some(piece) = vocab_tokens.get(nxt_tid as usize) else {
+                break;
+            };
+            if !is_clean_ghost_piece(piece) {
+                break;
+            }
+            if out.chars().count() + piece.chars().count() > MAX_CHARS {
+                break;
+            }
+            out.push_str(piece);
+            drafted_ids.push(nxt_tid);
+            prob_sum += p_step;
+            pending_h = h_new;
+            pending_toks = vec![nxt_tid];
+        }
+
+        let avg_prob = prob_sum / f32::from(u16::try_from(drafted_ids.len()).unwrap_or(1));
+        if out.chars().count() >= 2 && avg_prob >= MIN_AVG_PROB {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
 enum TransformerEngine {
     Mlx(Box<MlxTransformer>),
-    Metal(Box<RefCell<MetalBi12lModel>>),
+    Metal(Box<MetalEngineState>),
 }
 
 impl TransformerEngine {
     fn beam_backend(&self) -> BeamLmBackend<'_> {
         match self {
             Self::Mlx(m) => BeamLmBackend::Mlx(m.as_ref()),
-            Self::Metal(m) => BeamLmBackend::Metal(m.as_ref()),
+            Self::Metal(m) => BeamLmBackend::Metal(&m.model),
         }
     }
 
     fn lora_count(&self) -> usize {
         match self {
             Self::Mlx(m) => m.lora_count(),
-            Self::Metal(_) => 0,
+            Self::Metal(m) => m.lora_meta.len(),
         }
     }
 
@@ -109,7 +236,10 @@ impl TransformerEngine {
     ) -> Result<(), NeuralError> {
         match self {
             Self::Mlx(m) => m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales, kv_cache),
-            Self::Metal(m) => Ok(m.borrow_mut().ensure_prefix_cached(prefix_ids)?),
+            Self::Metal(m) => Ok(m
+                .model
+                .borrow_mut()
+                .ensure_prefix_cached_with_scales(prefix_ids, lora_scales)?),
         }
     }
 
@@ -129,11 +259,15 @@ impl TransformerEngine {
                 closure_token_ids,
                 closure_weight,
             ),
-            Self::Metal(m) => Ok(m.borrow_mut().score_candidates_with_closure(
-                cands,
-                closure_token_ids,
-                closure_weight,
-            )?),
+            Self::Metal(m) => Ok(m
+                .model
+                .borrow_mut()
+                .score_candidates_with_closure_and_scales(
+                    cands,
+                    lora_scales,
+                    closure_token_ids,
+                    closure_weight,
+                )?),
         }
     }
 }
@@ -333,16 +467,30 @@ impl SafetensorsReranker {
         idx.exact_channel_cost_with_lattice(raw_input, target, &nb)
             .is_some()
     }
-    /// Drops transient prefix/beam KV-cache snapshots and releases MLX Metal cached buffers back
-    /// to macOS unified memory (called on idle timeout and OS memory pressure).
+    /// Drops transient prefix/beam KV-cache snapshots and releases cached GPU buffers back to
+    /// macOS unified memory (called on idle timeout and OS memory pressure).
     pub fn trim_memory(&mut self) {
         self.kv_cache = MlxPrefixCache::new();
         self.beam_cache = RouteABeamCache::default();
-        let _ = mlx_rs::memory::clear_cache();
+        match &self.engine {
+            TransformerEngine::Mlx(_) => {
+                let _ = mlx_rs::memory::clear_cache();
+            }
+            TransformerEngine::Metal(m) => {
+                m.model.borrow_mut().trim_memory();
+            }
+        }
+    }
+
+    /// Returns `true` when this reranker is powered by the zero-MLX native Metal 3.1 engine.
+    #[must_use]
+    pub const fn is_native_metal(&self) -> bool {
+        matches!(self.engine, TransformerEngine::Metal(_))
     }
 
     /// Loads a `Chime` neural reranker directory (`config.json`, `vocab.json`, `model.safetensors`)
-    /// directly onto Apple Silicon Metal unified memory!
+    /// onto Apple Silicon Metal unified memory (auto-selecting native Metal 3.1 for quantized SNLM
+    /// bundles unless `CHIME_BACKEND=mlx`).
     ///
     /// # Errors
     ///
@@ -352,12 +500,25 @@ impl SafetensorsReranker {
     }
 
     /// Loads a BI-12L reranker bundle onto the zero-MLX native Apple Metal 3.1 engine
-    /// (`clade:RFC-66` Stage 1 POC) without initializing MLX or mapping `mlx.metallib`.
+    /// (`clade:RFC-66`) without initializing MLX or mapping `mlx.metallib`.
     ///
     /// # Errors
     ///
     /// Returns [`NeuralError`] if config/vocab/weights or native Metal initialization fails.
     pub fn load_dir_native_metal(model_dir: &Path) -> Result<Self, NeuralError> {
+        Self::load_dir_native_metal_with_loras(model_dir, &[])
+    }
+
+    /// Loads a BI-12L reranker bundle + Multi-LoRA sidecars + `SmartPunctHead` + `LoraRouterHead`
+    /// + `EagleGhostHead` onto the zero-MLX native Apple Metal 3.1 engine (`clade:RFC-66` Stage 2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if config/vocab/weights or native Metal initialization fails.
+    pub fn load_dir_native_metal_with_loras(
+        model_dir: &Path,
+        loras: &[LoraMountSpec],
+    ) -> Result<Self, NeuralError> {
         let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
         let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
 
@@ -376,10 +537,45 @@ impl SafetensorsReranker {
             .collect();
         let closure_weight = 1.05_f32;
 
-        let metal_model = MetalBi12lModel::load_dir(model_dir)?;
+        let mut metal_model = MetalBi12lModel::load_dir(model_dir)?;
+        let mut lora_meta = Vec::new();
+        for spec in loras {
+            if spec.path.exists()
+                && metal_model
+                    .mount_lora_safetensors(&spec.id, &spec.path)
+                    .is_ok()
+            {
+                lora_meta.retain(|(id, _, _): &(String, f32, LoraRouting)| id != &spec.id);
+                lora_meta.push((spec.id.clone(), spec.scale, spec.routing));
+            }
+        }
+        let smart_punct_path = model_dir.join("smart_punct_head_fp16.safetensors");
+        let smart_punct = if smart_punct_path.is_file() {
+            MetalSmartPunctHead::load_safetensors(&smart_punct_path).ok()
+        } else {
+            None
+        };
+        let lora_router_path = model_dir.join("lora_router_head_fp16.safetensors");
+        let lora_router = if lora_router_path.is_file() {
+            MetalLoraRouterHead::load_safetensors(&lora_router_path).ok()
+        } else {
+            None
+        };
+        let eagle_ghost = if model_dir.join("eagle_ghost.safetensors").is_file() {
+            metal_model.load_eagle_head(model_dir).ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
-            engine: TransformerEngine::Metal(Box::new(RefCell::new(metal_model))),
+            engine: TransformerEngine::Metal(Box::new(MetalEngineState {
+                model: RefCell::new(metal_model),
+                lora_meta,
+                smart_punct,
+                lora_router,
+                eagle_ghost,
+            })),
             vocab,
             vocab_tokens,
             kv_cache: MlxPrefixCache::new(),
@@ -398,13 +594,37 @@ impl SafetensorsReranker {
     }
 
     /// Loads the frozen base neural reranker directory and mounts zero or more `Multi-LoRA` sidecar
-    /// adapters (`lora.safetensors`) onto Apple Silicon Metal unified memory!
+    /// adapters (`lora.safetensors`), preferring the zero-MLX native Metal 3.1 engine for
+    /// quantized SNLM bundles unless `CHIME_BACKEND=mlx` is explicitly set.
     ///
     /// # Errors
     ///
     /// Returns [`NeuralError`] if loading the base model fails. Corrupt optional `LoRAs` are
     /// skipped.
     pub fn load_dir_with_loras(
+        model_dir: &Path,
+        loras: &[LoraMountSpec],
+    ) -> Result<Self, NeuralError> {
+        let force_mlx = std::env::var("CHIME_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("mlx"));
+        if !force_mlx
+            && let Ok(cfg_bytes) = std::fs::read(model_dir.join("config.json"))
+            && let Ok(cfg) = serde_json::from_slice::<ModelConfig>(&cfg_bytes)
+            && cfg.quantization.is_some()
+            && cfg.snlm_log_z.is_some()
+            && let Ok(native) = Self::load_dir_native_metal_with_loras(model_dir, loras)
+        {
+            return Ok(native);
+        }
+        Self::load_dir_mlx_with_loras(model_dir, loras)
+    }
+
+    /// Explicitly loads the neural reranker directory on the legacy `mlx-rs` backend (used for
+    /// A/B benchmarking, unquantized synthetic unit tests, or `CHIME_BACKEND=mlx` fallback).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if loading the base model fails.
+    pub fn load_dir_mlx_with_loras(
         model_dir: &Path,
         loras: &[LoraMountSpec],
     ) -> Result<Self, NeuralError> {
@@ -512,21 +732,26 @@ impl SafetensorsReranker {
     /// Returns `true` when the optional `SmartPunctHead` (`~1.06 MB`) sidecar is loaded.
     #[must_use]
     pub const fn has_smart_punct(&self) -> bool {
-        self.smart_punct.is_some()
+        match &self.engine {
+            TransformerEngine::Mlx(_) => self.smart_punct.is_some(),
+            TransformerEngine::Metal(m) => m.smart_punct.is_some(),
+        }
     }
 
     /// Returns `true` when the optional `LoraRouterHead` (`~257 KB` FP16) semantic domain router
     /// sidecar is loaded.
     #[must_use]
     pub const fn has_lora_router(&self) -> bool {
-        self.lora_router.is_some()
+        match &self.engine {
+            TransformerEngine::Mlx(_) => self.lora_router.is_some(),
+            TransformerEngine::Metal(m) => m.lora_router.is_some(),
+        }
     }
 
     /// Predicts `[p_general, p_classical, p_developer]` for `text` using the resident `BI-12L`
-    /// embedding table + [`LoraRouterHead`] (`< 0.05 ms` on Metal).
+    /// embedding table + [`LoraRouterHead`] (`< 0.05 ms`).
     #[must_use]
     pub fn predict_domain_probs(&self, text: &str) -> Option<[f32; 3]> {
-        let router = self.lora_router.as_ref()?;
         let mut ids = self.vocab.encode(text, false);
         ids.retain(|&id| id != self.vocab.unk_token);
         if ids.is_empty() {
@@ -534,12 +759,21 @@ impl SafetensorsReranker {
         }
         // Cap to the most recent 48 tokens so long left context stays O(1).
         let start = ids.len().saturating_sub(48);
-        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
-            return None;
-        };
-        mlx_model
-            .predict_lora_domain_probs(router, &ids[start..])
-            .ok()
+        match &self.engine {
+            TransformerEngine::Mlx(mlx_model) => {
+                let router = self.lora_router.as_ref()?;
+                mlx_model
+                    .predict_lora_domain_probs(router, &ids[start..])
+                    .ok()
+            }
+            TransformerEngine::Metal(state) => {
+                let router = state.lora_router.as_ref()?;
+                let mut model = state.model.borrow_mut();
+                let hidden_size = model.config().hidden_size;
+                let emb = model.embed_tokens_f16(&ids[start..]).ok()?;
+                Some(router.predict_from_embeddings(&emb, hidden_size))
+            }
+        }
     }
 
     fn compute_active_lora_scales(
@@ -551,10 +785,7 @@ impl SafetensorsReranker {
         if self.engine.lora_count() == 0 {
             return Vec::new();
         }
-        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
-            return Vec::new();
-        };
-        let domain_probs = self.lora_router.as_ref().and_then(|_| {
+        let domain_probs = if self.has_lora_router() {
             let mut probe = String::new();
             let tail_start = left_context
                 .char_indices()
@@ -570,33 +801,47 @@ impl SafetensorsReranker {
             } else {
                 self.predict_domain_probs(&probe)
             }
-        });
-        mlx_model.compute_lora_scales_with_probs(
-            app_bundle_id,
-            left_context,
-            candidate_texts,
-            domain_probs,
-        )
+        } else {
+            None
+        };
+        match &self.engine {
+            TransformerEngine::Mlx(mlx_model) => mlx_model.compute_lora_scales_with_probs(
+                app_bundle_id,
+                left_context,
+                candidate_texts,
+                domain_probs,
+            ),
+            TransformerEngine::Metal(state) => state.compute_lora_scales_with_probs(
+                app_bundle_id,
+                left_context,
+                candidate_texts,
+                domain_probs,
+            ),
+        }
     }
 
     /// Returns `true` when the optional `EagleGhostHead` (`~8.27 MB` 4-bit) sidecar is loaded.
     #[must_use]
     pub const fn has_eagle_ghost(&self) -> bool {
-        self.eagle_ghost.is_some()
+        match &self.engine {
+            TransformerEngine::Mlx(_) => self.eagle_ghost.is_some(),
+            TransformerEngine::Metal(m) => m.eagle_ghost.is_some(),
+        }
     }
 
     /// Runs a single shared Tier-1 backbone forward pass over `left_context` and evaluates both
     /// `SmartPunctHead` (`< 0.2 ms`) and `EagleGhostHead` (`~1.5 ms`) with strict confidence
     /// gating so post-commit `⇥ Tab` suggestions are always high-signal and never noisy.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn predict_post_commit_ghost(
         &self,
         left_context: &str,
         enable_eagle: bool,
         enable_smart_punct: bool,
     ) -> Option<String> {
-        let want_punct = enable_smart_punct && self.smart_punct.is_some();
-        let want_eagle = enable_eagle && self.eagle_ghost.is_some();
+        let want_punct = enable_smart_punct && self.has_smart_punct();
+        let want_eagle = enable_eagle && self.has_eagle_ghost();
         if !want_punct && !want_eagle {
             return None;
         }
@@ -628,58 +873,123 @@ impl SafetensorsReranker {
         if prompt_ids.len() < 2 {
             return None;
         }
-        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
-            return None;
-        };
-        let h_seq = mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
-        let seq_len = h_seq.shape()[1];
-        let h_last =
-            mlx_rs::ops::indexing::TryIndexOp::try_index(&h_seq, (.., (seq_len - 1)..seq_len, ..))
+
+        match &self.engine {
+            TransformerEngine::Metal(state) => {
+                let h_seq = state
+                    .model
+                    .borrow_mut()
+                    .forward_hidden_sequence(&prompt_ids)
+                    .ok()?;
+                let d = self.config.hidden_size;
+                let seq_len = h_seq.len() / d.max(1);
+                if seq_len == 0 {
+                    return None;
+                }
+                let h_last_f32: Vec<f32> = h_seq[(seq_len - 1) * d..seq_len * d]
+                    .iter()
+                    .map(|h| h.to_f32())
+                    .collect();
+                let punct_pred = if want_punct {
+                    state
+                        .smart_punct
+                        .as_ref()
+                        .map(|head| head.predict(&h_last_f32))
+                } else {
+                    None
+                };
+
+                // 1. Expressive sentence-ending smart punctuation (`？`, `！`, or high-certainty
+                //    `。`)
+                if let Some((cls, prob)) = punct_pred {
+                    let strong_end = match cls {
+                        3 => prob >= 0.75,                    // ？
+                        4 => prob >= 0.72,                    // ！
+                        2 => prob >= 0.84 && clause_len >= 6, // 。
+                        _ => false,
+                    };
+                    if strong_end {
+                        return Some(SMART_PUNCT_LABELS[cls].to_string());
+                    }
+                }
+
+                // 2. High-confidence anti-repetition native Metal EAGLE-1L/2L phrase continuation
+                if want_eagle
+                    && let Some(phrase) =
+                        state.draft_eagle_phrase(&prompt_ids, &h_seq, &self.vocab_tokens)
+                {
+                    return Some(phrase);
+                }
+
+                // 3. Clause pause smart punctuation (`，` or `、`) when no phrase continuation
+                //    fired
+                if let Some((cls, prob)) = punct_pred {
+                    let strong_pause = match cls {
+                        1 => prob >= 0.80 && clause_len >= 5, // ，
+                        5 => prob >= 0.78,                    // 、
+                        _ => false,
+                    };
+                    if strong_pause {
+                        return Some(SMART_PUNCT_LABELS[cls].to_string());
+                    }
+                }
+                None
+            }
+            TransformerEngine::Mlx(mlx_model) => {
+                let h_seq = mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
+                let seq_len = h_seq.shape()[1];
+                let h_last = mlx_rs::ops::indexing::TryIndexOp::try_index(
+                    &h_seq,
+                    (.., (seq_len - 1)..seq_len, ..),
+                )
                 .ok()?;
 
-        let punct_pred = if want_punct {
-            self.smart_punct
-                .as_ref()
-                .and_then(|head| head.predict(&h_last).ok())
-        } else {
-            None
-        };
+                let punct_pred = if want_punct {
+                    self.smart_punct
+                        .as_ref()
+                        .and_then(|head| head.predict(&h_last).ok())
+                } else {
+                    None
+                };
 
-        // 1. Expressive sentence-ending smart punctuation (`？`, `！`, or high-certainty `。`)
-        if let Some((cls, prob)) = punct_pred {
-            let strong_end = match cls {
-                3 => prob >= 0.75,                    // ？
-                4 => prob >= 0.72,                    // ！
-                2 => prob >= 0.84 && clause_len >= 6, // 。
-                _ => false,
-            };
-            if strong_end {
-                return Some(SMART_PUNCT_LABELS[cls].to_string());
+                // 1. Expressive sentence-ending smart punctuation (`？`, `！`, or high-certainty
+                //    `。`)
+                if let Some((cls, prob)) = punct_pred {
+                    let strong_end = match cls {
+                        3 => prob >= 0.75,                    // ？
+                        4 => prob >= 0.72,                    // ！
+                        2 => prob >= 0.84 && clause_len >= 6, // 。
+                        _ => false,
+                    };
+                    if strong_end {
+                        return Some(SMART_PUNCT_LABELS[cls].to_string());
+                    }
+                }
+
+                // 2. High-confidence anti-repetition EAGLE-1L multi-char phrase continuation
+                if want_eagle
+                    && let Some(eagle) = &self.eagle_ghost
+                    && let Ok(Some(phrase)) =
+                        eagle.draft_phrase(mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
+                {
+                    return Some(phrase);
+                }
+
+                // 3. Clause pause smart punctuation (`，` or `、`) when no phrase continuation
+                //    fired
+                if let Some((cls, prob)) = punct_pred {
+                    let strong_pause = match cls {
+                        1 => prob >= 0.80 && clause_len >= 5, // ，
+                        5 => prob >= 0.78,                    // 、
+                        _ => false,
+                    };
+                    if strong_pause {
+                        return Some(SMART_PUNCT_LABELS[cls].to_string());
+                    }
+                }
+                None
             }
         }
-
-        // 2. High-confidence anti-repetition EAGLE-1L multi-char phrase continuation
-        if want_eagle
-            && let Some(eagle) = &self.eagle_ghost
-            && let Ok(Some(phrase)) =
-                eagle.draft_phrase(mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
-        {
-            return Some(phrase);
-        }
-
-        // 3. Clause pause smart punctuation (`，` or `、`) when no phrase continuation fired
-        if let Some((cls, prob)) = punct_pred {
-            let strong_pause = match cls {
-                1 => prob >= 0.80 && clause_len >= 5, // ，
-                5 => prob >= 0.78,                    // 、
-                _ => false,
-            };
-            if strong_pause {
-                return Some(SMART_PUNCT_LABELS[cls].to_string());
-            }
-        }
-
-        None
     }
 
     /// Mounts an optional local Tier-2 MLX reranker (`Qwen3-1.7B/4B-Base` 4-bit) for

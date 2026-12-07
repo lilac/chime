@@ -167,20 +167,20 @@ pub struct LoadedBi12lWeights {
     pub weight_bytes: usize,
 }
 
-struct ArenaBuilder<'a> {
+pub(crate) struct ArenaBuilder<'a> {
     chunks: Vec<(usize, Vec<&'a [u8]>)>,
     cursor: usize,
 }
 
 impl<'a> ArenaBuilder<'a> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             chunks: Vec::new(),
             cursor: 0,
         }
     }
 
-    fn push_slices(&mut self, slices: Vec<&'a [u8]>) -> WeightSpan {
+    pub(crate) fn push_slices(&mut self, slices: Vec<&'a [u8]>) -> WeightSpan {
         let offset = (self.cursor + (ARENA_ALIGN - 1)) & !(ARENA_ALIGN - 1);
         let len: usize = slices.iter().map(|s| s.len()).sum();
         self.chunks.push((offset, slices));
@@ -188,7 +188,7 @@ impl<'a> ArenaBuilder<'a> {
         WeightSpan { offset, len }
     }
 
-    fn build(self, ctx: &MetalContext) -> Result<(MetalBuffer, usize)> {
+    pub(crate) fn build(self, ctx: &MetalContext) -> Result<(MetalBuffer, usize)> {
         let mut buf = ctx.alloc_buffer(self.cursor, StorageMode::Shared)?;
         for (offset, slices) in self.chunks {
             let mut pos = offset;
@@ -218,7 +218,7 @@ fn require_tensor<'a>(
     Ok((view.shape().to_vec(), view.data()))
 }
 
-fn plan_quant_linear<'a>(
+pub(crate) fn plan_quant_linear<'a>(
     builder: &mut ArenaBuilder<'a>,
     st: &'a SafeTensors<'a>,
     prefixes: &[String],
@@ -276,7 +276,7 @@ fn plan_quant_linear<'a>(
     })
 }
 
-fn plan_interleaved_gate_up<'a>(
+pub(crate) fn plan_interleaved_gate_up<'a>(
     builder: &mut ArenaBuilder<'a>,
     st: &'a SafeTensors<'a>,
     gate_prefix: &str,
@@ -341,7 +341,7 @@ fn plan_interleaved_gate_up<'a>(
     })
 }
 
-fn plan_f16_norm<'a>(
+pub(crate) fn plan_f16_norm<'a>(
     builder: &mut ArenaBuilder<'a>,
     st: &'a SafeTensors<'a>,
     name: &str,

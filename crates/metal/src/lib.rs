@@ -6,15 +6,19 @@
 pub mod buffer;
 pub mod context;
 pub mod error;
+pub mod heads;
 pub mod loader;
+pub mod lora;
 pub mod model;
 
 pub use crate::{
     buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
     context::{CommandBatch, ComputePipeline, MetalContext},
     error::{MetalError, Result},
+    heads::{MetalEagleHead, MetalLoraRouterHead, MetalSmartPunctHead},
     loader::{
         LoadedBi12lWeights, MetalModelConfig, MetalQuantConfig, MetalQwen3Layer, QuantLinear,
     },
+    lora::{MetalLoraAdapter, MetalLoraLayer, MetalLoraPair},
     model::{MetalBeamKv, MetalBi12lModel},
 };

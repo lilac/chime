@@ -2536,7 +2536,7 @@ impl EagleGhostHead {
     }
 }
 
-fn is_clean_ghost_piece(piece: &str) -> bool {
+pub(crate) fn is_clean_ghost_piece(piece: &str) -> bool {
     if piece.is_empty() || piece.chars().any(char::is_control) {
         return false;
     }

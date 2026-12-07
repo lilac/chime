@@ -54,6 +54,22 @@ struct SwiGluParams {
     uint inter;
 };
 
+struct LoraDownParams {
+    uint M;
+    uint R;
+    uint K;
+    float scale;
+};
+
+struct LoraUpAddParams {
+    uint M;
+    uint N;
+    uint R;
+    uint out_row_stride;
+    uint col_offset;
+    uint col_stride;
+};
+
 struct SnlmGatherParams {
     uint M;
     uint K;
@@ -668,6 +684,112 @@ kernel void swiglu_split_f16(
     float u = float(gate_up[row_off + p.inter + i]);
     float silu_g = g / (1.0f + exp(-g));
     out[size_t(m) * size_t(p.inter) + i] = half(silu_g * u);
+}
+
+kernel void swiglu_interleaved_f16(
+    const device half* gate_up_interleaved [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant SwiGluParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint m = gid.y;
+    if (i >= p.inter || m >= p.M) {
+        return;
+    }
+    size_t row_off = size_t(m) * size_t(p.inter * 2);
+    float g = float(gate_up_interleaved[row_off + i * 2]);
+    float u = float(gate_up_interleaved[row_off + i * 2 + 1]);
+    float silu_g = g / (1.0f + exp(-g));
+    out[size_t(m) * size_t(p.inter) + i] = half(silu_g * u);
+}
+
+kernel void copy_f16(
+    const device half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        dst[gid] = src[gid];
+    }
+}
+
+kernel void concat_pair_f16(
+    const device half* a [[buffer(0)]],
+    const device half* b [[buffer(1)]],
+    device half* dst [[buffer(2)]],
+    constant SwiGluParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint m = gid.y;
+    if (d >= p.inter || m >= p.M) {
+        return;
+    }
+    size_t src_off = size_t(m) * size_t(p.inter) + d;
+    size_t dst_off = size_t(m) * size_t(p.inter * 2);
+    dst[dst_off + d] = a[src_off];
+    dst[dst_off + p.inter + d] = b[src_off];
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Low-Rank Multi-LoRA (`low[m, r] = scale * dot(x[m], A[r])`, `y += low @ B^T`)
+//     Grid for `lora_down_f16`: (R, M, 1) threadgroups, 32 threads/TG (1 SG per (r, m)).
+//     Grid for `lora_up_add_f16`: (N, M, 1) threads.
+// ---------------------------------------------------------------------------
+
+kernel void lora_down_f16(
+    const device half* x [[buffer(0)]],
+    const device half* a_mat [[buffer(1)]],
+    device float* low [[buffer(2)]],
+    constant LoraDownParams& p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint r = tg_id.x;
+    uint m = tg_id.y;
+    if (r >= p.R || m >= p.M) {
+        return;
+    }
+    uint k4 = p.K >> 2;
+    const device half4* x4 = reinterpret_cast<const device half4*>(x + size_t(m) * size_t(p.K));
+    const device half4* a4 = reinterpret_cast<const device half4*>(a_mat + size_t(r) * size_t(p.K));
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32) {
+        half4 xv = x4[i];
+        half4 av = a4[i];
+        acc = fma(float(xv.x), float(av.x),
+              fma(float(xv.y), float(av.y),
+              fma(float(xv.z), float(av.z),
+              fma(float(xv.w), float(av.w), acc))));
+    }
+    float total = simd_sum(acc);
+    if (lane == 0) {
+        low[size_t(m) * size_t(p.R) + r] = total * p.scale;
+    }
+}
+
+kernel void lora_up_add_f16(
+    const device float* low [[buffer(0)]],
+    const device half* b_mat [[buffer(1)]],
+    device half* y [[buffer(2)]],
+    constant LoraUpAddParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint n = gid.x;
+    uint m = gid.y;
+    if (n >= p.N || m >= p.M) {
+        return;
+    }
+    const device float* low_row = low + size_t(m) * size_t(p.R);
+    const device half* b_row = b_mat + size_t(n) * size_t(p.R);
+    float acc = 0.0f;
+    for (uint r = 0; r < p.R; ++r) {
+        acc = fma(low_row[r], float(b_row[r]), acc);
+    }
+    size_t dst = size_t(m) * size_t(p.out_row_stride) + size_t(p.col_offset) + size_t(n) * size_t(p.col_stride);
+    y[dst] = half(float(y[dst]) + acc);
 }
 
 // ---------------------------------------------------------------------------

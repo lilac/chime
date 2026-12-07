@@ -79,7 +79,8 @@ impl BeamLmBackend<'_> {
             }
             Self::Metal(model) => {
                 let mut m = model.borrow_mut();
-                m.ensure_prefix_cached(prefix_ids).ok()?;
+                m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales)
+                    .ok()?;
                 let lps = m.next_token_log_probs();
                 if lps.is_empty() {
                     return None;
@@ -120,7 +121,13 @@ impl BeamLmBackend<'_> {
                 }
                 let (lps, kvs) = model
                     .borrow_mut()
-                    .step_beams_gather_lps(&p_metal, next_tokens, allowed_ids, true)
+                    .step_beams_gather_lps_with_scales(
+                        &p_metal,
+                        next_tokens,
+                        allowed_ids,
+                        lora_scales,
+                        true,
+                    )
                     .ok()?;
                 Some((lps, kvs.into_iter().map(BeamKvHandle::Metal).collect()))
             }
@@ -156,7 +163,13 @@ impl BeamLmBackend<'_> {
                 }
                 let (lps, _) = model
                     .borrow_mut()
-                    .step_beams_gather_lps(&p_metal, next_tokens, allowed_ids, false)
+                    .step_beams_gather_lps_with_scales(
+                        &p_metal,
+                        next_tokens,
+                        allowed_ids,
+                        lora_scales,
+                        false,
+                    )
                     .ok()?;
                 Some(lps)
             }

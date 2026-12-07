@@ -453,7 +453,7 @@ struct ChimeSettingsView: View {
                     LabeledContent(
                         "端侧神经解码引擎",
                         value: status.neural_loaded
-                            ? "Qwen3 BI-12L MLX Metal 已就绪（v\(updater.installedBaseModelVersion ?? "0.17.1") · 激活 \(status.active_loras ?? 0) 个 LoRA）"
+                            ? "Qwen3 BI-12L 原生 Metal 3.1 已就绪（v\(updater.installedBaseModelVersion ?? "0.17.1") · 激活 \(status.active_loras ?? 0) 个 LoRA）"
                             : "统计双轨模式"
                     )
                     if let baseUpd = updater.availableBaseModelUpdate {

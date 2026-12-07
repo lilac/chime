@@ -13,6 +13,7 @@ workspace = true
 chime-metal = { workspace = true }
 chime-mlx = { workspace = true }
 chime-phonetics = { workspace = true }
+half = { workspace = true }
 flume = { workspace = true }
 mlx-rs = { workspace = true }
 safetensors = { workspace = true }

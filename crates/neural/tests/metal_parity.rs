@@ -245,3 +245,199 @@ fn bi12l_native_metal_matches_mlx_logits_beams_and_candidates() {
         );
     }
 }
+
+#[test]
+fn stage2_lora_router_smartpunct_eagle_parity() {
+    use std::path::Path;
+
+    use chime_neural::{LoraMountSpec, LoraRouting, SafetensorsReranker};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_dir = root.join("dist/base_neural");
+    if !model_dir.join("model.safetensors").is_file() {
+        eprintln!("skipping stage2_parity: dist/base_neural/model.safetensors not present");
+        return;
+    }
+
+    let mut lora_specs = Vec::new();
+    let tech_lora = root.join("dist/packs/tech-developer.imepack/lora.safetensors");
+    if tech_lora.is_file() {
+        lora_specs.push(LoraMountSpec {
+            id: "tech-developer".to_owned(),
+            path: tech_lora,
+            scale: 0.70,
+            routing: LoraRouting::Developer,
+        });
+    }
+    let poetry_lora = root.join("dist/packs/classics-poetry.imepack/lora.safetensors");
+    if poetry_lora.is_file() {
+        lora_specs.push(LoraMountSpec {
+            id: "classics-poetry".to_owned(),
+            path: poetry_lora,
+            scale: 0.70,
+            routing: LoraRouting::Classical,
+        });
+    }
+
+    let mlx_reranker = SafetensorsReranker::load_dir_mlx_with_loras(&model_dir, &lora_specs)
+        .expect("load MLX reranker");
+    let metal_reranker =
+        SafetensorsReranker::load_dir_native_metal_with_loras(&model_dir, &lora_specs)
+            .expect("load Native Metal reranker");
+    assert!(metal_reranker.is_native_metal());
+    assert_eq!(mlx_reranker.lora_count(), metal_reranker.lora_count());
+    assert_eq!(
+        mlx_reranker.has_smart_punct(),
+        metal_reranker.has_smart_punct()
+    );
+    assert_eq!(
+        mlx_reranker.has_lora_router(),
+        metal_reranker.has_lora_router()
+    );
+    assert_eq!(
+        mlx_reranker.has_eagle_ghost(),
+        metal_reranker.has_eagle_ghost()
+    );
+
+    // 1. LoraRouterHead domain probability parity
+    for sample in [
+        "今天晚上我们一起去吃火锅吧",
+        "床前明月光疑是地上霜举头望明月",
+        "我们在 Rust 里面用 tokio 和 Metal 写了一个异步调度器",
+    ] {
+        let p_mlx = mlx_reranker
+            .predict_domain_probs(sample)
+            .expect("mlx router");
+        let p_metal = metal_reranker
+            .predict_domain_probs(sample)
+            .expect("metal router");
+        let max_d = (0..3)
+            .map(|i| (p_mlx[i] - p_metal[i]).abs())
+            .fold(0.0_f32, f32::max);
+        println!(
+            "[LORA ROUTER] '{sample}' MLX={p_mlx:?} vs Metal={p_metal:?} (max_diff={max_d:.6})"
+        );
+        assert!(
+            max_d < 2e-3,
+            "LoraRouter parity diff {max_d} for '{sample}'"
+        );
+    }
+
+    // 2. SmartPunctHead + EagleGhostHead post-commit ghost parity
+    for ctx in [
+        "你今天晚上有空吗",
+        "今天天气真不错我们一起去",
+        "这个问题我已经排查清楚了",
+        "明天上午九点开会讨论一下",
+    ] {
+        let g_mlx = mlx_reranker.predict_post_commit_ghost(ctx, true, true);
+        let g_metal = metal_reranker.predict_post_commit_ghost(ctx, true, true);
+        let p_mlx = mlx_reranker.predict_post_commit_ghost(ctx, false, true);
+        let p_metal = metal_reranker.predict_post_commit_ghost(ctx, false, true);
+        let e_mlx = mlx_reranker.predict_post_commit_ghost(ctx, true, false);
+        let e_metal = metal_reranker.predict_post_commit_ghost(ctx, true, false);
+        println!(
+            "[GHOST] '{ctx}' | punct: MLX={p_mlx:?} vs Metal={p_metal:?} | eagle: MLX={e_mlx:?} \
+             vs Metal={e_metal:?} | combined: MLX={g_mlx:?} vs Metal={g_metal:?}"
+        );
+        assert_eq!(p_mlx, p_metal, "SmartPunct mismatch on '{ctx}'");
+        assert_eq!(e_mlx, e_metal, "EagleGhost mismatch on '{ctx}'");
+        assert_eq!(g_mlx, g_metal, "Combined ghost mismatch on '{ctx}'");
+    }
+
+    // 3. Multi-LoRA numerical parity with active scales on real `.imepack` weights!
+    if !lora_specs.is_empty() {
+        let cfg: ModelConfig =
+            serde_json::from_slice(&std::fs::read(model_dir.join("config.json")).unwrap()).unwrap();
+        let tokens: Vec<String> =
+            serde_json::from_slice(&std::fs::read(model_dir.join("vocab.json")).unwrap()).unwrap();
+        let vocab = CompactVocab::from_tokens(&tokens);
+
+        let mut mlx_m = MlxTransformer::load_safetensors_dir(&cfg, &model_dir).unwrap();
+        let mut metal_m = MetalBi12lModel::load_dir(&model_dir).unwrap();
+        for spec in &lora_specs {
+            mlx_m.mount_lora_safetensors(spec).unwrap();
+            metal_m
+                .mount_lora_safetensors(&spec.id, &spec.path)
+                .unwrap();
+        }
+        let prefix = vocab.encode("。我们在 Rust 里面优化", true);
+        let scales: Vec<f32> = if lora_specs.len() >= 2 {
+            vec![0.65, 0.0]
+        } else {
+            vec![0.65]
+        };
+        let mut mlx_cache = MlxPrefixCache::new();
+        mlx_m
+            .ensure_prefix_cached_with_scales(&prefix, &scales, &mut mlx_cache)
+            .unwrap();
+        metal_m
+            .ensure_prefix_cached_with_scales(&prefix, &scales)
+            .unwrap();
+
+        let mlx_lps = mlx_cache.next_token_log_probs();
+        let metal_lps = metal_m.next_token_log_probs();
+        let mut max_diff = 0.0_f32;
+        for (&a, &b) in mlx_lps.iter().zip(metal_lps.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        let mlx_top1 = mlx_lps
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        let metal_top1 = metal_lps
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        println!(
+            "[MULTI-LORA PREFILL scales={scales:?}] max_diff={max_diff:.5} top1 MLX={mlx_top1} \
+             ({:?}) vs Metal={metal_top1} ({:?})",
+            tokens.get(mlx_top1),
+            tokens.get(metal_top1)
+        );
+        assert_eq!(mlx_top1, metal_top1, "Multi-LoRA prefill top1 mismatch");
+        assert!(max_diff < 0.03, "Multi-LoRA prefill max_diff={max_diff}");
+
+        // Also test beam step with active Multi-LoRA!
+        let mlx_root = mlx_cache.to_beam_kv();
+        let metal_root = metal_m.root_beam_kv();
+        let step_toks = vec![u32::try_from(mlx_top1).unwrap(); 4];
+        let allowed = vec![100u32, 200, 300, 500, 1000, 2000, 3579, 5000];
+        let (mlx_blps, _) = mlx_m
+            .step_beams_gather_lps(&[&mlx_root; 4], &step_toks, &allowed, &scales)
+            .unwrap();
+        let (metal_blps, _) = metal_m
+            .step_beams_gather_lps_with_scales(
+                &[&metal_root; 4],
+                &step_toks,
+                &allowed,
+                &scales,
+                true,
+            )
+            .unwrap();
+        let mut b_max = 0.0_f32;
+        for (&a, &b) in mlx_blps.iter().zip(metal_blps.iter()) {
+            b_max = b_max.max((a - b).abs());
+        }
+        println!("[MULTI-LORA BEAM B=4 scales={scales:?}] max_diff={b_max:.5}");
+        assert!(b_max < 0.03, "Multi-LoRA beam max_diff={b_max}");
+
+        // 4. Verify idle `trim_memory()` releases KV/scratch pools and seamlessly reallocates!
+        metal_m.trim_memory();
+        metal_m
+            .ensure_prefix_cached_with_scales(&prefix, &scales)
+            .unwrap();
+        let after_lps = metal_m.next_token_log_probs();
+        let after_top1 = after_lps
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(after_top1, mlx_top1, "post-trim_memory top1 mismatch");
+    }
+}
