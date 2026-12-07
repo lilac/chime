@@ -176,6 +176,95 @@ does not change the kernel of one row, and no M1 to M4 has run it (`ops::OneRowO
 says what it rests on; `CHIME_CANDLE_ONE_ROW=nax` gives the conservative behaviour back, at 7 to 9 % of
 the 0.6B step on a GPU without the accelerators).
 
+## Shipping a new pack
+
+A pack that ships with the app is checked against the kit before the release. Most of it is a test
+that fails by itself; one step is a replay that somebody has to run, because no test can see what
+it is for (`$CHIME_PORT` is the port workspace, which has the oracle, the goldens, the models and
+the clips):
+
+* **formats**: `cargo test -p chime-candle --test aot_coverage` (with `CHIME_MODELS` pointing at the
+  pack) fails when the pack needs a quantization format that `CANDLE_METAL_AOT_AFFINE` does not
+  compile ahead of time (`warmup/README.md`, "What the packs need");
+* **numerics**: the golden gates of the engine, against the dumps of the real MLX engine for the SAME
+  pack (`CHIME_REQUIRE_FIXTURES=1`; the dumps are made by the oracle, `oracle/voice/regen_all.sh`);
+* **warm-up**: the manifests are complete for the pack when a run that was not used for recording
+  creates no pipeline outside them (`warmup/README.md`, "Recording");
+* **the products of one row of a voice pack**, by replay (below).
+
+### A voice pack with the hidden size of an entry of the table
+
+The table of `crates/voice/src/candle/one_row.rs` is keyed by the hidden size of the text decoder
+alone (1024: the 0.6B set, 2048: the gate/up product, any other size: none), so that a pack that
+ships can never be left without its entry by a change of its bit widths. The price is that a pack
+with the SAME hidden size and other weights or other bit widths takes the entry of the shipped one
+without asking, and the entry was validated as a set on the shipped weights: the near ties of a
+greedy decode move with the exact set of the fused products and with the exact weights. Such a pack
+is **replayed before it ships**: the real worker loop (Pass 1, VAD trim, edit tagger, Pass 2,
+finalization) over the 14 clips of the dumps in the three output styles (42 transcripts), on the
+candle engine, in the three modes of a GPU, against the transcripts of the real MLX engine for the
+same pack:
+
+```sh
+PACK=<the pack directory> TAG=<0.6b | pro | pro-lora | the tag of the new pack>
+D=$CHIME_PORT/oracle/voice/worker_driver.py
+
+# 1. the reference: the real Rust-MLX engine over the pack (once per pack; `WITH_PRODUCT=1
+#    $CHIME_PORT/oracle/voice/regen_all.sh` makes them for the three shipped ones)
+( source $CHIME_PORT/bin/mlx-env.sh oracle-voice
+  $CHIME_PORT/venv/bin/python $D product --model-dir $PACK --tag $TAG --out ref/product_$TAG.json )
+
+# 2. the candle worker: the stdio worker of the voice crate over the candle backend, from a throwaway
+#    example (the crate has none: do not commit it), put where the driver looks for its worker
+mkdir crates/voice/examples && cat > crates/voice/examples/candle_worker.rs <<'EOF'
+use std::time::Duration;
+fn main() {
+    if let Err(e) = chime_voice::run_stdio_worker_with::<chime_candle::CandleBackend>(Duration::from_secs(300)) {
+        eprintln!("candle worker failed: {e}");
+        std::process::exit(1);
+    }
+}
+EOF
+cargo build --release -p chime-voice --example candle_worker --no-default-features --features candle
+rm -r crates/voice/examples
+mkdir -p $W/release && cp ${CARGO_TARGET_DIR:-target}/release/examples/candle_worker $W/release/voice-oracle   # W: any directory
+
+# 3. the replay with the accelerators (the default), without them and with their kernels failing to
+#    build (what every other Mac does)
+for mode in on: off:CANDLE_METAL_DISABLE_NAX=1 fail:CANDLE_METAL_NAX_FAIL_BUILD=1; do
+  env ${mode#*:} CARGO_TARGET_DIR=$W \
+    $CHIME_PORT/venv/bin/python $D product --model-dir $PACK --tag $TAG --out out/$TAG.${mode%%:*}.json
+done
+
+# 4. compare, field by field (the stage trace without its timings)
+cat > compare.py <<'EOF'
+import json, sys
+FIELDS = ["final_text", "noop", "replace_prev", "pass1_draft", "pass2_raw", "rag_terms", "model_version"]
+strip = lambda t: {k: strip(v) for k, v in t.items() if k != "infer_us"} if isinstance(t, dict) else t
+ref, new = (json.load(open(p)) for p in sys.argv[1:3])
+bad = 0
+for clip, styles in ref["clips"].items():
+    for style, r in styles.items():
+        c = new["clips"].get(clip, {}).get(style, {})
+        diff = [f for f in FIELDS if c.get(f) != r.get(f)]
+        diff += ["stage_trace"] if strip(c.get("stage_trace")) != strip(r.get("stage_trace")) else []
+        if diff or c.get("error"):
+            bad += 1
+            print("DIFF", clip, style, diff)
+print("42 of 42 equal" if not bad else f"{bad} transcripts differ")
+sys.exit(1 if bad else 0)
+EOF
+for m in on off fail; do python3 compare.py ref/product_$TAG.json out/$TAG.$m.json; done
+```
+
+All 42 must be equal with the accelerators. Without them a transcript may move for a reason that is
+not a fusion: the control with `CHIME_CANDLE_ONE_ROW=none` (the composed step) says so (the Pro pack
+with its acoustic adapter keeps 39 of 42 there, `zh_tech_01`, with or without the fused products). A
+transcript that only the fused set moves means that the entry has to change (`one_row.rs`: take the
+product out of the set, or make it opt-in, and measure what is left with `bench_one_row_products`
+under `with-bench-lock`), or that the pack has to get a hidden size that the table does not know
+(which gets none), before the pack ships and not after.
+
 ## Environment variables of the kit
 
 | variable | meaning |

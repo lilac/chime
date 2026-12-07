@@ -35,6 +35,21 @@
 //! Pro pack touches the encoder only: its decoder is the Pro decoder, and the Pro pack with the
 //! adapter is the configuration that the product ships.)
 //!
+//! The key is the hidden size alone on purpose: the packs that ship match on it, and a key with
+//! the bit widths in it would switch the table off, silently, for a shipped pack whose widths
+//! changed. The price is that a pack with the SAME hidden size and other weights or other bit
+//! widths (a retrained or requantized 0.6B decoder, a Pro decoder at another mix of 3, 4 and 6
+//! bits) takes the entry of that size without asking, although the entry was validated as a set
+//! on the shipped weights and the near ties of a greedy decode move with the exact set AND the
+//! exact weights. Such a pack must be replayed before it ships (rule 2 above: the worker over the
+//! 42 transcripts of the pack with the accelerators, without them and with their kernels failing
+//! to build, against the transcripts of the real engine for the same pack; the section "Shipping
+//! a new pack" of `crates/candle/README.md` has the recipe), and its entry, or the key, changed
+//! when a transcript moves. A decoder of another size already gets none. A test pins the part
+//! that a test can see: the real configurations of the shipped packs select their entries
+//! (`the_real_configs_of_the_shipped_packs_select_their_entries_of_the_table`, with the
+//! fixtures).
+//!
 //! # The table
 //!
 //! Measured on the final fork snapshot (`7733495a`), M5 Max, `with-bench-lock` on AC power, the 15

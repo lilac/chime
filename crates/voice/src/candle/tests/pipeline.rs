@@ -58,8 +58,8 @@ use super::{
         one_row, poll_hook,
     },
     fixtures::{
-        Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, speech_clips,
-        voice_config,
+        Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, skip,
+        speech_clips, voice_config,
     },
 };
 use crate::{VoiceModelConfig, model_config::PreviewCancel};
@@ -1053,6 +1053,44 @@ fn encoders(device: &Device) -> u64 {
     match device {
         Device::Metal(d) => d.encoders_acquired(),
         _ => 0,
+    }
+}
+
+/// The key of the table is the hidden size of the text decoder alone (`one_row::default_for`), and
+/// the shipped packs match on it: the real `voice_config.json` of the 0.6B pack selects
+/// `SMALL_DECODER`, those of the Pro pack and of the Pro pack with its acoustic adapter select
+/// `PRO_DECODER`. A size that no entry names gets none of the fused products of one row (the
+/// table is silently off for it), so this fails when a shipped pack stops matching its entry. It
+/// reads the configurations only and loads nothing (the test below loads the packs).
+///
+/// What no test of a configuration can see is a pack with the hidden size of an entry and other
+/// weights or bit widths: it takes that entry without asking, and the entry was validated as a
+/// set on the shipped weights. `one_row.rs` and the README of the kit say that such a pack is
+/// replayed before it ships.
+#[test]
+fn the_real_configs_of_the_shipped_packs_select_their_entries_of_the_table() {
+    let Some(fx) = fixtures() else {
+        return;
+    };
+    for pack in Pack::ALL {
+        let dir = fx.pack_dir(pack);
+        if !dir.join("voice_config.json").is_file() {
+            skip::<()>(&format!("the {} pack ({})", pack.tag(), dir.display()));
+            continue;
+        }
+        let cfg = voice_config(&dir);
+        let entry = match pack {
+            Pack::Base => one_row::SMALL_DECODER,
+            Pack::Pro | Pack::ProLora => one_row::PRO_DECODER,
+        };
+        assert_eq!(
+            one_row::default_for(&cfg),
+            entry,
+            "{}: the real configuration (hidden size {}) no longer selects its entry of the table \
+             of one_row.rs (a size that no entry names gets none of the fused products)",
+            pack.tag(),
+            cfg.text.hidden_size
+        );
     }
 }
 
