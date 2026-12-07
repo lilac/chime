@@ -442,9 +442,12 @@ fn wants_bound(name: &str, t: &Part) -> bool {
     ]
     .iter()
     .any(|p| name.contains(&format!(".{p}.")));
+    // (the head: the final norm and the scales and biases of the embedding table)
+    let head = name.starts_with("model.embed_tokens.");
     float
         && (name.ends_with("layernorm.weight")
-            || ((name.ends_with(".scales") || name.ends_with(".biases")) && projection))
+            || name == "model.norm.weight"
+            || ((name.ends_with(".scales") || name.ends_with(".biases")) && (projection || head)))
 }
 
 fn write(path: &Path, file: &File) {

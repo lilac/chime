@@ -180,9 +180,12 @@ impl LoadOptions {
     /// Adds the entry `"{name}:max_abs"` ([`BOUND_SUFFIX`]) for the `F16`, `BF16` and `F32` tensors
     /// of the result that the check of the fused norm products needs (`ops::norm_product_is_safe`):
     /// the norm weights of the layers (`...layernorm.weight`) and the scales and biases of the
-    /// projections that follow them (`q`, `k`, `v`, `qkv`, `gate`, `up`, `gate_up`). They are
+    /// projections that follow them (`q`, `k`, `v`, `qkv`, `gate`, `up`, `gate_up`), and, for the
+    /// guard of the fused product of the final norm and the head, the final norm
+    /// (`model.norm.weight`) and the scales and biases of the embedding table
+    /// (`model.embed_tokens.scales`, `.biases`: the head of a model with tied weights). They are
     /// computed from the memory that was just read instead of by reading the tensors back from the
-    /// device.
+    /// device (`ops::norm_readbacks` counts the readbacks that are left).
     #[must_use]
     pub fn with_bounds(mut self) -> Self {
         self.bounds = true;
@@ -502,12 +505,22 @@ const NORM_FED_PROJECTIONS: [&str; 7] = [
     ".mlp.gate_up_proj.",
 ];
 
+/// The final norm of a Qwen3 model, which feeds the head: the guard of the fused norm + head
+/// product (`ops::norm_product_is_safe`) needs its bound.
+const HEAD_NORM: &str = "model.norm.weight";
+
+/// The embedding table, which a decoder with tied weights uses as its head: the scales and the
+/// biases of it are what the guard of the fused norm + head product needs.
+const HEAD_TABLE: &str = "model.embed_tokens.";
+
 /// Whether [`LoadOptions::with_bounds`] gives the tensor a side entry.
 fn wants_bound(name: &str, dtype: DType) -> bool {
     matches!(dtype, DType::F16 | DType::BF16 | DType::F32)
         && (name.ends_with("layernorm.weight")
+            || name == HEAD_NORM
             || ((name.ends_with(".scales") || name.ends_with(".biases"))
-                && NORM_FED_PROJECTIONS.iter().any(|p| name.contains(p))))
+                && (name.starts_with(HEAD_TABLE)
+                    || NORM_FED_PROJECTIONS.iter().any(|p| name.contains(p)))))
 }
 
 /// Starts a thread of `scope` that makes the buffers of `device` that were allocated so far
@@ -1207,6 +1220,91 @@ mod tests {
         let raw =
             load_raw_tensors_with(&path, &Device::Cpu, &LoadOptions::new().with_bounds()).unwrap();
         assert_eq!(raw.len(), 1);
+    }
+
+    /// The bounds of the head: the final norm and the scales and biases of the embedding table have
+    /// a side entry (they feed the guard of the fused norm + head product of a decoder with tied
+    /// weights), the bits of the table and the norms of the heads of the attention have none, and
+    /// the entries are the largest magnitudes of the values as the file stores them.
+    #[test]
+    fn the_head_has_bounds_and_the_tensors_next_to_it_have_none() {
+        let dir = Scratch::new("head-bounds");
+        let path = dir.join("m.safetensors");
+        let f16 = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| half_to_bits(*v).to_ne_bytes())
+                .collect()
+        };
+        let bf16 = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_ne_bytes())
+                .collect()
+        };
+        let tensors: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "model.norm.weight",
+                Dtype::F16,
+                vec![3],
+                f16(&[1.5, -192.0, 7.0]),
+            ),
+            (
+                "model.embed_tokens.scales",
+                Dtype::F16,
+                vec![4],
+                f16(&[0.25, -0.0625, 0.5, 0.125]),
+            ),
+            (
+                "model.embed_tokens.biases",
+                Dtype::BF16,
+                vec![2],
+                bf16(&[-3.0, 2.0]),
+            ),
+            // no bound: the packed bits of the table, a norm of the heads of the attention, the
+            // scales of a projection that no norm feeds, and a norm that is not the final one
+            ("model.embed_tokens.weight", Dtype::U32, vec![1], vec![1; 4]),
+            (
+                "model.layers.0.self_attn.q_norm.weight",
+                Dtype::F16,
+                vec![1],
+                f16(&[9.0]),
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.scales",
+                Dtype::F16,
+                vec![1],
+                f16(&[9.0]),
+            ),
+            ("other.norm.weight", Dtype::F16, vec![1], f16(&[9.0])),
+        ];
+        let views: Vec<(String, TensorView<'_>)> = tensors
+            .iter()
+            .map(|(n, d, s, b)| ((*n).to_string(), TensorView::new(*d, s.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        for device in devices() {
+            let mut raw =
+                load_raw_tensors_with(&path, &device, &LoadOptions::new().with_bounds()).unwrap();
+            let mut entries: Vec<&str> = raw
+                .keys()
+                .filter(|k| k.ends_with(BOUND_SUFFIX))
+                .map(String::as_str)
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    "model.embed_tokens.biases:max_abs",
+                    "model.embed_tokens.scales:max_abs",
+                    "model.norm.weight:max_abs",
+                ]
+            );
+            assert_eq!(take_bound(&mut raw, "model.norm.weight"), Some(192.0));
+            assert_eq!(take_bound(&mut raw, "model.embed_tokens.scales"), Some(0.5));
+            assert_eq!(take_bound(&mut raw, "model.embed_tokens.biases"), Some(3.0));
+            assert_eq!(raw.len(), tensors.len(), "every tensor is still there");
+        }
     }
 
     /// `f32` to `f16` bits (round to nearest even), enough for the test values.
