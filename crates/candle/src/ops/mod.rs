@@ -384,8 +384,9 @@ fn residual_requested() -> Option<bool> {
 /// matrix-vector kernel of one row is the same on all of them, and the reason for which
 /// [`residual_fusion_allowed`] keeps the residual of more rows composed on the GPUs without the
 /// accelerators, the near ties of the beam search of the Pinyin model, is not one of a greedy
-/// decode). `0`, `off`, `none` or `false`: none. `nax`: every product, the residual add only on the
-/// GPUs with the accelerators like the products of more rows. A comma separated list of
+/// decode: a waiver, see [`Self::residual_everywhere`] for what it rests on). `0`, `off`, `none` or
+/// `false`: none. `nax`: every product, the residual add only on the GPUs with the accelerators
+/// like the products of more rows. A comma separated list of
 /// `norm_linear`, `gate_up`, `residual`, `head`, `attention` (and `nax`) fuses only what it names:
 /// an A/B switch per product, for the measurements that say which fused epilogue moves a greedy
 /// decision. Not set: what the engine chose for its model.
@@ -404,7 +405,27 @@ pub struct OneRowOps {
     /// dispatch ([`LayerAttend::attend_decode`](crate::attn::LayerAttend::attend_decode)): which
     /// GPUs and which dtypes take it is [`fused_attention::DecodeSwitch`]'s (`auto` by default).
     pub attention: bool,
-    /// The residual add of one row is fused on every GPU (else like the products of more rows).
+    /// The residual add of one row is fused on every GPU (else like the products of more rows:
+    /// only where [`residual_fusion_allowed`] says so, a GPU with the neural accelerators).
+    ///
+    /// `true` is a **waiver**, not a measurement on every GPU: it is what the table of the voice
+    /// engine says (`crates/voice/src/candle/one_row.rs`) and what `all` means, and no GPU without
+    /// the accelerators has run a replay with it. The evidence is the replay of the voice worker
+    /// over the three packs on an M5 with the accelerators switched off
+    /// (`CANDLE_METAL_DISABLE_NAX=1`) and with their kernels failing to build
+    /// (`CANDLE_METAL_NAX_FAIL_BUILD=1`): that changes the kernels of the products of more rows
+    /// and not the kernel of one row, which this field is about. The argument that it is enough is
+    /// that the kernel of one row does not depend on the generation of the GPU: the fork's planner
+    /// takes the few-vector kernel (`affine_qmv_few`, from the one source file that every
+    /// generation runs) for a fused product of one row before any branch for the accelerators or
+    /// for the generation (`fused_plan_with` of `candle-metal-kernels`). An M1 to M4 was not
+    /// available; the argument has not been tested there.
+    ///
+    /// `CHIME_CANDLE_ONE_ROW=nax`, or an entry of a table with `residual_everywhere: false`, gives
+    /// the conservative behaviour back (the residual add of one row stays a separate dispatch on a
+    /// GPU without the accelerators, like that of more rows) and gives up on those GPUs what the
+    /// fused residual adds are worth: 7 to 9 % of the step of the 0.6B decoder (the table of
+    /// `one_row.rs` has the sessions).
     pub residual_everywhere: bool,
 }
 

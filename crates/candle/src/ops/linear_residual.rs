@@ -28,8 +28,9 @@ pub fn linear_residual(x: &Tensor, linear: &Linear, residual: &Tensor) -> Result
 /// in `f32` and rounded once), on every GPU when `OneRowOps::residual_everywhere` says so (the
 /// matrix-vector kernel is the same on the GPUs without accelerators, and the reason for which
 /// [`super::residual_fusion_allowed`] keeps the residual of more rows composed there, the near ties
-/// of the beam search of the Pinyin model, is not one of a greedy decode). Two rows and more are
-/// the same as [`linear_residual`].
+/// of the beam search of the Pinyin model, is not one of a greedy decode: a waiver that no GPU
+/// without the accelerators has tested, see the field). Two rows and more are the same as
+/// [`linear_residual`].
 ///
 /// # Errors
 ///

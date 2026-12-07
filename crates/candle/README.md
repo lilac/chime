@@ -170,7 +170,11 @@ repetition guard, cancellation, the callback) while the device runs the next ste
 
 The products of one row (the decode step of a single sequence) are fused per model by the table of
 `crates/voice/src/candle/one_row.rs` (the rule, the table and its evidence); the rewrite decoder has
-its own composed layer and does not use them.
+its own composed layer and does not use them. The table fuses the residual add of one row on EVERY
+GPU, which is a waiver: the replay that supports it ran on an M5 with the accelerators off, which
+does not change the kernel of one row, and no M1 to M4 has run it (`ops::OneRowOps::residual_everywhere`
+says what it rests on; `CHIME_CANDLE_ONE_ROW=nax` gives the conservative behaviour back, at 7 to 9 % of
+the 0.6B step on a GPU without the accelerators).
 
 ## Environment variables of the kit
 

@@ -52,6 +52,26 @@
 //! | hidden 2048 (voice Pro) | gate/up | alone it gains 4.0 to 4.4 % per token (two quiet sessions; 2.2 to 2.5 % in a third that read the composed layers 3 % slower), the attention of the step alone 2.9 to 3.6 % but only 2.0 to 3.1 % on top of the gate/up product (the kernel saves the same 2 to 3 us a layer in every model, which is a smaller part of a 2.7 ms step: not shown to cross the line), the head -0.3 %; the replay is 42 of 42 (Pro) and 42 of 42 with the adapter, as the composed code. NOT in the set, because they move `zh_tech_01` of the Pro pack with the adapter (39 of 42 where the composed code keeps 42: the near tie "4D算量化" / "4D简化"): norm + QKV and the residual adds, which are what takes the step from -6 % to -17 % (`CHIME_CANDLE_ONE_ROW=all`: opt-in) |
 //! | any other | none | not measured |
 //!
+//! # The waiver: the residual add of one row on every GPU
+//!
+//! Both entries say `residual_everywhere: true`: the residual add of ONE row is fused into the
+//! `o_proj` and `down_proj` products on every GPU, where the residual add of more rows is fused
+//! only on a GPU with the neural accelerators (`ops::residual_fusion_allowed`). For the 0.6B
+//! decoder that is part of the set above (the Pro entry does not fuse the residual adds, so for it
+//! the field matters only under `CHIME_CANDLE_ONE_ROW=all`). It is a waiver and not a result: the
+//! replay of the product (the worker over the 42 transcripts of each pack) ran on an M5 with the
+//! accelerators on, off (`CANDLE_METAL_DISABLE_NAX=1`) and with their kernels failing to build
+//! (`CANDLE_METAL_NAX_FAIL_BUILD=1`), and the last two change the kernels of the products of more
+//! rows, not the kernel of one row; no M1 to M4 has run it. The argument is that the kernel of one
+//! row does not depend on the generation of the GPU (`OneRowOps::residual_everywhere` says what
+//! it rests on). `CHIME_CANDLE_ONE_ROW=nax`, or an entry with `residual_everywhere: false`,
+//! restores the conservative behaviour (the residual add of one row stays a separate dispatch
+//! where there are no accelerators) and gives up, on those GPUs, the 7 to 9 % of the step of the
+//! 0.6B decoder that the residual adds are worth (7.2 % in the sessions above): replay the three
+//! packs on an M1 to M4 when one is at hand, and make the entries say what it showed.
+//!
+//! # The environment
+//!
 //! The environment variable `CHIME_CANDLE_ONE_ROW` replaces the table as a whole (a list of
 //! `norm_linear`, `gate_up`, `residual`, `head`, `attention`, or `all` / `none`:
 //! [`OneRowOps::parse`]), for the measurements that compare the products and for a field report
