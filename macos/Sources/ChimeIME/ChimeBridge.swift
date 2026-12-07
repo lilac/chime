@@ -858,6 +858,9 @@ public final class ChimeEngineBridge {
     private static func nonEditableFocusedAxRoleIfTrusted() -> String? {
         guard AXIsProcessTrusted() else { return nil }
         let systemWide = AXUIElementCreateSystemWide()
+        // Never allow a slow/frozen frontmost app's AX tree to stall `@MainActor` for 1.5-6.0s
+        // during `Fn` hold-to-talk arming (`IMKServer Stall detected`).
+        AXUIElementSetMessagingTimeout(systemWide, 0.03)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
             systemWide,
@@ -870,6 +873,7 @@ public final class ChimeEngineBridge {
             return nil
         }
         let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, 0.03)
         var editableRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
            let editable = editableRef as? Bool,

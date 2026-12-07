@@ -498,12 +498,12 @@ pub struct Qwen3AsrEngine {
     eagle: Option<EagleDraftHead>,
     active_lora_count: usize,
     model_version: String,
-    /// `(language_id, en_id, zh_id)` triple for rewriting Pass 1 `language English` ->
-    /// `language Chinese`. Empirically verified on Stock `Qwen3-ASR-1.7B`: `language Chinese`
-    /// transcribes pure English bit-identically (`6/6`) AND preserves Chinese+English
-    /// code-switching faithfully, whereas `language English` translates Chinese prefixes into
-    /// English (flight-recorder #848) while `language None` (silence) remains untouched.
-    asr_en_to_zh_lang_ids: Option<(i32, i32, i32)>,
+    /// `(language_id, zh_id, none_id, asr_tag_id)` whitelist for normalizing Pass 1 Token 1
+    /// (`language <Lang>`). For Chime's Chinese+English IME, the only valid language tokens are
+    /// `Chinese` (verified bit-exact on pure English + ZH/EN code-switching) and `None` (silence
+    /// detection). Rewriting ANY other language token (`English`, `Arabic`, `Korean`, `Japanese`,
+    /// `Russian`, etc.) to `Chinese` structurally eliminates cross-language hallucinations (`#1257`).
+    asr_lang_whitelist: Option<(i32, i32, i32, i32)>,
 }
 
 impl Qwen3AsrEngine {
@@ -675,12 +675,13 @@ impl Qwen3AsrEngine {
 
         let eagle = load_optional_eagle_draft(dir, &cfg)?;
 
-        let asr_en_to_zh_lang_ids = match (
+        let asr_tag_id = tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
+        let asr_lang_whitelist = match (
             tokenizer.encode_plain("language").as_slice(),
-            tokenizer.encode_plain(" English").as_slice(),
             tokenizer.encode_plain(" Chinese").as_slice(),
+            tokenizer.encode_plain(" None").as_slice(),
         ) {
-            ([lang_id], [en_id], [zh_id]) => Some((*lang_id, *en_id, *zh_id)),
+            ([lang_id], [zh_id], [none_id]) => Some((*lang_id, *zh_id, *none_id, asr_tag_id)),
             _ => None,
         };
 
@@ -703,7 +704,7 @@ impl Qwen3AsrEngine {
             eagle,
             active_lora_count,
             model_version,
-            asr_en_to_zh_lang_ids,
+            asr_lang_whitelist,
         })
     }
 
@@ -782,8 +783,11 @@ impl Qwen3AsrEngine {
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
         let (mut out_ids, mut hit_loop) =
             self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
+        let raw_check = self.tokenizer.decode_raw(&out_ids);
+        let (_, text_check) = parse_asr_output(&raw_check);
         if !system_prompt.is_empty()
-            && is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+            && (is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+                || is_pass1_prompt_echo(&text_check, system_prompt))
         {
             let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
             let (retry_ids, retry_loop) =
@@ -981,8 +985,16 @@ impl Qwen3AsrEngine {
         if cancelled {
             return Ok(None);
         }
-        let mut suspicious =
-            is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
+        let is_echo = |ids: &[i32]| -> bool {
+            if system_prompt.is_empty() {
+                return false;
+            }
+            let raw = self.tokenizer.decode_raw(ids);
+            let (_, txt) = parse_asr_output(&raw);
+            is_pass1_prompt_echo(&txt, system_prompt)
+        };
+        let mut suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+            || is_echo(&out_ids);
 
         // Recovery 1: if a repetition loop or abnormal token/sec hallucination occurs with a
         // cached prefix, purge `stable_prefix_ids` and re-decode cleanly from scratch.
@@ -1003,7 +1015,8 @@ impl Qwen3AsrEngine {
             }
             out_ids = r_ids;
             hit_loop = r_loop;
-            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
+            suspicious = is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+                || is_echo(&out_ids);
         }
 
         // Recovery 2: if prompt-echo / loop still persists (e.g. quiet onset with bias prompt),
@@ -1494,15 +1507,20 @@ impl Qwen3AsrEngine {
             if cancel.is_some_and(PreviewCancel::is_cancelled) {
                 return Ok((Vec::new(), false, true));
             }
-            // Intercept Token 1 (`language <Lang>`) BEFORE enqueuing Token 2 so `language English`
-            // is normalized to bilingual `language Chinese` with zero KV-cache rewind while
-            // preserving `language None` (silence detection) 100% untouched.
-            if out_ids.len() == 1
-                && let Some((lang_id, en_id, zh_id)) = self.asr_en_to_zh_lang_ids
-                && out_ids[0] == lang_id
-                && cur_tok.item_cast::<i32>() == en_id
-            {
-                cur_tok = Array::from_int(zh_id);
+            // Intercept Token 1 (`language <Lang>`) BEFORE enqueuing Token 2 so ANY non-Chinese,
+            // non-None language (`English`, `Arabic`, `Korean`, `Japanese`, etc.) is normalized to
+            // bilingual `language Chinese` with zero KV-cache rewind while preserving `language None`.
+            if out_ids.len() == 1 && self.asr_lang_whitelist.is_some() {
+                let raw_tid = cur_tok.item_cast::<i32>();
+                let norm_tid = normalize_asr_lang_token(
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
+                    &out_ids,
+                    raw_tid,
+                );
+                if norm_tid != raw_tid {
+                    cur_tok = Array::from_int(norm_tid);
+                }
             }
             let next_tok = if step + 1 < remaining_steps {
                 let id_arr = cur_tok
@@ -1654,7 +1672,12 @@ impl Qwen3AsrEngine {
             let mut matched_all = true;
             let mut accepted = 0usize;
             for (j, &expected_tok) in spec_draft.iter().enumerate() {
-                let cand = normalize_asr_lang_token(self.asr_en_to_zh_lang_ids, out_ids, preds[j]);
+                let cand = normalize_asr_lang_token(
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
+                    out_ids,
+                    preds[j],
+                );
                 if self.cfg.eos_token_ids.contains(&cand) {
                     return Ok(SpecVerifyOutcome::stopped(next_tok, false));
                 }
@@ -1683,7 +1706,8 @@ impl Qwen3AsrEngine {
                 let valid_offset = base_offset + (spec_draft.len() as i32) + 1;
                 rewind_kv_caches(caches, offset, valid_offset);
                 next_tok = normalize_asr_lang_token(
-                    self.asr_en_to_zh_lang_ids,
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
                     out_ids,
                     preds[spec_draft.len()],
                 );
@@ -2425,19 +2449,90 @@ impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
 
 /// Normalizes Qwen3-ASR's Token-1 language tag (`language English` -> `language Chinese`) while
 /// keeping `language None` (silence) and every post-header token 100% untouched.
-const fn normalize_asr_lang_token(
-    lang_ids: Option<(i32, i32, i32)>,
+fn normalize_asr_lang_token(
+    lang_whitelist: Option<(i32, i32, i32, i32)>,
+    eos_token_ids: &[i32],
     out_ids: &[i32],
     tok: i32,
 ) -> i32 {
-    if let Some((lang_id, en_id, zh_id)) = lang_ids
+    if let Some((lang_id, zh_id, none_id, asr_tag_id)) = lang_whitelist
         && out_ids.len() == 1
         && out_ids[0] == lang_id
-        && tok == en_id
+        && tok != zh_id
+        && tok != none_id
+        && tok != asr_tag_id
+        && !eos_token_ids.contains(&tok)
     {
         return zh_id;
     }
     tok
+}
+
+/// First-principles content-aware Prompt-Echo detector for Pass 1 autoregressive LLM-ASR
+/// (`#1257`: induction-head prefix hijacking where the decoder parrots the comma-separated
+/// `system_prompt` entity list verbatim instead of transcribing audio).
+#[must_use]
+pub(crate) fn is_pass1_prompt_echo(transcript: &str, system_prompt: &str) -> bool {
+    let t = transcript.trim();
+    let p = system_prompt.trim();
+    if t.is_empty() || p.is_empty() {
+        return false;
+    }
+    let prompt_terms: Vec<String> = p
+        .lines()
+        .filter(|ln| {
+            let l = ln.trim();
+            !l.is_empty() && !l.starts_with("mode:") && !l.starts_with("prev:")
+        })
+        .flat_map(|ln| ln.split([',', '，', ';', '；']))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if prompt_terms.len() < 2 {
+        return false;
+    }
+
+    let t_clean = t
+        .trim_end_matches(['.', '。', ',', '，', '!', '！', '?', '？'])
+        .trim()
+        .to_ascii_lowercase();
+    let p_lower = p.to_ascii_lowercase();
+
+    // Invariant 1: transcript verbatim/substring-copies >= 2 comma-joined prompt terms.
+    if t_clean.contains(',') || t_clean.contains('，') {
+        if p_lower.contains(&t_clean) && t_clean.split([',', '，']).count() >= 2 {
+            return true;
+        }
+        let t_parts: Vec<&str> = t_clean
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if t_parts.len() >= 3 {
+            let matched = t_parts
+                .iter()
+                .filter(|part| prompt_terms.iter().any(|pt| pt == *part))
+                .count();
+            if matched * 10 >= t_parts.len() * 6 {
+                return true;
+            }
+        }
+    }
+
+    // Invariant 2: >= 3 distinct prompt terms appear in exact sequential prompt order and account
+    // for >= 65% of the transcript's alphanumeric/CJK characters (catches space-separated copies).
+    let mut cursor = 0usize;
+    let mut ordered_hits = 0usize;
+    let mut matched_chars = 0usize;
+    for pt in &prompt_terms {
+        if let Some(pos) = t_clean[cursor..].find(pt.as_str()) {
+            ordered_hits += 1;
+            matched_chars += pt.chars().filter(|c| c.is_alphanumeric()).count();
+            cursor += pos + pt.len();
+        }
+    }
+    let total_alnum = t_clean.chars().filter(|c| c.is_alphanumeric()).count();
+    ordered_hits >= 3 && total_alnum > 0 && matched_chars * 100 >= total_alnum * 65
 }
 
 /// Warp-aligned speculative verification window (`1` anchor token + up to `7` draft tokens =
@@ -2742,20 +2837,46 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_asr_lang_token_prevents_en_translation_flip_while_preserving_silence() {
-        let ids = Some((11425, 6321, 8384));
-        // Token 1 after `language`: ` English` -> ` Chinese`
-        assert_eq!(normalize_asr_lang_token(ids, &[11425], 6321), 8384);
+    fn test_normalize_asr_lang_token_whitelists_chinese_and_none_only() {
+        // (lang_id=11425, zh_id=8384, none_id=2232, asr_tag_id=151704)
+        let wl = Some((11425, 8384, 2232, 151_704));
+        let eos = &[151_645];
+        // Token 1 after `language`: ` English` (6321) -> ` Chinese` (8384)
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 6321), 8384);
+        // Token 1 after `language`: ` Arabic` (23456) / ` Korean` (34567) -> ` Chinese` (8384)
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 23456), 8384);
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 34567), 8384);
         // Token 1 after `language`: ` None` (silence) stays untouched!
-        assert_eq!(normalize_asr_lang_token(ids, &[11425], 2232), 2232);
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 2232), 2232);
         // Token 1 after `language`: ` Chinese` stays untouched!
-        assert_eq!(normalize_asr_lang_token(ids, &[11425], 8384), 8384);
-        // Later body tokens (e.g. literal word " English" inside transcript) stay untouched!
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 8384), 8384);
+        // EOS and `<asr_text>` stay untouched!
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 151_645), 151_645);
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[11425], 151_704), 151_704);
+        // Later body tokens stay untouched!
         assert_eq!(
-            normalize_asr_lang_token(ids, &[11425, 8384, 123_455], 6321),
+            normalize_asr_lang_token(wl, eos, &[11425, 8384, 123_455], 6321),
             6321
         );
         // Pass 2 `[APPEND]` / `[REWRITE]` outputs never start with `language` -> untouched!
-        assert_eq!(normalize_asr_lang_token(ids, &[999], 6321), 6321);
+        assert_eq!(normalize_asr_lang_token(wl, eos, &[999], 6321), 6321);
+    }
+
+    #[test]
+    fn test_is_pass1_prompt_echo_catches_id1257_without_false_positives() {
+        let prompt = "git, rust, qwen4-rs, mycode, agy, invoking, esc, diff, ctrl, cellis";
+        // Live #1257 verbatim prompt copy
+        assert!(is_pass1_prompt_echo(prompt, prompt));
+        // Partial prefix prompt copy
+        assert!(is_pass1_prompt_echo("git, rust, qwen4-rs", prompt));
+        // Space-separated ordered prompt copy
+        assert!(is_pass1_prompt_echo("git rust qwen4-rs mycode agy", prompt));
+        // Normal user sentences mentioning 1-2 prompt terms MUST NOT trigger!
+        assert!(!is_pass1_prompt_echo("GitHub CI 的问题搞定了吗？", prompt));
+        assert!(!is_pass1_prompt_echo(
+            "帮我看看 rust 里的 git diff 有没有问题。",
+            prompt
+        ));
+        assert!(!is_pass1_prompt_echo("今天把 qwen4-rs 编过了。", prompt));
     }
 }

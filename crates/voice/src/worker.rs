@@ -1225,16 +1225,44 @@ impl DeliveryPipeline {
 
     fn pass1_prompt(self, utt: &ActiveUtterance) -> String {
         match self {
-            // First-principles acoustic context conditioning: pass ONLY the clean, compact L1
-            // live screen/document entities (`utt.system_prompt`, `<= 10` terms; `memory:` was
-            // already stripped by `parse_prompt_payload`) into Pass 1 so acoustically ambiguous
-            // bilingual entities (`RFC`, `ISBN`, `Claude Haiku`, `Synapse`, `Ligand`, `Mailflow`)
-            // are resolved BEFORE hard argmax destroys the acoustic distribution. Silence & pink
-            // noise stay 0% echo because VAD + `language None` short-circuit non-speech audio.
-            Self::TwoPassDeliver | Self::LegacyRule(_) => utt.system_prompt.clone(),
+            // First-principles acoustic context conditioning (`#1257`): strip generic short
+            // lowercase ASCII noise (`git`, `esc`, `ctrl`, `diff`, `log`, `opt`, ...) that
+            // already lives natively in Qwen3-ASR's core vocab AND triggers prefix-collision
+            // induction-head prompt copying (`GitHub` -> `git, rust, qwen4-rs, ...`). Keep up
+            // to 6 high-signal OOV/proper/mixed-case/compound/CJK entities for Pass 1 while
+            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered `rag_terms`.
+            Self::TwoPassDeliver | Self::LegacyRule(_) => sanitize_pass1_prompt(&utt.system_prompt),
             Self::NativeWritten => utt.effective_prompt(true),
         }
     }
+}
+
+/// Filters Pass 1 acoustic bias prompt to high-signal entities (`<= 6` terms), stripping short
+/// all-lowercase ASCII tokens (`<= 4` chars, e.g. `git`, `esc`, `ctrl`, `diff`, `opt`, `log`)
+/// that cause induction-head prefix hijacking (`#1257`) while preserving proper-cased, compound,
+/// hyphenated, numeric, and CJK entities (`GitHub`, `RFC`, `Qwen4`, `qwen4-rs`, `会话`).
+fn sanitize_pass1_prompt(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::with_capacity(6);
+    for part in raw.split([',', '，', '\n']) {
+        let term = part.trim();
+        if term.is_empty() || term.starts_with("mode:") || term.starts_with("prev:") {
+            continue;
+        }
+        let is_short_lower_ascii = term.len() <= 4
+            && term
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b' ');
+        if is_short_lower_ascii {
+            continue;
+        }
+        if !kept.iter().any(|k| k.eq_ignore_ascii_case(term)) {
+            kept.push(term);
+            if kept.len() >= 6 {
+                break;
+            }
+        }
+    }
+    kept.join(", ")
 }
 
 struct DeliverPass2Outcome {
