@@ -7,8 +7,8 @@ headers of their files). It is generated, not edited: change the fork and copy a
 
 | | |
 |---|---|
-| fork commit | `33891b32a451df8b0560d4c1a9a1c0b6c3cc93cf` |
-| subject | test(core): the host write stress test takes half the steps |
+| fork commit | `7733495abf58fa377beaa27923ad6da5d11d0190` |
+| subject | merge(chime): chime/o7a 4d342712, the rewritten form of the last three commits (messages reworded; the delta to 06e6ab13: README precision edits and a tidier determinism test) |
 | crates | `candle-core`, `candle-nn`, `candle-metal-kernels` (the three that `crates/candle` consumes) |
 | left out | tests and test data, undeclared examples, the other crates of the fork |
 

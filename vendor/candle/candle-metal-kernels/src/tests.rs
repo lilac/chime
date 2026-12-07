@@ -5013,6 +5013,211 @@ fn dispatching_argmax_row_allocates_nothing() {
     }
 }
 
+/// Every buffer of the fused decode attention is known to the hazard tracking of the encoder in the role that the
+/// kernel has for it, for every number of query heads of a threadgroup: the operands that it reads (the new rows, the
+/// tables, the positions, the plan, the weights of the norms) and the ones that it writes (the attention and the two
+/// caches, which it reads as well: a cache bound as an input leaves the next step's attention, which reads what this
+/// one wrote, without a barrier). The random chains catch that by timing, and not for a cache that is written long
+/// before it is read; this does not depend on the timing.
+#[test]
+fn the_fused_attention_tells_the_encoder_about_its_buffers() {
+    use crate::metal::hazard::Use;
+    let device = device();
+    let kernels = Kernels::new();
+    let (cap, max_pos, old) = (64usize, 32usize, 10usize);
+    for (dtype, n_q, n_kv, d, rows) in [
+        (DType::F16, 16usize, 8usize, 128usize, 1usize),
+        (DType::F16, 16, 8, 128, 8),
+        (DType::BF16, 8, 2, 64, 3),
+        (DType::F32, 4, 4, 64, 1),
+    ] {
+        let total = n_q + 2 * n_kv;
+        let size = dtype.size_in_bytes();
+        let zeros = |n: usize| device.new_buffer(n * size, RESOURCE_OPTIONS).unwrap();
+        let qkv = zeros(rows * total * d);
+        let (q_weight, k_weight) = (zeros(d), zeros(d));
+        let (cos, sin) = (zeros(max_pos * d / 2), zeros(max_pos * d / 2));
+        let pos = new_buffer(&device, &vec![1u32; rows]);
+        let offset = new_buffer(&device, &[old as u32]);
+        let plan_stride = 5;
+        let plan: Vec<u32> = (0..rows as u32)
+            .flat_map(|r| [0, old as u32, 1, 0, old as u32 + r])
+            .collect();
+        let plan = new_buffer(&device, &plan);
+        let arena = zeros(2 * n_kv * cap * d);
+        let output = zeros(rows * n_q * d);
+        let input = |first_head: usize| QkRopeInput {
+            buffer: &qkv,
+            offset_in_bytes: first_head * d * size,
+            strides: [total * d, total * d, d],
+        };
+        let cache = |which: usize| QkRopeCache {
+            buffer: &arena,
+            offset_in_bytes: which * n_kv * cap * d * size,
+            strides: [cap * d, d],
+        };
+        let gqa = n_q / n_kv;
+        for heads in [None, Some(1usize), Some(2), Some(4)] {
+            if heads.is_some_and(|g| gqa % g != 0) {
+                continue;
+            }
+            let commands = commands(&device);
+            let untold = {
+                let encoder = commands.command_encoder().unwrap();
+                let raw: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+                raw.state.borrow_mut().clear_seen();
+                call_qk_rope_sdpa_ragged_with_heads(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    rows,
+                    (n_q, n_kv, d),
+                    input(0),
+                    input(n_q),
+                    input(n_q + n_kv),
+                    Some((&q_weight, 0)),
+                    Some((&k_weight, 0)),
+                    1e-6,
+                    ((&cos, 0), (&sin, 0), max_pos),
+                    (&pos, 0),
+                    (&offset, 0),
+                    ((&plan, 0), plan_stride, old + 1, cap),
+                    cache(0),
+                    cache(1),
+                    cap,
+                    &output,
+                    (d as f32).sqrt().recip(),
+                    None,
+                    heads,
+                )
+                .unwrap();
+                let addr = |b: &Buffer| b.raw_ptr() as usize;
+                let buffers = [
+                    ("new rows", addr(&qkv), Use::Read),
+                    ("q norm weight", addr(&q_weight), Use::Read),
+                    ("k norm weight", addr(&k_weight), Use::Read),
+                    ("cos", addr(&cos), Use::Read),
+                    ("sin", addr(&sin), Use::Read),
+                    ("positions", addr(&pos), Use::Read),
+                    ("cache offset", addr(&offset), Use::Read),
+                    ("plan", addr(&plan), Use::Read),
+                    ("attention", addr(&output), Use::Write),
+                    ("keys and values", addr(&arena), Use::Write),
+                ];
+                let untold = raw.state.borrow().untold(&buffers);
+                untold
+            };
+            commands.wait_until_completed().unwrap();
+            assert!(
+                untold.is_empty(),
+                "{dtype:?} {n_q}/{n_kv} heads of {d}, {rows} rows, {heads:?} heads per threadgroup: \
+                 {untold:?} bound without telling the encoder, or told in the wrong role"
+            );
+        }
+    }
+}
+
+/// The kernels of a decode step that are new in this tree use at most 16 KB of threadgroup memory, which is what the
+/// validation layers can run (`MTL_SHADER_VALIDATION=1` doubles the memory that a pipeline reports and
+/// `MTL_DEBUG_LAYER=1` ends the process above 32 KB): the few-vector kernels have none (every instance of the build, four
+/// fusions, two formats), `argmax_row` a few hundred bytes, and the fused attention with one threadgroup per query head (the
+/// planner's choice for a step of few rows) takes `4 * ((group + 2) * d + group * nsg * (d + 2))` bytes of dynamic
+/// memory with the simdgroups that the planner chooses for every length of the keys.
+#[test]
+fn the_new_decode_kernels_stay_under_16_kb_of_threadgroup_memory() {
+    use objc2_metal::MTLComputePipelineState as _;
+    let layers = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
+        .iter()
+        .any(|name| crate::utils::get_env_bool(name, false));
+    let limit: usize = if layers { 32 * 1024 } else { 16 * 1024 };
+    let device = device();
+    let kernels = Kernels::new();
+    let mut table = Vec::new();
+    for defines in [
+        "#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n",
+        "#define AFFINE_BITS 3\n#define AFFINE_GROUP 32\n#define AFFINE_T float\n#define AFFINE_S float\n",
+    ] {
+        let library = kernels
+            .load_library_with_defines(&device, Source::AffineQuantized, Some(defines))
+            .unwrap();
+        let mut names: Vec<String> = library
+            .function_names()
+            .into_iter()
+            .filter(|name| name.starts_with("affine_qmv_few_"))
+            .collect();
+        names.sort();
+        // (the other shapes of the kernel exist only in a build that asks for the instances to explore)
+        assert!(names.len() >= 3, "{names:?}");
+        for name in &names {
+            // (norm, act, bias, residual): nothing, the norm, the gated activation with the norm and a residual, everything
+            for (norm, act, bias, residual) in [
+                (false, 0u16, false, false),
+                (true, 0, false, false),
+                (true, 1, false, true),
+                (true, 3, true, true),
+            ] {
+                let constants = ConstantValues::new(vec![
+                    (1, crate::Value::Bool(norm)),
+                    (2, crate::Value::U16(act)),
+                    (3, crate::Value::Bool(bias)),
+                    (4, crate::Value::Bool(residual)),
+                ]);
+                let pipeline = kernels
+                    .load_pipeline_with_defines(
+                        &device,
+                        Source::AffineQuantized,
+                        Some(defines),
+                        name.clone(),
+                        Some(constants),
+                    )
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let bytes = pipeline.as_ref().staticThreadgroupMemoryLength();
+                assert!(
+                    bytes <= limit,
+                    "{name} has {bytes} bytes of threadgroup memory (limit {limit}, layers: {layers})"
+                );
+                table.push(format!("{name} {norm}/{act}/{bias}/{residual}: {bytes}"));
+            }
+        }
+    }
+    for name in ["argmax_row_f16", "argmax_row_bf16", "argmax_row_f32"] {
+        let pipeline = kernels
+            .load_pipeline(&device, Source::Reduce, name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let bytes = pipeline.as_ref().staticThreadgroupMemoryLength();
+        assert!(
+            bytes <= limit,
+            "{name} has {bytes} bytes of threadgroup memory (limit {limit}, layers: {layers})"
+        );
+        table.push(format!("{name}: {bytes}"));
+    }
+    // The fused attention: one query head per threadgroup (group 1), the layouts of the voice models and of the
+    // Pinyin reranker, every length of the keys that changes the number of simdgroups.
+    let mut most = 0;
+    for head_dim in [64usize, 128] {
+        for (rows, heads) in [(1usize, 16usize), (1, 8), (2, 8), (3, 4)] {
+            for max_keys in [1usize, 5, 6, 8, 9, 16, 17, 128, 129, 1000, 20_000] {
+                let nsg = qk_rope_sdpa_ragged_simdgroups(max_keys, 1, head_dim, rows * heads);
+                let bytes = 4 * ((1 + 2) * head_dim + nsg * (head_dim + 2));
+                assert!(
+                    bytes <= limit,
+                    "fused attention, {head_dim} wide, {rows} rows of {heads} heads, {max_keys} keys: {nsg} simdgroups \
+                     use {bytes} bytes of threadgroup memory (limit {limit}, layers: {layers})"
+                );
+                most = most.max(bytes);
+            }
+        }
+    }
+    table.push(format!(
+        "fused attention, one head per threadgroup, at most {most}"
+    ));
+    eprintln!(
+        "[decode kernels threadgroup memory] limit {limit} B\n{}",
+        table.join("\n")
+    );
+}
+
 /// The fused decode attention allocates nothing once its pipeline exists, for every number of query heads that a
 /// threadgroup can attend (the planner's choice, one, two, four) and every element type and head size: the name
 /// of the kernel is a literal and the function constants are built once, so the lookup that every dispatch makes
