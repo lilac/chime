@@ -97,6 +97,65 @@ impl Default for FuzzyConfig {
 }
 
 impl FuzzyConfig {
+    /// Classic Mandarin dialect fuzzy preset (retroflex `z/zh, c/ch, s/sh`, initial `n/l, f/h,
+    /// r/l`, and nasal finals `an/ang, en/eng, in/ing, ian/iang, uan/uang`).
+    #[must_use]
+    pub const fn classic() -> Self {
+        Self {
+            z_zh: true,
+            c_ch: true,
+            s_sh: true,
+            n_l: true,
+            f_h: true,
+            r_l: true,
+            an_ang: true,
+            en_eng: true,
+            in_ing: true,
+            ian_iang: true,
+            uan_uang: true,
+            ue_ve: true,
+            fuzzy_penalty: 0.52,
+        }
+    }
+
+    /// Parses a benchmark row config token such as `fuzzy=classic`, `fuzzy=default`, or a
+    /// comma-separated flag list `fuzzy=z_zh,c_ch,s_sh,an_ang,en_eng,in_ing`.
+    #[must_use]
+    pub fn from_bench_spec(spec: &str) -> Self {
+        let mut cfg = Self::default();
+        for part in spec.split(';') {
+            let trimmed = part.trim();
+            let Some(val) = trimmed.strip_prefix("fuzzy=") else {
+                continue;
+            };
+            let v = val.trim();
+            match v {
+                "classic" | "all" => cfg = Self::classic(),
+                "default" | "none" => cfg = Self::default(),
+                flags => {
+                    for flag in flags.split(',').map(str::trim) {
+                        match flag {
+                            "z_zh" | "zh_z" => cfg.z_zh = true,
+                            "c_ch" | "ch_c" => cfg.c_ch = true,
+                            "s_sh" | "sh_s" => cfg.s_sh = true,
+                            "n_l" | "l_n" => cfg.n_l = true,
+                            "f_h" | "h_f" => cfg.f_h = true,
+                            "r_l" | "l_r" => cfg.r_l = true,
+                            "an_ang" => cfg.an_ang = true,
+                            "en_eng" => cfg.en_eng = true,
+                            "in_ing" => cfg.in_ing = true,
+                            "ian_iang" => cfg.ian_iang = true,
+                            "uan_uang" => cfg.uan_uang = true,
+                            "ue_ve" => cfg.ue_ve = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
     /// Looks up a syllable exactly, transparently resolving `lue -> lve` and `nue -> nve` at zero
     /// penalty when [`Self::ue_ve`] is enabled.
     #[must_use]

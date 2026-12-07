@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+mod bench_extra;
+
 use std::{
     fs,
     io::{self, Write},
@@ -230,8 +232,8 @@ enum Commands {
     /// warm persistent lexicon + MLX Metal SLM and report `Acc@1`, `Hit@3`, `Hit@5`, `MRR`, and
     /// per-category error diagnostics.
     Bench {
-        /// Input benchmark TSV file.
-        tsv: PathBuf,
+        /// Input benchmark TSV file (optional when `--replay` is enabled).
+        tsv: Option<PathBuf>,
         /// Optional compiled `core.imedict` to mount.
         #[arg(long)]
         dict: Option<PathBuf>,
@@ -286,6 +288,48 @@ enum Commands {
         /// mid-sentence beam guidance + final rerank evaluation).
         #[arg(long)]
         external_reranker: Option<String>,
+        /// Optional TOML tuning config file (`RFC-64` M5.2) overriding beam/channel/merge/timing
+        /// hyperparameters without recompiling.
+        #[arg(long)]
+        tuning: Option<PathBuf>,
+        /// Optional path to write per-case attribution TSV (`Recall` / `Ranking` / `Post-Process`)
+        /// (`RFC-64` M0.2).
+        #[arg(long)]
+        attribution: Option<PathBuf>,
+        /// Chronological online personal replay over local `user_store.db` `typing_samples`
+        /// (`RFC-64` M0.1). Detailed outputs stay strictly in local temp dirs.
+        #[arg(long, default_value_t = false)]
+        replay: bool,
+        /// Path to local read-only `user_store.db` for `--replay` (defaults to
+        /// `~/Library/Application Support/Chime/user_store.db`).
+        #[arg(long)]
+        replay_db: Option<PathBuf>,
+        /// Number of most recent chronological samples evaluated in `--replay` after warming up on
+        /// all earlier commits (`0` evaluates the entire timeline online).
+        #[arg(long, default_value_t = 1000)]
+        replay_eval_tail: usize,
+        /// Engine-level timing simulation driving real `ChimeEngine::process_key` + Space commit
+        /// under realistic keystroke intervals (`RFC-64` M0.5).
+        #[arg(long, default_value_t = false)]
+        engine_timing: bool,
+        /// Simulated inter-keystroke interval in milliseconds for `--engine-timing`.
+        #[arg(long, default_value_t = 85)]
+        key_interval_ms: u64,
+        /// Simulated delay (ms) between the last letter and Space commit for `--engine-timing`.
+        #[arg(long, default_value_t = 120)]
+        space_delay_ms: u64,
+        /// Maximum number of cases evaluated in `--engine-timing` (0 = all).
+        #[arg(long, default_value_t = 120)]
+        max_cases: usize,
+        /// In `--engine-timing`, continue polling after the first non-empty async result
+        /// (simulates fixed Tier-2 Swift polling vs legacy stop-on-first-poll).
+        #[arg(long, default_value_t = false)]
+        swift_continue_poll: bool,
+        /// Optional path (in local temp dir) to dump strictly numerical candidate features from
+        /// the earlier training split of `--replay` for offline listwise fusion weight fitting
+        /// (`RFC-64` M2.3).
+        #[arg(long)]
+        dump_train_features: Option<PathBuf>,
     },
 }
 
@@ -699,7 +743,23 @@ fn main() -> Result<()> {
             beam_width,
             incremental,
             external_reranker,
+            tuning,
+            attribution,
+            replay,
+            replay_db,
+            replay_eval_tail,
+            engine_timing,
+            key_interval_ms,
+            space_delay_ms,
+            max_cases,
+            swift_continue_poll,
+            dump_train_features,
         } => {
+            let tuning_cfg = if let Some(tp) = tuning.as_deref() {
+                chime_core::TuningConfig::load_from_path(tp)?
+            } else {
+                chime_core::TuningConfig::load_from_env()
+            };
             let tier2_opt = tier2.as_deref().map(|dir| {
                 (
                     dir,
@@ -711,23 +771,126 @@ fn main() -> Result<()> {
                     },
                 )
             });
-            run_large_bench(
-                &mut stdout,
-                &tsv,
-                dict.as_deref(),
-                &pack,
-                neural.as_deref(),
-                tier2_opt,
-                failures_out.as_deref(),
-                dump_cands.as_deref(),
-                entities.as_deref(),
-                record.as_deref(),
-                &tag,
-                route_a,
-                beam_width,
-                incremental,
-                external_reranker.as_deref(),
-            )?;
+            if engine_timing {
+                let mut base_lex = if let Some(dp) = dict.as_deref() {
+                    let mut lex = Lexicon::with_core_grammar();
+                    lex.mount_compiled_mmap(dp)?;
+                    lex
+                } else {
+                    build_comprehensive_lexicon("", None, 25)
+                };
+                let lora_specs = mount_cli_packs(&pack, &mut base_lex)?;
+                let mut cases: Vec<bench_extra::TimingCase> = Vec::new();
+                if replay {
+                    let db_path = replay_db
+                        .unwrap_or_else(|| default_app_support_dir().join("user_store.db"));
+                    let samples = bench_extra::load_sanitized_replay_samples(&db_path)?;
+                    let start = if replay_eval_tail == 0 || replay_eval_tail >= samples.len() {
+                        0
+                    } else {
+                        samples.len() - replay_eval_tail
+                    };
+                    for (s, _) in &samples[start..] {
+                        cases.push(bench_extra::TimingCase {
+                            app_bundle_id: s.app_bundle_id.clone(),
+                            left_context: s.left_context.clone(),
+                            keys: s.raw_keys.clone(),
+                            expected_alts: vec![s.committed_surface.clone()],
+                        });
+                    }
+                } else {
+                    let tsv_path = tsv
+                        .as_deref()
+                        .context("benchmark TSV path is required unless `--replay` is specified")?;
+                    let raw_tsv = fs::read_to_string(tsv_path)?;
+                    for raw_line in raw_tsv.lines() {
+                        let line = raw_line.trim_end_matches('\r');
+                        if line.is_empty()
+                            || line.starts_with('#')
+                            || line.starts_with("category\t")
+                        {
+                            continue;
+                        }
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        if cols.len() >= 6 && cols[1].trim() == "full" {
+                            cases.push(bench_extra::TimingCase {
+                                app_bundle_id: cols[2].trim().to_string(),
+                                left_context: cols[3].trim().to_string(),
+                                keys: cols[4].trim().to_string(),
+                                expected_alts: cols[5]
+                                    .split('|')
+                                    .map(|s| s.trim().to_string())
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+                if max_cases > 0 && cases.len() > max_cases {
+                    cases.truncate(max_cases);
+                }
+                bench_extra::run_engine_timing_bench(
+                    &mut stdout,
+                    &cases,
+                    base_lex,
+                    lora_specs,
+                    neural.as_deref(),
+                    tier2_opt,
+                    &tuning_cfg,
+                    key_interval_ms,
+                    space_delay_ms,
+                    !swift_continue_poll,
+                )?;
+            } else if replay {
+                let db_path =
+                    replay_db.unwrap_or_else(|| default_app_support_dir().join("user_store.db"));
+                let mut base_lex = if let Some(dp) = dict.as_deref() {
+                    let mut lex = Lexicon::with_core_grammar();
+                    lex.mount_compiled_mmap(dp)?;
+                    lex
+                } else {
+                    build_comprehensive_lexicon("", None, 25)
+                };
+                let lora_specs = mount_cli_packs(&pack, &mut base_lex)?;
+                bench_extra::run_personal_replay(
+                    &mut stdout,
+                    &db_path,
+                    replay_eval_tail,
+                    &base_lex,
+                    &lora_specs,
+                    neural.as_deref(),
+                    tier2_opt,
+                    route_a,
+                    beam_width,
+                    &tuning_cfg,
+                    attribution.as_deref(),
+                    dump_train_features.as_deref(),
+                    record.as_deref(),
+                    &tag,
+                )?;
+            } else {
+                let tsv_path = tsv
+                    .as_deref()
+                    .context("benchmark TSV path is required unless `--replay` is specified")?;
+                run_large_bench(
+                    &mut stdout,
+                    tsv_path,
+                    dict.as_deref(),
+                    &pack,
+                    neural.as_deref(),
+                    tier2_opt,
+                    failures_out.as_deref(),
+                    dump_cands.as_deref(),
+                    attribution.as_deref(),
+                    entities.as_deref(),
+                    record.as_deref(),
+                    &tag,
+                    route_a,
+                    beam_width,
+                    incremental,
+                    external_reranker.as_deref(),
+                    &tuning_cfg,
+                )?;
+            }
         }
     }
     Ok(())
@@ -1704,6 +1867,7 @@ fn run_large_bench(
     tier2_spec: Option<(&Path, chime_neural::Tier2Config)>,
     failures_out: Option<&Path>,
     dump_cands_out: Option<&Path>,
+    attribution_out: Option<&Path>,
     entities_path: Option<&Path>,
     record_path: Option<&Path>,
     tag: &str,
@@ -1711,6 +1875,7 @@ fn run_large_bench(
     beam_width: usize,
     incremental: bool,
     external_reranker_cmd: Option<&str>,
+    tuning: &chime_core::TuningConfig,
 ) -> Result<()> {
     let raw_tsv = fs::read_to_string(tsv_path)
         .with_context(|| format!("failed to read benchmark TSV {}", tsv_path.display()))?;
@@ -1727,6 +1892,8 @@ fn run_large_bench(
     let mut route_a_slm = if route_a {
         let np = neural_path.context("--route-a requires --neural <model_dir>")?;
         let mut slm = chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?;
+        slm.set_beam_config(tuning.beam);
+        slm.set_channel_config(tuning.channel);
         if let Some((t2_dir, t2_cfg)) = tier2_spec {
             slm.attach_tier2(t2_dir, t2_cfg)?;
         }
@@ -1792,6 +1959,7 @@ fn run_large_bench(
     let mut failure_lines =
         String::from("category\tscheme\tleft_ctx\tkeys\texpected\tfound_rank\ttop5_candidates\n");
     let mut dump_lines: Vec<String> = Vec::new();
+    let mut attrib = bench_extra::AttributionSummary::default();
 
     let wall_t0 = Instant::now();
     for (line_no, raw_line) in raw_tsv.lines().enumerate() {
@@ -1802,7 +1970,7 @@ fn run_large_bench(
         let cols: Vec<&str> = line.split('\t').collect();
         anyhow::ensure!(
             cols.len() >= 6,
-            "invalid benchmark row at line {} (expected 6 tab-separated columns): {line}",
+            "invalid benchmark row at line {} (expected 6+ tab-separated columns): {line}",
             line_no + 1
         );
         let category = cols[0].trim();
@@ -1816,10 +1984,20 @@ fn run_large_bench(
         let left_ctx = cols[3].trim();
         let keys = cols[4].trim();
         let expected_alts: Vec<&str> = cols[5].split('|').map(str::trim).collect();
+        let row_fuzzy = cols
+            .get(6)
+            .map_or_else(chime_phonetics::FuzzyConfig::default, |spec| {
+                chime_phonetics::FuzzyConfig::from_bench_spec(spec)
+            });
 
         let t0 = Instant::now();
+        let mut attr_in_lattice = true;
+        let mut attr_stage1_rank: Option<usize> = None;
+        let mut attr_route_a_rank: Option<usize> = None;
+        let mut attr_tier2_esc = false;
+        let mut attr_tier2_rank: Option<usize> = None;
         let eval_owned: Vec<String> = if let Some(slm) = route_a_slm.as_mut() {
-            let fuzzy_cfg = chime_phonetics::FuzzyConfig::default();
+            let fuzzy_cfg = row_fuzzy;
             if incremental && scheme == ShuangpinScheme::Full && keys.len() >= 2 {
                 // Simulate realistic keystroke-by-keystroke typing matching live `ChimeEngine`:
                 // mid-syllable trailing consonants after a valid prefix stay on the <0.3 ms
@@ -1903,10 +2081,28 @@ fn run_large_bench(
                 touch_hints: &[],
             };
             let mut extra_items: Vec<(String, f32, bool)> = Vec::new();
+            let lex_cands_for_attr =
+                if attribution_out.is_some() || (keys.len() >= 2 && !is_single_syl_ctx) {
+                    let lc_all = decoder.decode(keys, &base_lex, &user_store, &stage1_ctx);
+                    if attribution_out.is_some() {
+                        let s1_full: Vec<&Candidate> = lc_all
+                            .iter()
+                            .filter(|c| c.consumed_bytes == keys.len())
+                            .collect();
+                        attr_stage1_rank = s1_full
+                            .iter()
+                            .position(|c| expected_alts.contains(&c.text.as_str()));
+                        attr_in_lattice = expected_alts
+                            .iter()
+                            .any(|e| slm.is_target_in_lattice(keys, e, scheme, fuzzy_cfg));
+                    }
+                    lc_all
+                } else {
+                    Vec::new()
+                };
             if keys.len() >= 2 && !is_single_syl_ctx {
-                let lex_cands = decoder.decode(keys, &base_lex, &user_store, &stage1_ctx);
-                let bm_cfg = chime_neural::BeamSearchConfig::default();
-                for lc in lex_cands {
+                let bm_cfg = tuning.beam;
+                for lc in lex_cands_for_attr {
                     if lc.consumed_bytes == keys.len()
                         && matches!(
                             lc.kind,
@@ -1918,9 +2114,10 @@ fn run_large_bench(
                     {
                         let (chan_cost, is_exact) = match lc.kind {
                             chime_decoder::MatchKind::Exact => (0.0, true),
-                            chime_decoder::MatchKind::Fuzzy => {
-                                (-(fuzzy_cfg.fuzzy_penalty + 0.85), false)
-                            }
+                            chime_decoder::MatchKind::Fuzzy => (
+                                -(fuzzy_cfg.fuzzy_penalty + tuning.channel.fuzzy_extra_cost),
+                                false,
+                            ),
                             _ => (bm_cfg.swap_channel_cost, false),
                         };
                         extra_items.push((lc.text, chan_cost, is_exact));
@@ -1939,7 +2136,7 @@ fn run_large_bench(
                 merged.extend(slm.prepare_dynamic_entities(&domain_hints));
                 merged
             };
-            let ncands = slm.decode_constrained_with_proposals_and_entities(
+            let mut ncands = slm.decode_constrained_with_proposals_and_entities_tier1_only(
                 left_ctx,
                 app,
                 keys,
@@ -1951,6 +2148,22 @@ fn run_large_bench(
                 &extra_items,
                 &combined_dyn_entities,
             );
+            if attribution_out.is_some() {
+                attr_route_a_rank = ncands
+                    .iter()
+                    .position(|c| expected_alts.contains(&c.text.as_str()));
+            }
+            let t2_applied = slm.rerank_with_tier2(left_ctx, keys, scheme, mode, &mut ncands);
+            if attribution_out.is_some() {
+                attr_tier2_esc = t2_applied;
+                attr_tier2_rank = if t2_applied {
+                    ncands
+                        .iter()
+                        .position(|c| expected_alts.contains(&c.text.as_str()))
+                } else {
+                    None
+                };
+            }
             if incremental && scheme == ShuangpinScheme::Full {
                 let kus = u64::try_from(final_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 keystroke_latencies.push(kus);
@@ -2005,7 +2218,7 @@ fn run_large_bench(
                 left_context: left_ctx,
                 app_bundle_id: app,
                 scheme,
-                fuzzy: chime_phonetics::FuzzyConfig::default(),
+                fuzzy: row_fuzzy,
                 pangu_spacing: true,
                 uppercase_triggers_english: true,
                 english_auto_correct: true,
@@ -2064,6 +2277,23 @@ fn run_large_bench(
         let found_pos = eval_pool
             .iter()
             .position(|cand| expected_alts.contains(cand));
+        if attribution_out.is_some() {
+            if route_a_slm.is_none() {
+                attr_stage1_rank = found_pos;
+                attr_in_lattice = found_pos.is_some();
+            }
+            attrib.record(
+                category,
+                keys,
+                cols[5].trim(),
+                attr_in_lattice,
+                attr_stage1_rank,
+                attr_route_a_rank,
+                attr_tier2_esc,
+                attr_tier2_rank,
+                found_pos,
+            );
+        }
         let rr = found_pos.map_or(0.0, |idx| 1.0 / ((idx + 1) as f64));
         let is_h1 = found_pos == Some(0);
         let is_h3 = found_pos.is_some_and(|idx| idx < 3);
@@ -2118,6 +2348,9 @@ fn run_large_bench(
             fs::create_dir_all(parent)?;
         }
         fs::write(d_path, dump_lines.join("\n") + "\n")?;
+    }
+    if let Some(a_path) = attribution_out {
+        attrib.write_tsv(a_path)?;
     }
 
     writeln!(
@@ -2208,6 +2441,9 @@ fn run_large_bench(
             out,
             "Tier-2 Reranker Escalations: {esc}/{tot_q} ({rate:.1}%)"
         )?;
+    }
+    if attribution_out.is_some() {
+        attrib.print_summary(out)?;
     }
     if let Some(rec_file) = record_path {
         if let Some(parent) = rec_file.parent() {

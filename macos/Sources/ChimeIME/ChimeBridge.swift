@@ -4,6 +4,17 @@ import Carbon
 import CChimeFFI
 import Foundation
 import InputMethodKit
+import os
+
+/// C-ABI wake trampoline called from the background Metal GPU worker thread as soon as an
+/// asynchronous Route-A, rerank, or ghost result is pushed (`clade:RFC-64` M4.2).
+private func chimeAsyncWakeTrampoline(_: UnsafeMutableRawPointer?) {
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+            ChimeEngineBridge.shared.handleAsyncWakeFromWorker()
+        }
+    }
+}
 
 /// Decoded candidate item returned across the narrow C-ABI boundary.
 public struct ChimeCandidate: Decodable, Sendable, Equatable {
@@ -469,6 +480,8 @@ public final class ChimeEngineBridge {
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
+    private let signposter = OSSignposter(subsystem: "app.tyrchen.chime", category: "IME")
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var slots: [ObjectIdentifier: ControllerSlot] = [:]
     private var pollTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     public var activeControllerKey: ObjectIdentifier?
@@ -496,6 +509,19 @@ public final class ChimeEngineBridge {
             bundleRes.withCString { resCStr in
                 chime_engine_new_with_dirs(supCStr, resCStr)
             }
+        }
+        if let handle = self.handle {
+            chime_register_async_wake_callback(handle, nil, chimeAsyncWakeTrampoline)
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical],
+                queue: .main
+            )
+            source.setEventHandler { [weak self] in
+                guard let self, let h = self.handle else { return }
+                chime_engine_memory_warning(h)
+            }
+            source.resume()
+            self.memoryPressureSource = source
         }
         if let cfg = self.getConfig() {
             self.cachedConfig = cfg
@@ -1181,10 +1207,16 @@ public final class ChimeEngineBridge {
         }
     }
 
-    public func syncSurroundingContext(controllerKey: ObjectIdentifier, leftContext: String) {
+    public func syncSurroundingContext(
+        controllerKey: ObjectIdentifier,
+        leftContext: String,
+        rightContext: String = ""
+    ) {
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
-        leftContext.withCString { cStr in
-            chime_sync_context(handle, slot.sessionId, cStr)
+        leftContext.withCString { leftPtr in
+            rightContext.withCString { rightPtr in
+                chime_sync_context_ex(handle, slot.sessionId, leftPtr, rightPtr)
+            }
         }
         refreshLiveContext(secureInput: false, force: false)
     }
@@ -1354,6 +1386,7 @@ public final class ChimeEngineBridge {
             return .unhandled
         }
 
+        let spState = signposter.beginInterval("processKey")
         let rawPtr = chime_process_key(
             handle,
             slot.sessionId,
@@ -1364,6 +1397,7 @@ public final class ChimeEngineBridge {
             secureInput
         )
         let resp = decodeAndFree(rawPtr)
+        signposter.endInterval("processKey", spState)
         inlineEnglishModeGlobal = resp.inline_english_mode
         syncMenuBarEnBadge()
         if !resp.candidates.isEmpty || (!resp.committed_text.isEmpty && resp.ghost_text.isEmpty) {
@@ -1391,6 +1425,8 @@ public final class ChimeEngineBridge {
         response: ChimeResponse,
         observedCaretRect: NSRect?
     ) {
+        let spState = signposter.beginInterval("updateCandidatePanel")
+        defer { signposter.endInterval("updateCandidatePanel", spState) }
         var caret = NSRect(x: 480, y: 360, width: 1, height: 18)
         if var slot = slots[controllerKey] {
             if let observedCaretRect {
@@ -1524,10 +1560,36 @@ public final class ChimeEngineBridge {
         return try? JSONDecoder().decode(UserSyncImportReport.self, from: respData)
     }
 
+    /// Immediately drains ready async results when woken by the GPU worker push callback
+    /// (`clade:RFC-64` M4.2), eliminating fixed polling jitter on the common path.
+    func handleAsyncWakeFromWorker() {
+        guard let handle, let key = activeControllerKey, let slot = slots[key], slot.sessionId != 0 else {
+            return
+        }
+        if let rawPtr = chime_poll_async_rerank(handle, slot.sessionId) {
+            let updated = decodeAndFree(rawPtr)
+            if !updated.candidates.isEmpty || !updated.ghost_text.isEmpty {
+                let spState = signposter.beginInterval("asyncPanelUpdate")
+                CandidatePanel.shared.update(
+                    response: updated,
+                    caretRect: slot.lastCaretRect,
+                    preservePosition: true
+                )
+                signposter.endInterval("asyncPanelUpdate", spState)
+            }
+            if !chime_has_pending_async_work(handle, slot.sessionId) {
+                pollTasks[key]?.cancel()
+                pollTasks[key] = nil
+            }
+        }
+    }
+
     private func scheduleAsyncRerankPoll(controllerKey: ObjectIdentifier, sessionId: UInt64) {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = Task { @MainActor [weak self] in
-            for delayMs in [15, 35, 55, 75, 100, 120, 150] {
+            // Low-frequency fallback safety net behind the GPU worker push-wake callback
+            // (`clade:RFC-64` M4.2): catches any rare coalesced wake across Phase-1 & Phase-2.
+            for delayMs in [60, 140, 220] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
                 guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {
@@ -1542,7 +1604,9 @@ public final class ChimeEngineBridge {
                             preservePosition: true
                         )
                     }
-                    return
+                    if !chime_has_pending_async_work(handle, sessionId) {
+                        return
+                    }
                 }
             }
         }

@@ -137,6 +137,9 @@ def evaluate_voice_gate(
     ascend_eval: List[dict],
     device: torch.device,
     out_json: Path | None = None,
+    max_fleurs_cer_pct: float = 8.0,
+    max_ascend_cer_pct: float = 15.0,
+    min_stream_stability_pct: float = 80.0,
 ) -> Dict[str, object]:
     """Runs the full 6-axis voice regression gate and optionally writes `gate_report.json`."""
     model.eval()
@@ -249,6 +252,9 @@ def evaluate_voice_gate(
         deliv_pass += int(ok)
         deliv_details.append({"name": pr["name"], "ok": ok, "out": out_s})
 
+    f_cer_ok = (not f_sub) or (f_cer <= max_fleurs_cer_pct)
+    a_cer_ok = (not a_sub) or (a_cer <= max_ascend_cer_pct)
+    stab_ok = (not s_pairs) or (stream_stab >= min_stream_stability_pct)
     report: Dict[str, object] = {
         "fleurs_cer_pct": round(f_cer, 2),
         "fleurs_punct_pct": round(f_punct, 1),
@@ -258,7 +264,19 @@ def evaluate_voice_gate(
         "bias_echo_hits": f"{echo_hits}/{echo_total}",
         "deliver_probes": f"{deliv_pass}/{len(DELIVER_GATE_PROBES)}",
         "deliver_details": deliv_details,
-        "gate_passed": (echo_hits == 0 and deliv_pass >= len(DELIVER_GATE_PROBES) - 1 and f_punct >= 95.0),
+        "thresholds": {
+            "max_fleurs_cer_pct": max_fleurs_cer_pct,
+            "max_ascend_cer_pct": max_ascend_cer_pct,
+            "min_stream_stability_pct": min_stream_stability_pct,
+        },
+        "gate_passed": (
+            echo_hits == 0
+            and deliv_pass >= len(DELIVER_GATE_PROBES) - 1
+            and f_punct >= 95.0
+            and f_cer_ok
+            and a_cer_ok
+            and stab_ok
+        ),
     }
     print(f"[VOICE_GATE_REPORT] {json.dumps(report, ensure_ascii=False)}", flush=True)
     if out_json is not None:

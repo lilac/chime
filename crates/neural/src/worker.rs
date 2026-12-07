@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -96,6 +96,9 @@ pub struct RouteAResult {
     pub candidates: Vec<NeuralBeamCandidate>,
     /// End-to-end elapsed time in milliseconds since `dispatched_at`.
     pub elapsed_ms: u64,
+    /// True when this result came from the Phase-2 Tier-2 reranker upgrade rather than Phase-1
+    /// Tier-1 Route A (`RFC-64 M0.7`).
+    pub is_tier2: bool,
 }
 
 /// Asynchronous post-commit neural ghost suggestion job (`SmartPunctHead` + `EagleGhostHead`),
@@ -136,11 +139,13 @@ enum ActorCmd {
         app_bundle_id: String,
         candidate_texts: Vec<String>,
         scoring_mode: ScoringMode,
+        deadline: Option<Instant>,
         reply_tx: Sender<Vec<f32>>,
     },
     MeanCharLogProb {
         left_context: String,
         candidate_texts: Vec<String>,
+        deadline: Option<Instant>,
         reply_tx: Sender<Vec<Option<f32>>>,
     },
     RouteADecode {
@@ -165,12 +170,20 @@ enum ActorCmd {
     ConfigureTier2 {
         model_dir: Option<PathBuf>,
         config: Tier2Config,
-        reply_tx: Sender<Result<bool, String>>,
+        reply_tx: Option<Sender<Result<bool, String>>>,
+    },
+    SetSearchConfig {
+        beam_cfg: crate::BeamSearchConfig,
+        channel_cfg: crate::ChannelConfig,
     },
 }
 
+/// Push-notification wake callback invoked by the GPU worker thread immediately upon emitting
+/// an asynchronous result so the host UI wakes without fixed polling latency (`clade:RFC-64` M4.2).
+pub type AsyncWakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe (`Send + Sync`) handle to the dedicated MLX Metal GPU actor thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AsyncRerankHandle {
     cmd_tx: Sender<ActorCmd>,
     result_rx: Receiver<RerankResult>,
@@ -183,6 +196,18 @@ pub struct AsyncRerankHandle {
     tier2_active: Arc<AtomicBool>,
     worker_busy: Arc<AtomicBool>,
     route_a_seq: Arc<AtomicU64>,
+    tier2_changed_top1: Arc<AtomicU64>,
+    wake_cb: Arc<Mutex<Option<AsyncWakeCallback>>>,
+}
+
+impl std::fmt::Debug for AsyncRerankHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncRerankHandle")
+            .field("lora_count", &self.lora_count)
+            .field("has_constrained_decoder", &self.has_constrained_decoder)
+            .field("has_neural_ghost", &self.has_neural_ghost)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsyncRerankHandle {
@@ -220,6 +245,10 @@ impl AsyncRerankHandle {
         let busy_flag = Arc::clone(&worker_busy);
         let route_a_seq = Arc::new(AtomicU64::new(0));
         let worker_route_a_seq = Arc::clone(&route_a_seq);
+        let tier2_changed_top1 = Arc::new(AtomicU64::new(0));
+        let worker_tier2_changed = Arc::clone(&tier2_changed_top1);
+        let wake_cb: Arc<Mutex<Option<AsyncWakeCallback>>> = Arc::new(Mutex::new(None));
+        let worker_wake_cb = Arc::clone(&wake_cb);
 
         std::thread::spawn(move || {
             let mut reranker = match SafetensorsReranker::load_dir_with_loras(&dir_owned, &loras) {
@@ -288,6 +317,8 @@ impl AsyncRerankHandle {
                         tier2_saved_spec: &mut tier2_saved_spec,
                         tier2_last_used: &mut tier2_last_used,
                         route_a_seq: &worker_route_a_seq,
+                        tier2_changed_top1: &worker_tier2_changed,
+                        wake_cb: &worker_wake_cb,
                     };
                     execute_actor_cmd(cmd, &mut ctx)
                 }));
@@ -317,7 +348,40 @@ impl AsyncRerankHandle {
             tier2_active,
             worker_busy,
             route_a_seq,
+            tier2_changed_top1,
+            wake_cb,
         })
+    }
+
+    /// Registers (or clears) a thread-safe push wakeup callback triggered whenever the GPU worker
+    /// publishes an asynchronous rerank, Route A, Tier-2, or ghost result (`clade:RFC-64` M4.2).
+    pub fn set_wake_callback(&self, cb: Option<AsyncWakeCallback>) {
+        if let Ok(mut guard) = self.wake_cb.lock() {
+            *guard = cb;
+        }
+    }
+
+    /// Returns the total number of times Phase-2 Tier-2 reranking changed the Top-1 candidate.
+    #[must_use]
+    pub fn tier2_changed_top1_count(&self) -> u64 {
+        self.tier2_changed_top1.load(Ordering::Relaxed)
+    }
+
+    /// Resets the worker's Tier-2 Top-1 change counter (used by benchmarks and diagnostics).
+    pub fn reset_tier2_counters(&self) {
+        self.tier2_changed_top1.store(0, Ordering::Relaxed);
+    }
+
+    /// Updates Route A [`BeamSearchConfig`] and [`ChannelConfig`] on the background GPU actor.
+    pub fn set_search_config(
+        &self,
+        beam_cfg: crate::BeamSearchConfig,
+        channel_cfg: crate::ChannelConfig,
+    ) {
+        let _ = self.cmd_tx.try_send(ActorCmd::SetSearchConfig {
+            beam_cfg,
+            channel_cfg,
+        });
     }
 
     /// Preempts any in-flight asynchronous Route A beam search immediately (called on commit,
@@ -373,12 +437,23 @@ impl AsyncRerankHandle {
             .send(ActorCmd::ConfigureTier2 {
                 model_dir: model_dir.map(Path::to_path_buf),
                 config,
-                reply_tx,
+                reply_tx: Some(reply_tx),
             })
             .map_err(|e| format!("worker channel closed: {e}"))?;
         reply_rx
             .recv()
             .map_err(|e| format!("tier2 reply channel closed: {e}"))?
+    }
+
+    /// Non-blocking fire-and-forget variant of [`Self::configure_tier2`] so UI / config reload
+    /// paths never block the main thread waiting on Tier-2 weight loading (`clade:RFC-64` M1.3 /
+    /// M4.2).
+    pub fn configure_tier2_async(&self, model_dir: Option<&Path>, config: Tier2Config) {
+        let _ = self.cmd_tx.try_send(ActorCmd::ConfigureTier2 {
+            model_dir: model_dir.map(Path::to_path_buf),
+            config,
+            reply_tx: None,
+        });
     }
 
     /// Returns `true` when an optional local Tier-2 reranker is currently mounted.
@@ -611,11 +686,13 @@ impl AsyncRerankHandle {
         timeout: Option<Duration>,
     ) -> Vec<f32> {
         let (reply_tx, reply_rx) = flume::bounded(1);
+        let deadline = timeout.map(|d| Instant::now() + d);
         let cmd = ActorCmd::Sync {
             left_context: left_context.to_string(),
             app_bundle_id: app_bundle_id.to_string(),
             candidate_texts: candidate_texts.to_vec(),
             scoring_mode,
+            deadline,
             reply_tx,
         };
         if let Some(dur) = timeout {
@@ -648,9 +725,11 @@ impl AsyncRerankHandle {
             return Vec::new();
         }
         let (reply_tx, reply_rx) = flume::bounded(1);
+        let deadline = timeout.map(|d| Instant::now() + d);
         let cmd = ActorCmd::MeanCharLogProb {
             left_context: left_context.to_string(),
             candidate_texts: candidate_texts.to_vec(),
+            deadline,
             reply_tx,
         };
         if let Some(dur) = timeout {
@@ -690,7 +769,7 @@ fn apply_configure_tier2(
     last_used: &mut Instant,
     model_dir: Option<&Path>,
     config: Tier2Config,
-    reply_tx: &Sender<Result<bool, String>>,
+    reply_tx: Option<&Sender<Result<bool, String>>>,
 ) {
     let res = if let Some(dir) = model_dir {
         match reranker.attach_tier2(dir, config) {
@@ -714,7 +793,9 @@ fn apply_configure_tier2(
         flag.store(false, Ordering::Relaxed);
         Ok(false)
     };
-    let _ = reply_tx.send(res);
+    if let Some(tx) = reply_tx {
+        let _ = tx.send(res);
+    }
 }
 
 fn run_route_a_request(
@@ -777,6 +858,17 @@ struct ActorStepCtx<'a> {
     tier2_saved_spec: &'a mut Option<(PathBuf, Tier2Config)>,
     tier2_last_used: &'a mut Instant,
     route_a_seq: &'a AtomicU64,
+    tier2_changed_top1: &'a AtomicU64,
+    wake_cb: &'a Mutex<Option<AsyncWakeCallback>>,
+}
+
+impl ActorStepCtx<'_> {
+    fn notify_wake(&self) {
+        let cb = self.wake_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
+        }
+    }
 }
 
 /// Coalesces burst keystroke commands in `queue` without ever dropping unrelated command classes:
@@ -819,6 +911,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
             | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => {}
         }
     }
@@ -846,6 +939,7 @@ fn coalesce_pending_cmds(queue: &mut VecDeque<ActorCmd>) {
             ActorCmd::Sync { .. }
             | ActorCmd::MeanCharLogProb { .. }
             | ActorCmd::ConfigureTier2 { .. }
+            | ActorCmd::SetSearchConfig { .. }
             | ActorCmd::TrimMemory => true,
         }
     });
@@ -901,7 +995,7 @@ fn recv_next_cmd(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_route_a_timed(
     session_id: u64,
     generation_id: u64,
@@ -953,12 +1047,19 @@ fn execute_route_a_timed(
     }
     if sync_reply_tx.send(out.clone()).is_err() {
         let elapsed_ms = u64::try_from(exec_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let _ = ctx.route_a_result_tx.try_send(RouteAResult {
-            session_id,
-            generation_id,
-            candidates: out.clone(),
-            elapsed_ms,
-        });
+        if ctx
+            .route_a_result_tx
+            .try_send(RouteAResult {
+                session_id,
+                generation_id,
+                candidates: out.clone(),
+                elapsed_ms,
+                is_tier2: false,
+            })
+            .is_ok()
+        {
+            ctx.notify_wake();
+        }
     }
     // Phase 2 (Two-Tier typing-pause debounce + lazy wake after idle unload): skip Tier-2
     // immediately if another command is already queued or arrives within 80 ms!
@@ -979,6 +1080,7 @@ fn execute_route_a_timed(
             false
         }
         Err(flume::RecvTimeoutError::Timeout) => {
+            let tier2_started_at = Instant::now();
             if !ctx.reranker.has_tier2()
                 && let Some((ref dir, cfg)) = *ctx.tier2_saved_spec
             {
@@ -994,14 +1096,26 @@ fn execute_route_a_timed(
                 &mut out,
             ) && out.first().map(|c| c.text.as_str()) != prev_top.as_deref()
             {
+                ctx.tier2_changed_top1.fetch_add(1, Ordering::Relaxed);
+                // Measure `elapsed_ms` from Tier-2 execution start (not `dispatched_at`) so the
+                // intentional 95..215 ms burst coalesce + 80 ms pause debounce never causes the
+                // anti-jitter freeze guard to discard Tier-2's upgrade (`clade:RFC-64` M1.1).
+                let _ = dispatched_at;
                 let elapsed_ms =
-                    u64::try_from(dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let _ = ctx.route_a_result_tx.try_send(RouteAResult {
-                    session_id,
-                    generation_id,
-                    candidates: out,
-                    elapsed_ms,
-                });
+                    u64::try_from(tier2_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if ctx
+                    .route_a_result_tx
+                    .try_send(RouteAResult {
+                        session_id,
+                        generation_id,
+                        candidates: out,
+                        elapsed_ms,
+                        is_tier2: true,
+                    })
+                    .is_ok()
+                {
+                    ctx.notify_wake();
+                }
             }
             false
         }
@@ -1026,14 +1140,21 @@ fn execute_rerank_job(
         return;
     }
     let elapsed_ms = u64::try_from(job.dispatched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = ctx.result_tx.try_send(RerankResult {
-        session_id: job.session_id,
-        generation_id: job.generation_id,
-        bonus_scores: bonuses,
-        elapsed_ms,
-    });
+    if ctx
+        .result_tx
+        .try_send(RerankResult {
+            session_id: job.session_id,
+            generation_id: job.generation_id,
+            bonus_scores: bonuses,
+            elapsed_ms,
+        })
+        .is_ok()
+    {
+        ctx.notify_wake();
+    }
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
     match cmd {
         ActorCmd::Async(job) => execute_rerank_job(&job, None, ctx),
@@ -1045,8 +1166,13 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
             app_bundle_id,
             candidate_texts,
             scoring_mode,
+            deadline,
             reply_tx,
         } => {
+            // Skip expired/disconnected caller requests immediately (`clade:RFC-64` M4.2).
+            if reply_tx.is_disconnected() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
             let bonuses = ctx.reranker.score_candidates_with_scoring_mode(
                 &left_context,
                 &app_bundle_id,
@@ -1058,8 +1184,12 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
         ActorCmd::MeanCharLogProb {
             left_context,
             candidate_texts,
+            deadline,
             reply_tx,
         } => {
+            if reply_tx.is_disconnected() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
             let scores = ctx
                 .reranker
                 .score_mean_char_logprob(&left_context, &candidate_texts);
@@ -1093,6 +1223,13 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
         ActorCmd::TrimMemory => {
             ctx.reranker.trim_memory();
         }
+        ActorCmd::SetSearchConfig {
+            beam_cfg,
+            channel_cfg,
+        } => {
+            ctx.reranker.set_beam_config(beam_cfg);
+            ctx.reranker.set_channel_config(channel_cfg);
+        }
         ActorCmd::Ghost(job) => {
             // Brief 60 ms pause debounce before firing lowest-priority post-commit ghost inference
             // so continuous multi-sentence typing skips wasted MLX work whenever the user begins
@@ -1112,12 +1249,16 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 &job.left_context,
                 job.enable_eagle,
                 job.enable_smart_punct,
-            ) {
-                let _ = ctx.ghost_result_tx.try_send(GhostResult {
+            ) && ctx
+                .ghost_result_tx
+                .try_send(GhostResult {
                     session_id: job.session_id,
                     generation_id: job.generation_id,
                     ghost_text,
-                });
+                })
+                .is_ok()
+            {
+                ctx.notify_wake();
             }
         }
         ActorCmd::ConfigureTier2 {
@@ -1132,7 +1273,7 @@ fn execute_actor_cmd(cmd: ActorCmd, ctx: &mut ActorStepCtx<'_>) -> bool {
                 ctx.tier2_last_used,
                 model_dir.as_deref(),
                 config,
-                &reply_tx,
+                reply_tx.as_ref(),
             );
         }
     }

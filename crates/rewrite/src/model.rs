@@ -16,13 +16,12 @@ use std::{
 };
 
 use chime_mlx::{
-    ByteLevelBpe, ChunkedKvCache, Embedding, Linear, LoraOverlay, QuantConfig, configure_metallib,
-    eval_batch, mlx_dim, take_tensor, transpose_2d,
+    ByteLevelBpe, ChunkedKvCache, Embedding, Linear, LoraOverlay, QuantConfig, Qwen3AttnConfig,
+    Qwen3Layer, configure_metallib, eval_batch, mlx_dim, take_tensor, transpose_2d,
 };
 use mlx_rs::{
     Array, Dtype as MlxDtype,
-    fast::{ScaledDotProductAttentionMask, rms_norm, rope, scaled_dot_product_attention},
-    nn::silu,
+    fast::rms_norm,
     ops::indexing::{TryIndexOp, argmax_axis},
     transforms::eval,
 };
@@ -470,25 +469,6 @@ fn extract_added_tokens(root: &serde_json::Value, special_map: &mut HashMap<Stri
     }
 }
 
-#[derive(Debug, Clone)]
-struct Qwen3Layer {
-    input_norm: Array,
-    qkv_proj: Linear,
-    q_bias: Option<Array>,
-    q_norm: Option<Array>,
-    k_bias: Option<Array>,
-    k_norm: Option<Array>,
-    v_bias: Option<Array>,
-    o_proj: Linear,
-    post_attn_norm: Array,
-    gate_up_proj: Linear,
-    down_proj: Linear,
-    q_lora: Vec<LoraOverlay>,
-    v_lora: Vec<LoraOverlay>,
-    o_lora: Vec<LoraOverlay>,
-    down_lora: Vec<LoraOverlay>,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct LoraCapabilities(u8);
 
@@ -573,7 +553,11 @@ fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>,
                 .unwrap_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN);
             (sc, LoraCapabilities::from_config(&cfg), margin)
         } else {
-            (1.0, LoraCapabilities::default(), DEFAULT_KEEP_EARLY_EXIT_MARGIN)
+            (
+                1.0,
+                LoraCapabilities::default(),
+                DEFAULT_KEEP_EARLY_EXIT_MARGIN,
+            )
         }
     };
     let tensors = Array::load_safetensors(&st_path)
@@ -620,96 +604,50 @@ fn take_optional_lora(
     Ok(vec![LoraOverlay { a_t, b_t_scaled }])
 }
 
-fn apply_bias_opt(x: Array, bias: Option<&Array>) -> Result<Array, RewriteError> {
-    match bias {
-        Some(b) => x.add(b).map_err(mlx_err),
-        None => Ok(x),
-    }
-}
-
-impl Qwen3Layer {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        lora_raw: &mut Option<RawLoraBundle>,
-        idx: usize,
-        qcfg: Option<QuantConfig>,
-    ) -> Result<Self, RewriteError> {
-        let p = format!("model.layers.{idx}");
-        let input_norm = take_tensor(raw, &format!("{p}.input_layernorm.weight"))?;
-        let q_proj = Linear::load(raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
-        let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
-        let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
-        let k_proj = Linear::load(raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
-        let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
-        let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
-        let v_proj = Linear::load(raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
-        let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
-        let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
-        let o_proj = Linear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
-        let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
-        let gate_proj = Linear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
-        let up_proj = Linear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
-        let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
-        let down_proj = Linear::load(raw, &format!("{p}.mlp.down_proj"), qcfg)?;
-        let q_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.q_proj"))?;
-        let v_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.v_proj"))?;
-        let o_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.o_proj"))?;
-        let down_lora = take_optional_lora(lora_raw, &format!("{p}.mlp.down_proj"))?;
-        Ok(Self {
-            input_norm,
-            qkv_proj,
-            q_bias,
-            q_norm,
-            k_bias,
-            k_norm,
-            v_bias,
-            o_proj,
-            post_attn_norm,
-            gate_up_proj,
-            down_proj,
-            q_lora,
-            v_lora,
-            o_lora,
-            down_lora,
-        })
-    }
-
-    fn forward_mlp(
-        &self,
-        after_attn: &Array,
-        inter_dim: i32,
-        eps: f32,
-    ) -> Result<Array, RewriteError> {
-        let post = rms_norm(after_attn, Some(&self.post_attn_norm), eps).map_err(mlx_err)?;
-        let gu = self.gate_up_proj.forward(&post)?;
-        let gate_raw = gu.try_index((.., .., ..inter_dim)).map_err(mlx_err)?;
-        let up = gu
-            .try_index((.., .., inter_dim..(inter_dim * 2)))
-            .map_err(mlx_err)?;
-        let gated = silu(&gate_raw)
-            .map_err(mlx_err)?
-            .multiply(&up)
-            .map_err(mlx_err)?;
-        let down = self
-            .down_proj
-            .forward_with_bias_and_loras(&gated, None, &self.down_lora)?;
-        after_attn.add(&down).map_err(mlx_err)
-    }
-
-    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        self.qkv_proj.collect_arrays(out);
-        self.gate_up_proj.collect_arrays(out);
-        for lora in self
-            .q_lora
-            .iter()
-            .chain(self.v_lora.iter())
-            .chain(self.o_lora.iter())
-            .chain(self.down_lora.iter())
-        {
-            out.push(&lora.a_t);
-            out.push(&lora.b_t_scaled);
-        }
-    }
+fn load_qwen3_layer(
+    raw: &mut HashMap<String, Array>,
+    lora_raw: &mut Option<RawLoraBundle>,
+    idx: usize,
+    qcfg: Option<QuantConfig>,
+) -> Result<Qwen3Layer, RewriteError> {
+    let p = format!("model.layers.{idx}");
+    let input_norm = take_tensor(raw, &format!("{p}.input_layernorm.weight"))?;
+    let q_proj = Linear::load(raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
+    let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
+    let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
+    let k_proj = Linear::load(raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
+    let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
+    let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
+    let v_proj = Linear::load(raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
+    let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
+    let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
+    let o_proj = Linear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
+    let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
+    let gate_proj = Linear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
+    let up_proj = Linear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
+    let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
+    let down_proj = Linear::load(raw, &format!("{p}.mlp.down_proj"), qcfg)?;
+    let q_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.q_proj"))?;
+    let v_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.v_proj"))?;
+    let o_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.o_proj"))?;
+    let down_lora = take_optional_lora(lora_raw, &format!("{p}.mlp.down_proj"))?;
+    Ok(Qwen3Layer {
+        input_norm,
+        qkv_proj,
+        q_bias,
+        q_norm,
+        k_bias,
+        k_norm,
+        v_bias,
+        o_proj,
+        post_attn_norm,
+        gate_up_proj,
+        down_proj,
+        q_lora,
+        v_lora,
+        o_lora,
+        down_lora,
+    })
 }
 
 /// Decision emitted by [`Qwen3RewriteModel::run_voice_self_repair_gate`].
@@ -830,7 +768,7 @@ impl Qwen3RewriteModel {
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for idx in 0..config.num_hidden_layers {
-            layers.push(Qwen3Layer::load(&mut raw, &mut lora_raw, idx, qcfg)?);
+            layers.push(load_qwen3_layer(&mut raw, &mut lora_raw, idx, qcfg)?);
         }
 
         // Single batched Metal eval across all fused projections and optional LoRA overlays.
@@ -956,9 +894,12 @@ impl Qwen3RewriteModel {
         if let (Some(kid), Some(pid), Some(cid)) = (keep_id, polish_id, cancel_id)
             && let Ok(flat) = first_logits.reshape(&[-1])
             && let (Ok(ka), Ok(pa), Ok(ca)) = (
-                flat.try_index(kid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
-                flat.try_index(pid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
-                flat.try_index(cid).and_then(|a| a.as_dtype(MlxDtype::Float32)),
+                flat.try_index(kid)
+                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
+                flat.try_index(pid)
+                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
+                flat.try_index(cid)
+                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
             )
             && eval([&ka, &pa, &ca]).is_ok()
         {
@@ -1022,7 +963,8 @@ impl Qwen3RewriteModel {
             .map_err(|_| RewriteError::Mlx("argmax token id exceeded i32".into()))?;
         let ttft_ms = elapsed_ms_u64(start);
 
-        let (early_decision, first_tok) = self.calibrate_token0_early_exit(&first_logits, first_tok);
+        let (early_decision, first_tok) =
+            self.calibrate_token0_early_exit(&first_logits, first_tok);
         if let Some(dec) = early_decision {
             self.save_prefix_cache(&prompt_ids, caches);
             return Ok((dec, ttft_ms, ttft_ms));
@@ -1099,7 +1041,8 @@ impl Qwen3RewriteModel {
         // 1. `Rewrite-LoRA` stays strictly in-distribution (flight-recorder #760 proved appending
         //    untrained `Preferred domain spellings:` lines corrupted English time repair), and
         // 2. The system-prompt KV prefix cache stays 100% warm across consecutive utterances.
-        // Entity spelling grounding runs deterministically in `PhoneticMemoryIndex` / `PackDictRag`.
+        // Entity spelling grounding runs deterministically in `PhoneticMemoryIndex` /
+        // `PackDictRag`.
         let instruction = crate::prompt::VOICE_SELF_REPAIR_INSTRUCTION;
         let payload = crate::prompt::format_voice_self_repair_input(draft, prev_commit);
         let prompt = build_qwen3_chatml_prompt(&payload, instruction, &[]);
@@ -1608,7 +1551,9 @@ impl Qwen3RewriteModel {
 
             let preds = self.forward_tokens_argmax_seq(&batch, caches)?;
             if preds.len() != batch.len() {
-                return Err(RewriteError::Mlx("speculative argmax length mismatch".into()));
+                return Err(RewriteError::Mlx(
+                    "speculative argmax length mismatch".into(),
+                ));
             }
 
             let mut accepted = 0usize;
@@ -1764,12 +1709,14 @@ impl Qwen3RewriteModel {
         let head_dim = mlx_dim("head_dim", self.config.effective_head_dim())?;
         let inter_dim = mlx_dim("intermediate_size", self.config.intermediate_size)?;
 
-        let q_out_dim = n_heads * head_dim;
-        let kv_out_dim = n_kv * head_dim;
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let eps = self.config.rms_norm_eps;
-        let rope_theta = self.config.rope_theta;
+        let attn_cfg = Qwen3AttnConfig {
+            n_heads,
+            n_kv_heads: n_kv,
+            head_dim,
+            inter_size: inter_dim,
+            eps: self.config.rms_norm_eps,
+            rope_theta: self.config.rope_theta,
+        };
 
         let mut hidden = self
             .embed_tokens
@@ -1777,77 +1724,7 @@ impl Qwen3RewriteModel {
 
         for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
             let offset = cache.offset();
-            let normed = rms_norm(&hidden, Some(&layer.input_norm), eps).map_err(mlx_err)?;
-            let qkv = layer.qkv_proj.forward(&normed)?;
-
-            let q_end = q_out_dim;
-            let k_end = q_end + kv_out_dim;
-            let v_end = k_end + kv_out_dim;
-
-            let q_lin = apply_bias_opt(
-                Linear::apply_loras(
-                    qkv.try_index((.., .., ..q_end)).map_err(mlx_err)?,
-                    &normed,
-                    &layer.q_lora,
-                )?,
-                layer.q_bias.as_ref(),
-            )?;
-            let k_lin = apply_bias_opt(
-                qkv.try_index((.., .., q_end..k_end)).map_err(mlx_err)?,
-                layer.k_bias.as_ref(),
-            )?;
-            let v_lin = apply_bias_opt(
-                Linear::apply_loras(
-                    qkv.try_index((.., .., k_end..v_end)).map_err(mlx_err)?,
-                    &normed,
-                    &layer.v_lora,
-                )?,
-                layer.v_bias.as_ref(),
-            )?;
-
-            let mut q_reshaped = q_lin
-                .reshape(&[1, step_len, n_heads, head_dim])
-                .map_err(mlx_err)?;
-            if let Some(qn) = &layer.q_norm {
-                q_reshaped = rms_norm(&q_reshaped, Some(qn), eps).map_err(mlx_err)?;
-            }
-            let q_heads = q_reshaped.transpose_axes(&[0, 2, 1, 3]).map_err(mlx_err)?;
-
-            let mut k_reshaped = k_lin
-                .reshape(&[1, step_len, n_kv, head_dim])
-                .map_err(mlx_err)?;
-            if let Some(kn) = &layer.k_norm {
-                k_reshaped = rms_norm(&k_reshaped, Some(kn), eps).map_err(mlx_err)?;
-            }
-            let k_heads = k_reshaped.transpose_axes(&[0, 2, 1, 3]).map_err(mlx_err)?;
-
-            let v_heads = v_lin
-                .reshape(&[1, step_len, n_kv, head_dim])
-                .map_err(mlx_err)?
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(mlx_err)?;
-
-            let q_rope =
-                rope(&q_heads, head_dim, false, rope_theta, 1.0, offset, None).map_err(mlx_err)?;
-            let k_rope =
-                rope(&k_heads, head_dim, false, rope_theta, 1.0, offset, None).map_err(mlx_err)?;
-
-            let (k_full, v_full) = cache.update_and_fetch(&k_rope, &v_heads)?;
-
-            let mask = (step_len > 1).then_some(ScaledDotProductAttentionMask::Causal);
-            let attn = scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, mask, None)
-                .map_err(mlx_err)?;
-            let attn_flat = attn
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(mlx_err)?
-                .reshape(&[1, step_len, q_out_dim])
-                .map_err(mlx_err)?;
-            let attn_proj =
-                layer
-                    .o_proj
-                    .forward_with_bias_and_loras(&attn_flat, None, &layer.o_lora)?;
-            let after_attn = hidden.add(&attn_proj).map_err(mlx_err)?;
-            hidden = layer.forward_mlp(&after_attn, inter_dim, eps)?;
+            hidden = layer.forward_causal_cached(&hidden, &attn_cfg, offset, cache)?;
         }
 
         Ok((hidden, step_len))
@@ -2527,12 +2404,10 @@ mod tests {
             return;
         };
         let prompt = build_qwen3_chatml_prompt("rough draft", "polish this", &[]);
-        let ar = model.generate_prompt_stream(
-            &prompt,
-            "rough draft",
-            &SamplingConfig::greedy(),
-            |_| true,
-        );
+        let ar =
+            model.generate_prompt_stream(&prompt, "rough draft", &SamplingConfig::greedy(), |_| {
+                true
+            });
         let spec = model.generate_prompt_speculative_greedy(&prompt, "rough draft", 32);
         assert!(ar.is_ok() && spec.is_ok());
         if let (Ok(a), Ok(s)) = (ar, spec) {
@@ -2544,7 +2419,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local installed Qwen3-1.7B-Instruct 4-bit weights for live Apple Silicon Metal benchmark"]
+    #[ignore = "requires local installed Qwen3-1.7B-Instruct 4-bit weights for live Apple Silicon \
+                Metal benchmark"]
     #[allow(clippy::cast_precision_loss)]
     fn benchmark_speculative_vs_autoregressive_live_qwen3_17b() {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -2556,15 +2432,21 @@ mod tests {
         let Ok(model) = Qwen3RewriteModel::load(&dir) else {
             return;
         };
-        let polish_inst = "Clean up this speech transcript into natural written text: remove hesitation fillers (呃/嗯) and stutters (like 测测试集 -> 测试集), fix obvious spoken self-corrections, preserve ALL factual clauses and meaning verbatim, and apply clean punctuation. Output ONLY the cleaned text.";
+        let polish_inst = "Clean up this speech transcript into natural written text: remove \
+                           hesitation fillers (呃/嗯) and stutters (like 测测试集 -> 测试集), fix \
+                           obvious spoken self-corrections, preserve ALL factual clauses and \
+                           meaning verbatim, and apply clean punctuation. Output ONLY the cleaned \
+                           text.";
         let cases: &[(&str, &str)] = &[
             (
                 "ID871_stutter",
-                "你也可以尝试着通过这些数据，思考如何生成足够大的测测试集，然后来进一步的去训练和优化输入法。你可以好好想一想，就接下来还有哪些突破点。",
+                "你也可以尝试着通过这些数据，思考如何生成足够大的测测试集，\
+                 然后来进一步的去训练和优化输入法。你可以好好想一想，就接下来还有哪些突破点。",
             ),
             (
                 "ID864_filler_rfc",
-                "你可以把几种做法的 trade-off 都写到 RFC 里面，然后呃，最终就用最便宜的，也就 S3 的这个方案吧。",
+                "你可以把几种做法的 trade-off 都写到 RFC 里面，然后呃，最终就用最便宜的，也就 S3 \
+                 的这个方案吧。",
             ),
             (
                 "ID855_bilingual",
@@ -2601,7 +2483,8 @@ mod tests {
             total_ar_ms += ar.total_ms;
             total_spec_ms += spec.total_ms;
             eprintln!(
-                "[{name}] toks={} | AR={}ms (ttft={}ms) | SPEC={}ms (ttft={}ms) | speedup={:.2}x | exact={}\n  OUT: {}",
+                "[{name}] toks={} | AR={}ms (ttft={}ms) | SPEC={}ms (ttft={}ms) | speedup={:.2}x \
+                 | exact={}\n  OUT: {}",
                 spec.tokens_generated,
                 ar.total_ms,
                 ar.ttft_ms,
@@ -2611,10 +2494,7 @@ mod tests {
                 ar.raw_text == spec.raw_text,
                 spec.final_text
             );
-            assert_eq!(
-                ar.raw_text, spec.raw_text,
-                "bit-exact mismatch on {name}"
-            );
+            assert_eq!(ar.raw_text, spec.raw_text, "bit-exact mismatch on {name}");
         }
         eprintln!(
             "=== TOTAL ({} cases): AR={}ms vs SPEC={}ms | overall speedup={:.2}x ===",

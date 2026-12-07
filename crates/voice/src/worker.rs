@@ -6,7 +6,6 @@
 //! - Consecutive dictations within the warm window reuse resident weights with ~0 ms load time.
 
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
@@ -36,10 +35,109 @@ use crate::{
         HostMsg, InboundHostFrame, VoiceDebugTrace, WorkerMsg, read_host_frame, write_json_frame,
     },
     vad::{CausalMelVad, discover_vad_model_path},
+    worker_guards::{
+        APPEND_PREFIX, DeliverAction, REPLACE_PREFIX, REWRITE_PREFIX,
+        build_deliver_system_prompt_with_rag, count_dedup_substantive_chars,
+        has_appended_prev_leak, is_severe_append_truncation, is_valid_rewrite_action,
+        parse_deliver_output, repair_doubled_char_hallucination, should_allow_noop,
+    },
 };
 
 /// Default idle warm-residency timeout (`120` seconds) before the worker exits to reclaim RAM.
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 120;
+
+/// Cumulative Pass-2 decision-path counters recorded into every flight-recorder `stage_trace`
+/// (`clade:RFC-64` M0.7).
+struct Pass2DecisionCounters {
+    keep: AtomicU64,
+    repair: AtomicU64,
+    replace_prev: AtomicU64,
+    noop: AtomicU64,
+    skipped_high_conf: AtomicU64,
+    skipped_unavailable: AtomicU64,
+    truncated_preflight: AtomicU64,
+    fallback_light_clean: AtomicU64,
+    other: AtomicU64,
+}
+
+static PASS2_DECISIONS: Pass2DecisionCounters = Pass2DecisionCounters {
+    keep: AtomicU64::new(0),
+    repair: AtomicU64::new(0),
+    replace_prev: AtomicU64::new(0),
+    noop: AtomicU64::new(0),
+    skipped_high_conf: AtomicU64::new(0),
+    skipped_unavailable: AtomicU64::new(0),
+    truncated_preflight: AtomicU64::new(0),
+    fallback_light_clean: AtomicU64::new(0),
+    other: AtomicU64::new(0),
+};
+
+fn record_pass2_decision(guard_reason: &str, replace_prev: bool, noop: bool) -> &'static str {
+    if guard_reason == "high_conf_skip_pass2" {
+        PASS2_DECISIONS
+            .skipped_high_conf
+            .fetch_add(1, Ordering::Relaxed);
+        "skipped_high_conf"
+    } else if guard_reason == "rewrite_backend_unavailable" {
+        PASS2_DECISIONS
+            .skipped_unavailable
+            .fetch_add(1, Ordering::Relaxed);
+        "skipped_unavailable"
+    } else if guard_reason == "preflight_token_budget_skip" {
+        PASS2_DECISIONS
+            .truncated_preflight
+            .fetch_add(1, Ordering::Relaxed);
+        "truncated_preflight"
+    } else if guard_reason == "stock_acoustic_light_clean_fallback" {
+        PASS2_DECISIONS
+            .fallback_light_clean
+            .fetch_add(1, Ordering::Relaxed);
+        "fallback_light_clean"
+    } else if noop {
+        PASS2_DECISIONS.noop.fetch_add(1, Ordering::Relaxed);
+        "noop"
+    } else if replace_prev {
+        PASS2_DECISIONS.replace_prev.fetch_add(1, Ordering::Relaxed);
+        "replace_prev"
+    } else if guard_reason.contains("keep") || guard_reason == "none" {
+        PASS2_DECISIONS.keep.fetch_add(1, Ordering::Relaxed);
+        "keep"
+    } else if guard_reason.contains("repair")
+        || guard_reason.contains("polish")
+        || guard_reason.contains("tagger")
+    {
+        PASS2_DECISIONS.repair.fetch_add(1, Ordering::Relaxed);
+        "repair"
+    } else {
+        PASS2_DECISIONS.other.fetch_add(1, Ordering::Relaxed);
+        "other"
+    }
+}
+
+fn snapshot_pass2_decisions() -> serde_json::Value {
+    let sc = crate::deliver_hygiene::scaffold_trigger_snapshot();
+    serde_json::json!({
+        "keep": PASS2_DECISIONS.keep.load(Ordering::Relaxed),
+        "repair": PASS2_DECISIONS.repair.load(Ordering::Relaxed),
+        "replace_prev": PASS2_DECISIONS.replace_prev.load(Ordering::Relaxed),
+        "noop": PASS2_DECISIONS.noop.load(Ordering::Relaxed),
+        "skipped_high_conf": PASS2_DECISIONS.skipped_high_conf.load(Ordering::Relaxed),
+        "skipped_unavailable": PASS2_DECISIONS.skipped_unavailable.load(Ordering::Relaxed),
+        "truncated_preflight": PASS2_DECISIONS.truncated_preflight.load(Ordering::Relaxed),
+        "fallback_light_clean": PASS2_DECISIONS.fallback_light_clean.load(Ordering::Relaxed),
+        "other": PASS2_DECISIONS.other.load(Ordering::Relaxed),
+        "scaffolds": {
+            "total_calls": sc.total_calls,
+            "alnum_codes": sc.alnum_codes,
+            "spoken_hyphen": sc.spoken_hyphen,
+            "filler_pairs": sc.filler_pairs,
+            "asymmetric_fillers": sc.asymmetric_fillers,
+            "ascii_fillers": sc.ascii_fillers,
+            "dangling_conj": sc.dangling_conj,
+            "double_punct": sc.double_punct,
+        }
+    })
+}
 /// Target frame period between incremental streaming preview decodes on short utterances (`< 6 s`,
 /// ~7.5 FPS smooth live text; lock-free `PreviewCancel` aborts immediately on `Fn` key-up).
 const STREAM_PREVIEW_INTERVAL: Duration = Duration::from_millis(130);
@@ -120,788 +218,6 @@ fn trailing_silence_samples_from_tail(pcm: &[f32]) -> usize {
         }
     }
     silent_frames * FRAME_SAMPLES
-}
-
-/// Exact ASCII prefixes for Chime Deliver Protocol v1 (MECE 3-action algebra) and Wave 4
-/// single-pass `[REPLACE]` backwards compatibility.
-const REPLACE_PREFIX: &str = "[REPLACE]";
-const APPEND_PREFIX: &str = "[APPEND]";
-const REWRITE_PREFIX: &str = "[REWRITE]";
-const NOOP_PREFIX: &str = "[NOOP]";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeliverAction<'a> {
-    Append(&'a str),
-    Rewrite(&'a str),
-    Noop,
-}
-
-/// Parses Pass 2 (`mode: deliver`) MECE 3-action output (`[APPEND]`, `[REWRITE]`, `[NOOP]`).
-///
-/// Safety invariant: when `allow_rewrite` is `false` (no `prev:` utterance was provided to the
-/// model), `[REWRITE]` is downgraded to `Append` so the host can never delete unrelated text.
-fn parse_deliver_output(raw: &str, allow_rewrite: bool) -> DeliverAction<'_> {
-    let trimmed = raw.trim();
-    if trimmed == NOOP_PREFIX || trimmed.starts_with(NOOP_PREFIX) {
-        return DeliverAction::Noop;
-    }
-    if let Some(rest) = trimmed.strip_prefix(REWRITE_PREFIX) {
-        let body = rest.trim_start();
-        if allow_rewrite {
-            return DeliverAction::Rewrite(body);
-        }
-        return DeliverAction::Append(body);
-    }
-    if let Some(rest) = trimmed.strip_prefix(APPEND_PREFIX) {
-        return DeliverAction::Append(rest.trim_start());
-    }
-    if let Some(rest) = trimmed.strip_prefix(REPLACE_PREFIX) {
-        let body = rest.trim_start();
-        if allow_rewrite {
-            return DeliverAction::Rewrite(body);
-        }
-        return DeliverAction::Append(body);
-    }
-    // Malformed / BPE-truncated action prefixes anchored at index 0 (flight-recorder #74:
-    // `[APP]app的话...` when `[APPEND]` collided with leading `app`). Strip them cleanly so
-    // literal protocol brackets can never leak onto the user's screen.
-    if trimmed == "[NOOP" {
-        return DeliverAction::Noop;
-    }
-    for bad_rewrite in ["[REW]", "[REWR]", "[REPL]", "[REWRITE "] {
-        if let Some(rest) = trimmed.strip_prefix(bad_rewrite) {
-            let body = rest.trim_start();
-            if allow_rewrite {
-                return DeliverAction::Rewrite(body);
-            }
-            return DeliverAction::Append(body);
-        }
-    }
-    for bad_append in ["[APP]", "[APEND]", "[APPEND "] {
-        if let Some(rest) = trimmed.strip_prefix(bad_append) {
-            return DeliverAction::Append(rest.trim_start());
-        }
-    }
-    DeliverAction::Append(trimmed)
-}
-
-/// Builds the exact Pass 2 (`mode: deliver`) system prompt mirrored token-for-token with
-/// `tools/train_asr_wave5_deliver.py::build_deliver_prompt_text`, optionally prepending lifetime
-/// personal entities retrieved via `< 0.5 ms` Phonetic RAG (`Pass 1 -> Pass 2`).
-/// Builds the Pass 2 `mode: deliver` system prompt strictly from unified phonetic RAG hits
-/// (covering CJK, ASCII/alphanumeric, `.imepack` dictionaries, and active-screen entities through
-/// one single `PhoneticMemoryIndex` retrieval path — never injecting unfiltered global terms).
-fn build_deliver_system_prompt_with_rag(rag_terms: &[String], prev_commit: &str) -> String {
-    let mut lines = Vec::with_capacity(3);
-    lines.push("mode: deliver".to_string());
-
-    let mut merged: Vec<&str> = Vec::with_capacity(rag_terms.len());
-    for t in rag_terms {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() && !merged.contains(&trimmed) {
-            merged.push(trimmed);
-            if merged.len() >= 14 {
-                break;
-            }
-        }
-    }
-    if !merged.is_empty() {
-        let terms_line = merged.join(", ");
-        if terms_line.chars().count() <= 220 {
-            lines.push(format!("terms: {terms_line}"));
-        }
-    }
-    let prev = prev_commit.trim();
-    if !prev.is_empty() {
-        lines.push(format!("prev: {prev}"));
-    }
-    lines.join("\n")
-}
-
-/// Counts substantive content characters (excluding hesitation fillers and punctuation) for
-/// anti-truncation and anti-swallow guards.
-/// Counts substantive characters after deduplicating repeated identical clauses/words (e.g.
-/// `而写一个 postmodern，postmodern，postmodern。` -> `而写一个 postmodern`), so legitimate
-/// stutter cleanup by Pass 2 is never misclassified as truncation (#135).
-fn count_dedup_substantive_chars(text: &str) -> usize {
-    let mut seen: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for clause in text.split(|c: char| {
-        matches!(
-            c,
-            '，' | '。' | '！' | '？' | '、' | '；' | ',' | '.' | '!' | '?' | ';'
-        )
-    }) {
-        let norm: String = clause
-            .trim()
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if norm.is_empty() {
-            continue;
-        }
-        // Skip exact duplicate clauses or standalone trailing echoes of an already-seen token.
-        let is_repeat = seen.iter().any(|prev| {
-            prev == &norm
-                || (norm.chars().count() >= 2
-                    && prev
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|tok| tok == norm))
-        });
-        if !is_repeat {
-            total += count_substantive_chars(clause);
-            seen.push(norm);
-        }
-    }
-    total
-}
-
-fn count_substantive_chars(text: &str) -> usize {
-    text.chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '，' | '。'
-                        | '！'
-                        | '？'
-                        | '、'
-                        | '；'
-                        | '：'
-                        | '…'
-                        | ','
-                        | '.'
-                        | '!'
-                        | '?'
-                        | ';'
-                        | ':'
-                        | '呃'
-                        | '嗯'
-                        | '啊'
-                        | '哦'
-                        | '噢'
-                        | '哎'
-                        | '唉'
-                        | '哼'
-                )
-        })
-        .count()
-}
-
-/// First-principles safety guard against Pass 2 or `Rewrite-LoRA` swallowing a meaningful utterance
-/// with `[NOOP]` / `CANCEL`.
-///
-/// Lifetime flight-recorder audit (`N=763` real dictations): model-predicted semantic `[NOOP]` had
-/// `0/15` (`0.0%`) precision and `15/15` (`100%`) false positives on normal sentences (`大样。`,
-/// `No.`, `还是先不做了。`, `那这些可以都删掉了。`, `在听写这块。`), while macOS users already have
-/// deterministic `Esc` (abort) and `Cmd+Z` (undo).
-///
-/// Therefore semantic `[NOOP]`/`CANCEL` is abolished: empty discard is ONLY permitted when `draft`
-/// contains **0** substantive characters (empty, pure punctuation, or pure hesitation fillers
-/// `呃`/`嗯`/`啊`/`哦`/`额`/`um`/`uh`/`hmm`).
-fn should_allow_noop(draft: &str) -> bool {
-    const EN_FILLERS: &[&str] = &["um", "uh", "hmm", "hm", "er", "ah", "eh", "mm"];
-    let trimmed = draft.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped_zh = trimmed.replace("那个", "").replace('额', "");
-    if count_substantive_chars(&stripped_zh) == 0 {
-        return true;
-    }
-    // Also allow pure English hesitation utterances (`"um, uh..."`) with no real words.
-    let ascii_words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| !w.is_empty())
-        .collect();
-    !ascii_words.is_empty()
-        && !stripped_zh
-            .chars()
-            .any(|c| !c.is_ascii() && c.is_alphanumeric())
-        && ascii_words.iter().all(|w| EN_FILLERS.contains(w))
-}
-
-/// Returns `true` when `draft` contains an explicit mid-sentence self-correction (`不对` /
-/// `说错了` / `应该是` / `改成` / `换成`) followed by `>= 4` substantive replacement chars (e.g.
-/// flight-recorder #29: `...吞数字，那接下来我会，呃，不对，呃，我不知道它会不会吞，呃，文字。`),
-/// yet Pass 2 kept the pre-correction clause and prematurely hit EOS before the correction tail.
-fn dropped_self_correction_tail(draft: &str, body: &str) -> bool {
-    const SELF_CORRECTION_CUES: &[&str] = &["不对", "说错了", "写错了", "应该是", "改成", "换成"];
-    let Some(cue_end) = SELF_CORRECTION_CUES
-        .iter()
-        .filter_map(|cue| draft.rfind(cue).map(|pos| pos + cue.len()))
-        .max()
-    else {
-        return false;
-    };
-    let post_chars: Vec<char> = draft[cue_end..]
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '，' | '。'
-                        | '！'
-                        | '？'
-                        | '、'
-                        | ','
-                        | '.'
-                        | '!'
-                        | '?'
-                        | '呃'
-                        | '嗯'
-                        | '啊'
-                        | '吧'
-                        | '呢'
-                        | '嘛'
-                )
-        })
-        .collect();
-    if post_chars.len() < 4 {
-        return false;
-    }
-    let body_tail: String = body
-        .chars()
-        .rev()
-        .take(post_chars.len().saturating_add(16))
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let tail_window: &[char] = &post_chars[post_chars.len().saturating_sub(4)..];
-    let tail_kept = tail_window
-        .iter()
-        .filter(|&&c| body_tail.contains(c))
-        .count();
-    if tail_kept.saturating_mul(100) < tail_window.len().saturating_mul(50) {
-        return true;
-    }
-    // Check contiguous final bigrams (`文字` / `吞文`) so a shared character from the
-    // pre-correction phrase (`数字` sharing `字`) cannot mask a swallowed self-correction tail.
-    // Skip when the final bigram is purely Chinese numerals that ITN legitimately rewrites to ASCII
-    // digits.
-    let is_zh_numeral = |c: char| "零一二两三四五六七八九十百千万点".contains(c);
-    let last_two: String = post_chars[post_chars.len() - 2..].iter().collect();
-    let prev_two: String = post_chars[post_chars.len() - 3..post_chars.len() - 1]
-        .iter()
-        .collect();
-    let last_is_numeral = last_two.chars().all(is_zh_numeral);
-    !last_is_numeral && !body_tail.contains(&last_two) && !body_tail.contains(&prev_two)
-}
-
-/// Permanent safety circuit breaker (#52): catches premature EOS right at a trailing hesitation
-/// (`...让 GPU 能够，呃，去干那些，有高价值的事情。` -> `...让 GPU 能够。`) where overall
-/// retention is high (`~88%`) yet the entire final substantive clause (`>= 6` content chars) was
-/// silently dropped. Explicitly exempts Mode-K spoken gloss endings (`骨头的骨、架子的架`,
-/// `工作的那个Work`) and numeral/ITN endings so native model polish is never blocked.
-fn dropped_trailing_clause(draft: &str, body: &str) -> bool {
-    const GLOSS_EXEMPT_CUES: &[&str] = &[
-        "的那个",
-        "那个",
-        "的骨",
-        "的架",
-        "的张",
-        "的李",
-        "的伟",
-        "的基",
-        "的座",
-        "的字",
-        "的帖",
-        "的贴",
-        "算了",
-        "不用了",
-        "没事",
-        "就是这样",
-        "对吧",
-        "好吧",
-    ];
-    let d_chars: Vec<char> = draft
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(
-                    c,
-                    '，' | '。'
-                        | '！'
-                        | '？'
-                        | '、'
-                        | ','
-                        | '.'
-                        | '!'
-                        | '?'
-                        | '呃'
-                        | '嗯'
-                        | '啊'
-                        | '吧'
-                        | '呢'
-                        | '嘛'
-                        | '呀'
-                        | '哦'
-                )
-        })
-        .collect();
-    let b_chars: Vec<char> = body
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(c, '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?')
-        })
-        .collect();
-    if d_chars.len() < 16 || b_chars.len() + 6 > d_chars.len() {
-        return false;
-    }
-    // Check if the trailing 18 chars of `draft` look like a Mode-K character/bilingual gloss
-    // (`X的Y，Z的W` or `工作的那个Work`), which Pass 2 is SUPPOSED to elide.
-    let draft_tail_str: String = draft
-        .chars()
-        .rev()
-        .take(20)
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let de_count = draft_tail_str.chars().filter(|&c| c == '的').count();
-    if de_count >= 2 || GLOSS_EXEMPT_CUES.iter().any(|c| draft_tail_str.contains(c)) {
-        return false;
-    }
-    let is_zh_numeral = |c: char| "零一二两三四五六七八九十百千万点".contains(c);
-    let last_two: String = d_chars[d_chars.len() - 2..].iter().collect();
-    let prev_two: String = d_chars[d_chars.len() - 3..d_chars.len() - 1]
-        .iter()
-        .collect();
-    let earlier_two: String = d_chars[d_chars.len() - 4..d_chars.len() - 2]
-        .iter()
-        .collect();
-    if last_two.chars().any(is_zh_numeral) || last_two.chars().any(|c| c.is_ascii_alphanumeric()) {
-        return false;
-    }
-    let body_tail: String = b_chars
-        .iter()
-        .rev()
-        .take(18)
-        .copied()
-        .collect::<Vec<char>>()
-        .into_iter()
-        .rev()
-        .collect();
-    !body_tail.contains(&last_two)
-        && !body_tail.contains(&prev_two)
-        && !body_tail.contains(&earlier_two)
-}
-
-/// Returns `true` when `seg` is a standalone Mode-K spoken spelling / character-gloss sentence
-/// (e.g. flight-recorder #73: `"骨架的，呃，那两个字是骨头的骨和架构的架。"` or
-/// `"骨头的骨，架子的架。"`) that Pass 2 is SUPPOSED to elide cleanly after disambiguating the
-/// target word in the preceding sentence.
-fn is_character_gloss_sentence(seg: &str) -> bool {
-    const EXPLICIT_GLOSS_MARKERS: &[&str] = &[
-        "那两个字是",
-        "这两个字是",
-        "那个字是",
-        "这个字是",
-        "那几个字是",
-        "这几个字是",
-        "怎么写",
-        "的那个",
-        "就是那个",
-        "不是那个",
-    ];
-    if EXPLICIT_GLOSS_MARKERS.iter().any(|m| seg.contains(m)) {
-        return true;
-    }
-    let sub_cnt = count_substantive_chars(seg);
-    if sub_cnt > 28 {
-        return false;
-    }
-    // Check for repeated `X的Y` single-character gloss clauses (e.g. `骨头的骨和架构的架`).
-    let chars: Vec<char> = seg.chars().collect();
-    let mut single_char_gloss_hits = 0usize;
-    for i in 1..chars.len() {
-        if chars[i] == '的' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            let after_next = chars.get(i + 2).copied();
-            let next_is_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&next);
-            let ends_gloss = after_next.is_none_or(|c| {
-                matches!(
-                    c,
-                    '，' | '。' | '、' | '和' | '跟' | '与' | '；' | ',' | '.' | ' '
-                )
-            });
-            if next_is_cjk && ends_gloss {
-                single_char_gloss_hits += 1;
-            }
-        }
-    }
-    single_char_gloss_hits >= 2
-}
-
-/// Returns `true` when Pass 2 `[APPEND]` dropped an implausibly large fraction (`> 42%`) of a
-/// substantive draft (`>= 12` content chars) OR silently deleted an entire complete sentence
-/// (`>= 6` substantive chars ending in `？`/`！`/`。`, e.g. live flight-recorder #15:
-/// `"你觉得这个方向如何？呃，好好点评一下……"` -> `"好好点评一下……"`) without any explicit
-/// contradiction/restart cue.
-fn is_severe_append_truncation(draft: &str, body: &str) -> bool {
-    const FULL_RESTART_CUES: &[&str] = &[
-        "重新说，",
-        "重说一遍，",
-        "删掉重写",
-        "算了重新",
-        "不对，",
-        "不是，",
-        "改成",
-        "换成",
-    ];
-    const CONTRADICTION_CUES: &[&str] = &[
-        "不对",
-        "不是",
-        "算了",
-        "重说",
-        "重新说",
-        "删掉",
-        "去掉",
-        "改成",
-        "换成",
-        "划掉",
-        "写错了",
-    ];
-    let d_cnt = count_substantive_chars(draft);
-    if d_cnt < 12 {
-        return false;
-    }
-    let b_cnt = count_substantive_chars(body);
-
-    // Split `draft` into sentence segments once so both Rule 1 (whole-sentence deletion) and
-    // Rule 4 (overall retention ratio) can cleanly exempt Mode-K spoken spelling-gloss sentences
-    // (flight-recorder #73: Wave 10 natively elided `骨架的，呃，那两个字是骨头的骨和架构的架。`).
-    let mut sentences: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for (idx, ch) in draft.char_indices() {
-        if matches!(ch, '？' | '！' | '。' | '?' | '!') {
-            let end = idx + ch.len_utf8();
-            let seg = draft[start..end].trim();
-            if count_substantive_chars(seg) >= 6 {
-                sentences.push(seg);
-            }
-            start = end;
-        }
-    }
-    if start < draft.len() {
-        let tail = draft[start..].trim();
-        if count_substantive_chars(tail) >= 6 {
-            sentences.push(tail);
-        }
-    }
-
-    // 1. Whole-sentence deletion guard (#15): if `draft` has >= 2 sentences separated by
-    //    `？`/`！`/`。` and NO explicit contradiction cue, Pass 2 must never wipe out an entire
-    //    substantive non-gloss sentence (>= 6 content chars) while keeping only the sibling.
-    if !CONTRADICTION_CUES.iter().any(|c| draft.contains(c)) && sentences.len() >= 2 {
-        for &seg in &sentences {
-            if is_character_gloss_sentence(seg) {
-                continue;
-            }
-            let seg_chars: Vec<char> = seg
-                .chars()
-                .filter(|&c| {
-                    !c.is_whitespace()
-                        && !matches!(
-                            c,
-                            '，' | '。' | '！' | '？' | ',' | '.' | '!' | '?' | '呃' | '嗯'
-                        )
-                })
-                .collect();
-            if seg_chars.len() >= 6 {
-                let kept = seg_chars.iter().filter(|&&c| body.contains(c)).count();
-                if kept.saturating_mul(100) < seg_chars.len().saturating_mul(30) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // 2. Self-correction tail swallow guard (#29).
-    if dropped_self_correction_tail(draft, body) {
-        return true;
-    }
-
-    // 3. Premature-EOS trailing-clause swallow guard (#52).
-    if dropped_trailing_clause(draft, body) {
-        return true;
-    }
-
-    // 4. Overall ratio truncation guard (#5, #8, #12), discounting both elided Mode-K gloss
-    //    sentences and legitimate stutter / exact-repetition deduplication (`A，A，A -> A`, #135).
-    let gloss_chars: usize =
-        if sentences.len() >= 2 && sentences.iter().any(|s| !is_character_gloss_sentence(s)) {
-            sentences
-                .iter()
-                .filter(|s| is_character_gloss_sentence(s))
-                .map(|s| count_substantive_chars(s))
-                .sum()
-        } else {
-            0
-        };
-    let dedup_d_cnt = count_dedup_substantive_chars(draft);
-    let effective_d_cnt = d_cnt.min(dedup_d_cnt).saturating_sub(gloss_chars).max(1);
-    if b_cnt.saturating_mul(100) >= effective_d_cnt.saturating_mul(58) {
-        return false;
-    }
-    let lead_prefix: String = body.trim().chars().take(6).collect();
-    let is_leading_truncation =
-        !lead_prefix.is_empty() && draft.trim_start().starts_with(&lead_prefix);
-    if is_leading_truncation {
-        return true;
-    }
-    !FULL_RESTART_CUES.iter().any(|c| draft.contains(c))
-}
-
-/// Validates whether a Pass 2 `[REWRITE]` output is a genuine edit of `prev` rather than a false
-/// rewrite that silently swallows `draft` (`body == prev`, flight-recorder #9) or erases `prev`
-/// on a normal continuation (`#6`).
-fn is_valid_rewrite_action(prev: &str, draft: &str, body: &str) -> bool {
-    const DELETE_CUES: &[&str] = &[
-        "删掉",
-        "去掉",
-        "撤回",
-        "清空",
-        "不要了",
-        "写错了",
-        "刚才那句不要",
-        "划掉",
-    ];
-    const REPAIR_CUES: &[&str] = &[
-        "不对",
-        "不是",
-        "改成",
-        "换成",
-        "改一下",
-        "应该是",
-        "写错了",
-        "刚才那个",
-        "重说",
-        "删掉",
-        "去掉",
-        "撤回",
-    ];
-    let prev_t = prev.trim();
-    let body_t = body.trim();
-    if prev_t.is_empty() {
-        return false;
-    }
-    // Never accept a `[REWRITE]` that reproduces `prev` verbatim — that silently drops `draft`!
-    if body_t == prev_t && count_substantive_chars(draft) >= 4 {
-        return false;
-    }
-    // Empty deletion requires an explicit delete cue.
-    if body_t.is_empty() {
-        return DELETE_CUES.iter().any(|c| draft.contains(c));
-    }
-    // Compute character overlap ratio with `prev`.
-    let prev_chars: Vec<char> = prev_t
-        .chars()
-        .filter(|&c| !c.is_whitespace() && !matches!(c, '，' | '。' | '！' | '？' | ',' | '.'))
-        .collect();
-    if prev_chars.is_empty() {
-        return false;
-    }
-    let has_repair_cue = REPAIR_CUES.iter().any(|c| draft.contains(c));
-    let has_delete_cue = DELETE_CUES.iter().any(|c| draft.contains(c));
-    let shared = prev_chars.iter().filter(|&&c| body_t.contains(c)).count();
-    let overlap_pct = shared.saturating_mul(100) / prev_chars.len();
-    // If `< 35%` of `prev` survives in `body` AND the user gave no explicit delete/repair cue,
-    // treat it as a normal `[APPEND]` continuation rather than erasing `prev`!
-    if overlap_pct < 35 && !has_repair_cue {
-        return false;
-    }
-    // Even with a repair cue like `"错了"`, if `< 25%` of `prev` survives AND no explicit delete
-    // cue was spoken, it is usually a comment *about* `prev` (`但是后面的这个句号是错的。`), not
-    // an instruction to wipe out `prev`.
-    if overlap_pct < 25 && !has_delete_cue {
-        return false;
-    }
-    // Hallucination / prompt-echo grounding invariant (#64, #185): a genuine `[REWRITE]` must be
-    // grounded in `prev ∪ draft`.
-    // 1. For `>= 5` substantive chars, reject if `< 55%` appear in `prev ∪ draft` (#64).
-    // 2. For short `2..=4` char `[REWRITE]` without an explicit repair/delete cue (#185:
-    //    `prev="大样。"`, `draft="小样。"`, hallucinated `[REWRITE]这样。`), reject whenever `body`
-    //    fabricates a char absent from `prev ∪ draft` AND drops `draft`'s novel characters.
-    let body_chars: Vec<char> = body_t
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !matches!(c, '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?')
-        })
-        .collect();
-    // Destructive truncation guard (#252): a non-command `draft` without any explicit repair or
-    // delete cue (e.g., stray single-char `draft="看"` while `prev` mentions "回退") must NEVER
-    // wipe out a large chunk of `prev` via a pure-truncation `[REWRITE]`. Legitimate short entity
-    // swaps (`prev="我用的是大样。"`, `draft="小样"` -> `body="我用的是小样。"`) preserve `prev`'s
-    // length and pass unaffected.
-    if !has_repair_cue && !has_delete_cue {
-        let draft_len = count_substantive_chars(draft);
-        let prev_len = prev_chars.len();
-        let body_len = body_chars.len();
-        if (prev_len >= body_len + 4 && body_len.saturating_mul(100) < prev_len.saturating_mul(70))
-            || (draft_len <= 2 && prev_len >= body_len + 3)
-        {
-            return false;
-        }
-    }
-    if body_chars.len() >= 5 {
-        let grounded = body_chars
-            .iter()
-            .filter(|&&c| prev_t.contains(c) || draft.contains(c))
-            .count();
-        if grounded.saturating_mul(100) < body_chars.len().saturating_mul(55) {
-            return false;
-        }
-    } else if body_chars.len() >= 2 && !has_repair_cue && !has_delete_cue {
-        let has_ungrounded_char = body_chars
-            .iter()
-            .any(|&c| !prev_t.contains(c) && !draft.contains(c));
-        let draft_novel_chars: Vec<char> = draft
-            .chars()
-            .filter(|&c| c.is_alphanumeric() && !prev_t.contains(c))
-            .collect();
-        let kept_any_novel =
-            draft_novel_chars.is_empty() || draft_novel_chars.iter().any(|&c| body_t.contains(c));
-        if has_ungrounded_char && !kept_any_novel {
-            return false;
-        }
-    }
-    true
-}
-
-/// First-principles `[APPEND]` boundary invariant (#139, #143, #144):
-/// `[APPEND]` must emit ONLY the cleaned current utterance `draft`, leaving `prev` untouched in
-/// the editor. When `prev` is present, Pass 2 can occasionally choose `[APPEND]` yet either:
-/// 1. Echo/leak a multi-clause verbatim span from `prev` (`weighted >= 16`, `< 45%` grounded in
-///    `draft`, e.g. #139 appending 38 chars of `prev`, or #143/#144 mis-tagging a full `[REWRITE]`
-///    body as `[APPEND]`), OR
-/// 2. Expand a short `draft` by `>= 4` extra CJK chars (`>= 8` weighted chars) whose ungrounded
-///    characters come predominantly (`>= 60%`, `>= 8` weighted) from `prev` (e.g.
-///    `prev="明天上午九点"`, `draft="十点"`, mis-tagged `[APPEND]明天上午十点`).
-///
-/// Callers then retry Pass 2 cleanly with `prev = ""` (preserving all `rag_hits`).
-fn has_appended_prev_leak(prev: &str, draft: &str, body: &str) -> bool {
-    let to_sub = |s: &str| -> Vec<char> {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
-    let char_weight = |c: char| -> usize { if c.is_ascii() { 1 } else { 2 } };
-    let seq_weight = |seq: &[char]| -> usize { seq.iter().copied().map(char_weight).sum() };
-
-    let p_seq = to_sub(prev);
-    let b_seq = to_sub(body);
-    if p_seq.len() < 4 || b_seq.len() < 4 {
-        return false;
-    }
-    let d_seq = to_sub(draft);
-
-    // Invariant 1: maximal contiguous verbatim span shared by `body` and `prev` (`weight >= 16`)
-    // that is ungrounded (`< 45%`) in `draft`.
-    if p_seq.len() >= 8 && b_seq.len() >= 8 {
-        let mut prev_row = vec![0usize; p_seq.len() + 1];
-        let mut curr_row = vec![0usize; p_seq.len() + 1];
-
-        for (bi, &bc) in b_seq.iter().enumerate() {
-            curr_row[0] = 0;
-            for (pi, &pc) in p_seq.iter().enumerate() {
-                if bc == pc {
-                    let len = prev_row[pi] + 1;
-                    curr_row[pi + 1] = len;
-                    let ends_run = bi + 1 == b_seq.len()
-                        || pi + 1 == p_seq.len()
-                        || b_seq[bi + 1] != p_seq[pi + 1];
-                    if ends_run && len >= 8 {
-                        let span = &b_seq[(bi + 1 - len)..=bi];
-                        let weight = seq_weight(span);
-                        if weight >= 16 {
-                            let mut d_pool = d_seq.clone();
-                            let mut grounded = 0usize;
-                            for &sc in span {
-                                if let Some(pos) = d_pool.iter().position(|&dc| dc == sc) {
-                                    grounded += 1;
-                                    d_pool.swap_remove(pos);
-                                }
-                            }
-                            if grounded.saturating_mul(100) < span.len().saturating_mul(45) {
-                                return true;
-                            }
-                        }
-                    }
-                } else {
-                    curr_row[pi + 1] = 0;
-                }
-            }
-            std::mem::swap(&mut prev_row, &mut curr_row);
-        }
-    }
-
-    // Invariant 2: short-utterance `prev` expansion guard (`body` grew by >= 4 CJK / >= 8 ASCII
-    // chars beyond `draft`, and >= 60% of the ungrounded surplus comes from `prev`).
-    let b_weight = seq_weight(&b_seq);
-    let d_weight = seq_weight(&d_seq);
-    if b_weight >= d_weight.saturating_add(8) {
-        let mut d_pool = d_seq;
-        let mut p_pool = p_seq;
-        let mut ungrounded_w = 0usize;
-        let mut from_prev_w = 0usize;
-        for &bc in &b_seq {
-            if let Some(pos) = d_pool.iter().position(|&dc| dc == bc) {
-                d_pool.swap_remove(pos);
-            } else {
-                let w = char_weight(bc);
-                ungrounded_w += w;
-                if let Some(pos) = p_pool.iter().position(|&pc| pc == bc) {
-                    p_pool.swap_remove(pos);
-                    from_prev_w += w;
-                }
-            }
-        }
-        if from_prev_w >= 8 && from_prev_w.saturating_mul(100) >= ungrounded_w.saturating_mul(60) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Repairs a rare 4-bit decoder stutter hallucination where Pass 2 duplicates a CJK character
-/// (`XX`, e.g. `大相径径`) that appeared as a distinct bigram `XY` (`大相径庭`) in the Pass 1
-/// draft.
-fn repair_doubled_char_hallucination(draft: &str, body: &str) -> String {
-    let b_chars: Vec<char> = body.chars().collect();
-    if b_chars.len() < 3 {
-        return body.to_string();
-    }
-    let mut out = b_chars.clone();
-    for i in 1..(b_chars.len() - 1) {
-        let ch = b_chars[i];
-        if !('\u{4E00}'..='\u{9FFF}').contains(&ch) || b_chars[i + 1] != ch {
-            continue;
-        }
-        // Check if `b_chars[i-1] + ch + ch` does NOT appear in `draft`, whereas `b_chars[i-1] +
-        // ch + orig_next` DOES appear in `draft` (e.g. `相径庭` in draft vs `相径径` in body).
-        let dup_tri: String = [b_chars[i - 1], ch, ch].iter().collect();
-        if draft.contains(&dup_tri) {
-            continue;
-        }
-        let prefix: String = [b_chars[i - 1], ch].iter().collect();
-        if let Some(pos) = draft.find(&prefix) {
-            let after = &draft[pos + prefix.len()..];
-            if let Some(orig_next) = after.chars().next()
-                && ('\u{4E00}'..='\u{9FFF}').contains(&orig_next)
-                && orig_next != ch
-            {
-                out[i + 1] = orig_next;
-            }
-        }
-    }
-    out.into_iter().collect()
 }
 
 /// Parsed `HostMsg::Init::system_prompt` fields prior to index construction/caching.
@@ -1230,7 +546,8 @@ impl DeliveryPipeline {
             // already lives natively in Qwen3-ASR's core vocab AND triggers prefix-collision
             // induction-head prompt copying (`GitHub` -> `git, rust, qwen4-rs, ...`). Keep up
             // to 6 high-signal OOV/proper/mixed-case/compound/CJK entities for Pass 1 while
-            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered `rag_terms`.
+            // Pass 2 (`Rewrite-LoRA` + Phonetic RAG) still receives the full unfiltered
+            // `rag_terms`.
             Self::TwoPassDeliver | Self::LegacyRule(_) => sanitize_pass1_prompt(&utt.system_prompt),
             Self::NativeWritten => utt.effective_prompt(true),
         }
@@ -1248,10 +565,8 @@ fn sanitize_pass1_prompt(raw: &str) -> String {
         if term.is_empty() || term.starts_with("mode:") || term.starts_with("prev:") {
             continue;
         }
-        let is_short_lower_ascii = term.len() <= 4
-            && term
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b' ');
+        let is_short_lower_ascii =
+            term.len() <= 4 && term.bytes().all(|b| b.is_ascii_lowercase() || b == b' ');
         if is_short_lower_ascii {
             continue;
         }
@@ -1507,12 +822,6 @@ fn finalize_pass2_text(utt: &ActiveUtterance, rag_hits: &[String], raw: &str) ->
     normalize_script_punctuation_and_spacing(&itn_fixed)
 }
 
-#[derive(Default)]
-struct LazySemanticRepairModel {
-    attempted_load: bool,
-    model: Option<chime_rewrite::Qwen3RewriteModel>,
-}
-
 fn discover_rewrite_model_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(env_dir) = std::env::var("CHIME_REWRITE_MODEL_DIR")
@@ -1545,6 +854,20 @@ fn dir_supports_unified_polish(model_dir: &Path) -> bool {
 }
 
 fn has_unified_polish_backend() -> bool {
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, bool)>>> = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some((ts, cached)) = *guard
+            && ts.elapsed() < CACHE_TTL
+        {
+            return cached;
+        }
+        let supported =
+            discover_rewrite_model_dir().is_some_and(|d| dir_supports_unified_polish(&d));
+        *guard = Some((Instant::now(), supported));
+        return supported;
+    }
     discover_rewrite_model_dir().is_some_and(|d| dir_supports_unified_polish(&d))
 }
 
@@ -1573,164 +896,185 @@ fn has_min_repair_content_chars(draft: &str) -> bool {
         > 5
 }
 
-fn drop_local_semantic_repair_model() {
-    with_lazy_semantic_repair_cell(|guard| {
-        if guard.model.is_some() {
-            guard.model = None;
-            guard.attempted_load = false;
-            let _ = mlx_rs::memory::clear_cache();
-        }
-    });
-}
-
-fn with_lazy_semantic_repair_cell<T>(f: impl FnOnce(&mut LazySemanticRepairModel) -> T) -> T {
-    thread_local! {
-        static ENGINE: RefCell<LazySemanticRepairModel> = RefCell::new(LazySemanticRepairModel::default());
-    }
-    ENGINE.with(|cell| f(&mut cell.borrow_mut()))
-}
-
-fn with_lazy_semantic_repair_model<T>(
-    f: impl FnOnce(&chime_rewrite::Qwen3RewriteModel) -> Option<T>,
-) -> Option<T> {
-    with_lazy_semantic_repair_cell(|guard| {
-        if !guard.attempted_load {
-            guard.attempted_load = true;
-            if let Some(dir) = discover_rewrite_model_dir() {
-                guard.model = chime_rewrite::Qwen3RewriteModel::load(&dir).ok();
-            }
-        }
-        let model = guard.model.as_ref()?;
-        f(model)
-    })
-}
-
 /// Runs Stage 2B Unified Speculative `Qwen3-1.7B` Voice Polish (`POLISH:` / `REPLACE:` / `CANCEL`)
-/// when a `Rewrite-LoRA v12+` with `supports_unified_polish: true` is available, bypassing the
-/// legacy 6-layer `BidirEditTagger`.
+/// strictly via the single resident `Chime --rewrite-worker` Unix socket (`clade:RFC-64` M4.1).
+/// Never cold-loads a duplicate 1.7B model inside `--voice-worker`.
 fn run_unified_polish_if_supported(
     draft: &str,
     ctx_terms: &[String],
     prev_commit: Option<&str>,
     history: Option<&str>,
 ) -> Option<chime_rewrite::VoiceRepairDecision> {
-    if let Some(remote) = chime_rewrite::try_remote_voice_unified_polish_with_history(
+    let remote = chime_rewrite::try_remote_voice_unified_polish_with_history(
         draft,
         ctx_terms,
         prev_commit,
         history,
-    ) {
-        drop_local_semantic_repair_model();
-        if !remote.supported {
-            return None;
-        }
-        if remote.cancel {
-            return Some(chime_rewrite::VoiceRepairDecision::Cancel);
-        }
-        return match (remote.repaired, remote.replace_prev) {
-            (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
-            (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
-            (None, _) => Some(chime_rewrite::VoiceRepairDecision::Keep),
-        };
+    )?;
+    if !remote.supported {
+        return None;
     }
-    with_lazy_semantic_repair_model(|model| {
-        if !model.supports_unified_polish() {
-            return None;
-        }
-        model
-            .run_voice_unified_polish_speculative_with_history(draft, ctx_terms, prev_commit, history)
-            .ok()
-            .map(|(dec, _, _)| dec)
-    })
+    if remote.cancel {
+        return Some(chime_rewrite::VoiceRepairDecision::Cancel);
+    }
+    match (remote.repaired, remote.replace_prev) {
+        (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
+        (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
+        (None, _) => Some(chime_rewrite::VoiceRepairDecision::Keep),
+    }
 }
 
-/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` / `REPLACE:` self-repair gate when a
-/// `Qwen3-1.7B` `rewrite_lora` with `supports_self_repair_gate: true` is available.
-///
-/// Prefers the already-resident `Chime --rewrite-worker` Unix socket (`< 0.1 ms` IPC, sharing the
-/// exact same 4-bit weights + Prompt KV Prefix Cache and evicting any duplicate local copy to save
-/// `~950 MB` unified memory).
+/// Runs the DES-372 unified 1-token `KEEP` / `EDIT:` / `REPLACE:` self-repair gate strictly via
+/// the single resident `Chime --rewrite-worker` Unix socket (`clade:RFC-64` M4.1).
 fn run_semantic_repair_gate_if_supported(
     draft: &str,
     prev_commit: Option<&str>,
     rag_hits: &[String],
 ) -> Option<chime_rewrite::VoiceRepairDecision> {
-    // Allow slightly shorter follow-up utterances when `prev_commit` is present (e.g. `四点吧。`,
-    // `make it Bob`), while preserving the `> 5` char structural invariant for standalone drafts.
     let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
     if !has_prev && !has_min_repair_content_chars(draft) {
         return None;
     }
-    if let Some(remote) = chime_rewrite::try_remote_voice_repair_gate(draft, prev_commit, rag_hits)
-    {
-        drop_local_semantic_repair_model();
-        if !remote.supported {
-            return None;
-        }
-        if remote.cancel {
-            return Some(chime_rewrite::VoiceRepairDecision::Cancel);
-        }
-        return match (remote.repaired, remote.replace_prev) {
-            (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
-            (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
-            (None, _) => None,
-        };
+    let remote = chime_rewrite::try_remote_voice_repair_gate(draft, prev_commit, rag_hits)?;
+    if !remote.supported {
+        return None;
     }
-    with_lazy_semantic_repair_model(|model| {
-        if !model.supports_self_repair_gate() {
-            return None;
-        }
-        match model
-            .run_voice_self_repair_gate(draft, prev_commit, rag_hits)
-            .ok()?
-            .0
-        {
-            chime_rewrite::VoiceRepairDecision::Keep => None,
-            other => Some(other),
-        }
-    })
+    if remote.cancel {
+        return Some(chime_rewrite::VoiceRepairDecision::Cancel);
+    }
+    match (remote.repaired, remote.replace_prev) {
+        (Some(text), true) => Some(chime_rewrite::VoiceRepairDecision::ReplacePrev(text)),
+        (Some(text), false) => Some(chime_rewrite::VoiceRepairDecision::Edit(text)),
+        (None, _) => None,
+    }
 }
 
 fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<String> {
-    if let Some(decision) = run_semantic_repair_gate_if_supported(draft, None, rag_hits) {
-        return match decision {
-            chime_rewrite::VoiceRepairDecision::Edit(t)
-            | chime_rewrite::VoiceRepairDecision::ReplacePrev(t) => Some(t),
-            chime_rewrite::VoiceRepairDecision::Keep
-            | chime_rewrite::VoiceRepairDecision::Cancel => None,
-        };
+    let decision = run_semantic_repair_gate_if_supported(draft, None, rag_hits)?;
+    match decision {
+        chime_rewrite::VoiceRepairDecision::Edit(t)
+        | chime_rewrite::VoiceRepairDecision::ReplacePrev(t) => Some(t),
+        chime_rewrite::VoiceRepairDecision::Keep | chime_rewrite::VoiceRepairDecision::Cancel => {
+            None
+        }
     }
-    with_lazy_semantic_repair_model(|model| {
-        if model.supports_self_repair_gate() {
-            return None;
+}
+
+/// Content-alignment and bounded edit-distance guard for `ReplacePrev` (`clade:RFC-64` M3.3).
+///
+/// Ensures a previous-sentence rewrite passes `is_valid_rewrite_action` AND stays anchored to
+/// `prev_commit` (bounded edit distance) so hallucinations cannot silently overwrite the previous
+/// utterance.
+fn is_safe_replace_prev(prev_commit: &str, draft: &str, repaired_prev: &str) -> bool {
+    if !is_valid_rewrite_action(prev_commit, draft, repaired_prev) {
+        return false;
+    }
+    let prev_chars: Vec<char> = prev_commit
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .collect();
+    let rep_chars: Vec<char> = repaired_prev
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .collect();
+    if prev_chars.is_empty() || rep_chars.is_empty() {
+        return false;
+    }
+    let dist = char_edit_distance(&prev_chars, &rep_chars);
+    let denom = prev_chars.len().max(rep_chars.len());
+    // Reject full hallucinations that change > 70% of `prev_commit` unless `draft` itself is a
+    // substantial restatement (>= 60% of `repaired_prev` length).
+    let draft_len = draft.chars().filter(|c| !c.is_whitespace()).count();
+    let is_full_restatement = draft_len * 10 >= rep_chars.len() * 6;
+    dist * 100 <= denom * 70 || is_full_restatement
+}
+
+fn char_edit_distance(a: &[char], b: &[char]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; n + 1];
+    for i in 1..=m {
+        cur[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
         }
-        let instruction = if rag_hits.is_empty() {
-            chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION.to_string()
-        } else {
-            format!(
-                "{}\nPreferred domain spellings if relevant: {}",
-                chime_rewrite::VOICE_SELF_REPAIR_INSTRUCTION,
-                rag_hits.join(", ")
-            )
-        };
-        let mut sampling = chime_rewrite::SamplingConfig::greedy();
-        sampling.max_tokens = Some(220);
-        let res = model
-            .generate_stream(draft, &instruction, &[], &sampling, |_| true)
-            .ok()?;
-        let cleaned = chime_rewrite::strip_conversational_wrapper(draft, &res.final_text);
-        let trimmed = cleaned.trim();
-        let draft_chars = draft.trim().chars().count();
-        let out_chars = trimmed.chars().count();
-        if trimmed.is_empty()
-            || draft_chars == 0
-            || out_chars * 5 < draft_chars
-            || out_chars * 100 > draft_chars * 140 + 16
-        {
-            return None;
-        }
-        Some(trimmed.to_string())
-    })
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[n]
+}
+
+/// Conservative confidence gate deciding whether Pass-1 output can safely skip 1.7B Pass-2
+/// (`clade:RFC-64` M3.3).
+///
+/// Always errs on the side of invoking 1.7B when ANY self-repair cue, filler, RAG mismatch, or
+/// short follow-up over `prev_commit` is present.
+fn should_skip_pass2_high_confidence(
+    draft: &str,
+    conf: Option<&crate::model::TranscriptConfidence>,
+    rag_hits: &[String],
+    prev_commit: Option<&str>,
+) -> bool {
+    const SELF_REPAIR_OR_FILLER_CUES: &[&str] = &[
+        "不对",
+        "不是",
+        "说错",
+        "搞错",
+        "写错",
+        "改成",
+        "换成",
+        "改一下",
+        "重说",
+        "重来",
+        "算了",
+        "不用",
+        "不要",
+        "错了",
+        "其实",
+        "呃",
+        "嗯",
+        "那个",
+        "就是说",
+        "然后呢",
+        "怎么说",
+        "嗯哼",
+    ];
+    const EN_CUES: &[&str] = &[
+        "sorry", "actually", "wait", "oops", "scratch", "instead", "rather", "i mean", " um ",
+        " uh ",
+    ];
+
+    let Some(c) = conf else {
+        return false;
+    };
+    if c.token_count < 3 || c.mean_logprob < -0.15 || c.min_logprob < -0.75 {
+        return false;
+    }
+    if !rag_hits.is_empty() {
+        return false;
+    }
+    let trimmed = draft.trim();
+    if trimmed.is_empty() || trimmed.chars().count() < 4 {
+        return false;
+    }
+    // Conservative guard when `prev_commit` exists: short follow-ups might be cross-turn repairs.
+    if prev_commit.is_some_and(|p| !p.trim().is_empty()) && trimmed.chars().count() < 20 {
+        return false;
+    }
+    if SELF_REPAIR_OR_FILLER_CUES
+        .iter()
+        .any(|cue| trimmed.contains(cue))
+    {
+        return false;
+    }
+    let lower = format!(" {} ", trimmed.to_ascii_lowercase());
+    !EN_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Formatting-only normalization applied when Pass-2 explicitly chose `Keep` or high-confidence
+/// skip so deterministic post-processing NEVER alters semantic content (`clade:RFC-64` M3.3).
+fn format_only_keep_text(text: &str) -> String {
+    normalize_script_punctuation_and_spacing(text.trim())
 }
 
 /// Returns `true` when `Rewrite-LoRA`'s `EDIT` output is safe to commit:
@@ -1738,13 +1082,26 @@ fn run_semantic_repair_slow_channel(draft: &str, rag_hits: &[String]) -> Option<
 ///   `搞错`, `改成`, `换成`, `重说`, `重来`, `no`, `wait`, `sorry`, `actually`, `I mean`, `oops`,
 ///   `scratch`, `rather`, `instead`, `算了`, `不用`, `不要`), the repair is always allowed.
 /// - Without any spoken repair cue (normal declarative statements or either-or questions such as
-///   flight-recorder #803 `"A吗？还是说B？"` or #808 `"EKS显然不太适合，我们想做到..."`),
-///   reject `EDIT` if it silently deletes `>= 6` substantive characters or injects duplicated
-///   clauses.
+///   flight-recorder #803 `"A吗？还是说B？"` or #808 `"EKS显然不太适合，我们想做到..."`), reject
+///   `EDIT` if it silently deletes `>= 6` substantive characters or injects duplicated clauses.
 fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     const ZH_REPAIR_CUES: &[&str] = &[
-        "不对", "不是", "说错", "搞错", "写错", "改成", "换成", "改一下", "重说", "重来", "算了",
-        "不用", "不要", "错了", "其实", "应该",
+        "不对",
+        "不是",
+        "说错",
+        "搞错",
+        "写错",
+        "改成",
+        "换成",
+        "改一下",
+        "重说",
+        "重来",
+        "算了",
+        "不用",
+        "不要",
+        "错了",
+        "其实",
+        "应该",
     ];
     const EN_REPAIR_CUES: &[&str] = &[
         "no", "wait", "sorry", "actually", "mean", "scratch", "oops", "rather", "instead", "nope",
@@ -1761,7 +1118,8 @@ fn is_safe_semantic_repair_edit(draft: &str, repaired: &str) -> bool {
     let clean_draft = clean_transcript_with_style(draft, VoiceOutputStyle::LightClean);
     let draft_sub = count_dedup_substantive_chars(&clean_draft);
     let rep_sub = count_dedup_substantive_chars(repaired);
-    // Without a repair cue, allow small cleanups/ITN/polish, but NEVER silently drop a whole clause!
+    // Without a repair cue, allow small cleanups/ITN/polish, but NEVER silently drop a whole
+    // clause!
     rep_sub + 5 >= draft_sub && rep_sub <= draft_sub + 4
 }
 
@@ -1915,8 +1273,8 @@ const PREPOLISH_MULTI_TURN_MIN_CHARS: usize = 36;
 
 /// Splits `draft` against completed leading sentences already pre-polished in the background.
 ///
-/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)`
-///   so short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
+/// - When `has_prev_commit` is true and `draft` is short (`< 36` chars), returns `(None, draft)` so
+///   short cross-turn `REPLACE:` corrections still inspect `prev_commit`.
 /// - Always leaves at least the final sentence/clause un-cached so end-of-utterance self-repairs
 ///   are evaluated fresh at `fn_up`.
 /// - If the next eligible leading sentence is already in-flight on `--rewrite-worker`, waits up to
@@ -2002,11 +1360,16 @@ fn collect_unified_ctx(rag_hits: &[String], system_prompt: &str) -> Vec<String> 
     ctx
 }
 
+const PASS2_PREFLIGHT_MAX_INPUT_TOKENS: usize = 220;
+
+#[allow(clippy::too_many_lines)]
 fn try_unified_polish_pass2(
+    eng: &Qwen3AsrEngine,
     utt: &ActiveUtterance,
     draft: &str,
     rag_hits: &[String],
     allow_rewrite: bool,
+    pass1_conf: Option<&crate::model::TranscriptConfidence>,
 ) -> Option<DeliverPass2Outcome> {
     let t_tag = Instant::now();
     let prev_opt = (!utt.prev_commit.trim().is_empty()).then_some(utt.prev_commit.as_str());
@@ -2017,10 +1380,23 @@ fn try_unified_polish_pass2(
         .filter(|h| !h.trim().is_empty());
     let unified_ctx = collect_unified_ctx(rag_hits, &utt.system_prompt);
 
-    // Background sentence pre-polish fast-path: on multi-sentence utterances, reuse
-    // already-polished leading completed sentences that were silently pre-processed on the idle
-    // `--rewrite-worker` while the user kept speaking. When a cached prefix is reused, do not pass
-    // `prev_commit` for the tail so it cannot emit `REPLACE:` against an earlier turn.
+    // Confidence-gated fast path (`clade:RFC-64` M3.3): skip 1.7B Pass-2 when Pass-1 acoustic
+    // log-probabilities are uniformly high and no repair/filler/RAG cue is present.
+    if should_skip_pass2_high_confidence(draft, pass1_conf, rag_hits, gate_prev) {
+        let formatted = format_only_keep_text(draft);
+        return Some(DeliverPass2Outcome {
+            text: formatted.clone(),
+            replace_prev: false,
+            noop: false,
+            rag_hits: unified_ctx,
+            pass2_raw: "[HIGH_CONF_SKIP_PASS2]".to_string(),
+            pass2_ms: 0,
+            noop_guarded: false,
+            guard_reason: "high_conf_skip_pass2",
+            post_guard_text: formatted,
+        });
+    }
+
     let (cached_prefix, active_draft) = resolve_prepolished_prefix(
         &utt.prepolish,
         draft,
@@ -2033,11 +1409,37 @@ fn try_unified_polish_pass2(
         gate_prev
     };
 
+    // Preflight 240-token budget check (`clade:RFC-64` M3.3): avoid paying ~500 ms for a 1.7B
+    // generation that is guaranteed to hit the 240-token output cap and truncate.
+    if eng.tokenizer().encode_plain(&active_draft).len() >= PASS2_PREFLIGHT_MAX_INPUT_TOKENS {
+        let clean_tail = format_only_keep_text(&active_draft);
+        let full_clean = match cached_prefix {
+            Some(ref pre) => stitch_polished_segments(pre, &clean_tail),
+            None => clean_tail,
+        };
+        return Some(DeliverPass2Outcome {
+            text: full_clean.clone(),
+            replace_prev: false,
+            noop: false,
+            rag_hits: unified_ctx,
+            pass2_raw: "[PREFLIGHT_TOKEN_BUDGET_SKIP]".to_string(),
+            pass2_ms: 0,
+            noop_guarded: false,
+            guard_reason: "preflight_token_budget_skip",
+            post_guard_text: full_clean,
+        });
+    }
+
+    // Single 1.7B owner (`clade:RFC-64` M4.1): if `--rewrite-worker` is not resident, cleanly
+    // skip polish instead of cold-loading a second 1.7B model inside `--voice-worker`.
     let uni_dec =
         run_unified_polish_if_supported(&active_draft, &unified_ctx, effective_prev, hist_opt)?;
     let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
     match uni_dec {
-        chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+        chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev)
+            if effective_prev
+                .is_some_and(|prev| is_safe_replace_prev(prev, &active_draft, &repaired_prev)) =>
+        {
             Some(build_semantic_repair_outcome(
                 utt,
                 &unified_ctx,
@@ -2047,6 +1449,22 @@ fn try_unified_polish_pass2(
                 "UNIFIED_POLISH_REPLACE_PREV",
                 "unified_speculative_polish_replace_prev",
             ))
+        }
+        chime_rewrite::VoiceRepairDecision::ReplacePrev(_) => {
+            // Alignment/edit-distance guard rejected unsafe previous-sentence rewrite; preserve
+            // current utterance as formatted append instead of corrupting `prev_commit`.
+            let formatted = format_only_keep_text(&active_draft);
+            Some(DeliverPass2Outcome {
+                text: formatted.clone(),
+                replace_prev: false,
+                noop: false,
+                rag_hits: unified_ctx,
+                pass2_raw: "[UNIFIED_POLISH_REPLACE_PREV_GUARDED]".to_string(),
+                pass2_ms: total_ms,
+                noop_guarded: false,
+                guard_reason: "replace_prev_alignment_guarded",
+                post_guard_text: formatted,
+            })
         }
         chime_rewrite::VoiceRepairDecision::Edit(polished_tail)
             if is_safe_semantic_repair_edit(&active_draft, &polished_tail) =>
@@ -2070,7 +1488,9 @@ fn try_unified_polish_pass2(
                 guard_reason,
             ))
         }
-        chime_rewrite::VoiceRepairDecision::Cancel if cached_prefix.is_none() && should_allow_noop(draft) => {
+        chime_rewrite::VoiceRepairDecision::Cancel
+            if cached_prefix.is_none() && should_allow_noop(draft) =>
+        {
             Some(DeliverPass2Outcome {
                 text: String::new(),
                 replace_prev: false,
@@ -2084,7 +1504,9 @@ fn try_unified_polish_pass2(
             })
         }
         chime_rewrite::VoiceRepairDecision::Keep => {
-            let clean_tail = clean_transcript_with_style(&active_draft, utt.output_style);
+            // Deterministic post-processing MUST NOT alter content when Pass-2 explicitly chose
+            // `Keep`; apply formatting/spacing transforms only (`clade:RFC-64` M3.3).
+            let clean_tail = format_only_keep_text(&active_draft);
             let full_clean = match cached_prefix {
                 Some(ref pre) => stitch_polished_segments(pre, &clean_tail),
                 None => clean_tail,
@@ -2094,15 +1516,17 @@ fn try_unified_polish_pass2(
             } else {
                 "unified_speculative_polish_keep"
             };
-            Some(build_semantic_repair_outcome(
-                utt,
-                &unified_ctx,
-                full_clean,
-                false,
-                total_ms,
-                "UNIFIED_SPECULATIVE_POLISH_KEEP",
+            Some(DeliverPass2Outcome {
+                text: full_clean.clone(),
+                replace_prev: false,
+                noop: false,
+                rag_hits: unified_ctx,
+                pass2_raw: "[UNIFIED_SPECULATIVE_POLISH_KEEP]".to_string(),
+                pass2_ms: total_ms,
+                noop_guarded: false,
                 guard_reason,
-            ))
+                post_guard_text: full_clean,
+            })
         }
         chime_rewrite::VoiceRepairDecision::Edit(_)
         | chime_rewrite::VoiceRepairDecision::Cancel => None,
@@ -2136,7 +1560,11 @@ fn try_edit_tagger_pass2(
             {
                 let total_ms = u64::try_from(t_tag.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match gate_dec {
-                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev) => {
+                    chime_rewrite::VoiceRepairDecision::ReplacePrev(repaired_prev)
+                        if gate_prev.is_some_and(|prev| {
+                            is_safe_replace_prev(prev, draft, &repaired_prev)
+                        }) =>
+                    {
                         return Some(build_semantic_repair_outcome(
                             utt,
                             rag_hits,
@@ -2174,6 +1602,7 @@ fn try_edit_tagger_pass2(
                         });
                     }
                     chime_rewrite::VoiceRepairDecision::Edit(_)
+                    | chime_rewrite::VoiceRepairDecision::ReplacePrev(_)
                     | chime_rewrite::VoiceRepairDecision::Cancel
                     | chime_rewrite::VoiceRepairDecision::Keep => {}
                 }
@@ -2344,7 +1773,7 @@ fn retrieve_pass2_rag_hits(utt: &ActiveUtterance, draft: &str) -> Vec<String> {
     rag_hits
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn execute_deliver_pass2(
     eng: &Qwen3AsrEngine,
     edit_tagger: Option<&BidirEditTagger>,
@@ -2353,6 +1782,7 @@ fn execute_deliver_pass2(
     allow_rewrite: bool,
     allow_semantic_gate: bool,
     max_tokens: usize,
+    pass1_conf: Option<&crate::model::TranscriptConfidence>,
 ) -> DeliverPass2Outcome {
     let rag_hits = retrieve_pass2_rag_hits(utt, draft);
 
@@ -2360,7 +1790,8 @@ fn execute_deliver_pass2(
     // neural authority whenever available — independent of whether the deprecated 6-layer
     // `BidirEditTagger` is installed.
     if allow_semantic_gate
-        && let Some(outcome) = try_unified_polish_pass2(utt, draft, &rag_hits, allow_rewrite)
+        && let Some(outcome) =
+            try_unified_polish_pass2(eng, utt, draft, &rag_hits, allow_rewrite, pass1_conf)
     {
         return outcome;
     }
@@ -2591,26 +2022,28 @@ impl ActiveUtterance {
             let _ = thread::Builder::new()
                 .name("chime-voice-prepolish".into())
                 .spawn(move || {
-                    let polished_opt = chime_rewrite::try_remote_voice_unified_polish_with_history(
-                        &sent_owned,
-                        &ctx,
-                        None,
-                        hist_owned.as_deref(),
-                    )
-                    .filter(|resp| resp.supported && !resp.cancel && !resp.replace_prev)
-                    .and_then(|resp| {
-                        let out = match resp.repaired {
-                            Some(ref edited) if is_safe_semantic_repair_edit(&sent_owned, edited) => {
-                                edited.clone()
-                            }
-                            None => clean_transcript_with_style(
-                                &sent_owned,
-                                VoiceOutputStyle::WrittenPolish,
-                            ),
-                            Some(_) => String::new(),
-                        };
-                        (!out.is_empty()).then_some(out)
-                    });
+                    let polished_opt =
+                        chime_rewrite::try_remote_voice_unified_prepolish_with_history(
+                            &sent_owned,
+                            &ctx,
+                            hist_owned.as_deref(),
+                        )
+                        .filter(|resp| resp.supported && !resp.cancel && !resp.replace_prev)
+                        .and_then(|resp| {
+                            let out = match resp.repaired {
+                                Some(ref edited)
+                                    if is_safe_semantic_repair_edit(&sent_owned, edited) =>
+                                {
+                                    edited.clone()
+                                }
+                                None => clean_transcript_with_style(
+                                    &sent_owned,
+                                    VoiceOutputStyle::WrittenPolish,
+                                ),
+                                Some(_) => String::new(),
+                            };
+                            (!out.is_empty()).then_some(out)
+                        });
                     if let Ok(mut st) = prepolish_ref.0.lock() {
                         if let Some(polished) = polished_opt {
                             st.cache.insert(sent_owned.clone(), polished);
@@ -2935,12 +2368,12 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
 
                     if should_pause_roll || should_hard_roll {
                         let (split, is_pause_boundary) = if should_pause_roll {
-                            // Keep a natural 200 ms acoustic tail and discard trailing dead silence.
+                            // Keep a natural 200 ms acoustic tail and discard trailing dead
+                            // silence.
                             let keep_tail = SAMPLE_RATE / 5;
-                            let speech_end = utt
-                                .active_pcm
-                                .len()
-                                .saturating_sub(utt.trailing_silence_samples.saturating_sub(keep_tail));
+                            let speech_end = utt.active_pcm.len().saturating_sub(
+                                utt.trailing_silence_samples.saturating_sub(keep_tail),
+                            );
                             (speech_end.max(SAMPLE_RATE), true)
                         } else {
                             (
@@ -2981,6 +2414,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                                             false,
                                             true,
                                             256,
+                                            utt.stream_cache.last_confidence(),
                                         )
                                         .text
                                     }
@@ -3049,7 +2483,8 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.last_preview_samples = utt.active_pcm.len();
                         let approx_secs = utt.active_pcm.len().div_ceil(SAMPLE_RATE);
                         let preview_budget = (approx_secs * 10 + 12).clamp(24, 160);
-                        let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
+                        let has_pass2_neural =
+                            edit_tagger.is_some() || has_unified_polish_backend();
                         let pipeline =
                             DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
                         // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
@@ -3071,8 +2506,9 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             Some(cancel),
                         );
                         // Stamp target cadence from preview start (with a tiny 35 ms floor after
-                        // completion) so live text streams smoothly at ~5–7 FPS while `PreviewCancel`
-                        // guarantees instant lock-free preemption on `Fn` key-up `Flush`.
+                        // completion) so live text streams smoothly at ~5–7 FPS while
+                        // `PreviewCancel` guarantees instant lock-free preemption on `Fn` key-up
+                        // `Flush`.
                         let min_next_stamp = Instant::now()
                             .checked_sub(preview_interval.saturating_sub(Duration::from_millis(35)))
                             .unwrap_or(preview_started_at);
@@ -3256,8 +2692,14 @@ fn finish_utterance_inner<W: io::Write>(
     } else {
         std::mem::take(&mut utt.active_pcm)
     };
-    // Pad 200 ms of trailing silence for clean end-of-utterance punctuation.
-    final_pcm.resize(final_pcm.len() + SAMPLE_RATE / 5, 0.0);
+    // Use VAD `tail_eou_prob` (`clade:RFC-64` M3.4): when neural VAD already confirms clean
+    // end-of-utterance (`>= 0.70`), pad only 80 ms; otherwise pad 200 ms for clean punctuation.
+    let pad_samples = if vad_stats.is_some_and(|s| s.applied && s.tail_eou_prob >= 0.70) {
+        (SAMPLE_RATE * 2) / 25 // 80 ms
+    } else {
+        SAMPLE_RATE / 5 // 200 ms
+    };
+    final_pcm.resize(final_pcm.len() + pad_samples, 0.0);
 
     let has_pass2_neural = edit_tagger.is_some() || has_unified_polish_backend();
     let pipeline = DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
@@ -3288,7 +2730,7 @@ fn finish_utterance_inner<W: io::Write>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finish_two_pass_deliver<W: io::Write>(
     eng: &Qwen3AsrEngine,
     edit_tagger: Option<&BidirEditTagger>,
@@ -3301,13 +2743,45 @@ fn finish_two_pass_deliver<W: io::Write>(
     stdout: &mut W,
 ) -> Result<(), VoiceError> {
     let eff_prompt = DeliveryPipeline::TwoPassDeliver.pass1_prompt(utt);
+    // Collect all personal memory terms (~450) + live screen terms for decoding-time bounded
+    // hotword prefix trie logit biasing (`clade:RFC-64` M3.2), removing hotwords from the Pass-1
+    // system prompt when trie biasing is enabled to prevent prompt-echo hallucinations.
+    let trie_enabled = crate::hotword_trie::HotwordTrieConfig::default().enabled;
+    let hotword_terms: Vec<String> = if trie_enabled {
+        let mut terms = utt.phonetic_memory.all_terms();
+        for t in utt
+            .system_prompt
+            .trim_start_matches("terms:")
+            .split([',', '，', ';', '\n'])
+        {
+            let clean = t.trim();
+            if !clean.is_empty() && !terms.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                terms.push(clean.to_string());
+            }
+        }
+        terms
+    } else {
+        Vec::new()
+    };
+    let pass1_prompt = if trie_enabled && !hotword_terms.is_empty() {
+        ""
+    } else {
+        eff_prompt.as_str()
+    };
     let t_p1 = Instant::now();
-    // Pass ONLY the clean, compact L1 live screen/document entities (`eff_prompt`, `<= 10` terms;
-    // `memory:` is stripped by `parse_prompt_payload`) into Pass 1 so acoustically ambiguous
-    // bilingual entities are resolved while the audio features are still present.
-    let pass1_res =
-        eng.transcribe_streaming(final_pcm, &eff_prompt, 384, &mut utt.stream_cache, true);
+    let pass1_res = eng
+        .transcribe_streaming_with_hotwords(
+            final_pcm,
+            pass1_prompt,
+            &hotword_terms,
+            384,
+            &mut utt.stream_cache,
+            true,
+            None,
+        )
+        .map(Option::unwrap_or_default);
     let pass1_ms = u64::try_from(t_p1.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let pass1_conf = utt.stream_cache.last_confidence().cloned();
     match pass1_res {
         Ok(raw_tail) => {
             let draft = utt.join_with_prefix(&raw_tail);
@@ -3330,10 +2804,29 @@ fn finish_two_pass_deliver<W: io::Write>(
                 )?;
                 return Ok(());
             }
-            let p2 = execute_deliver_pass2(eng, edit_tagger, utt, &draft, allow_replace, true, 384);
+            let p2 = execute_deliver_pass2(
+                eng,
+                edit_tagger,
+                utt,
+                &draft,
+                allow_replace,
+                true,
+                384,
+                pass1_conf.as_ref(),
+            );
             let scaffold_changed = !p2.post_guard_text.is_empty() && p2.post_guard_text != p2.text;
+            let pass2_decision = record_pass2_decision(p2.guard_reason, p2.replace_prev, p2.noop);
+            let pass2_counters = snapshot_pass2_decisions();
             let stage_trace = serde_json::json!({
                 "guard_reason": p2.guard_reason,
+                "pass2_decision": pass2_decision,
+                "pass2_counters": pass2_counters,
+                "pass1_conf": pass1_conf.as_ref().map(|c| serde_json::json!({
+                    "mean_lp": c.mean_logprob,
+                    "min_lp": c.min_logprob,
+                    "tokens": c.token_count,
+                })),
+                "hotword_trie_terms": hotword_terms.len(),
                 "post_guard": p2.post_guard_text,
                 "post_scaffold": p2.text,
                 "scaffold_changed": scaffold_changed,
@@ -3587,7 +3080,8 @@ mod tests {
             "能讲一下现在过去几个小时里面输入法的整体改进吗？"
         ));
         assert!(!should_allow_noop("我觉得这个方案整体非常合理。"));
-        // Flight-recorder #750: CJK-adjacent English hesitation (`然后um, ...`) is stripped cleanly.
+        // Flight-recorder #750: CJK-adjacent English hesitation (`然后um, ...`) is stripped
+        // cleanly.
         assert_eq!(
             strip_residual_en_hesitations("然后um, ranging service"),
             "然后 ranging service"
@@ -4020,7 +3514,8 @@ mod tests {
         let long_draft = format!("{s1}{s2}{s3}");
 
         if let Ok(mut st) = state.0.lock() {
-            st.cache.insert(s1.to_string(), "第一句已润色。".to_string());
+            st.cache
+                .insert(s1.to_string(), "第一句已润色。".to_string());
             st.inflight.insert(s2.to_string());
         }
 
@@ -4052,5 +3547,66 @@ mod tests {
         assert!(handle.join().is_ok());
         assert_eq!(pre.as_deref(), Some("第一句已润色。第二句已润色。"));
         assert_eq!(rem, s3);
+    }
+
+    #[test]
+    fn rfc64_p2_replace_prev_and_high_conf_guards_are_conservative() {
+        // Valid targeted time correction passes alignment + edit distance check
+        assert!(is_safe_replace_prev(
+            "明天下午三点我们把发版脚本测一下。",
+            "不对，改成四点吧。",
+            "明天下午四点我们把发版脚本测一下。"
+        ));
+        // Wild unrelated hallucination overwriting prev_commit is rejected!
+        assert!(!is_safe_replace_prev(
+            "明天下午三点我们把发版脚本测一下。",
+            "四点吧。",
+            "请帮我把数据库迁移到全新的云集群里去吧。"
+        ));
+
+        let high =
+            crate::model::TranscriptConfidence::from_logprobs(vec![-0.05, -0.08, -0.10, -0.04]);
+        let low =
+            crate::model::TranscriptConfidence::from_logprobs(vec![-0.05, -1.40, -0.10, -0.04]);
+        // High confidence clean sentence skips 1.7B Pass-2
+        assert!(should_skip_pass2_high_confidence(
+            "今天天气不错，我们下午一起去公园散步。",
+            Some(&high),
+            &[],
+            None,
+        ));
+        // Low min-logprob token does NOT skip Pass-2
+        assert!(!should_skip_pass2_high_confidence(
+            "今天天气不错，我们下午一起去公园散步。",
+            Some(&low),
+            &[],
+            None,
+        ));
+        // Any self-repair or filler cue NEVER skips Pass-2 even at high acoustic confidence
+        assert!(!should_skip_pass2_high_confidence(
+            "不对，改成下午四点开会吧。",
+            Some(&high),
+            &[],
+            None,
+        ));
+        // Active RAG hit NEVER skips Pass-2
+        assert!(!should_skip_pass2_high_confidence(
+            "今天跑一遍代码测试。",
+            Some(&high),
+            &["cargo test".to_string()],
+            None,
+        ));
+        // Short utterance with prev_commit NEVER skips Pass-2
+        assert!(!should_skip_pass2_high_confidence(
+            "四点吧。",
+            Some(&high),
+            &[],
+            Some("明天下午三点开会。"),
+        ));
+        // Format-only keep preserves content verbatim (never overturns an explicit `Keep`)
+        assert_eq!(
+            format_only_keep_text("  嗯，我们今天先看架构设计。  "),
+            "嗯，我们今天先看架构设计。"
+        );
     }
 }

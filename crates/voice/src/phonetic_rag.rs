@@ -54,6 +54,20 @@ pub struct PhoneticMemoryIndex {
 }
 
 impl PhoneticMemoryIndex {
+    /// Returns all indexed CJK and bilingual personal entity surfaces (ordered by priority) for
+    /// decoding-time hotword prefix trie construction (`clade:RFC-64` M3.2).
+    #[must_use]
+    pub fn all_terms(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.entries.len() + self.bilingual_entries.len());
+        for e in &self.entries {
+            out.push(e.surface.clone());
+        }
+        for b in &self.bilingual_entries {
+            out.push(b.surface.clone());
+        }
+        out
+    }
+
     /// Builds a unified bilingual phonetic index from pre-ranked lifetime personal entity surfaces
     /// (highest priority first), covering BOTH CJK 2..=6 char entities (with heteronym &
     /// near-phonetic support) AND ASCII/alphanumeric/mixed entities (`4-bit`, `Hydrogen`, `Fn`,
@@ -251,9 +265,10 @@ impl PhoneticMemoryIndex {
             }
         }
         // 1-dropped-syllable subsequence match for 5..=6 char personal entities (`span_len >= 4`):
-        // catches unstressed syllable elision in fast Mandarin speech (`地性原理` [4] -> `第一性原理`
-        // [5]) while requiring >= 2 exact matching Hanzi characters so ordinary 3-char phrases
-        // (`种问题` in `这种问题`) can never falsely collide with 4-char entities (`中文字体`, #762).
+        // catches unstressed syllable elision in fast Mandarin speech (`地性原理` [4] ->
+        // `第一性原理` [5]) while requiring >= 2 exact matching Hanzi characters so ordinary 3-char
+        // phrases (`种问题` in `这种问题`) can never falsely collide with 4-char entities
+        // (`中文字体`, #762).
         if (4..=5).contains(&span_len)
             && let Some(longer_cands) = self.by_len.get(&(span_len + 1))
         {
@@ -397,13 +412,12 @@ impl PhoneticMemoryIndex {
                     .map(|e| e.log_prob);
                 // OOV words (`en_lp.is_none() || lp < -11.5`) qualify anywhere; rare non-common
                 // English words (`lp < -8.5`, e.g. `Flare` / `Celia`) qualify ONLY when embedded
-                // directly inside Chinese speech and matching an exact consonant skeleton (`skel_dist
-                // == 0`, `char_dist <= 2`) of a personal entity (`Fluor`, `Cilia`).
+                // directly inside Chinese speech and matching an exact consonant skeleton
+                // (`skel_dist == 0`, `char_dist <= 2`) of a personal entity (`Fluor`, `Cilia`).
                 let is_oov = en_lp.is_none_or(|lp| lp < -11.5);
                 let is_cjk_embedded_rare = cjk_embedded && en_lp.is_some_and(|lp| lp < -8.5);
                 if (is_oov || is_cjk_embedded_rare)
-                    && let Some(replacement) =
-                        self.find_best_english_oov_entity(&lower, !is_oov)
+                    && let Some(replacement) = self.find_best_english_oov_entity(&lower, !is_oov)
                     && replacement != tok
                 {
                     out.push_str(replacement);
@@ -494,8 +508,8 @@ impl PhoneticMemoryIndex {
                 }
                 // 3. Acronym-ending split (`To be FM` -> `ToBFM`).
                 let last_w = slice[span_len - 1].2;
-                let ends_with_acronym = last_w.len() >= 2
-                    && last_w.bytes().all(|b| b.is_ascii_uppercase());
+                let ends_with_acronym =
+                    last_w.len() >= 2 && last_w.bytes().all(|b| b.is_ascii_uppercase());
                 if ends_with_acronym
                     && joined.bytes().all(|b| b.is_ascii_alphabetic())
                     && let Some(surf) = self.find_best_english_oov_entity(&joined, true)
@@ -590,7 +604,12 @@ impl PhoneticMemoryIndex {
                     && be.alpha_raw.len() >= 5
                     && be.surface.bytes().all(|b| b.is_ascii_alphabetic())
             })
-            .map(|be| (normalize_en_for_translit(&be.alpha_raw), be.surface.as_str()))
+            .map(|be| {
+                (
+                    normalize_en_for_translit(&be.alpha_raw),
+                    be.surface.as_str(),
+                )
+            })
             .collect();
         if targets.is_empty() {
             return text.to_string();
@@ -670,7 +689,10 @@ impl PhoneticMemoryIndex {
         let mut skel_input = lower_oov.to_string();
         if let Some(b1) = lower_oov.as_bytes().get(1).copied()
             && lower_oov.starts_with('c')
-            && !matches!(b1, b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h' | b'k' | b'l' | b'r')
+            && !matches!(
+                b1,
+                b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h' | b'k' | b'l' | b'r'
+            )
         {
             skel_input.replace_range(0..1, "s");
         }
@@ -747,9 +769,7 @@ fn normalize_en_for_translit(lower: &str) -> String {
     if s.starts_with("ci") || s.starts_with("ce") || s.starts_with("cy") {
         s.replace_range(0..1, "s");
     }
-    s.chars()
-        .map(|c| if c == 'y' { 'i' } else { c })
-        .collect()
+    s.chars().map(|c| if c == 'y' { 'i' } else { c }).collect()
 }
 
 /// Normalizes a plain Mandarin Pinyin syllable for cross-lingual English transliteration
@@ -1160,7 +1180,8 @@ impl DraftBilingualContext {
         // 2. General cross-lingual digit + phonetic consonant alignment (`四比特 -> 4-bit`, `八比特
         //    -> 8-bit`, `三核 -> 3-core`), zero word-specific rules. Require the leading digit
         //    positions to be actual Mandarin/ASCII numerals and reject CJK function stopwords in
-        //    the tail so ordinary prose (`识别的` -> `si|b|t`) never falsely triggers `4-bit` (#754).
+        //    the tail so ordinary prose (`识别的` -> `si|b|t`) never falsely triggers `4-bit`
+        //    (#754).
         if !entry.digit_syls.is_empty() && entry.alpha_skel.len() >= 2 {
             if self.lower.contains(&entry.alpha_raw) {
                 return Some(0);
@@ -1177,9 +1198,8 @@ impl DraftBilingualContext {
                     let digits_match = (0..dlen).all(|k| {
                         let (ref syl, _, orig) = self.spoken_syls[start + k];
                         syl == entry.digit_syls[k]
-                            && orig.is_some_and(|c| {
-                                c.is_ascii_digit() || is_mandarin_numeral_char(c)
-                            })
+                            && orig
+                                .is_some_and(|c| c.is_ascii_digit() || is_mandarin_numeral_char(c))
                     });
                     if !digits_match {
                         continue;
@@ -1259,7 +1279,8 @@ impl DraftBilingualContext {
         //    carries digits (`A100`, `G5`, `M4`), require the matched draft token to also carry
         //    digits so bare English articles (`a`, `g`) never falsely trigger GPU/chip names;
         //    pure-alpha 2-letter keys (`Fn`) only match exact `fn` or a digit-bearing 2-char slip
-        //    like `F1 -> Fn`, never ordinary English words (`at -> AI`, `let -> LE`, `protocol -> PR`).
+        //    like `F1 -> Fn`, never ordinary English words (`at -> AI`, `let -> LE`, `protocol ->
+        //    PR`).
         if !entry.alpha_raw.is_empty() && entry.alpha_raw.len() <= 2 {
             let lead = entry.alpha_raw.as_bytes()[0] as char;
             let has_digits = !entry.digit_syls.is_empty();
@@ -1772,11 +1793,11 @@ impl PackDictRag {
         results
     }
 
-    /// `[MODEL-GRADUATION SCAFFOLD -> Training v2.1 Mode I-Verse]`
-    /// Deterministically repairs mathematically unambiguous (`>= 5` exact-syllable match OR
-    /// `4`-char exact match corroborated by its `Tab` continuation) misheard verses, idioms,
-    /// xiehouyu, and proverbs directly from zero-copy `mmap` `.imepack` dictionaries when the
-    /// `0.6B` Pass 2 model leaves long homophone spans unrepaired
+    /// `[MODEL-GRADUATION SCAFFOLD -> Training v2.1 Mode I-Verse | Retire when trigger_rate < 0.5%
+    /// on N>=150 real-audio eval]` Deterministically repairs mathematically unambiguous (`>= 5`
+    /// exact-syllable match OR `4`-char exact match corroborated by its `Tab` continuation)
+    /// misheard verses, idioms, xiehouyu, and proverbs directly from zero-copy `mmap` `.imepack`
+    /// dictionaries when the `0.6B` Pass 2 model leaves long homophone spans unrepaired
     /// (`我是焦杨，军是柳，杨柳青杨，直上重霄。` -> `我失骄杨君失柳，杨柳轻飏直上重霄九。`).
     #[must_use]
     pub fn apply_exact_phonetic_repairs(&self, text: &str) -> String {
@@ -2299,10 +2320,8 @@ mod tests {
             "在ligand的下面"
         );
         assert_eq!(
-            tech_idx.apply_english_oov_entity_repairs(
-                "另外，Phlour应用还没有注册到Cilera里面。",
-                None
-            ),
+            tech_idx
+                .apply_english_oov_entity_repairs("另外，Phlour应用还没有注册到Cilera里面。", None),
             "另外，Fluor应用还没有注册到Cilia里面。"
         );
     }

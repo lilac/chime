@@ -38,3 +38,6 @@
 {"timestamp":1795918900,"version":"0.17.0","tag":"v0.17.0-route-a-holdout","suite":"test_holdout.tsv","cases":1010,"acc_at_1":93.76,"hit_at_3":96.44,"hit_at_5":96.63,"mrr":0.9505,"p50_us":91855,"p95_us":305851,"p99_us":403198}
 {"timestamp":1795919024,"version":"0.17.0","tag":"v0.17.0-route-a-holdout-bi16l","suite":"test_holdout.tsv","cases":1010,"acc_at_1":94.36,"hit_at_3":96.34,"hit_at_5":96.63,"mrr":0.9543,"p50_us":93435,"p95_us":321534,"p99_us":429721}
 {"timestamp":1795920406,"version":"0.17.0","tag":"v0.17.0-route-a-holdout10k","suite":"test_holdout_10k.tsv","cases":10000,"acc_at_1":82.07,"hit_at_3":89.82,"hit_at_5":91.25,"mrr":0.8617,"p50_us":90543,"p95_us":400736,"p99_us":769853}
+{"timestamp":1796628351,"version":"0.34.0","tag":"v0.34.0-p0-holdout","suite":"test_holdout.tsv","cases":1010,"acc_at_1":95.64,"hit_at_3":97.82,"hit_at_5":97.92,"mrr":0.9669,"p50_us":91467,"p95_us":338739,"p99_us":538642}
+{"timestamp":1796628373,"version":"0.34.0","tag":"v0.34.0-p0-personal-replay","suite":"personal_replay","cases":1000,"acc_at_1":85.00,"hit_at_3":95.50,"hit_at_5":96.00,"mrr":0.9024,"p50_us":14585,"p95_us":79875,"p99_us":139540}
+{"timestamp":1796628468,"version":"0.34.0","tag":"v0.34.0-p0-dev-fuzzy-cfg","suite":"dev_suite.tsv","cases":1258,"acc_at_1":95.39,"hit_at_3":98.81,"hit_at_5":98.89,"mrr":0.9707,"p50_us":51279,"p95_us":197392,"p99_us":332419}

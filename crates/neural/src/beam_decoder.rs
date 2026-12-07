@@ -14,6 +14,7 @@ use std::{
 };
 
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ScoringMode,
@@ -85,7 +86,8 @@ pub struct NeuralBeamCandidate {
 
 /// Centralized hyperparameters for Route A constrained beam search (replaces scattered magic
 /// constants and arbitrary sentence-length cutoffs).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BeamSearchConfig {
     /// Early-sentence funnel multiplier applied during the ambiguous prefix window.
     pub early_funnel_multiplier: usize,
@@ -250,6 +252,7 @@ struct BeamDecodeEnv<'a> {
     allow_traditional: bool,
     is_pinyin_conditioned: bool,
     bcfg: BeamSearchConfig,
+    ccfg: ChannelConfig,
     dynamic_entities: &'a [DynamicEntity],
     cancel: Option<BeamCancelToken<'a>>,
 }
@@ -273,12 +276,17 @@ struct PassOptions<'a> {
 }
 
 impl<'a> PassOptions<'a> {
-    fn rescue(raw_input: &'a str, lower_input: &'a str, beam_width: usize) -> Self {
+    fn rescue(
+        raw_input: &'a str,
+        lower_input: &'a str,
+        beam_width: usize,
+        channel_cfg: ChannelConfig,
+    ) -> Self {
         Self {
             raw_input,
             lower_input,
             beam_width,
-            channel_cfg: ChannelConfig::default(),
+            channel_cfg,
             wide_beam_window: None,
             capture_snapshot: false,
             reuse: PrefixReuse::Fresh,
@@ -650,24 +658,53 @@ pub struct RouteABeamCache {
     full_is_canonical: bool,
     beam_width: usize,
     raw_input: String,
-    /// Sorted `(pinyin, surface)` signature of dynamic personal/session entities active when this
-    /// cache snapshot was recorded so `RouteABeamCache` stays active even with personal entities.
-    dyn_keys: Vec<(String, String)>,
+    /// Matched entity spans `(start, end, surface)` active when this cache snapshot was recorded.
+    /// Keying on spans rather than the full dynamic entity set prevents newly matching entities
+    /// later in the sentence from invalidating cached prefix steps (`clade:RFC-64` M4.4).
+    dyn_spans: Vec<(usize, usize, String)>,
     /// Outgoing `(dst_byte, BeamHyp)` transitions emitted from each source byte `src in
-    /// 0..raw_input.len()`. Replaying `src in 0..reuse_until` for `dst >= reuse_until` preserves
-    /// every multi-character token spanning across `reuse_until`.
+    /// 0..raw_input.len()`, capped by [`MAX_SAVED_OUTGOING_BYTES`] (`clade:RFC-64` M4.3).
     saved_outgoing: Vec<Vec<(usize, BeamHyp)>>,
     /// Saved `root_kv` used for `parent_kv = None` hypotheses.
     saved_root_kv: Option<MlxBeamKv>,
 }
 
+/// Hard GPU memory budget (`16 MiB`) for `RouteABeamCache::saved_outgoing` suffix KV snapshots
+/// (`clade:RFC-64` M4.3).
+const MAX_SAVED_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
+
 impl RouteABeamCache {
     /// Clears all cached beam states and KV handles.
     pub fn clear(&mut self) {
         self.raw_input.clear();
-        self.dyn_keys.clear();
+        self.dyn_spans.clear();
         self.saved_outgoing.clear();
         self.saved_root_kv = None;
+    }
+
+    /// Trims oldest outgoing step buckets when total cached suffix KV bytes exceed
+    /// [`MAX_SAVED_OUTGOING_BYTES`].
+    fn enforce_byte_budget(&mut self) {
+        let mut total_bytes = 0usize;
+        let mut keep_from = self.saved_outgoing.len();
+        for (src, bucket) in self.saved_outgoing.iter().enumerate().rev() {
+            let bucket_bytes: usize = bucket
+                .iter()
+                .map(|(_, h)| {
+                    h.parent_kv
+                        .as_ref()
+                        .map_or(0, MlxBeamKv::estimated_suffix_bytes)
+                })
+                .sum();
+            if total_bytes.saturating_add(bucket_bytes) > MAX_SAVED_OUTGOING_BYTES {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(bucket_bytes);
+            keep_from = src;
+        }
+        for bucket in self.saved_outgoing.iter_mut().take(keep_from) {
+            bucket.clear();
+        }
     }
 }
 
@@ -784,7 +821,7 @@ fn run_swap_repairs(
         if env.is_cancelled() {
             return;
         }
-        let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam);
+        let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam, env.ccfg);
         opts.reuse = make_resume_snapshot(primary_out, swap_i.saturating_sub(6), *swap_i);
         let rep_out = decode_constrained_beam_single(env, kv_cache, opts);
         if env.is_cancelled() {
@@ -835,7 +872,7 @@ fn run_escalation_and_garden_path(
         && beam_width < bcfg.rescue_beam_width
         && needs_escalation
     {
-        let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width);
+        let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width, env.ccfg);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
         if env.is_cancelled() {
             return;
@@ -862,7 +899,7 @@ fn run_escalation_and_garden_path(
         } else {
             (0, (n / 2).clamp(8, 14))
         };
-        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
         opts.wide_beam_window = Some((lo, hi));
         opts.reuse = make_resume_snapshot(primary_out, lo, n);
         let escalated = decode_constrained_beam_single(env, kv_cache, opts);
@@ -944,6 +981,57 @@ pub fn decode_constrained_beam_cancellable(
     dynamic_entities: &[DynamicEntity],
     cancel: Option<BeamCancelToken<'_>>,
 ) -> Vec<NeuralBeamCandidate> {
+    decode_constrained_beam_with_config(
+        mlx_model,
+        kv_cache,
+        pinyin_index,
+        left_context,
+        app_bundle_id,
+        prefix_ids,
+        lora_scales,
+        closure_token_ids,
+        closure_weight,
+        raw_input,
+        scheme,
+        fuzzy,
+        pangu_spacing,
+        mode,
+        beam_width,
+        is_pinyin_conditioned,
+        beam_cache,
+        dynamic_entities,
+        cancel,
+        BeamSearchConfig::default(),
+        ChannelConfig::default(),
+    )
+}
+
+/// Configurable variant of [`decode_constrained_beam_cancellable`] accepting explicit
+/// [`BeamSearchConfig`] and [`ChannelConfig`] parameters (loadable from TOML for tuning).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_constrained_beam_with_config(
+    mlx_model: &MlxTransformer,
+    kv_cache: &mut MlxPrefixCache,
+    pinyin_index: &TokenPinyinIndex,
+    left_context: &str,
+    app_bundle_id: &str,
+    prefix_ids: &[u32],
+    lora_scales: &[f32],
+    closure_token_ids: &[u32],
+    closure_weight: f32,
+    raw_input: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: FuzzyConfig,
+    pangu_spacing: bool,
+    mode: ScoringMode,
+    beam_width: usize,
+    is_pinyin_conditioned: bool,
+    beam_cache: Option<&mut RouteABeamCache>,
+    dynamic_entities: &[DynamicEntity],
+    cancel: Option<BeamCancelToken<'_>>,
+    bcfg: BeamSearchConfig,
+    ccfg: ChannelConfig,
+) -> Vec<NeuralBeamCandidate> {
     let n = raw_input.len();
     if n == 0 || beam_width == 0 || cancel.is_some_and(BeamCancelToken::is_cancelled) {
         return Vec::new();
@@ -953,7 +1041,6 @@ pub fn decode_constrained_beam_cancellable(
     let allow_traditional = left_context
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FA5}').contains(&c) && is_obvious_traditional_char(c));
-    let bcfg = BeamSearchConfig::default();
 
     let env = BeamDecodeEnv {
         mlx_model,
@@ -971,6 +1058,7 @@ pub fn decode_constrained_beam_cancellable(
         allow_traditional,
         is_pinyin_conditioned,
         bcfg,
+        ccfg,
         dynamic_entities,
         cancel,
     };
@@ -986,7 +1074,7 @@ pub fn decode_constrained_beam_cancellable(
             raw_input,
             lower_input: &lower_input,
             beam_width,
-            channel_cfg: ChannelConfig::default(),
+            channel_cfg: ccfg,
             wide_beam_window: None,
             capture_snapshot: true,
             reuse: primary_reuse,
@@ -1098,10 +1186,10 @@ fn run_non_canonical_rescues(
             || is_ppl_catastrophic(primary_out, bcfg)
             || (!has_ascii_cs && primary_out.top_spike1.surprisal >= 9.5))
     {
-        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+        let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
         opts.channel_cfg = ChannelConfig {
             allow_mixed_jianpin: true,
-            ..ChannelConfig::default()
+            ..env.ccfg
         };
         let jp_out = decode_constrained_beam_single(env, kv_cache, opts);
         merge_into_primary(
@@ -1173,11 +1261,11 @@ fn run_canonical_typo_rescue(
         None
     };
 
-    let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6));
+    let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
     opts.channel_cfg = ChannelConfig {
         enable_canonical_neighbor_typos: true,
         canonical_neighbor_window: neighbor_window,
-        ..ChannelConfig::default()
+        ..env.ccfg
     };
     opts.reuse = neighbor_window.map_or(PrefixReuse::Fresh, |(lo, _)| {
         make_resume_snapshot(primary_out, lo.saturating_sub(6), n)
@@ -1232,6 +1320,7 @@ fn decode_constrained_beam_single(
         allow_traditional,
         is_pinyin_conditioned,
         bcfg,
+        ccfg: _,
         dynamic_entities,
         cancel,
     } = env;
@@ -1492,6 +1581,15 @@ fn decode_constrained_beam_single(
     // Check if we can reuse prefix outgoing transitions & KV-Caches from either an in-flight
     // `prefix_resume` (lossless rescue pass skipping `0..resume_pos`) OR persistent `beam_cache`
     // on TRUE monotonic keystroke appends / Backspace shrinks!
+    let mut current_dyn_spans: Vec<(usize, usize, String)> = Vec::new();
+    for (s, spans) in dyn_by_start.iter().enumerate() {
+        for &(e, ent_idx) in spans {
+            current_dyn_spans.push((s, e, dynamic_entities[ent_idx].surface.clone()));
+        }
+    }
+    current_dyn_spans.sort();
+    current_dyn_spans.dedup();
+
     let mut start_pos = 1usize;
     let mut reused_prefix = false;
     let mut next_saved_outgoing: Option<Vec<Vec<(usize, BeamHyp)>>> =
@@ -1522,19 +1620,30 @@ fn decode_constrained_beam_single(
         && cache.pangu_spacing == pangu_spacing
         && cache.full_is_canonical == full_is_canonical
         && cache.beam_width == beam_width
-        && cache.dyn_keys.len() == dynamic_entities.len()
-        && cache
-            .dyn_keys
-            .iter()
-            .zip(dynamic_entities.iter())
-            .all(|((py, s), e)| py == &e.pinyin && s == &e.surface)
         && cache.saved_root_kv.is_some()
         && (raw_input.starts_with(&cache.raw_input) || cache.raw_input.starts_with(raw_input))
     {
         let common_prefix = raw_input.len().min(cache.raw_input.len());
-        if common_prefix > 8 {
-            let reuse_until = common_prefix.saturating_sub(8);
-            if reuse_until >= 2 && cache.saved_outgoing.len() >= reuse_until {
+        let mut reuse_until = common_prefix.saturating_sub(8);
+        // Clamp `reuse_until` strictly before the earliest differing dynamic entity span so newly
+        // matched entities late in the sentence never invalidate the earlier prefix cache!
+        for span in &current_dyn_spans {
+            if span.0 < reuse_until && !cache.dyn_spans.contains(span) {
+                reuse_until = reuse_until.min(span.0);
+            }
+        }
+        for span in &cache.dyn_spans {
+            if span.0 < reuse_until && !current_dyn_spans.contains(span) {
+                reuse_until = reuse_until.min(span.0);
+            }
+        }
+        if common_prefix > 8 && reuse_until >= 2 && cache.saved_outgoing.len() >= reuse_until {
+            let has_reusable = cache
+                .saved_outgoing
+                .iter()
+                .take(reuse_until)
+                .any(|entries| !entries.is_empty());
+            if has_reusable {
                 for src in 0..reuse_until {
                     for &(dst, ref hyp) in &cache.saved_outgoing[src] {
                         if dst >= reuse_until && dst <= n {
@@ -1815,14 +1924,10 @@ fn decode_constrained_beam_single(
                 cache.beam_width = beam_width;
                 cache.raw_input.clear();
                 cache.raw_input.push_str(raw_input);
-                cache.dyn_keys.clear();
-                cache.dyn_keys.extend(
-                    dynamic_entities
-                        .iter()
-                        .map(|e| (e.pinyin.clone(), e.surface.clone())),
-                );
+                cache.dyn_spans = current_dyn_spans;
                 cache.saved_outgoing = snap.clone();
                 cache.saved_root_kv = Some(root_kv.clone());
+                cache.enforce_byte_budget();
             }
             let top_spike1 = active
                 .first()
@@ -1948,7 +2053,7 @@ fn decode_constrained_beam_single(
                 // lowercase letters without pressing Space (`vs` + `code` vs `VSCode`, `clip` +
                 // `py` vs `Clippy`, `cop` + `il` + `ot` vs `Copilot`, `Swift` + `UI` vs `SwiftUI`).
                 let en_split_pen = if parent.last_was_english && edge.is_english {
-                    -5.20
+                    channel_cfg.english_split_penalty
                 } else {
                     0.0
                 };

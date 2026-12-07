@@ -595,6 +595,25 @@ impl UserStore {
         }
     }
 
+    /// Executes `f` inside a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction when a WAL
+    /// connection is open, collapsing multi-statement commit persistence (`record_commit`,
+    /// `record_bigram`, `record_typing_sample`, `record_timeline_event`, etc.) into ONE atomic
+    /// WAL sync (`clade:RFC-64` M4.5).
+    pub fn with_batch_transaction<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let begun = self
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.execute_batch("BEGIN IMMEDIATE").is_ok());
+        let out = f(self);
+        if begun
+            && let Some(conn) = &self.conn
+            && conn.execute_batch("COMMIT").is_err()
+        {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        out
+    }
+
     /// Appends an opt-in local typing sample (never called during `secure_input`) for Colab
     /// training.
     pub fn record_typing_sample(&self, sample: &TypingSample, now_secs: u64) {
@@ -637,6 +656,40 @@ impl UserStore {
                 committed_surface: row.get(2)?,
                 app_bundle_id: row.get(3)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Reads chronological `(TypingSample, created_secs)` rows directly from a local `SQLite`
+    /// database in strict read-only mode so live WAL writers are never disturbed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LexiconError::Sqlite`] if opening or querying the database fails.
+    pub fn export_typing_samples_readonly(
+        db_path: &Path,
+    ) -> Result<Vec<(TypingSample, u64)>, LexiconError> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT left_context, raw_keys, committed_surface, app_bundle_id, created_secs
+             FROM typing_samples ORDER BY created_secs ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let created_raw: i64 = row.get(4)?;
+            out.push((
+                TypingSample {
+                    left_context: row.get(0)?,
+                    raw_keys: row.get(1)?,
+                    committed_surface: row.get(2)?,
+                    app_bundle_id: row.get(3)?,
+                },
+                u64::try_from(created_raw).unwrap_or(0),
+            ));
         }
         Ok(out)
     }

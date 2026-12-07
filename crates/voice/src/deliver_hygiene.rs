@@ -4,21 +4,96 @@
 //! Each transform returns `Cow::Borrowed` when its fast-path guard sees no matching pattern,
 //! avoiding intermediate heap allocations on clean utterances.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::postprocess::zh_digit_value;
 
-/// A single composable text transform in the Pass 2 deliver hygiene pipeline.
-type TextStep = fn(&str) -> Cow<'_, str>;
+/// Process-lifetime trigger counters for every graduating scaffold in `deliver_hygiene`
+/// (`clade:RFC-64` M3.5). When a scaffold's trigger rate drops below `0.5%` on
+/// `tools/voice_real_audio_eval.py` (`N >= 150`), it meets its retirement criterion.
+#[derive(Debug, Default)]
+struct ScaffoldCounters {
+    total_calls: AtomicU64,
+    alnum_codes: AtomicU64,
+    spoken_hyphen: AtomicU64,
+    filler_pairs: AtomicU64,
+    asymmetric_fillers: AtomicU64,
+    ascii_fillers: AtomicU64,
+    dangling_conj: AtomicU64,
+    double_punct: AtomicU64,
+}
 
-/// Composes a slice of [`TextStep`] transforms with zero-copy `Cow::Borrowed` pass-through.
+static SCAFFOLD_COUNTERS: ScaffoldCounters = ScaffoldCounters {
+    total_calls: AtomicU64::new(0),
+    alnum_codes: AtomicU64::new(0),
+    spoken_hyphen: AtomicU64::new(0),
+    filler_pairs: AtomicU64::new(0),
+    asymmetric_fillers: AtomicU64::new(0),
+    ascii_fillers: AtomicU64::new(0),
+    dangling_conj: AtomicU64::new(0),
+    double_punct: AtomicU64::new(0),
+};
+
+/// Point-in-time snapshot of scaffold trigger counts for `stage_trace` observability (`M3.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScaffoldTriggerSnapshot {
+    /// Total utterances passed through [`clean_deliver_residual_artifacts`].
+    pub total_calls: u64,
+    /// Triggers of `normalize_context_free_alphanumeric_codes`.
+    pub alnum_codes: u64,
+    /// Triggers of `normalize_spoken_hyphen_identifiers`.
+    pub spoken_hyphen: u64,
+    /// Triggers of `clean_residual_conjunction_and_filler_pairs`.
+    pub filler_pairs: u64,
+    /// Triggers of `strip_asymmetric_mid_phrase_fillers`.
+    pub asymmetric_fillers: u64,
+    /// Triggers of `strip_ascii_adjacent_fillers`.
+    pub ascii_fillers: u64,
+    /// Triggers of `fix_dangling_conjunction_and_leading_fillers`.
+    pub dangling_conj: u64,
+    /// Triggers of permanent invariant `collapse_impossible_double_punctuation`.
+    pub double_punct: u64,
+}
+
+/// Returns the cumulative scaffold trigger snapshot for this worker process.
+#[must_use]
+pub fn scaffold_trigger_snapshot() -> ScaffoldTriggerSnapshot {
+    ScaffoldTriggerSnapshot {
+        total_calls: SCAFFOLD_COUNTERS.total_calls.load(Ordering::Relaxed),
+        alnum_codes: SCAFFOLD_COUNTERS.alnum_codes.load(Ordering::Relaxed),
+        spoken_hyphen: SCAFFOLD_COUNTERS.spoken_hyphen.load(Ordering::Relaxed),
+        filler_pairs: SCAFFOLD_COUNTERS.filler_pairs.load(Ordering::Relaxed),
+        asymmetric_fillers: SCAFFOLD_COUNTERS.asymmetric_fillers.load(Ordering::Relaxed),
+        ascii_fillers: SCAFFOLD_COUNTERS.ascii_fillers.load(Ordering::Relaxed),
+        dangling_conj: SCAFFOLD_COUNTERS.dangling_conj.load(Ordering::Relaxed),
+        double_punct: SCAFFOLD_COUNTERS.double_punct.load(Ordering::Relaxed),
+    }
+}
+
+/// A single composable text transform in the Pass 2 deliver hygiene pipeline.
+type TextStep = (fn(&str) -> Cow<'_, str>, &'static AtomicU64);
+
+/// Composes a slice of [`TextStep`] transforms with zero-copy `Cow::Borrowed` pass-through while
+/// incrementing each step's trigger counter whenever it mutates the transcript.
 fn run_pipeline<'a>(input: &'a str, steps: &[TextStep]) -> Cow<'a, str> {
     let mut cur = Cow::Borrowed(input);
-    for step in steps {
+    for &(step, counter) in steps {
         match cur {
-            Cow::Borrowed(s) => cur = step(s),
+            Cow::Borrowed(s) => {
+                let next = step(s);
+                if matches!(next, Cow::Owned(_)) && next.as_ref() != s {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                cur = next;
+            }
             Cow::Owned(ref s) => {
-                if let Cow::Owned(next) = step(s) {
+                if let Cow::Owned(next) = step(s)
+                    && next != *s
+                {
+                    counter.fetch_add(1, Ordering::Relaxed);
                     cur = Cow::Owned(next);
                 }
             }
@@ -27,31 +102,56 @@ fn run_pipeline<'a>(input: &'a str, steps: &[TextStep]) -> Cow<'a, str> {
     cur
 }
 
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode H / M]`
-/// Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that repairs only
-/// indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and asymmetric
-/// `,呃<text>`, weak-pause fake periods around coordinating conjunctions, spoken-hyphen ASCII
-/// crate/identifier names, and context-free `[A-Z]+中文数字` codes) without altering substantive
-/// wording.
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode H / M | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]` Lightweight deterministic hygiene pass after Pass 2 `deliver_text` that
+/// repairs only indisputable residual artifacts (stray hesitation clusters `,嗯,` / `,呃,` and
+/// asymmetric `,呃<text>`, weak-pause fake periods around coordinating conjunctions, spoken-hyphen
+/// ASCII crate/identifier names, and context-free `[A-Z]+中文数字` codes) without altering
+/// substantive wording.
 #[must_use]
 pub fn clean_deliver_residual_artifacts(text: &str) -> String {
-    const STEPS: &[TextStep] = &[
-        normalize_context_free_alphanumeric_codes,
-        normalize_spoken_hyphen_identifiers,
-        clean_residual_conjunction_and_filler_pairs,
-        strip_asymmetric_mid_phrase_fillers,
-        strip_ascii_adjacent_fillers,
-        fix_dangling_conjunction_and_leading_fillers,
-        collapse_impossible_double_punctuation,
+    let steps: [TextStep; 7] = [
+        (
+            normalize_context_free_alphanumeric_codes,
+            &SCAFFOLD_COUNTERS.alnum_codes,
+        ),
+        (
+            normalize_spoken_hyphen_identifiers,
+            &SCAFFOLD_COUNTERS.spoken_hyphen,
+        ),
+        (
+            clean_residual_conjunction_and_filler_pairs,
+            &SCAFFOLD_COUNTERS.filler_pairs,
+        ),
+        (
+            strip_asymmetric_mid_phrase_fillers,
+            &SCAFFOLD_COUNTERS.asymmetric_fillers,
+        ),
+        (
+            strip_ascii_adjacent_fillers,
+            &SCAFFOLD_COUNTERS.ascii_fillers,
+        ),
+        (
+            fix_dangling_conjunction_and_leading_fillers,
+            &SCAFFOLD_COUNTERS.dangling_conj,
+        ),
+        (
+            collapse_impossible_double_punctuation,
+            &SCAFFOLD_COUNTERS.double_punct,
+        ),
     ];
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    run_pipeline(trimmed, STEPS).into_owned()
+    SCAFFOLD_COUNTERS
+        .total_calls
+        .fetch_add(1, Ordering::Relaxed);
+    run_pipeline(trimmed, &steps).into_owned()
 }
 
-/// Permanent systems stitch invariant: when a >36 s continuous dictation rolls an intermediate
+/// `[PERMANENT SYSTEMS LAYER]`
+/// Rolling-chunk stitch invariant: when a >36 s continuous dictation rolls an intermediate
 /// audio chunk mid-sentence, Qwen3-ASR often appends a synthetic period (`。`) because the cut
 /// audio ends abruptly. Strip that synthetic period when the chunk ends on an incomplete phrase
 /// modifier (`我其实并不。`, `然后再根据一款。`, `中文表达的。`) or downgrade trailing
@@ -157,9 +257,9 @@ const SINGLE_YI_COLLOCATIONS: &[char] = &[
     '手', '旁', '侧', '头', '端', '角', '台', '把', '切',
 ];
 
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode M2]`
-/// Single source of truth for context-free alphanumeric hardware/model/version codes
-/// (`P零 -> P0`, `G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `Wave九 -> Wave 9`,
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 10+ Mode M2 | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]` Single source of truth for context-free alphanumeric hardware/model/version
+/// codes (`P零 -> P0`, `G四 -> G4`, `H一百 -> H100`, `A一百 -> A100`, `Wave九 -> Wave 9`,
 /// `Qwen三 -> Qwen3`), shared across `postprocess` and `deliver_hygiene`.
 pub(crate) fn normalize_context_free_alphanumeric_codes(text: &str) -> Cow<'_, str> {
     if !text.bytes().any(|b| b.is_ascii_alphabetic())
@@ -286,10 +386,10 @@ fn normalize_single_letter_codes(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode M3]`
-/// Normalizes unambiguous spoken Chinese hyphen (`杠` / `横杠`) joining ASCII identifiers
-/// (`Decision杠R S` -> `decision-rs`, `index杠tts杠R S` -> `index-tts-rs`, `colab杠ctl` ->
-/// `colab-ctl`, `Qwen3杠ASR` -> `Qwen3-ASR`).
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode M3 | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]` Normalizes unambiguous spoken Chinese hyphen (`杠` / `横杠`) joining ASCII
+/// identifiers (`Decision杠R S` -> `decision-rs`, `index杠tts杠R S` -> `index-tts-rs`, `colab杠ctl`
+/// -> `colab-ctl`, `Qwen3杠ASR` -> `Qwen3-ASR`).
 fn normalize_spoken_hyphen_identifiers(text: &str) -> Cow<'_, str> {
     if !text.contains('杠') {
         return Cow::Borrowed(text);
@@ -416,10 +516,10 @@ fn clean_residual_conjunction_and_filler_pairs(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2]`
-/// Strips asymmetric mid-phrase hesitation artifacts (`，呃<非标点>` / `，嗯<非标点>`) while
-/// preserving clause-boundary commas before coordinating conjunctions and standalone
-/// acknowledgments (`，嗯。`).
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2 | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]` Strips asymmetric mid-phrase hesitation artifacts (`，呃<非标点>` /
+/// `，嗯<非标点>`) while preserving clause-boundary commas before coordinating conjunctions and
+/// standalone acknowledgments (`，嗯。`).
 fn strip_asymmetric_mid_phrase_fillers(text: &str) -> Cow<'_, str> {
     const CLAUSE_STARTERS: &[&str] = &[
         "就是", "然后", "但是", "不过", "所以", "因为", "如果", "而且", "或者", "并且", "同时",
@@ -473,8 +573,9 @@ fn strip_asymmetric_mid_phrase_fillers(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Strips isolated hesitation fillers (`呃` / `嗯`) glued immediately after an ASCII letter or
-/// digit (`phase two呃还有` -> `phase two还有`, `H1呃A100` -> `H1 A100`).
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2 | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]` Strips isolated hesitation fillers (`呃` / `嗯`) glued immediately after an
+/// ASCII letter or digit (`phase two呃还有` -> `phase two还有`, `H1呃A100` -> `H1 A100`).
 ///
 /// Inserts a single ASCII space when both flanking characters are ASCII alphanumerics so adjacent
 /// tokens (`H1` and `A100`) never fuse into one identifier.
@@ -511,6 +612,8 @@ fn strip_ascii_adjacent_fillers(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// `[MODEL-GRADUATION SCAFFOLD -> Wave 12 Mode H2 | Retire when trigger_rate < 0.5% on N>=150
+/// real-audio eval]`
 fn fix_dangling_conjunction_and_leading_fillers(text: &str) -> Cow<'_, str> {
     let mut cur = Cow::Borrowed(text);
     if let Some(stem) = cur.strip_suffix("但是，") {
@@ -544,6 +647,7 @@ const fn cjk_punct_collapse_tier(c: char) -> u8 {
     }
 }
 
+/// `[PERMANENT SYSTEMS LAYER]`
 /// Single-pass `O(n)` algebraic collapse of impossible adjacent CJK punctuation pairs
 /// (`，？` -> `？`, `，。` -> `。`, `。，` -> `。`, `？。` -> `？`, `，，` -> `，`, `。。` -> `。`,
 /// etc.) while preserving `……`, `——`, `？！`, `！？`, and closing quotes (`”。`, `”？`).

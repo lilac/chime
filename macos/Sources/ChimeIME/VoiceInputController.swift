@@ -226,6 +226,81 @@ public enum VoiceAudioResampler {
     }
 }
 
+/// Stateful `AVAudioConverter`-backed resampler preserving polyphase anti-aliasing filter state
+/// across consecutive microphone buffers (`RFC-64` M3.4). Downmixes multi-channel hardware audio
+/// to mono `Float32` first to avoid channel-layout pitfalls on USB / Studio Display mics.
+private final class StatefulMonoResampler {
+    private var converter: AVAudioConverter?
+    private var configuredRate: Double = 0
+    private let targetFormat: AVAudioFormat
+
+    init(targetRate: Double = 16_000) {
+        self.targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: targetRate,
+            channels: 1,
+            interleaved: false
+        )!
+    }
+
+    func resample(_ mono: [Float], sourceRate: Double) -> [Float] {
+        guard !mono.isEmpty, sourceRate.isFinite, sourceRate > 0 else { return [] }
+        let targetRate = targetFormat.sampleRate
+        if abs(sourceRate - targetRate) < 1.0 {
+            return mono
+        }
+        if converter == nil || abs(configuredRate - sourceRate) > 0.5 {
+            guard let srcFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: sourceRate,
+                channels: 1,
+                interleaved: false
+            ), let conv = AVAudioConverter(from: srcFmt, to: targetFormat) else {
+                return VoiceAudioResampler.resampleMono(mono, sourceRate: sourceRate, targetRate: targetRate)
+            }
+            conv.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+            conv.primeMethod = .none
+            self.converter = conv
+            self.configuredRate = sourceRate
+        }
+        guard let conv = converter,
+              let inBuf = AVAudioPCMBuffer(pcmFormat: conv.inputFormat, frameCapacity: AVAudioFrameCount(mono.count)),
+              let inPtr = inBuf.floatChannelData?[0] else {
+            return VoiceAudioResampler.resampleMono(mono, sourceRate: sourceRate, targetRate: targetRate)
+        }
+        inBuf.frameLength = AVAudioFrameCount(mono.count)
+        mono.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                inPtr.update(from: base, count: mono.count)
+            }
+        }
+        let estFrames = max(16, Int(ceil(Double(mono.count) * (targetRate / sourceRate))) + 32)
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: AVAudioFrameCount(estFrames)) else {
+            return VoiceAudioResampler.resampleMono(mono, sourceRate: sourceRate, targetRate: targetRate)
+        }
+        var consumed = false
+        var convErr: NSError?
+        let status = conv.convert(to: outBuf, error: &convErr) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inBuf
+        }
+        if status == .error || convErr != nil || outBuf.frameLength == 0 {
+            return VoiceAudioResampler.resampleMono(mono, sourceRate: sourceRate, targetRate: targetRate)
+        }
+        guard let outPtr = outBuf.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
+    }
+
+    func reset() {
+        converter?.reset()
+    }
+}
+
 /// Resamples realtime microphone buffers to `16 kHz` mono `f32` and either buffers pre-roll audio
 /// during hold-to-talk arming (`t = 0 ms`) or streams directly to Rust without blocking.
 private final class VoicePCMSink: @unchecked Sendable {
@@ -233,6 +308,7 @@ private final class VoicePCMSink: @unchecked Sendable {
     private let lock = NSLock()
     private var targetHandle: OpaquePointer?
     private var preRoll: [Float] = []
+    private let resampler = StatefulMonoResampler(targetRate: ChimeVoiceController.sampleRate)
 
     init(handle: OpaquePointer?) {
         self.targetHandle = handle
@@ -245,15 +321,11 @@ private final class VoicePCMSink: @unchecked Sendable {
         let rate = buffer.format.sampleRate
         guard rate.isFinite, rate > 0, buffer.frameLength > 0 else { return }
         let mono = VoiceAudioResampler.extractMonoFloat(buffer)
-        let resampled = VoiceAudioResampler.resampleMono(
-            mono,
-            sourceRate: rate,
-            targetRate: ChimeVoiceController.sampleRate
-        )
-        guard !resampled.isEmpty else { return }
 
         lock.lock()
         defer { lock.unlock() }
+        let resampled = resampler.resample(mono, sourceRate: rate)
+        guard !resampled.isEmpty else { return }
         if let handle = targetHandle {
             Self.push(resampled, to: handle)
         } else {
@@ -1213,22 +1285,35 @@ public final class ChimeVoiceController {
         return preceding == recent.text
     }
 
+    private var postRollStopTask: Task<Void, Never>?
+
     private func finishRecording(reason: String = "fn_up") {
         guard phase == .recording else { return }
         currentStopReason = reason
         missedHoldPollCount = 0
         finishStartedAt = CFAbsoluteTimeGetCurrent()
-        capture.stop()
-        if let handle {
-            chime_voice_stop(handle)
-        }
         phase = .finishing
-        // Immediately wake the polling loop at 4 ms cadence instead of sleeping out the remainder
-        // of the 33 ms `.recording` interval (saves up to 33 ms on every key-up).
-        startPolling()
+        // Keep microphone capture open for a 180 ms real post-roll window on key-up so trailing
+        // syllables released right as Fn lifts are captured cleanly (`RFC-64` M3.4).
+        postRollStopTask?.cancel()
+        postRollStopTask = Task { @MainActor [weak self] in
+            if reason == "fn_up" {
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            guard let self, !Task.isCancelled, self.phase == .finishing else { return }
+            self.capture.stop()
+            if let handle = self.handle {
+                chime_voice_stop(handle)
+            }
+            // Immediately wake the polling loop at 4 ms cadence instead of sleeping out the
+            // remainder of the 33 ms `.recording` interval.
+            self.startPolling()
+        }
     }
 
     private func cancelSession() {
+        postRollStopTask?.cancel()
+        postRollStopTask = nil
         cancelArming()
         capture.stop()
         if let handle {

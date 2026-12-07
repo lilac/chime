@@ -50,7 +50,7 @@ else \
 fi
 endef
 
-.PHONY: build test lint fmt gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
+.PHONY: build test lint fmt check-fast gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
 	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
@@ -64,6 +64,11 @@ lint:
 
 fmt:
 	@cargo +nightly fmt --all
+
+check-fast:
+	@cargo +nightly fmt --all -- --check
+	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo clippy --workspace --lib --bins -- -D warnings
+	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo test --workspace --lib
 
 gate:
 	@python3 tools/local_regression_gate.py --with-rust-tests --max-wavs 8

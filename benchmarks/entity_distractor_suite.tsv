@@ -1,0 +1,16 @@
+# Chime Session-Entity Distractor Calibration Suite (`clade:RFC-64` M2.5)
+# Purpose: Verifies that recently committed session entities do NOT hijack homophonous common
+# phrases when injected as dynamic entities (paired with `--entities` or unit test).
+# Columns: category\tscheme\tapp_bundle_id\tleft_context\traw_keys\texpected_top1
+entity_distractor	full	com.tencent.xinWeChat	我们先把	xinchangdaode	新倡导的
+entity_distractor	full	com.tencent.xinWeChat	这个方案	jishang	急商|机上|基本上
+entity_distractor	full	com.tencent.xinWeChat	今天开会	shijiananpai	时间安排
+entity_distractor	full	com.tencent.xinWeChat	我们需要	liangzijisuan	两字计算|量子计算
+entity_distractor	full	com.tencent.xinWeChat	下午去	chengshizhongxin	城市中心
+entity_distractor	full	com.tencent.xinWeChat	这个版本	xingnengtisheng	性能提升
+entity_distractor	full	com.tencent.xinWeChat	请你先	querenyixia	确认一下
+entity_distractor	full	com.tencent.xinWeChat	大家觉得	zhegewenti	这个问题
+entity_distractor	full	com.tencent.xinWeChat	晚上一起	chigefan	吃个饭
+entity_distractor	full	com.tencent.xinWeChat	明天早上	kaishigongzuo	开始工作
+entity_distractor	full	com.tencent.xinWeChat	我刚刚	kandaoyige	看到一个
+entity_distractor	full	com.tencent.xinWeChat	帮我查一下	zuijindeshuju	最近的数据

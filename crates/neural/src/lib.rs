@@ -20,17 +20,19 @@ pub use crate::{
     beam_decoder::{
         BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
         apply_session_entity_bonus, decode_constrained_beam, decode_constrained_beam_cancellable,
+        decode_constrained_beam_with_config,
     },
     mlx_backend::{
         AttentionMask, EagleGhostHead, LoraMountSpec, LoraRouterHead, LoraRouting, MlxBeamKv,
-        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SmartPunctHead,
+        MlxLoraAdapter, MlxPrefixCache, MlxTransformer, SMART_PUNCT_LABELS, SharedPrefixKv,
+        SmartPunctHead,
     },
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
     tier2::{HfBpeTokenizer, Tier2Config, Tier2Reranker},
     transformer::{ModelConfig, QuantizationConfig, TinyModelBuilder},
     worker::{
-        AsyncRerankHandle, GhostJob, GhostResult, RerankJob, RerankResult, RouteADecodeRequest,
-        RouteAResult,
+        AsyncRerankHandle, AsyncWakeCallback, GhostJob, GhostResult, RerankJob, RerankResult,
+        RouteADecodeRequest, RouteAResult,
     },
 };
 
@@ -183,9 +185,87 @@ pub struct SafetensorsReranker {
     closure_token_ids: Vec<u32>,
     closure_weight: f32,
     weight_scale: f32,
+    beam_cfg: BeamSearchConfig,
+    channel_cfg: ChannelConfig,
 }
 
 impl SafetensorsReranker {
+    /// Returns the active Route A [`BeamSearchConfig`].
+    #[must_use]
+    pub const fn beam_config(&self) -> BeamSearchConfig {
+        self.beam_cfg
+    }
+
+    /// Overrides the active Route A [`BeamSearchConfig`] (e.g. from a TOML tuning file).
+    pub fn set_beam_config(&mut self, cfg: BeamSearchConfig) {
+        self.beam_cfg = cfg;
+    }
+
+    /// Returns the active Route A [`ChannelConfig`].
+    #[must_use]
+    pub const fn channel_config(&self) -> ChannelConfig {
+        self.channel_cfg
+    }
+
+    /// Overrides the active Route A [`ChannelConfig`] (e.g. from a TOML tuning file).
+    pub fn set_channel_config(&mut self, cfg: ChannelConfig) {
+        self.channel_cfg = cfg;
+    }
+
+    /// Checks whether `target` is reachable in the Route A token lattice for `raw_input` (under
+    /// primary, mixed-jianpin, or canonical-neighbor expansion), used for per-case loss
+    /// attribution (`RFC-64 M0.2`).
+    #[must_use]
+    pub fn is_target_in_lattice(
+        &self,
+        raw_input: &str,
+        target: &str,
+        scheme: ShuangpinScheme,
+        fuzzy: FuzzyConfig,
+    ) -> bool {
+        let Some(idx) = self.pinyin_index.as_ref() else {
+            return false;
+        };
+        let prim =
+            idx.build_token_lattice_with_config(raw_input, scheme, fuzzy, false, self.channel_cfg);
+        if idx
+            .exact_channel_cost_with_lattice(raw_input, target, &prim)
+            .is_some()
+        {
+            return true;
+        }
+        let is_canon = chime_phonetics::can_segment_exact(&raw_input.to_ascii_lowercase());
+        if scheme == ShuangpinScheme::Full && !is_canon {
+            let jp = idx.build_token_lattice_with_config(
+                raw_input,
+                scheme,
+                fuzzy,
+                false,
+                ChannelConfig {
+                    allow_mixed_jianpin: true,
+                    ..self.channel_cfg
+                },
+            );
+            if idx
+                .exact_channel_cost_with_lattice(raw_input, target, &jp)
+                .is_some()
+            {
+                return true;
+            }
+        }
+        let nb = idx.build_token_lattice_with_config(
+            raw_input,
+            scheme,
+            fuzzy,
+            false,
+            ChannelConfig {
+                enable_canonical_neighbor_typos: true,
+                ..self.channel_cfg
+            },
+        );
+        idx.exact_channel_cost_with_lattice(raw_input, target, &nb)
+            .is_some()
+    }
     /// Drops transient prefix/beam KV-cache snapshots and releases MLX Metal cached buffers back
     /// to macOS unified memory (called on idle timeout and OS memory pressure).
     pub fn trim_memory(&mut self) {
@@ -310,6 +390,8 @@ impl SafetensorsReranker {
             closure_token_ids,
             closure_weight,
             weight_scale: 1.02,
+            beam_cfg: BeamSearchConfig::default(),
+            channel_cfg: ChannelConfig::default(),
         })
     }
 
@@ -632,6 +714,7 @@ impl SafetensorsReranker {
     /// [`DynamicEntity`] entries ready for direct Route A beam injection.
     #[must_use]
     pub fn prepare_dynamic_entities(&self, raw: &[(String, String, f32)]) -> Vec<DynamicEntity> {
+        let cap = self.channel_cfg.max_entity_bonus.clamp(0.5, 9.5);
         let unk = self.vocab.unk_token;
         raw.iter()
             .filter_map(|(py, surf, boost)| {
@@ -640,7 +723,7 @@ impl SafetensorsReranker {
                     return None;
                 }
                 #[allow(clippy::cast_precision_loss)]
-                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(9.5);
+                let scaled_bonus = (*boost * (ids.len().max(1) as f32)).min(cap);
                 Some(DynamicEntity {
                     pinyin: py.to_ascii_lowercase(),
                     surface: surf.clone(),
@@ -688,7 +771,7 @@ impl SafetensorsReranker {
             Some(&mut self.beam_cache)
         };
 
-        decode_constrained_beam_cancellable(
+        decode_constrained_beam_with_config(
             &self.mlx_model,
             &mut self.kv_cache,
             pinyin_index,
@@ -708,6 +791,8 @@ impl SafetensorsReranker {
             cache_opt,
             dynamic_entities,
             cancel,
+            self.beam_cfg,
+            self.channel_cfg,
         )
     }
 
@@ -868,7 +953,7 @@ impl SafetensorsReranker {
         }
 
         let mut to_score: Vec<(String, f32, bool)> = Vec::new();
-        let ch_cfg = pinyin_trie::ChannelConfig::default();
+        let ch_cfg = self.channel_cfg;
         let mut primary_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
         let mut neighbor_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
         let mut mixed_jp_lattice: Option<Vec<Vec<pinyin_trie::TokenEdge>>> = None;
@@ -951,7 +1036,7 @@ impl SafetensorsReranker {
         }
 
         if !to_score.is_empty() {
-            let bcfg = beam_decoder::BeamSearchConfig::default();
+            let bcfg = self.beam_cfg;
             let lower_raw = raw_input.to_ascii_lowercase();
             let is_single_syl = scheme == ShuangpinScheme::Full
                 && !raw_input.contains('\'')

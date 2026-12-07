@@ -29,6 +29,19 @@ void chime_sync_context(
     uint64_t session_id,
     const char *surrounding_left
 );
+void chime_sync_context_ex(
+    ChimeEngineHandle *engine,
+    uint64_t session_id,
+    const char *surrounding_left,
+    const char *surrounding_right
+);
+
+typedef void (*ChimeAsyncWakeCallbackFn)(void *ctx);
+void chime_register_async_wake_callback(
+    ChimeEngineHandle *engine,
+    void *ctx,
+    ChimeAsyncWakeCallbackFn cb
+);
 
 char *chime_toggle_english(ChimeEngineHandle *engine, uint64_t session_id);
 char *chime_toggle_punctuation(ChimeEngineHandle *engine, uint64_t session_id);
@@ -161,6 +174,8 @@ char *chime_voice_polish_text(
     const char *output_style,
     bool pangu_spacing
 );
+char *chime_runtime_counters_json(ChimeEngineHandle *engine);
+bool chime_has_pending_async_work(ChimeEngineHandle *engine, uint64_t session_id);
 
 void chime_string_free(char *ptr);
 

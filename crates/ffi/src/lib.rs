@@ -249,6 +249,95 @@ pub unsafe extern "C" fn chime_sync_context(
     }
 }
 
+/// Synchronizes both left and right surrounding document text around the cursor (`clade:RFC-64`
+/// M2.6).
+///
+/// # Safety
+///
+/// `engine` must be valid; `surrounding_left` and `surrounding_right` may be null or valid
+/// NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_sync_context_ex(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    surrounding_left: *const c_char,
+    surrounding_right: *const c_char,
+) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let left = if surrounding_left.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(surrounding_left).to_string_lossy()
+            };
+            let right = if surrounding_right.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(surrounding_right).to_string_lossy()
+            };
+            eng.sync_surrounding_context_with_right(session_id, &left, &right);
+        });
+    }
+}
+
+/// C callback signature fired by the background Metal GPU worker immediately upon emitting an
+/// asynchronous Route-A, rerank, or ghost result (`clade:RFC-64` M4.2).
+///
+/// The callback MUST be non-blocking and thread-safe (e.g., `DispatchQueue.main.async`).
+pub type ChimeAsyncWakeCallbackFn = unsafe extern "C" fn(ctx: *mut c_void);
+
+#[cfg(feature = "neural-mlx")]
+struct SendWakeCtx(*mut c_void);
+#[cfg(feature = "neural-mlx")]
+impl SendWakeCtx {
+    const fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+// SAFETY: Caller guarantees `ctx` remains valid and thread-safe until unregistered (pass `NULL`
+// callback) or engine destruction.
+#[cfg(feature = "neural-mlx")]
+unsafe impl Send for SendWakeCtx {}
+#[cfg(feature = "neural-mlx")]
+unsafe impl Sync for SendWakeCtx {}
+
+/// Registers (or clears when `cb` is `NULL`) a push-notification callback invoked from the GPU
+/// worker thread whenever an async result is ready to poll (`clade:RFC-64` M4.2).
+///
+/// # Safety
+///
+/// `engine` must be valid. When `cb` is `Some`, `ctx` must remain valid and safe to pass across
+/// threads until unregistered via `cb = None` or `chime_engine_free(engine)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_register_async_wake_callback(
+    engine: *mut ChimeEngineHandle,
+    ctx: *mut c_void,
+    cb: Option<ChimeAsyncWakeCallbackFn>,
+) {
+    #[cfg(feature = "neural-mlx")]
+    {
+        let wrapped = cb.map(|cb_fn| {
+            let wake_ctx = SendWakeCtx(ctx);
+            let cb_arc: chime_core::AsyncWakeCallback = std::sync::Arc::new(move || {
+                // SAFETY: Caller guarantees `cb_fn` and `wake_ctx` are thread-safe and valid.
+                unsafe {
+                    cb_fn(wake_ctx.as_ptr());
+                }
+            });
+            cb_arc
+        });
+        // SAFETY: Caller contract.
+        unsafe {
+            with_engine_mut(engine, (), |eng| {
+                eng.set_async_wake_callback(wrapped);
+            });
+        }
+    }
+    #[cfg(not(feature = "neural-mlx"))]
+    let _ = (engine, ctx, cb);
+}
+
 /// Toggles inline English mode on a clean `< 250ms` single Left-Shift tap, returning JSON.
 ///
 /// # Safety
@@ -499,6 +588,41 @@ pub unsafe extern "C" fn chime_poll_async_rerank(
                 .map_or(std::ptr::null_mut(), |resp| encode_json(&resp))
         })
     }
+}
+
+/// Returns a JSON snapshot of runtime diagnostic counters (`freeze_window_triggered`,
+/// `commit_stage1_under_80ms_rule`, `tier2_changed_top1`, `tier2_displayed`, etc.) for
+/// flight-recorder diagnostics (`clade:RFC-64` M0.7).
+///
+/// # Safety
+///
+/// `engine` must be valid. Non-null return must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_runtime_counters_json(
+    engine: *mut ChimeEngineHandle,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_ref(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.runtime_counters())
+        })
+    }
+}
+
+/// Returns `true` while `session_id` still has pending asynchronous Route A or Phase-2 Tier-2
+/// neural work for its current generation so macOS polling continues until Tier-2 lands
+/// (`clade:RFC-64` M1.3).
+///
+/// # Safety
+///
+/// `engine` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_has_pending_async_work(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+) -> bool {
+    // SAFETY: Caller contract.
+    unsafe { with_engine_ref(engine, false, |eng| eng.has_pending_async_work(session_id)) }
 }
 
 /// C callback used by [`chime_session_rescore_guided`] to score a batch of candidate prefixes or
@@ -1232,6 +1356,69 @@ mod tests {
         );
 
         // SAFETY: Clean up test engine.
+        unsafe { chime_engine_free(engine) };
+        Ok(())
+    }
+
+    unsafe extern "C" fn noop_wake_cb(_ctx: *mut c_void) {}
+
+    #[test]
+    fn rfc64_p5_ffi_fuzz_json_and_null_safety() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = chime_engine_new();
+        assert!(!engine.is_null());
+
+        // Null-engine / null-string safety across FFI boundaries.
+        unsafe {
+            chime_sync_context_ex(std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null());
+            chime_register_async_wake_callback(engine, std::ptr::null_mut(), Some(noop_wake_cb));
+            chime_register_async_wake_callback(engine, std::ptr::null_mut(), None);
+        }
+
+        let bundle = CString::new("app.tyrchen.chime.fuzz")?;
+        let sid = unsafe { chime_session_create(engine, bundle.as_ptr()) };
+        assert_ne!(sid, 0);
+
+        let left = CString::new("前面有一段上下文")?;
+        let right = CString::new("后面还有文本")?;
+        unsafe {
+            chime_sync_context_ex(engine, sid, left.as_ptr(), right.as_ptr());
+            chime_sync_context_ex(engine, sid, std::ptr::null(), std::ptr::null());
+        }
+
+        // Malformed / adversarial JSON must return false or safe error JSON without panicking.
+        for bad in [
+            "",
+            "{",
+            "[]",
+            "null",
+            "{\"unknown_field\": 123}",
+            "{\"page_size\": -999999999999999999999}",
+        ] {
+            let cstr = CString::new(bad)?;
+            let ok = unsafe { chime_set_config_json(engine, cstr.as_ptr()) };
+            let _ = ok;
+            let sync_ptr = unsafe { chime_import_user_sync_json(engine, cstr.as_ptr()) };
+            if !sync_ptr.is_null() {
+                unsafe { chime_string_free(sync_ptr) };
+            }
+        }
+
+        let counters_ptr = unsafe { chime_runtime_counters_json(engine) };
+        assert!(!counters_ptr.is_null());
+        let counters_json = unsafe { CStr::from_ptr(counters_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { chime_string_free(counters_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&counters_json)?;
+        assert!(parsed.get("freeze_window_triggered").is_some());
+
+        // Fuzz arbitrary ASCII bytes and key codes through `chime_process_key`.
+        for b in [0u8, b'a', b'z', b' ', b'\'', b'1', 0x7F, 0xFF] {
+            let ptr = unsafe { chime_process_key(engine, sid, b, 0, false, false, false) };
+            assert!(!ptr.is_null());
+            unsafe { chime_string_free(ptr) };
+        }
+
         unsafe { chime_engine_free(engine) };
         Ok(())
     }

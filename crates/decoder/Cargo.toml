@@ -14,3 +14,7 @@ chime-lexicon = { workspace = true }
 chime-phonetics = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
+
+[[bench]]
+name = "stage1_bench"
+harness = false

@@ -799,7 +799,6 @@ public final class ChimeUpdateManager: ObservableObject {
             try? FileManager.default.removeItem(at: workDir)
 
             if imported >= 0 {
-                CoreMLStatefulReranker.shared.loadInstalledModelIfPresent()
                 statusMessage = "已安装并热挂载 \(packId) (v\(packVer))，无需重启立即生效！"
                 return true
             } else {

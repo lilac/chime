@@ -224,7 +224,6 @@ public final class ChimeInputController: IMKInputController {
     @objc public func reloadEngineAssets(_ sender: Any?) {
         MainActor.assumeIsolated {
             ChimeEngineBridge.shared.reloadAssets()
-            CoreMLStatefulReranker.shared.loadInstalledModelIfPresent()
         }
     }
 
@@ -303,7 +302,7 @@ public final class ChimeInputController: IMKInputController {
             }
         }
 
-        let observedLeftContext: String? = {
+        let observedSurrounding: (left: String, right: String)? = {
             guard shouldQueryLeftContext else {
                 return nil
             }
@@ -311,14 +310,16 @@ public final class ChimeInputController: IMKInputController {
             guard sel.location != NSNotFound else {
                 return nil
             }
+            let rightRange = NSRange(location: NSMaxRange(sel), length: 16)
+            let rightText = client.attributedSubstring(from: rightRange)?.string ?? ""
             if sel.location == 0 {
                 // Explicitly clear stale `left_context` at start of field/line.
-                return ""
+                return ("", rightText)
             }
             let takeLen = min(sel.location, 96)
             let range = NSRange(location: sel.location - takeLen, length: takeLen)
             if let attr = client.attributedSubstring(from: range) {
-                return attr.string
+                return (attr.string, rightText)
             }
             return nil
         }()
@@ -328,10 +329,11 @@ public final class ChimeInputController: IMKInputController {
 
         let response: ChimeResponse? = MainActor.assumeIsolated {
             ChimeEngineBridge.shared.ensureSlot(controllerKey: key, client: unsafeClientObj)
-            if let observedLeftContext {
+            if let observedSurrounding {
                 ChimeEngineBridge.shared.syncSurroundingContext(
                     controllerKey: key,
-                    leftContext: observedLeftContext
+                    leftContext: observedSurrounding.left,
+                    rightContext: observedSurrounding.right
                 )
             }
 

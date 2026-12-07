@@ -9,6 +9,7 @@ mod eagle;
 mod embedding;
 mod kv_cache;
 mod linear;
+mod qwen3_layer;
 
 use std::{collections::HashMap, hash::BuildHasher, path::Path};
 
@@ -18,6 +19,7 @@ pub use embedding::Embedding;
 pub use kv_cache::ChunkedKvCache;
 pub use linear::{Linear, LoraOverlay, QuantConfig};
 use mlx_rs::{Array, transforms::eval};
+pub use qwen3_layer::{Qwen3AttnConfig, Qwen3Layer, swiglu_gate_up};
 
 /// Errors produced by shared `chime-mlx` Metal primitives.
 #[derive(Debug, thiserror::Error)]

@@ -245,32 +245,41 @@ pub fn compute_level(pcm: &[f32]) -> f32 {
 }
 
 /// Returns `true` when `pcm` contains enough acoustic speech energy to justify ASR decoding,
-/// preventing hallucinations on pure silence or ambient microphone floor noise.
+/// preventing hallucinations on pure silence or steady ambient microphone floor noise.
+///
+/// Uses an adaptive threshold relative to the recording's 15th-percentile noise floor
+/// (`clade:RFC-64` M3.4) while preserving quiet short utterances above the `0.0028` floor.
 #[must_use]
 pub fn has_speech_energy(pcm: &[f32]) -> bool {
     const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
-    // Calibrated so quiet 1-2s utterances (e.g. flight-recorder #755 `"或者"`, peak ~0.028,
-    // speech-frame RMS ~0.004-0.010) still reach Pass 1 while true microphone floor noise
-    // (< 0.0015 RMS) remains gated out.
-    const RMS_THRESHOLD: f32 = 0.003;
+    const MIN_ABS_RMS: f32 = 0.0028;
+    const MAX_ADAPTIVE_RMS: f32 = 0.015;
     const MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms of non-silence
 
     if pcm.len() < FRAME_SAMPLES * MIN_ACTIVE_FRAMES {
         return false;
     }
-    let mut active = 0usize;
-    for chunk in pcm.as_chunks::<FRAME_SAMPLES>().0 {
-        let sum_sq: f32 = chunk.iter().map(|&s| s * s).sum();
-        #[allow(clippy::cast_precision_loss)]
-        let rms = (sum_sq / (FRAME_SAMPLES as f32)).sqrt();
-        if rms >= RMS_THRESHOLD {
-            active += 1;
-            if active >= MIN_ACTIVE_FRAMES {
-                return true;
-            }
-        }
+    let rms = frame_rms_20ms(pcm);
+    if rms.len() < MIN_ACTIVE_FRAMES {
+        return false;
     }
-    false
+    let mut sorted = rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    // Estimate ambient noise floor from the quietest 15% of frames when enough frames exist.
+    let adaptive_thr = if sorted.len() >= 12 {
+        let floor = sorted[sorted.len() * 15 / 100];
+        let peak = sorted[sorted.len() - 1];
+        // Pure steady ambient hum (peak / floor < 1.8 and floor < 0.012) is rejected as non-speech
+        // unless absolute energy is clearly loud speech.
+        if (MIN_ABS_RMS..0.012).contains(&floor) && peak < floor * 1.8 {
+            return false;
+        }
+        (floor * 2.2).clamp(MIN_ABS_RMS, MAX_ADAPTIVE_RMS)
+    } else {
+        MIN_ABS_RMS
+    };
+    let active = rms.iter().filter(|&&r| r >= adaptive_thr).count();
+    active >= MIN_ACTIVE_FRAMES
 }
 
 /// Finds a low-energy split index inside `[min_sample, max_sample]` for long-utterance chunking.

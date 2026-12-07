@@ -14,8 +14,7 @@ use std::{collections::HashMap, fs, path::Path};
 
 use mlx_rs::{
     Array, Dtype,
-    fast::{ScaledDotProductAttentionMask, rms_norm, rope, scaled_dot_product_attention},
-    nn::silu,
+    fast::rms_norm,
     ops::{
         concatenate,
         indexing::{TryIndexOp, argmax_axis},
@@ -25,7 +24,8 @@ use mlx_rs::{
 use serde::Deserialize;
 
 use crate::{
-    ChunkedKvCache, Linear, MlxError, QuantConfig, eval_batch, map_mlx_err, mlx_dim, take_tensor,
+    ChunkedKvCache, Linear, MlxError, QuantConfig, Qwen3AttnConfig, Qwen3Layer, eval_batch,
+    map_mlx_err, mlx_dim, take_tensor,
 };
 
 /// Deserialized `eagle_config.json` metadata.
@@ -106,57 +106,41 @@ pub struct EagleBackboneShape {
     pub rope_theta: f32,
 }
 
-#[derive(Debug, Clone)]
-struct EagleBlock {
-    input_norm: Array,
-    qkv_proj: Linear,
-    q_norm: Array,
-    k_norm: Array,
-    o_proj: Linear,
-    post_norm: Array,
-    gate_up_proj: Linear,
-    down_proj: Linear,
-}
-
-impl EagleBlock {
-    fn load(
-        raw: &mut HashMap<String, Array>,
-        prefix: &str,
-        qcfg: Option<QuantConfig>,
-    ) -> Result<Self, MlxError> {
-        let input_norm = take_tensor(raw, &format!("{prefix}.input_norm.weight"))?;
-        let q_proj = Linear::load(raw, &format!("{prefix}.q_proj"), qcfg)?;
-        let k_proj = Linear::load(raw, &format!("{prefix}.k_proj"), qcfg)?;
-        let v_proj = Linear::load(raw, &format!("{prefix}.v_proj"), qcfg)?;
-        let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
-        let q_norm = take_tensor(raw, &format!("{prefix}.q_norm.weight"))?;
-        let k_norm = take_tensor(raw, &format!("{prefix}.k_norm.weight"))?;
-        let o_proj = Linear::load(raw, &format!("{prefix}.o_proj"), qcfg)?;
-        let post_norm = take_tensor(raw, &format!("{prefix}.post_norm.weight"))?;
-        let gate_proj = Linear::load(raw, &format!("{prefix}.gate_proj"), qcfg)?;
-        let up_proj = Linear::load(raw, &format!("{prefix}.up_proj"), qcfg)?;
-        let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
-        let down_proj = Linear::load(raw, &format!("{prefix}.down_proj"), qcfg)?;
-        Ok(Self {
-            input_norm,
-            qkv_proj,
-            q_norm,
-            k_norm,
-            o_proj,
-            post_norm,
-            gate_up_proj,
-            down_proj,
-        })
-    }
-
-    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        out.push(&self.input_norm);
-        out.push(&self.q_norm);
-        out.push(&self.k_norm);
-        out.push(&self.post_norm);
-        self.qkv_proj.collect_arrays(out);
-        self.gate_up_proj.collect_arrays(out);
-    }
+fn load_eagle_layer(
+    raw: &mut HashMap<String, Array>,
+    prefix: &str,
+    qcfg: Option<QuantConfig>,
+) -> Result<Qwen3Layer, MlxError> {
+    let input_norm = take_tensor(raw, &format!("{prefix}.input_norm.weight"))?;
+    let q_proj = Linear::load(raw, &format!("{prefix}.q_proj"), qcfg)?;
+    let k_proj = Linear::load(raw, &format!("{prefix}.k_proj"), qcfg)?;
+    let v_proj = Linear::load(raw, &format!("{prefix}.v_proj"), qcfg)?;
+    let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
+    let q_norm = Some(take_tensor(raw, &format!("{prefix}.q_norm.weight"))?);
+    let k_norm = Some(take_tensor(raw, &format!("{prefix}.k_norm.weight"))?);
+    let o_proj = Linear::load(raw, &format!("{prefix}.o_proj"), qcfg)?;
+    let post_attn_norm = take_tensor(raw, &format!("{prefix}.post_norm.weight"))?;
+    let gate_proj = Linear::load(raw, &format!("{prefix}.gate_proj"), qcfg)?;
+    let up_proj = Linear::load(raw, &format!("{prefix}.up_proj"), qcfg)?;
+    let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
+    let down_proj = Linear::load(raw, &format!("{prefix}.down_proj"), qcfg)?;
+    Ok(Qwen3Layer {
+        input_norm,
+        qkv_proj,
+        q_bias: None,
+        q_norm,
+        k_bias: None,
+        k_norm,
+        v_bias: None,
+        o_proj,
+        post_attn_norm,
+        gate_up_proj,
+        down_proj,
+        q_lora: Vec::new(),
+        v_lora: Vec::new(),
+        o_lora: Vec::new(),
+        down_lora: Vec::new(),
+    })
 }
 
 /// Per-layer incremental KV cache state for [`EagleDraftHead`].
@@ -192,7 +176,7 @@ impl EagleKvState {
 #[derive(Debug, Clone)]
 pub struct EagleDraftHead {
     fc: Linear,
-    layers: Vec<EagleBlock>,
+    layers: Vec<Qwen3Layer>,
     out_norm: Array,
     shortlist_head: Option<(Linear, Vec<i32>)>,
     n_heads: i32,
@@ -236,7 +220,7 @@ impl EagleDraftHead {
         let fc = Linear::load(&mut raw, "eagle.fc", qcfg)?;
 
         let mut layers = Vec::with_capacity(ecfg.num_layers.max(1));
-        layers.push(EagleBlock::load(&mut raw, "eagle", qcfg)?);
+        layers.push(load_eagle_layer(&mut raw, "eagle", qcfg)?);
 
         // Load any extra EAGLE-3 layers (`eagle.extra_layers.0.*`, `1.*`, ...), stopping cleanly
         // when no more extra layer keys exist even if `num_layers` wasn't explicitly set.
@@ -246,7 +230,7 @@ impl EagleDraftHead {
             if !raw.contains_key(&format!("{prefix}.input_norm.weight")) {
                 break;
             }
-            layers.push(EagleBlock::load(&mut raw, &prefix, qcfg)?);
+            layers.push(load_eagle_layer(&mut raw, &prefix, qcfg)?);
             extra_idx += 1;
         }
 
@@ -371,86 +355,17 @@ impl EagleDraftHead {
         let fused_in = concatenate(&[h_step, &tok_cast], -1).map_err(map_mlx_err)?;
         let mut x = self.fc.forward(&fused_in)?;
 
-        let q_out = self.n_heads * self.head_dim;
-        let kv_out = self.n_kv * self.head_dim;
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
+        let attn_cfg = Qwen3AttnConfig {
+            n_heads: self.n_heads,
+            n_kv_heads: self.n_kv,
+            head_dim: self.head_dim,
+            inter_size: self.inter_size,
+            eps: self.eps,
+            rope_theta: self.rope_theta,
+        };
 
         for (layer, cache) in self.layers.iter().zip(kv.caches.iter_mut()) {
-            let h = rms_norm(&x, Some(&layer.input_norm), self.eps).map_err(map_mlx_err)?;
-            let qkv = layer.qkv_proj.forward(&h)?;
-            let q_raw = qkv
-                .try_index((.., .., ..q_out))
-                .map_err(map_mlx_err)?
-                .reshape(&[1, step_len, self.n_heads, self.head_dim])
-                .map_err(map_mlx_err)?;
-            let k_raw = qkv
-                .try_index((.., .., q_out..(q_out + kv_out)))
-                .map_err(map_mlx_err)?
-                .reshape(&[1, step_len, self.n_kv, self.head_dim])
-                .map_err(map_mlx_err)?;
-            let v_heads = qkv
-                .try_index((.., .., (q_out + kv_out)..(q_out + kv_out * 2)))
-                .map_err(map_mlx_err)?
-                .reshape(&[1, step_len, self.n_kv, self.head_dim])
-                .map_err(map_mlx_err)?
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(map_mlx_err)?;
-
-            let q_normed = rms_norm(&q_raw, Some(&layer.q_norm), self.eps)
-                .map_err(map_mlx_err)?
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(map_mlx_err)?;
-            let k_normed = rms_norm(&k_raw, Some(&layer.k_norm), self.eps)
-                .map_err(map_mlx_err)?
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(map_mlx_err)?;
-            let q_rope = rope(
-                &q_normed,
-                self.head_dim,
-                false,
-                self.rope_theta,
-                1.0,
-                rope_offset,
-                None,
-            )
-            .map_err(map_mlx_err)?;
-            let k_rope = rope(
-                &k_normed,
-                self.head_dim,
-                false,
-                self.rope_theta,
-                1.0,
-                rope_offset,
-                None,
-            )
-            .map_err(map_mlx_err)?;
-            let (k_full, v_full) = cache.update_and_fetch(&k_rope, &v_heads)?;
-
-            let mask = (step_len > 1).then_some(ScaledDotProductAttentionMask::Causal);
-            let attn = scaled_dot_product_attention(&q_rope, &k_full, &v_full, scale, mask, None)
-                .map_err(map_mlx_err)?
-                .transpose_axes(&[0, 2, 1, 3])
-                .map_err(map_mlx_err)?
-                .reshape(&[1, step_len, q_out])
-                .map_err(map_mlx_err)?;
-            let after_attn = x.add(&layer.o_proj.forward(&attn)?).map_err(map_mlx_err)?;
-
-            let h2 =
-                rms_norm(&after_attn, Some(&layer.post_norm), self.eps).map_err(map_mlx_err)?;
-            let gu = layer.gate_up_proj.forward(&h2)?;
-            let gate = silu(
-                &gu.try_index((.., .., ..self.inter_size))
-                    .map_err(map_mlx_err)?,
-            )
-            .map_err(map_mlx_err)?;
-            let up = gu
-                .try_index((.., .., self.inter_size..(self.inter_size * 2)))
-                .map_err(map_mlx_err)?;
-            let mlp = layer
-                .down_proj
-                .forward(&gate.multiply(&up).map_err(map_mlx_err)?)?;
-            x = after_attn.add(&mlp).map_err(map_mlx_err)?;
+            x = layer.forward_causal_cached(&x, &attn_cfg, rope_offset, cache)?;
         }
 
         let out = rms_norm(&x, Some(&self.out_norm), self.eps).map_err(map_mlx_err)?;

@@ -30,9 +30,9 @@ use crate::{
     prompt::FollowUpTurn,
 };
 
-/// Default idle residency timeout (`60` seconds) before `--rewrite-worker` exits to reclaim 100%
-/// of Metal unified memory.
-pub const DEFAULT_IDLE_EXIT_SECS: u64 = 60;
+/// Default idle residency timeout (`150` seconds, strictly >= `--voice-worker`'s `120` s so the
+/// single 1.7B owner never exits while voice dictation is still warm; `clade:RFC-64` M4.1).
+pub const DEFAULT_IDLE_EXIT_SECS: u64 = 150;
 
 /// NDJSON commands sent by the host IME to `Chime --rewrite-worker` over `stdin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +123,8 @@ pub struct VoiceRepairRpcRequest {
     /// Selection Intent Gate (`COMMAND` vs `INSERT`) instead of voice self-repair.
     #[serde(default)]
     pub selected_text: Option<String>,
-    /// Retrieved domain/RAG spellings (or clean L1 screen context terms for Stage 2B unified polish).
+    /// Retrieved domain/RAG spellings (or clean L1 screen context terms for Stage 2B unified
+    /// polish).
     #[serde(default)]
     pub rag_hits: Vec<String>,
     /// When `true`, requests Stage 2B Unified Speculative Voice Polish (`POLISH:` / `REPLACE:` /
@@ -134,6 +135,10 @@ pub struct VoiceRepairRpcRequest {
     /// models with `supports_history_context: true`.
     #[serde(default)]
     pub history: Option<String>,
+    /// When `true`, marks a low-priority speculative background pre-polish request that may be
+    /// preempted by an incoming final utterance request (`clade:RFC-64` M4.1).
+    #[serde(default)]
+    pub is_prepolish: bool,
 }
 
 /// Single-line NDJSON RPC reply returned by `Chime --rewrite-worker` for [`VoiceRepairRpcRequest`].
@@ -211,6 +216,29 @@ pub fn try_remote_voice_unified_polish_with_history(
         rag_hits: ctx_terms.to_vec(),
         unified_polish: true,
         history: history.map(str::to_string),
+        is_prepolish: false,
+    };
+    send_rpc_request(&sock_path, &req)
+}
+
+/// Low-priority background sentence pre-polish variant of
+/// [`try_remote_voice_unified_polish_with_history`] that can be preempted by final utterance
+/// requests (`clade:RFC-64` M4.1).
+#[must_use]
+pub fn try_remote_voice_unified_prepolish_with_history(
+    draft: &str,
+    ctx_terms: &[String],
+    history: Option<&str>,
+) -> Option<VoiceRepairRpcResponse> {
+    let sock_path = default_repair_socket_path()?;
+    let req = VoiceRepairRpcRequest {
+        draft: draft.to_string(),
+        prev_commit: None,
+        selected_text: None,
+        rag_hits: ctx_terms.to_vec(),
+        unified_polish: true,
+        history: history.map(str::to_string),
+        is_prepolish: true,
     };
     send_rpc_request(&sock_path, &req)
 }
@@ -244,6 +272,7 @@ fn try_remote_selection_intent_gate_at(
         rag_hits: Vec::new(),
         unified_polish: false,
         history: None,
+        is_prepolish: false,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -261,6 +290,7 @@ fn try_remote_voice_repair_gate_at(
         rag_hits: rag_hits.to_vec(),
         unified_polish: false,
         history: None,
+        is_prepolish: false,
     };
     send_rpc_request(sock_path, &req)
 }
@@ -286,11 +316,17 @@ fn send_rpc_request(
     serde_json::from_str::<VoiceRepairRpcResponse>(resp_line.trim()).ok()
 }
 
-struct SocketCleanupGuard(PathBuf);
+struct SocketCleanupGuard {
+    path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+}
 
 impl Drop for SocketCleanupGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        self.shutdown.store(true, Ordering::Release);
+        // Wake blocking `UnixListener::accept()` before unlinking the socket path.
+        let _ = UnixStream::connect(&self.path);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -391,6 +427,7 @@ fn spawn_repair_socket_listener(
     sock_path: PathBuf,
     tx: mpsc::Sender<WorkerInput>,
     shutdown: Arc<AtomicBool>,
+    final_waiting: Arc<AtomicU64>,
 ) -> Option<SocketCleanupGuard> {
     if let Some(parent) = sock_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -398,39 +435,52 @@ fn spawn_repair_socket_listener(
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).ok()?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
-    let guard = SocketCleanupGuard(sock_path);
+    let guard = SocketCleanupGuard {
+        path: sock_path,
+        shutdown: Arc::clone(&shutdown),
+    };
     thread::spawn(move || {
-        while !shutdown.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                    let mut reader = io::BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok_and(|n| n > 0)
-                        && let Ok(req) = serde_json::from_str::<VoiceRepairRpcRequest>(line.trim())
+        // Blocking `accept()` with per-connection worker thread eliminates the 15 ms polling sleep
+        // and head-of-line blocking between concurrent pre-polish and final requests
+        // (`clade:RFC-64` M4.1).
+        for conn in listener.incoming() {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(stream) = conn else {
+                continue;
+            };
+            let tx_conn = tx.clone();
+            let final_waiting_conn = Arc::clone(&final_waiting);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut reader = io::BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok_and(|n| n > 0)
+                    && let Ok(req) = serde_json::from_str::<VoiceRepairRpcRequest>(line.trim())
+                {
+                    let is_final = !req.is_prepolish;
+                    if is_final {
+                        final_waiting_conn.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    if tx_conn
+                        .send(WorkerInput::SocketRepairGate { req, reply_tx })
+                        .is_ok()
+                        && let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(2400))
+                        && let Ok(mut out) = serde_json::to_string(&resp)
                     {
-                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                        if tx
-                            .send(WorkerInput::SocketRepairGate { req, reply_tx })
-                            .is_ok()
-                            && let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(2400))
-                            && let Ok(mut out) = serde_json::to_string(&resp)
-                        {
-                            out.push('\n');
-                            let mut sock = reader.into_inner();
-                            let _ = sock.write_all(out.as_bytes());
-                            let _ = sock.flush();
-                        }
+                        out.push('\n');
+                        let mut sock = reader.into_inner();
+                        let _ = sock.write_all(out.as_bytes());
+                        let _ = sock.flush();
+                    }
+                    if is_final {
+                        final_waiting_conn.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => break,
-            }
+            });
         }
     });
     Some(guard)
@@ -691,8 +741,14 @@ where
         shutdown_flag: Arc::new(AtomicBool::new(false)),
     };
     let (tx, rx) = spawn_stdin_reader(reader, &signals);
+    let final_waiting = Arc::new(AtomicU64::new(0));
     let _sock_guard = socket_path.and_then(|p| {
-        spawn_repair_socket_listener(p, tx.clone(), Arc::clone(&signals.shutdown_flag))
+        spawn_repair_socket_listener(
+            p,
+            tx.clone(),
+            Arc::clone(&signals.shutdown_flag),
+            Arc::clone(&final_waiting),
+        )
     });
     let mut loaded_model: Option<(PathBuf, Qwen3RewriteModel)> = None;
 
@@ -708,9 +764,24 @@ where
         let step = match item {
             WorkerInput::Eof | WorkerInput::Command(InboundRewriteCommand::Shutdown) => break,
             WorkerInput::SocketRepairGate { req, reply_tx } => {
-                let resp = handle_socket_repair_gate(loaded_model.as_ref(), &req);
-                let _ = reply_tx.send(resp);
-                Ok(())
+                // Preempt queued low-priority background pre-polish requests immediately when a
+                // final utterance request is already waiting (`clade:RFC-64` M4.1).
+                if req.is_prepolish && final_waiting.load(Ordering::Acquire) > 0 {
+                    let _ = reply_tx.send(VoiceRepairRpcResponse {
+                        supported: true,
+                        repaired: None,
+                        replace_prev: false,
+                        cancel: false,
+                        is_command: None,
+                        ttft_ms: 0,
+                        total_ms: 0,
+                    });
+                    Ok(())
+                } else {
+                    let resp = handle_socket_repair_gate(loaded_model.as_ref(), &req);
+                    let _ = reply_tx.send(resp);
+                    Ok(())
+                }
             }
             WorkerInput::ParseError(message) => emit_event(
                 &mut writer,

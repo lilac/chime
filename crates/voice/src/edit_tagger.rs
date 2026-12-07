@@ -14,12 +14,12 @@
 use std::{fs, path::Path};
 
 use chime_mlx::{
-    ByteLevelBpe, Embedding, Linear, QuantConfig, configure_metallib, eval_batch, mlx_dim,
-    take_tensor, transpose_2d,
+    ByteLevelBpe, Embedding, Linear, QuantConfig, Qwen3AttnConfig, Qwen3Layer, configure_metallib,
+    eval_batch, mlx_dim, take_tensor, transpose_2d,
 };
 use mlx_rs::{
     Array, Dtype as MlxDtype,
-    fast::{rms_norm, rope, scaled_dot_product_attention},
+    fast::{rms_norm, scaled_dot_product_attention},
     nn::silu,
     ops::{
         concatenate,
@@ -303,18 +303,6 @@ const fn default_rms_eps() -> f32 {
 
 const fn default_rope_theta() -> f32 {
     1_000_000.0
-}
-
-#[derive(Debug)]
-struct BidirLayer {
-    in_norm: Array,
-    qkv_proj: Linear,
-    q_norm: Array,
-    k_norm: Array,
-    o_proj: Linear,
-    post_norm: Array,
-    gate_up_proj: Linear,
-    down_proj: Linear,
 }
 
 #[derive(Debug)]
@@ -627,7 +615,7 @@ pub struct BidirEditTagger {
     bpe: ByteLevelBpe,
     bos_id: u32,
     embed: Embedding,
-    layers: Vec<BidirLayer>,
+    layers: Vec<Qwen3Layer>,
     norm_w: Array,
     action_head: MlpHead,
     punct_head: MlpHead,
@@ -700,15 +688,22 @@ impl BidirEditTagger {
             let up = Linear::load(&mut raw, &format!("{p}.mlp.up_proj"), layer_qcfg)?;
             let gate_up_proj = Linear::concat_outputs_lazy(&[&gate, &up])?;
             let down_proj = Linear::load(&mut raw, &format!("{p}.mlp.down_proj"), layer_qcfg)?;
-            layers.push(BidirLayer {
-                in_norm,
+            layers.push(Qwen3Layer {
+                input_norm: in_norm,
                 qkv_proj,
-                q_norm,
-                k_norm,
+                q_bias: None,
+                q_norm: Some(q_norm),
+                k_bias: None,
+                k_norm: Some(k_norm),
+                v_bias: None,
                 o_proj,
-                post_norm,
+                post_attn_norm: post_norm,
                 gate_up_proj,
                 down_proj,
+                q_lora: Vec::new(),
+                v_lora: Vec::new(),
+                o_lora: Vec::new(),
+                down_lora: Vec::new(),
             });
         }
 
@@ -758,13 +753,8 @@ impl BidirEditTagger {
         let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 32);
         to_eval.push(&norm_w);
         for l in &layers {
-            to_eval.push(&l.in_norm);
-            l.qkv_proj.collect_arrays(&mut to_eval);
-            to_eval.push(&l.q_norm);
-            to_eval.push(&l.k_norm);
+            l.collect_eval_arrays(&mut to_eval);
             l.o_proj.collect_arrays(&mut to_eval);
-            to_eval.push(&l.post_norm);
-            l.gate_up_proj.collect_arrays(&mut to_eval);
             l.down_proj.collect_arrays(&mut to_eval);
         }
         action_head.collect_arrays(&mut to_eval);
@@ -1132,17 +1122,13 @@ impl BidirEditTagger {
         (ids, atom_pos, ent_pos, draft_tok_len)
     }
 
-    #[allow(clippy::cast_precision_loss)]
     fn forward_hidden(&self, token_ids: &[u32]) -> Result<Array, VoiceError> {
         let seq_i32 = mlx_dim("seq_len", token_ids.len())?;
         let d_model = mlx_dim("hidden_size", self.cfg.hidden_size)?;
         let n_heads = mlx_dim("num_attention_heads", self.cfg.num_attention_heads)?;
         let n_kv = mlx_dim("num_key_value_heads", self.cfg.num_key_value_heads)?;
         let head_dim = mlx_dim("head_dim", self.cfg.head_dim)?;
-        let q_dim = n_heads * head_dim;
-        let kv_dim = n_kv * head_dim;
         let inter = mlx_dim("intermediate_size", self.cfg.intermediate_size)?;
-        let scale = 1.0_f32 / (self.cfg.head_dim as f32).sqrt();
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
 
@@ -1153,63 +1139,16 @@ impl BidirEditTagger {
             .reshape(&[1, seq_i32, d_model])
             .map_err(|e| VoiceError::Mlx(e.to_string()))?;
 
+        let attn_cfg = Qwen3AttnConfig {
+            n_heads,
+            n_kv_heads: n_kv,
+            head_dim,
+            inter_size: inter,
+            eps,
+            rope_theta: theta,
+        };
         for layer in &self.layers {
-            let res = h.clone();
-            let hn = rms_norm(&h, Some(&layer.in_norm), eps)
-                .map_err(|e| VoiceError::Mlx(format!("edit_tagger in_norm failed: {e}")))?;
-            let qkv = layer.qkv_proj.forward(&hn)?;
-            let q_raw = qkv
-                .try_index((.., .., ..q_dim))
-                .and_then(|a| a.reshape(&[1, seq_i32, n_heads, head_dim]))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let k_raw = qkv
-                .try_index((.., .., q_dim..q_dim + kv_dim))
-                .and_then(|a| a.reshape(&[1, seq_i32, n_kv, head_dim]))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let v = qkv
-                .try_index((.., .., q_dim + kv_dim..))
-                .and_then(|a| a.reshape(&[1, seq_i32, n_kv, head_dim]))
-                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-            let q_normed = rms_norm(&q_raw, Some(&layer.q_norm), eps)
-                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let k_normed = rms_norm(&k_raw, Some(&layer.k_norm), eps)
-                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-            let q_rope = rope(&q_normed, head_dim, false, Some(theta), 1.0, 0, None)
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let k_rope = rope(&k_normed, head_dim, false, Some(theta), 1.0, 0, None)
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-            // Unmasked full bidirectional self-attention (`mask = None`).
-            let attn = scaled_dot_product_attention(&q_rope, &k_rope, &v, scale, None, None)
-                .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-                .and_then(|a| a.reshape(&[1, seq_i32, q_dim]))
-                .map_err(|e| VoiceError::Mlx(format!("edit_tagger sdpa failed: {e}")))?;
-
-            let o_out = layer.o_proj.forward(&attn)?;
-            h = res
-                .add(&o_out)
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-            let res = h.clone();
-            let hn = rms_norm(&h, Some(&layer.post_norm), eps)
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let gate_up = layer.gate_up_proj.forward(&hn)?;
-            let gate = gate_up
-                .try_index((.., .., ..inter))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let up = gate_up
-                .try_index((.., .., inter..))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let ff = silu(&gate)
-                .and_then(|g| g.multiply(&up))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let down = layer.down_proj.forward(&ff)?;
-            h = res.add(&down).map_err(|e| VoiceError::Mlx(e.to_string()))?;
+            h = layer.forward_bidirectional(&h, &attn_cfg)?;
         }
 
         rms_norm(&h, Some(&self.norm_w), eps).map_err(|e| VoiceError::Mlx(e.to_string()))
@@ -2088,10 +2027,11 @@ fn apply_structural_post_invariants(draft: &str, atoms: &[String], reconstructed
         text = cleaned;
     }
 
-    // Guard 3: prune filler-induced orphan commas (`那数字，呃，已经很好了。` -> `那数字已经很好了。`,
-    // `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`), 1-char trailing comma
-    // splits (`...还是不，对。` -> `...还是不对。`), and pause commas immediately after short
-    // sentence-initial discourse connectors (`就是，尤其是...` -> `就是尤其是...`).
+    // Guard 3: prune filler-induced orphan commas (`那数字，呃，已经很好了。` ->
+    // `那数字已经很好了。`, `...句子里的逗号，嗯，不应该存在。` -> `...句子里的逗号不应该存在。`),
+    // 1-char trailing comma splits (`...还是不，对。` -> `...还是不对。`), and pause commas
+    // immediately after short sentence-initial discourse connectors (`就是，尤其是...` ->
+    // `就是尤其是...`).
     text = prune_short_filler_and_orphan_commas(draft_trim, &text);
 
     normalize_script_punctuation_and_spacing(&text)
@@ -2157,8 +2097,9 @@ fn prune_short_filler_and_orphan_commas(draft: &str, text: &str) -> String {
         }
     }
 
-    // 2. Remove mid-word comma leaving a 1-char CJK tail before sentence end (`不，对。` -> `不对。`)
-    //    and pause comma after sentence-initial `就是，` (`就是，尤其是...` -> `就是尤其是...`).
+    // 2. Remove mid-word comma leaving a 1-char CJK tail before sentence end (`不，对。` ->
+    //    `不对。`) and pause comma after sentence-initial `就是，` (`就是，尤其是...` ->
+    //    `就是尤其是...`).
     let chars: Vec<char> = cur.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(cur.len());
@@ -2279,7 +2220,8 @@ mod tests {
             ),
             "那数字已经很好了。"
         );
-        let draft820 = "就是，尤其是很短的那种句子里的逗号，嗯，不应该存在。但是，很短的中间加个语气助词。";
+        let draft820 =
+            "就是，尤其是很短的那种句子里的逗号，嗯，不应该存在。但是，很短的中间加个语气助词。";
         assert_eq!(
             apply_structural_post_invariants(
                 draft820,

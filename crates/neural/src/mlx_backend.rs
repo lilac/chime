@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use chime_mlx::{
@@ -355,26 +356,87 @@ impl Default for MlxPrefixCache {
     }
 }
 
-/// Owned per-beam KV-Cache state (`[1, n_kv, seq_len, head_dim]` per layer) used by Route A
-/// syllable-synchronous autoregressive neural beam search.
+/// Immutable prefilled context-prefix KV cache shared zero-copy across every beam hypothesis in a
+/// Route A decode (`clade:RFC-64` M4.3).
+#[derive(Debug)]
+pub struct SharedPrefixKv {
+    /// Per-layer cached prefix keys (`[1, n_kv, prefix_len, head_dim]`).
+    pub keys: Vec<Array>,
+    /// Per-layer cached prefix values (`[1, n_kv, prefix_len, head_dim]`).
+    pub vals: Vec<Array>,
+    /// Number of prefix tokens stored in `keys` / `vals`.
+    pub prefix_len: usize,
+}
+
+/// Owned per-beam KV-Cache state used by Route A syllable-synchronous autoregressive neural beam
+/// search (`clade:RFC-64` M4.3).
+///
+/// Stores the immutable context prefix once via [`SharedPrefixKv`] (`Arc::clone` in O(1)) and
+/// holds ONLY the short per-beam suffix tokens in `keys`/`vals` (`suffix_len = seq_len -
+/// prefix_len`), eliminating per-step copying of the up-to-96-token context prefix.
 #[derive(Debug, Clone)]
 pub struct MlxBeamKv {
-    /// Per-layer cached keys (`[1, n_kv, seq_len, head_dim]`).
+    /// Shared immutable context prefix KV (None when `prefix_len == 0`).
+    pub shared_prefix: Option<Rc<SharedPrefixKv>>,
+    /// Per-layer per-beam suffix keys (`[1, n_kv, suffix_len, head_dim]`, empty when
+    /// `suffix_len == 0`).
     pub keys: Vec<Array>,
-    /// Per-layer cached values (`[1, n_kv, seq_len, head_dim]`).
+    /// Per-layer per-beam suffix values (`[1, n_kv, suffix_len, head_dim]`, empty when
+    /// `suffix_len == 0`).
     pub vals: Vec<Array>,
-    /// Number of cached sequence positions in `keys` / `vals`.
+    /// Total cached sequence positions (`prefix_len + suffix_len`).
     pub seq_len: usize,
+}
+
+impl MlxBeamKv {
+    /// Returns the number of shared prefix tokens.
+    #[must_use]
+    pub fn prefix_len(&self) -> usize {
+        self.shared_prefix.as_ref().map_or(0, |p| p.prefix_len)
+    }
+
+    /// Returns the number of per-beam suffix tokens.
+    #[must_use]
+    pub fn suffix_len(&self) -> usize {
+        self.seq_len.saturating_sub(self.prefix_len())
+    }
+
+    /// Estimates the GPU memory footprint (bytes) of this beam's private suffix KV tensors (for
+    /// byte-budgeted `saved_outgoing` caching, `clade:RFC-64` M4.3).
+    #[must_use]
+    pub fn estimated_suffix_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for arr in self.keys.iter().chain(self.vals.iter()) {
+            let elems: usize = arr
+                .shape()
+                .iter()
+                .map(|&d| usize::try_from(d.max(0)).unwrap_or(0))
+                .product();
+            total = total.saturating_add(elems.saturating_mul(2));
+        }
+        total
+    }
 }
 
 impl MlxPrefixCache {
     /// Creates a zero-copy `MlxBeamKv` root handle sharing the prefilled prefix KV tensors.
     #[must_use]
     pub fn to_beam_kv(&self) -> MlxBeamKv {
+        let plen = self.cached_tokens.len();
+        let shared_prefix = if plen > 0 && !self.keys.is_empty() {
+            Some(Rc::new(SharedPrefixKv {
+                keys: self.keys.clone(),
+                vals: self.values.clone(),
+                prefix_len: plen,
+            }))
+        } else {
+            None
+        };
         MlxBeamKv {
-            keys: self.keys.clone(),
-            vals: self.values.clone(),
-            seq_len: self.cached_tokens.len(),
+            shared_prefix,
+            keys: Vec::new(),
+            vals: Vec::new(),
+            seq_len: plen,
         }
     }
 
@@ -1457,11 +1519,32 @@ impl MlxTransformer {
         } else {
             0
         });
+        // Check whether all beams share the exact same immutable `SharedPrefixKv` (`Rc::ptr_eq`).
+        let shared_prefix_ref: Option<&Rc<SharedPrefixKv>> =
+            beam_parents[0].shared_prefix.as_ref().filter(|p0| {
+                beam_parents.iter().all(|p| {
+                    p.shared_prefix
+                        .as_ref()
+                        .is_some_and(|sp| Rc::ptr_eq(sp, p0))
+                })
+            });
+        let common_prefix_len = shared_prefix_ref.map_or(0, |p| p.prefix_len);
+        let max_suffix_len = max_len.saturating_sub(common_prefix_len);
+
         // Share zero-pad tensors per distinct `pad` length across all layers instead of allocating
         // `num_layers * B` redundant zero arrays!
         let mut pad_zeros_cache: HashMap<usize, Array> = HashMap::new();
-        if is_hetero && max_len > 0 && !beam_parents[0].keys.is_empty() {
-            let kv_dtype = beam_parents[0].keys[0].dtype();
+        let sample_kv_dtype = shared_prefix_ref
+            .and_then(|sp| sp.keys.first().map(Array::dtype))
+            .or_else(|| {
+                beam_parents
+                    .iter()
+                    .find_map(|p| p.keys.first().map(Array::dtype))
+            });
+        if is_hetero
+            && max_len > 0
+            && let Some(kv_dtype) = sample_kv_dtype
+        {
             for p in beam_parents {
                 let pad = max_len - p.seq_len;
                 if pad > 0 && !pad_zeros_cache.contains_key(&pad) {
@@ -1474,18 +1557,85 @@ impl MlxTransformer {
             }
         }
 
+        let assemble_single_parent_kv =
+            |p: &MlxBeamKv, l_idx: usize| -> Result<(Array, Array), NeuralError> {
+                match (&p.shared_prefix, p.keys.get(l_idx), p.vals.get(l_idx)) {
+                    (Some(sp), Some(sk), Some(sv)) => Ok((
+                        concatenate(&[&sp.keys[l_idx], sk], 2).map_err(mlx_err)?,
+                        concatenate(&[&sp.vals[l_idx], sv], 2).map_err(mlx_err)?,
+                    )),
+                    (Some(sp), None, _) => Ok((sp.keys[l_idx].clone(), sp.vals[l_idx].clone())),
+                    (None, Some(sk), Some(sv)) => Ok((sk.clone(), sv.clone())),
+                    _ => Err(NeuralError::Safetensors("empty beam KV layer".into())),
+                }
+            };
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let past_kv_pair: Option<(Array, Array)> = if max_len > 0 {
                 if b_usize == 1 || all_same_parent {
-                    // Zero-copy shared-parent fast path: `forward_layer` broadcasts `[1, n_kv,
-                    // seq_len, head_dim]` across `batch_size` without concatenating `B` copies!
-                    Some((
-                        beam_parents[0].keys[l_idx].clone(),
-                        beam_parents[0].vals[l_idx].clone(),
-                    ))
+                    Some(assemble_single_parent_kv(beam_parents[0], l_idx)?)
+                } else if let Some(sp) = shared_prefix_ref {
+                    // Shared Prefix KV path (`clade:RFC-64` M4.3): broadcast the single immutable
+                    // context prefix `[1, n_kv, prefix_len, head_dim]` -> `[B, n_kv, prefix_len,
+                    // head_dim]` (zero-copy view) and concatenate ONLY the short per-beam suffixes!
+                    let p_len_i32 = sp.prefix_len as i32;
+                    let pref_k =
+                        broadcast_to(&sp.keys[l_idx], &[batch_size, n_kv, p_len_i32, head_dim])
+                            .map_err(mlx_err)?;
+                    let pref_v =
+                        broadcast_to(&sp.vals[l_idx], &[batch_size, n_kv, p_len_i32, head_dim])
+                            .map_err(mlx_err)?;
+                    if max_suffix_len == 0 {
+                        Some((pref_k, pref_v))
+                    } else if !is_hetero {
+                        let ks: Vec<&Array> = beam_parents.iter().map(|p| &p.keys[l_idx]).collect();
+                        let vs: Vec<&Array> = beam_parents.iter().map(|p| &p.vals[l_idx]).collect();
+                        let suf_k = concatenate(&ks, 0).map_err(mlx_err)?;
+                        let suf_v = concatenate(&vs, 0).map_err(mlx_err)?;
+                        Some((
+                            concatenate(&[&pref_k, &suf_k], 2).map_err(mlx_err)?,
+                            concatenate(&[&pref_v, &suf_v], 2).map_err(mlx_err)?,
+                        ))
+                    } else {
+                        let mut padded_keys: Vec<Array> = Vec::with_capacity(b_usize);
+                        let mut padded_vals: Vec<Array> = Vec::with_capacity(b_usize);
+                        for p in beam_parents {
+                            let pad = max_len - p.seq_len;
+                            let has_suf = p.suffix_len() > 0 && !p.keys.is_empty();
+                            if !has_suf {
+                                if let Some(z) = pad_zeros_cache.get(&pad) {
+                                    padded_keys.push(z.clone());
+                                    padded_vals.push(z.clone());
+                                }
+                            } else if pad == 0 {
+                                padded_keys.push(p.keys[l_idx].clone());
+                                padded_vals.push(p.vals[l_idx].clone());
+                            } else if let Some(z) = pad_zeros_cache.get(&pad) {
+                                padded_keys
+                                    .push(concatenate(&[&p.keys[l_idx], z], 2).map_err(mlx_err)?);
+                                padded_vals
+                                    .push(concatenate(&[&p.vals[l_idx], z], 2).map_err(mlx_err)?);
+                            }
+                        }
+                        let k_refs: Vec<&Array> = padded_keys.iter().collect();
+                        let v_refs: Vec<&Array> = padded_vals.iter().collect();
+                        let suf_k = concatenate(&k_refs, 0).map_err(mlx_err)?;
+                        let suf_v = concatenate(&v_refs, 0).map_err(mlx_err)?;
+                        Some((
+                            concatenate(&[&pref_k, &suf_k], 2).map_err(mlx_err)?,
+                            concatenate(&[&pref_v, &suf_v], 2).map_err(mlx_err)?,
+                        ))
+                    }
                 } else if !is_hetero {
-                    let ks: Vec<&Array> = beam_parents.iter().map(|p| &p.keys[l_idx]).collect();
-                    let vs: Vec<&Array> = beam_parents.iter().map(|p| &p.vals[l_idx]).collect();
+                    let mut assembled_k: Vec<Array> = Vec::with_capacity(b_usize);
+                    let mut assembled_v: Vec<Array> = Vec::with_capacity(b_usize);
+                    for p in beam_parents {
+                        let (ak, av) = assemble_single_parent_kv(p, l_idx)?;
+                        assembled_k.push(ak);
+                        assembled_v.push(av);
+                    }
+                    let ks: Vec<&Array> = assembled_k.iter().collect();
+                    let vs: Vec<&Array> = assembled_v.iter().collect();
                     Some((
                         concatenate(&ks, 0).map_err(mlx_err)?,
                         concatenate(&vs, 0).map_err(mlx_err)?,
@@ -1495,14 +1645,20 @@ impl MlxTransformer {
                     let mut padded_vals: Vec<Array> = Vec::with_capacity(b_usize);
                     for p in beam_parents {
                         let pad = max_len - p.seq_len;
-                        if pad == 0 {
-                            padded_keys.push(p.keys[l_idx].clone());
-                            padded_vals.push(p.vals[l_idx].clone());
-                        } else if let Some(z) = pad_zeros_cache.get(&pad) {
-                            padded_keys
-                                .push(concatenate(&[&p.keys[l_idx], z], 2).map_err(mlx_err)?);
-                            padded_vals
-                                .push(concatenate(&[&p.vals[l_idx], z], 2).map_err(mlx_err)?);
+                        if p.seq_len == 0 {
+                            if let Some(z) = pad_zeros_cache.get(&pad) {
+                                padded_keys.push(z.clone());
+                                padded_vals.push(z.clone());
+                            }
+                        } else {
+                            let (ak, av) = assemble_single_parent_kv(p, l_idx)?;
+                            if pad == 0 {
+                                padded_keys.push(ak);
+                                padded_vals.push(av);
+                            } else if let Some(z) = pad_zeros_cache.get(&pad) {
+                                padded_keys.push(concatenate(&[&ak, z], 2).map_err(mlx_err)?);
+                                padded_vals.push(concatenate(&[&av, z], 2).map_err(mlx_err)?);
+                            }
                         }
                     }
                     let k_refs: Vec<&Array> = padded_keys.iter().collect();
@@ -1739,20 +1895,49 @@ impl MlxTransformer {
             return Ok((gathered.as_slice::<f32>().to_vec(), Vec::new()));
         }
 
-        // Build compact unpadded per-beam child KV tensors BEFORE `eval()` so every child cache
-        // is materialized in ONE single GPU sync barrier — completely severing cross-step lazy DAG
-        // chains that otherwise compound across 15-25 syllables!
+        // Build compact unpadded per-beam child suffix KV tensors BEFORE `eval()` so every child
+        // shares the immutable context prefix via O(1) `Arc::clone` and only materializes its
+        // short suffix (`clade:RFC-64` M4.3).
         let mut child_kvs = Vec::with_capacity(b_usize);
         if b_usize == 1 && !is_hetero {
-            child_kvs.push(MlxBeamKv {
-                keys: stacked_keys_out,
-                vals: stacked_vals_out,
-                seq_len: beam_parents[0].seq_len + 1,
-            });
+            let parent = beam_parents[0];
+            let p_len = parent.prefix_len();
+            if p_len > 0 {
+                let p_i32 = p_len as i32;
+                let mut ks = Vec::with_capacity(num_layers);
+                let mut vs = Vec::with_capacity(num_layers);
+                for l_idx in 0..num_layers {
+                    ks.push(
+                        stacked_keys_out[l_idx]
+                            .try_index((.., .., p_i32.., ..))
+                            .map_err(mlx_err)?,
+                    );
+                    vs.push(
+                        stacked_vals_out[l_idx]
+                            .try_index((.., .., p_i32.., ..))
+                            .map_err(mlx_err)?,
+                    );
+                }
+                child_kvs.push(MlxBeamKv {
+                    shared_prefix: parent.shared_prefix.clone(),
+                    keys: ks,
+                    vals: vs,
+                    seq_len: parent.seq_len + 1,
+                });
+            } else {
+                child_kvs.push(MlxBeamKv {
+                    shared_prefix: None,
+                    keys: stacked_keys_out,
+                    vals: stacked_vals_out,
+                    seq_len: parent.seq_len + 1,
+                });
+            }
         } else {
             for (b, parent) in beam_parents.iter().enumerate() {
                 let b_i32 = b as i32;
                 let plen = parent.seq_len;
+                let pref_len = parent.prefix_len();
+                let suf_len = parent.suffix_len();
                 let mut ks = Vec::with_capacity(num_layers);
                 let mut vs = Vec::with_capacity(num_layers);
                 for l_idx in 0..num_layers {
@@ -1763,7 +1948,7 @@ impl MlxTransformer {
                         let v_new = new_vals_step[l_idx]
                             .try_index((b_i32..(b_i32 + 1), .., .., ..))
                             .map_err(mlx_err)?;
-                        if plen == 0 {
+                        if suf_len == 0 || parent.keys.is_empty() {
                             ks.push(k_new);
                             vs.push(v_new);
                         } else {
@@ -1775,19 +1960,21 @@ impl MlxTransformer {
                             );
                         }
                     } else {
+                        let p_i32 = pref_len as i32;
                         ks.push(
                             stacked_keys_out[l_idx]
-                                .try_index((b_i32..(b_i32 + 1), .., .., ..))
+                                .try_index((b_i32..(b_i32 + 1), .., p_i32.., ..))
                                 .map_err(mlx_err)?,
                         );
                         vs.push(
                             stacked_vals_out[l_idx]
-                                .try_index((b_i32..(b_i32 + 1), .., .., ..))
+                                .try_index((b_i32..(b_i32 + 1), .., p_i32.., ..))
                                 .map_err(mlx_err)?,
                         );
                     }
                 }
                 child_kvs.push(MlxBeamKv {
+                    shared_prefix: parent.shared_prefix.clone(),
                     keys: ks,
                     vals: vs,
                     seq_len: plen + 1,

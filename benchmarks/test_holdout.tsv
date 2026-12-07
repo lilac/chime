@@ -1,5 +1,5 @@
 # Chime Held-Out Unseen Evaluation Benchmark (test_holdout.tsv)
-# Columns: category\tscheme\tapp_bundle_id\tleft_context\traw_keys\texpected_top1
+# Columns: category\tscheme\tapp_bundle_id\tleft_context\traw_keys\texpected_top1\t[config]
 # Policy: Strictly held-out test set; zero lexical hardcoding or training overlap allowed.
 everyday_chat	full	com.tencent.xinWeChat		zaoshangqilaixianheyibeiwenshui	早上起来先喝一杯温水
 everyday_chat	full	com.tencent.xinWeChat		zuowanshuidetebietashi	昨晚睡得特别踏实
@@ -661,46 +661,46 @@ idioms_classics	full	md.obsidian		tiangaorenniaofei	天高任鸟飞
 idioms_classics	full	md.obsidian		tianxiawunanshi	天下无难事
 idioms_classics	full	md.obsidian		zhipayouxinren	只怕有心人
 idioms_classics	full	md.obsidian		dangjuzhemi	当局者迷
-fuzzy_dialect	full	com.tencent.xinWeChat		zidaozhejianshi	知道这件事
-fuzzy_dialect	full	com.tencent.xinWeChat		zicifangan	支持方案
-fuzzy_dialect	full	com.tencent.xinWeChat		sijiansanglaibuji	时间上来不及
-fuzzy_dialect	full	com.tencent.xinWeChat		zensifeichangganxie	真是非常感谢
-fuzzy_dialect	full	com.tencent.xinWeChat		zongguozizao	中国制造
-fuzzy_dialect	full	com.tencent.xinWeChat		cangqijianchi	长期坚持
-fuzzy_dialect	full	com.tencent.xinWeChat		sengtijiankang	身体健康
-fuzzy_dialect	full	com.tencent.xinWeChat		xinqingfeicanhao	心情非常好
-fuzzy_dialect	full	com.tencent.xinWeChat		jintianwanfanhenfenseng	今天晚饭很丰盛
-fuzzy_dialect	full	com.tencent.xinWeChat		zhegebanbenhenwendin	这个版本很稳定
-fuzzy_dialect	full	com.tencent.xinWeChat		yinhangcunkuanlixi	银行存款利息
-fuzzy_dialect	full	com.tencent.xinWeChat		qinzijianzen	亲自见证
-fuzzy_dialect	full	com.tencent.xinWeChat		cenxuyuanxiedaima	程序员写代码
-fuzzy_dialect	full	com.tencent.xinWeChat		suanshouzancheng	双手赞成
-fuzzy_dialect	full	com.tencent.xinWeChat		zengzaijinxingzhong	正在进行中
-fuzzy_dialect	full	com.tencent.xinWeChat		cangshiyixiaxinfangfa	尝试一下新方法
-fuzzy_dialect	full	com.tencent.xinWeChat		sisiqiusi	实事求是
-fuzzy_dialect	full	com.tencent.xinWeChat		zuanxindushu	专心读书
-fuzzy_dialect	full	com.tencent.xinWeChat		cufangweizhi	厨房位置
-fuzzy_dialect	full	com.tencent.xinWeChat		sanghaizhiwailvxing	上海之外旅行
-fuzzy_dialect	full	com.tencent.xinWeChat		jinzangdeqifen	紧张的气氛
-fuzzy_dialect	full	com.tencent.xinWeChat		yinxiangfeicangshenke	印象非常深刻
-fuzzy_dialect	full	com.tencent.xinWeChat		cenggongbingfeiouer	成功并非偶然
-fuzzy_dialect	full	com.tencent.xinWeChat		banmangzhengliwendang	帮忙整理文档
-fuzzy_dialect	full	com.tencent.xinWeChat		fanxiangpanhenwen	方向盘很稳
-fuzzy_dialect	full	com.tencent.xinWeChat		zaosangqicuanghenzao	早上起床很早
-fuzzy_dialect	full	com.tencent.xinWeChat		zhesiyigezhongyaojuedin	这是一个重要决定
-fuzzy_dialect	full	com.tencent.xinWeChat		renzenwanchengrenwu	认真完成任务
-fuzzy_dialect	full	com.tencent.xinWeChat		cangjiangdaqiao	长江大桥
-fuzzy_dialect	full	com.tencent.xinWeChat		senlinlidekongqi	森林里的空气
-fuzzy_dialect	full	com.tencent.xinWeChat		huanjinbaohufeicangzhongyao	环境保护非常重要
-fuzzy_dialect	full	com.tencent.xinWeChat		jinjitongzidaodajia	紧急通知到大家
-fuzzy_dialect	full	com.tencent.xinWeChat		xinrenhezhici	信任和支持
-fuzzy_dialect	full	com.tencent.xinWeChat		zengquedejiejuebanfa	正确的解决办法
-fuzzy_dialect	full	com.tencent.xinWeChat		suisibaochilianxi	随时保持联系
-fuzzy_dialect	full	com.tencent.xinWeChat		cuzhongtongxuejuhui	初中同学聚会
-fuzzy_dialect	full	com.tencent.xinWeChat		zongyaodehuiyijilu	重要的会议记录
-fuzzy_dialect	full	com.tencent.xinWeChat		pinzibaozhangtixi	品质保障体系
-fuzzy_dialect	full	com.tencent.xinWeChat		fangziwuliupeisong	防止物流配送
-fuzzy_dialect	full	com.tencent.xinWeChat		sengchanxiaolvtigao	生产效率提高
+fuzzy_dialect	full	com.tencent.xinWeChat		zidaozhejianshi	知道这件事	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zicifangan	支持方案	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		sijiansanglaibuji	时间上来不及	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zensifeichangganxie	真是非常感谢	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zongguozizao	中国制造	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cangqijianchi	长期坚持	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		sengtijiankang	身体健康	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		xinqingfeicanhao	心情非常好	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		jintianwanfanhenfenseng	今天晚饭很丰盛	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zhegebanbenhenwendin	这个版本很稳定	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		yinhangcunkuanlixi	银行存款利息	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		qinzijianzen	亲自见证	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cenxuyuanxiedaima	程序员写代码	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		suanshouzancheng	双手赞成	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zengzaijinxingzhong	正在进行中	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cangshiyixiaxinfangfa	尝试一下新方法	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		sisiqiusi	实事求是	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zuanxindushu	专心读书	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cufangweizhi	厨房位置	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		sanghaizhiwailvxing	上海之外旅行	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		jinzangdeqifen	紧张的气氛	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		yinxiangfeicangshenke	印象非常深刻	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cenggongbingfeiouer	成功并非偶然	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		banmangzhengliwendang	帮忙整理文档	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		fanxiangpanhenwen	方向盘很稳	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zaosangqicuanghenzao	早上起床很早	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zhesiyigezhongyaojuedin	这是一个重要决定	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		renzenwanchengrenwu	认真完成任务	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cangjiangdaqiao	长江大桥	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		senlinlidekongqi	森林里的空气	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		huanjinbaohufeicangzhongyao	环境保护非常重要	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		jinjitongzidaodajia	紧急通知到大家	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		xinrenhezhici	信任和支持	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zengquedejiejuebanfa	正确的解决办法	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		suisibaochilianxi	随时保持联系	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		cuzhongtongxuejuhui	初中同学聚会	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		zongyaodehuiyijilu	重要的会议记录	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		pinzibaozhangtixi	品质保障体系	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		fangziwuliupeisong	防止物流配送	fuzzy=classic
+fuzzy_dialect	full	com.tencent.xinWeChat		sengchanxiaolvtigao	生产效率提高	fuzzy=classic
 qwerty_motor_typos	full	md.obsidian		jintianxiawuakihuitaolun	今天下午开会讨论
 qwerty_motor_typos	full	md.obsidian		zhoumoyiqiuqgongyuan	周末一起去公园
 qwerty_motor_typos	full	md.obsidian		jideanshihciwanfan	记得按时吃晚饭

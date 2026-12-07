@@ -8,9 +8,13 @@ pub mod config;
 pub mod datetime;
 pub mod emoji;
 pub mod key;
+pub mod metrics;
 pub mod personalize;
 pub mod punctuation;
+#[cfg(feature = "neural-mlx")]
+mod route_a;
 pub mod sanitize;
+pub mod tuning;
 mod voice_bridge;
 
 use std::{
@@ -31,11 +35,9 @@ use chime_lexicon::{
 };
 pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 #[cfg(feature = "neural-mlx")]
-use chime_neural::{
-    AsyncRerankHandle, LoraMountSpec, RerankJob, RouteADecodeRequest, ScoringMode, Tier2Config,
-};
+pub use chime_neural::AsyncWakeCallback;
 #[cfg(feature = "neural-mlx")]
-use chime_phonetics::shuangpin::shuangpin_initial_mask;
+use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 use chime_phonetics::{ShuangpinScheme, format_segmented_preedit};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,7 @@ pub use crate::{
         ShiftCommitMode, VoiceConfig,
     },
     key::{KeyEvent, VirtualKey},
+    metrics::{RuntimeCounters, RuntimeCountersSnapshot},
     personalize::{
         ImePackManifest, InstalledImePack, PackBuildOptions, PersonalizeError, TrainingRecord,
         build_colab_training_jsonl, build_imepack_dir, build_imepack_v2, discover_installed_packs,
@@ -55,6 +58,10 @@ pub use crate::{
     },
     punctuation::PunctuationState,
     sanitize::{SanitizeReport, sanitize_corpus_text},
+    tuning::{
+        EntityTuningConfig, FusionWeightsConfig, MergeTuningConfig, TimingBudgetConfig,
+        TuningConfig,
+    },
 };
 
 /// Maximum concurrent sessions retained in Rust regardless of leaked `IMKInputController` shells.
@@ -189,6 +196,9 @@ struct InputSession {
     /// Per-byte 2D touch-zone neighbor hints aligned 1:1 with `raw_buffer`.
     touch_hints: Vec<TouchKeyHint>,
     left_context: String,
+    /// Trailing text immediately after the cursor (`clade:RFC-64` M2.6) used to switch mid-line
+    /// insertion into `ScoringMode::OpenContextual`.
+    right_context: String,
     last_committed_char: Option<char>,
     punctuation: PunctuationState,
     all_candidates: Vec<Candidate>,
@@ -231,6 +241,8 @@ struct InputSession {
     /// Space or punctuation before the coalesce timer expires).
     #[cfg(feature = "neural-mlx")]
     pending_route_a_gen: Option<u64>,
+    #[cfg(feature = "neural-mlx")]
+    pending_tier2_gen: Option<u64>,
     /// Most recent finalized voice dictation commit `(text, epoch_secs)` for passive keyboard
     /// retype correction learning and unified rolling context.
     last_voice_commit: Option<(String, u64)>,
@@ -249,6 +261,7 @@ impl InputSession {
             raw_buffer: String::new(),
             touch_hints: Vec::new(),
             left_context: String::new(),
+            right_context: String::new(),
             last_committed_char: None,
             punctuation: PunctuationState::default(),
             all_candidates: Vec::new(),
@@ -275,6 +288,8 @@ impl InputSession {
             last_route_a_checkpoint_len: 0,
             #[cfg(feature = "neural-mlx")]
             pending_route_a_gen: None,
+            #[cfg(feature = "neural-mlx")]
+            pending_tier2_gen: None,
             last_voice_commit: None,
             last_voice_log_id: 0,
         }
@@ -315,6 +330,7 @@ impl InputSession {
             self.ema_key_gap_ms = 0.0;
             self.last_route_a_checkpoint_len = 0;
             self.pending_route_a_gen = None;
+            self.pending_tier2_gen = None;
         }
     }
 
@@ -390,6 +406,19 @@ fn append_block_sliding_window(
     entry.1 = now;
 }
 
+#[cfg(feature = "neural-mlx")]
+#[derive(Default)]
+struct AsyncWakeSlot(Option<AsyncWakeCallback>);
+
+#[cfg(feature = "neural-mlx")]
+impl std::fmt::Debug for AsyncWakeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AsyncWakeSlot")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Core IME engine managing layered `mmap` lexicons, `SQLite` WAL user store, Stage-2 worker, and
 /// LRU sessions.
 #[derive(Debug)]
@@ -402,6 +431,8 @@ pub struct ChimeEngine {
     decoder: LatticeDecoder,
     #[cfg(feature = "neural-mlx")]
     async_reranker: Option<AsyncRerankHandle>,
+    #[cfg(feature = "neural-mlx")]
+    async_wake_cb: AsyncWakeSlot,
     installed_packs_count: usize,
     installed_packs_meta: Vec<InstalledPackSummary>,
     inline_english_mode: bool,
@@ -423,6 +454,11 @@ pub struct ChimeEngine {
     /// chars then compacted to ~600 chars on a `\n` turn boundary for GPU KV Prefix Cache reuse).
     /// Consumed exclusively by Pass 2 `[HISTORY]` (`v13+`); NEVER fed into Pass 1 acoustics.
     app_discourse_history: HashMap<String, (String, Instant)>,
+    /// Strongly-typed tuning hyperparameters (loadable from TOML via `CHIME_TUNING_CONFIG` or
+    /// [`ChimeEngine::set_tuning_config`], `clade:RFC-64` M5.2).
+    tuning: TuningConfig,
+    /// Lock-free runtime diagnostic counters (`clade:RFC-64` M0.7).
+    counters: RuntimeCounters,
 }
 
 impl Default for ChimeEngine {
@@ -445,6 +481,8 @@ impl ChimeEngine {
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
+            #[cfg(feature = "neural-mlx")]
+            async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
             inline_english_mode: false,
@@ -454,6 +492,93 @@ impl ChimeEngine {
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
             app_discourse_history: HashMap::new(),
+            tuning: TuningConfig::load_from_env(),
+            counters: RuntimeCounters::default(),
+        }
+    }
+
+    /// Initializes an engine with pre-mounted [`Lexicon`], [`UserStore`], and optional MLX GPU
+    /// worker (used by engine-level timing benchmarks and integration tests).
+    #[cfg(feature = "neural-mlx")]
+    #[must_use]
+    pub fn with_custom_assets(
+        config: ChimeConfig,
+        lexicon: Lexicon,
+        user_store: UserStore,
+        async_reranker: Option<AsyncRerankHandle>,
+        tuning: TuningConfig,
+    ) -> Self {
+        if let Some(worker) = async_reranker.as_ref() {
+            worker.set_search_config(tuning.beam, tuning.channel);
+        }
+        Self {
+            app_support_dir: None,
+            bundle_resources_dir: None,
+            config,
+            lexicon,
+            user_store,
+            decoder: LatticeDecoder::new(),
+            async_reranker,
+            async_wake_cb: AsyncWakeSlot::default(),
+            installed_packs_count: 0,
+            installed_packs_meta: Vec::new(),
+            inline_english_mode: false,
+            sessions: VecDeque::with_capacity(MAX_ACTIVE_SESSIONS),
+            next_session_id: 1,
+            recent_entities: VecDeque::with_capacity(64),
+            live_context_entities: VecDeque::with_capacity(64),
+            app_rolling_context: HashMap::new(),
+            app_discourse_history: HashMap::new(),
+            tuning,
+            counters: RuntimeCounters::default(),
+        }
+    }
+
+    /// Returns the active [`TuningConfig`].
+    #[must_use]
+    pub const fn tuning_config(&self) -> TuningConfig {
+        self.tuning
+    }
+
+    /// Registers a push-notification callback fired by the background Metal GPU worker immediately
+    /// after emitting an async Route-A, rerank, or ghost result (`clade:RFC-64` M4.2).
+    #[cfg(feature = "neural-mlx")]
+    pub fn set_async_wake_callback(&mut self, cb: Option<AsyncWakeCallback>) {
+        self.async_wake_cb.0.clone_from(&cb);
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.set_wake_callback(cb);
+        }
+    }
+
+    /// Replaces the active [`TuningConfig`] and pushes updated beam/channel parameters to the
+    /// background MLX worker when attached.
+    pub fn set_tuning_config(&mut self, tuning: TuningConfig) {
+        self.tuning = tuning;
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.set_search_config(tuning.beam, tuning.channel);
+        }
+    }
+
+    /// Returns a point-in-time snapshot of [`RuntimeCountersSnapshot`].
+    #[must_use]
+    pub fn runtime_counters(&self) -> RuntimeCountersSnapshot {
+        #[cfg(feature = "neural-mlx")]
+        let tier2_changed = self
+            .async_reranker
+            .as_ref()
+            .map_or(0, AsyncRerankHandle::tier2_changed_top1_count);
+        #[cfg(not(feature = "neural-mlx"))]
+        let tier2_changed = 0;
+        self.counters.snapshot(tier2_changed)
+    }
+
+    /// Resets all runtime diagnostic counters (including the worker's Tier-2 counter).
+    pub fn reset_runtime_counters(&self) {
+        self.counters.reset();
+        #[cfg(feature = "neural-mlx")]
+        if let Some(worker) = self.async_reranker.as_ref() {
+            worker.reset_tier2_counters();
         }
     }
 
@@ -487,6 +612,8 @@ impl ChimeEngine {
             decoder: LatticeDecoder::new(),
             #[cfg(feature = "neural-mlx")]
             async_reranker: None,
+            #[cfg(feature = "neural-mlx")]
+            async_wake_cb: AsyncWakeSlot::default(),
             installed_packs_count: 0,
             installed_packs_meta: Vec::new(),
             inline_english_mode: false,
@@ -496,6 +623,8 @@ impl ChimeEngine {
             live_context_entities: VecDeque::with_capacity(64),
             app_rolling_context: HashMap::new(),
             app_discourse_history: HashMap::new(),
+            tuning: TuningConfig::load_from_env(),
+            counters: RuntimeCounters::default(),
         };
         engine.reload_assets();
         Ok(engine)
@@ -503,6 +632,7 @@ impl ChimeEngine {
 
     /// Hot-reloads `config.toml`, mounted `.imedict` dictionaries, `.imepack` cartridges,
     /// `macOS` text replacements, and Stage-2 neural model + `Multi-LoRA` sidecar adapters!
+    #[allow(clippy::too_many_lines)]
     pub fn reload_assets(&mut self) {
         if let Some(dir) = &self.app_support_dir
             && let Ok(cfg) = ChimeConfig::load_or_init(&dir.join("config.toml"))
@@ -585,10 +715,17 @@ impl ChimeEngine {
                 } else {
                     bundle_neural_dir.filter(|b| b.join("model.safetensors").exists())
                 };
+                // Drop the previous Metal GPU worker BEFORE loading the replacement so peak RSS
+                // during asset hot-reload never holds two resident model copies (`clade:RFC-64`
+                // M4.5).
+                self.decoder.set_reranker(None);
+                self.async_reranker = None;
                 if let Some(n_dir) = chosen_neural
                     && let Ok(worker) =
                         AsyncRerankHandle::spawn_from_dir_with_loras(&n_dir, lora_specs)
                 {
+                    worker.set_search_config(self.tuning.beam, self.tuning.channel);
+                    worker.set_wake_callback(self.async_wake_cb.0.clone());
                     // When Route A constrained autoregressive beam decoding is available, Stage-1
                     // stays 100% pure CPU (<0.3ms) instead of firing a redundant synchronous
                     // 12-layer midpoint MLX forward pass right before Route A!
@@ -602,8 +739,6 @@ impl ChimeEngine {
                     }
                     self.async_reranker = Some(worker);
                     self.sync_tier2_worker();
-                } else {
-                    self.decoder.set_reranker(None);
                 }
             }
             #[cfg(not(feature = "neural-mlx"))]
@@ -652,7 +787,7 @@ impl ChimeEngine {
         } else {
             None
         };
-        let _ = worker.configure_tier2(target_dir.as_deref(), t2_cfg);
+        worker.configure_tier2_async(target_dir.as_deref(), t2_cfg);
     }
 
     #[cfg(not(feature = "neural-mlx"))]
@@ -949,6 +1084,18 @@ impl ChimeEngine {
     /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
     /// field/line or after `Cmd+A/V/X/Z`) so Pangu auto-spacing never fires against stale CJK.
     pub fn sync_surrounding_context(&mut self, session_id: u64, surrounding_left: &str) {
+        self.sync_surrounding_context_with_right(session_id, surrounding_left, "");
+    }
+
+    /// Extended surrounding-context sync that also captures up to 32 characters immediately after
+    /// the cursor (`surrounding_right`, `clade:RFC-64` M2.6) so mid-line insertion switches Route A
+    /// to [`ScoringMode::OpenContextual`].
+    pub fn sync_surrounding_context_with_right(
+        &mut self,
+        session_id: u64,
+        surrounding_left: &str,
+        surrounding_right: &str,
+    ) {
         let app_id = self
             .sessions
             .iter()
@@ -966,6 +1113,11 @@ impl ChimeEngine {
                 let start = chars.len().saturating_sub(128);
                 sess.left_context = chars[start..].iter().collect();
                 sess.last_committed_char = sess.left_context.chars().last();
+            }
+            if surrounding_right.is_empty() {
+                sess.right_context.clear();
+            } else {
+                sess.right_context = surrounding_right.chars().take(32).collect();
             }
         }
         if !surrounding_left.is_empty() {
@@ -987,7 +1139,11 @@ impl ChimeEngine {
     }
 
     /// App-scoped variant of [`Self::ingest_live_context_text`].
-    pub fn ingest_live_context_text_for_app(&mut self, raw_text: &str, app_bundle_id: &str) -> usize {
+    pub fn ingest_live_context_text_for_app(
+        &mut self,
+        raw_text: &str,
+        app_bundle_id: &str,
+    ) -> usize {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() || sanitize::is_sensitive_or_secret_text(trimmed) {
             return 0;
@@ -1232,6 +1388,27 @@ impl ChimeEngine {
         false
     }
 
+    /// Returns `true` when `session_id` has an in-flight asynchronous Route A or Phase-2 Tier-2
+    /// decode for its current `generation_id` that macOS polling should keep awaiting
+    /// (`clade:RFC-64` M1.3).
+    #[must_use]
+    pub fn has_pending_async_work(&self, session_id: u64) -> bool {
+        #[cfg(feature = "neural-mlx")]
+        {
+            self.sessions.iter().any(|s| {
+                s.id == session_id
+                    && !s.user_touched_candidates
+                    && (s.pending_route_a_gen == Some(s.generation_id)
+                        || s.pending_tier2_gen == Some(s.generation_id))
+            })
+        }
+        #[cfg(not(feature = "neural-mlx"))]
+        {
+            let _ = session_id;
+            false
+        }
+    }
+
     /// Polls completed asynchronous Stage-2 neural reranks and asynchronous Route A neural beam
     /// decodes, applying the Anti-Jitter Freeze Window before refreshing the candidate bar.
     #[cfg(not(feature = "neural-mlx"))]
@@ -1361,6 +1538,12 @@ impl ChimeEngine {
                 || self.sessions[pos].user_touched_candidates
                 || !self.sessions[pos].partial_prefix.is_empty()
             {
+                if ra.is_tier2 {
+                    self.counters.inc_tier2_dropped_stale();
+                    if self.sessions[pos].pending_tier2_gen == Some(ra.generation_id) {
+                        self.sessions[pos].pending_tier2_gen = None;
+                    }
+                }
                 if self.sessions[pos].pending_route_a_gen == Some(ra.generation_id) {
                     self.sessions[pos].pending_route_a_gen = None;
                 }
@@ -1381,26 +1564,49 @@ impl ChimeEngine {
                 &displayed,
                 ra.candidates,
             );
+            let merged_top1 = merged.first().map(|c| c.text.clone());
             // Route A (`BI-12L` constrained neural beam) is the authoritative semantic decoder;
             // Stage-1 Frame-0 is only an instant 0.3 ms placeholder while Route A completes.
-            // Never freeze Slot #1 to a Stage-1 placeholder inside a normal neural decode budget
-            // (`max(freeze_ms, 350 ms)`), and NEVER freeze onto a `TypoCorrected` Stage-1 guess
-            // when neural decoding found an exact semantic match.
             self.sessions[pos].pending_route_a_gen = None;
-            let route_a_freeze_ms = if displayed
-                .first()
-                .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
-            {
-                u64::MAX
+            if ra.is_tier2 {
+                self.sessions[pos].pending_tier2_gen = None;
+            }
+            let exempt_freeze = self.tuning.timing.exempt_uninteracted_freeze
+                && !self.sessions[pos].user_touched_candidates;
+            let final_cands = if exempt_freeze {
+                self.counters.inc_freeze_exempted();
+                merged
             } else {
-                freeze_ms.max(350)
+                let route_a_freeze_ms = if displayed
+                    .first()
+                    .is_some_and(|c| c.kind == MatchKind::TypoCorrected)
+                {
+                    u64::MAX
+                } else {
+                    freeze_ms.max(self.tuning.timing.route_a_freeze_floor_ms)
+                };
+                apply_anti_jitter_freeze_window(
+                    &displayed,
+                    merged,
+                    ra.elapsed_ms,
+                    route_a_freeze_ms,
+                )
             };
-            self.sessions[pos].all_candidates = apply_anti_jitter_freeze_window(
-                &displayed,
-                merged,
-                ra.elapsed_ms,
-                route_a_freeze_ms,
-            );
+            let final_top1 = final_cands.first().map(|c| c.text.as_str());
+            let top1_was_frozen = merged_top1.as_deref().is_some()
+                && final_top1 != merged_top1.as_deref()
+                && displayed.first().map(|c| c.text.as_str()) == final_top1;
+            if top1_was_frozen {
+                self.counters.inc_freeze_triggered();
+                if ra.is_tier2 {
+                    self.counters.inc_tier2_dropped_frozen();
+                }
+            } else if ra.is_tier2 {
+                self.counters.inc_tier2_displayed();
+            } else {
+                self.counters.inc_route_a_delivered();
+            }
+            self.sessions[pos].all_candidates = final_cands;
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
                 updated_for_target = true;
@@ -1724,7 +1930,8 @@ impl ChimeEngine {
                 | VirtualKey::PageDown
                 | VirtualKey::Other(0x73 | 0x77) => {
                     // Cursor moved to an unknown document offset; clear cached `left_context` so
-                    // stale trailing CJK never injects a stray Pangu space after English/whitespace.
+                    // stale trailing CJK never injects a stray Pangu space after
+                    // English/whitespace.
                     self.sessions[idx].left_context.clear();
                     self.sessions[idx].last_committed_char = None;
                     self.sessions[idx].ghost_suggestion = None;
@@ -2197,23 +2404,45 @@ impl ChimeEngine {
     }
 
     fn effective_left_context(&self, idx: usize) -> String {
+        const MAX_CTX_CHARS: usize = 128;
         let app_id = &self.sessions[idx].app_bundle_id;
-        let mut effective_left = self.sessions[idx].left_context.clone();
-        if effective_left.trim().is_empty()
+        let direct_left = &self.sessions[idx].left_context;
+        let direct_chars = direct_left.chars().count();
+        let mut effective_left = String::new();
+        // Always supplement short AX line context with recent per-app rolling commits (not only
+        // when AX returns empty, `clade:RFC-64` M2.6), deduplicating any trailing overlap and
+        // preserving `\n` turn boundaries within the 128-char window.
+        if direct_chars < MAX_CTX_CHARS
             && !app_id.is_empty()
             && let Some((rolling, ts)) = self.app_rolling_context.get(app_id)
             && Instant::now().saturating_duration_since(*ts) < Duration::from_mins(20)
+            && !rolling.trim().is_empty()
         {
-            // Feed at most the last 128 chars of this app's unified keyboard+voice rolling history
-            // (preserving `\n` turn boundaries so a previous submitted command never glues directly
-            // onto a brand-new sentence).
-            let char_cnt = rolling.chars().count();
-            if char_cnt > 128 {
-                let tail: String = rolling.chars().skip(char_cnt - 128).collect();
-                effective_left.push_str(&tail);
+            if direct_left.trim().is_empty() || rolling.ends_with(direct_left.as_str()) {
+                let char_cnt = rolling.chars().count();
+                if char_cnt > MAX_CTX_CHARS {
+                    effective_left.extend(rolling.chars().skip(char_cnt - MAX_CTX_CHARS));
+                } else {
+                    effective_left.push_str(rolling);
+                }
             } else {
-                effective_left.push_str(rolling);
+                let budget = MAX_CTX_CHARS.saturating_sub(direct_chars + 1);
+                if budget > 0 {
+                    let r_chars = rolling.chars().count();
+                    let prefix: String = if r_chars > budget {
+                        rolling.chars().skip(r_chars - budget).collect()
+                    } else {
+                        rolling.clone()
+                    };
+                    effective_left.push_str(&prefix);
+                    if !prefix.ends_with('\n') && !direct_left.starts_with('\n') {
+                        effective_left.push('\n');
+                    }
+                }
+                effective_left.push_str(direct_left);
             }
+        } else {
+            effective_left.push_str(direct_left);
         }
         effective_left.push_str(&self.sessions[idx].partial_prefix);
         effective_left
@@ -2240,6 +2469,7 @@ impl ChimeEngine {
         self.build_snapshot(idx, true, String::new())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute_session(&mut self, idx: usize, now_epoch_secs: u64) -> EngineResponse {
         self.sessions[idx].generation_id = self.sessions[idx].generation_id.saturating_add(1);
         self.sessions[idx].selected_global_idx = 0;
@@ -2250,6 +2480,7 @@ impl ChimeEngine {
         #[cfg(feature = "neural-mlx")]
         {
             self.sessions[idx].pending_route_a_gen = None;
+            self.sessions[idx].pending_tier2_gen = None;
         }
 
         if self.sessions[idx].raw_buffer.is_empty() {
@@ -2303,6 +2534,7 @@ impl ChimeEngine {
                 self.sessions[idx].generation_id,
                 &app_clone,
                 &effective_left,
+                !self.sessions[idx].right_context.trim().is_empty(),
                 &raw_clone,
                 now_epoch_secs,
                 burst_coalesce_ms,
@@ -2311,12 +2543,20 @@ impl ChimeEngine {
             ) {
                 RouteADispatch::Sync(route_a_cands) => {
                     cands = route_a_cands;
+                    if worker.has_tier2() {
+                        self.sessions[idx].pending_tier2_gen =
+                            Some(self.sessions[idx].generation_id);
+                    }
                 }
                 RouteADispatch::PendingAsync => {
                     // Frame-0 fast return: render Stage-1 immediately without blocking the macOS
                     // main thread; record `pending_route_a_gen` so Space/punctuation commit can
                     // flush any coalescing decode cleanly instead of falling back to Stage-1.
                     self.sessions[idx].pending_route_a_gen = Some(self.sessions[idx].generation_id);
+                    if worker.has_tier2() {
+                        self.sessions[idx].pending_tier2_gen =
+                            Some(self.sessions[idx].generation_id);
+                    }
                 }
                 RouteADispatch::SkipMidSyllable => {
                     // User is mid-syllable on a trailing consonant that will be superseded in
@@ -2331,6 +2571,7 @@ impl ChimeEngine {
                         effective_left,
                         &raw_clone,
                         cands,
+                        self.tuning.timing,
                     );
                 }
             }
@@ -2452,557 +2693,6 @@ impl ChimeEngine {
         );
     }
 
-    #[cfg(feature = "neural-mlx")]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn dispatch_route_a(
-        &self,
-        worker: &AsyncRerankHandle,
-        session_id: u64,
-        generation_id: u64,
-        app_bundle_id: &str,
-        effective_left: &str,
-        raw_clone: &str,
-        now_epoch_secs: u64,
-        burst_coalesce_ms: u64,
-        need_cache_checkpoint: bool,
-        stage1_cands: &[Candidate],
-    ) -> RouteADispatch {
-        if !worker.has_constrained_decoder() || raw_clone.is_empty() {
-            return RouteADispatch::NotEligible;
-        }
-        if (self.config.uppercase_triggers_english
-            && raw_clone.bytes().any(|b| b.is_ascii_uppercase()))
-            || raw_clone
-                .bytes()
-                .any(|b| b.is_ascii_digit() || matches!(b, b'.' | b'/' | b'_' | b'-'))
-        {
-            return RouteADispatch::NotEligible;
-        }
-
-        let lower_raw = raw_clone.to_ascii_lowercase();
-        let has_left_ctx = !effective_left.trim().is_empty();
-        let is_single_syl = self.config.scheme == ShuangpinScheme::Full
-            && !raw_clone.contains('\'')
-            && chime_phonetics::is_valid_syllable(&lower_raw);
-        let is_single_syl_ctx = has_left_ctx && is_single_syl;
-
-        // A lone consonant letter (`w`, `n`, `j`, `s`, ...) cannot form a valid Chinese syllable;
-        // Stage-1 serves instant 1-letter candidates in <0.3ms with zero MLX CPU/GPU work.
-        if raw_clone.len() == 1 && !is_single_syl {
-            worker.cancel_in_flight_route_a();
-            return RouteADispatch::SkipMidSyllable;
-        }
-
-        let mut extra_stage1_candidates: Vec<(String, f32, bool)> = Vec::new();
-        let mut has_stage1_exact = false;
-        let bm_cfg = chime_neural::BeamSearchConfig::default();
-        for lc in stage1_cands {
-            if lc.consumed_bytes == raw_clone.len()
-                && matches!(
-                    lc.kind,
-                    MatchKind::Exact
-                        | MatchKind::Fuzzy
-                        | MatchKind::TypoCorrected
-                        | MatchKind::Abbreviation
-                )
-            {
-                let (chan_cost, is_exact) = match lc.kind {
-                    MatchKind::Exact => {
-                        has_stage1_exact = true;
-                        (0.0, true)
-                    }
-                    MatchKind::Fuzzy => (-(self.config.fuzzy.fuzzy_penalty + 0.85), false),
-                    MatchKind::Abbreviation => (-1.35, false),
-                    _ => (bm_cfg.swap_channel_cost, false),
-                };
-                if raw_clone.len() >= 2
-                    && !is_single_syl
-                    && extra_stage1_candidates.len() < 8
-                    && !extra_stage1_candidates
-                        .iter()
-                        .any(|(t, _, _)| t == &lc.text)
-                {
-                    extra_stage1_candidates.push((lc.text.clone(), chan_cost, is_exact));
-                }
-            }
-        }
-
-        // While the user is mid-syllable (`zhejiged`, `zhongg`, `shangyib`, `wozijix`), the
-        // trailing lone consonant (including `n`/`g`/`r` when it cannot extend the preceding
-        // syllable) cannot finish a syllable and will be superseded in ~40ms by the next vowel.
-        // Skipping doomed GPU dispatch keeps Stage-1 at < 0.3ms, prevents wasting Metal GPU/CPU
-        // cycles on bogus multi-pass typo rescues, and preserves `RouteABeamCache` hot!
-        let last_b = lower_raw.as_bytes().last().copied().unwrap_or(0);
-        let is_exact_canonical = chime_phonetics::can_segment_exact(&lower_raw);
-        let is_known_en = self.lexicon.is_known_valid_english(&lower_raw);
-        let is_mid_syllable_partial = self.config.scheme == ShuangpinScheme::Full
-            && raw_clone.len() >= 4
-            && !has_stage1_exact
-            && !is_exact_canonical
-            && !is_known_en
-            && !matches!(last_b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v');
-        let prev_is_canonical = is_mid_syllable_partial
-            && (chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 1])
-                || (lower_raw.len() >= 5
-                    && matches!(&lower_raw[lower_raw.len() - 2..], "zh" | "ch" | "sh")
-                    && chime_phonetics::can_segment_exact(&lower_raw[..lower_raw.len() - 2])));
-        if prev_is_canonical {
-            worker.cancel_in_flight_route_a();
-            return RouteADispatch::SkipMidSyllable;
-        }
-
-        // Incomplete multi-letter syllable prefix (`zho`, `zhon`, `jintia`, `xua`, `qion`, `nia`)
-        // that is NOT a pure consonant abbreviation (`wsm`, `srf`) and NOT a known English word:
-        // defer with a 110 ms coalesce window instead of launching immediate multi-pass swap/typo
-        // rescues! During continuous typing the next key supersedes it with ZERO CPU/GPU work,
-        // while pausing on a genuine typo or half-jianpin still receives full Route A rescue.
-        let is_pure_consonant_skel = (2..=6).contains(&lower_raw.len())
-            && lower_raw
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
-        let is_incomplete_tail = self.config.scheme == ShuangpinScheme::Full
-            && !has_stage1_exact
-            && !is_exact_canonical
-            && !is_known_en
-            && !is_pure_consonant_skel
-            && has_incomplete_syllable_tail(&lower_raw);
-
-        // Never block the main thread waiting on an already-busy Metal GPU worker or during
-        // continuous typing; adapt the coalesce window to the user's measured typing cadence
-        // (`1.30 * ema_key_gap_ms`, clamped to `95..=215 ms`) so both fast (~105 ms/key) and
-        // medium (~165 ms/key) typists on fanless M1/M2 Airs incur ZERO wasted MLX/GPU passes
-        // mid-sentence, while a ~22-byte canonical checkpoint keeps `RouteABeamCache` hot!
-        let (sync_budget, coalesce) = if is_incomplete_tail {
-            (
-                Duration::ZERO,
-                Duration::from_millis(burst_coalesce_ms.max(150)),
-            )
-        } else if need_cache_checkpoint && !worker.is_busy() {
-            (Duration::ZERO, Duration::ZERO)
-        } else if is_mid_syllable_partial || burst_coalesce_ms > 0 || worker.is_busy() {
-            let ms = if burst_coalesce_ms > 0 {
-                burst_coalesce_ms
-            } else if raw_clone.len() >= 10 {
-                150
-            } else {
-                115
-            };
-            (Duration::ZERO, Duration::from_millis(ms))
-        } else if raw_clone.len() >= 6 {
-            (Duration::from_millis(5), Duration::ZERO)
-        } else {
-            (Duration::from_millis(10), Duration::ZERO)
-        };
-
-        let req = RouteADecodeRequest {
-            app_bundle_id: app_bundle_id.to_string(),
-            left_context: effective_left.to_string(),
-            raw_input: raw_clone.to_string(),
-            scheme: self.config.scheme,
-            fuzzy: self.config.fuzzy,
-            pangu_spacing: self.config.pangu_spacing,
-            scoring_mode: if is_single_syl_ctx {
-                ScoringMode::OpenContextual
-            } else {
-                ScoringMode::ClosedSentence
-            },
-            beam_width: if worker.config().num_hidden_layers >= 20 || raw_clone.len() > 32 {
-                4
-            } else {
-                6
-            },
-            extra_stage1_candidates,
-            session_entities: self.active_session_entities(),
-            dynamic_entities: self.active_dynamic_entities(
-                &lower_raw,
-                app_bundle_id,
-                now_epoch_secs,
-            ),
-        };
-        let Some(ncands) = worker.decode_route_a_timed_or_async_with_coalesce(
-            session_id,
-            generation_id,
-            req,
-            sync_budget,
-            coalesce,
-        ) else {
-            return RouteADispatch::PendingAsync;
-        };
-        if ncands.is_empty() {
-            return RouteADispatch::NotEligible;
-        }
-        RouteADispatch::Sync(self.merge_route_a_candidates(
-            app_bundle_id,
-            effective_left,
-            raw_clone,
-            now_epoch_secs,
-            stage1_cands,
-            ncands,
-        ))
-    }
-
-    #[cfg(feature = "neural-mlx")]
-    #[allow(clippy::too_many_arguments)]
-    fn is_single_syllable_query(&self, lower_raw: &str) -> bool {
-        if lower_raw.contains('\'') {
-            return false;
-        }
-        if self.config.scheme == ShuangpinScheme::Full {
-            self.config.fuzzy.lookup_exact(lower_raw).is_some()
-        } else {
-            lower_raw.len() == 2
-                && !chime_phonetics::expand_shuangpin_pair(
-                    self.config.scheme,
-                    lower_raw.as_bytes()[0],
-                    lower_raw.as_bytes()[1],
-                )
-                .is_empty()
-        }
-    }
-
-    #[cfg(feature = "neural-mlx")]
-    #[allow(clippy::too_many_lines)]
-    fn merge_route_a_candidates(
-        &self,
-        app_bundle_id: &str,
-        effective_left: &str,
-        raw_clone: &str,
-        now_epoch_secs: u64,
-        stage1_cands: &[Candidate],
-        ncands: Vec<chime_neural::NeuralBeamCandidate>,
-    ) -> Vec<Candidate> {
-        let lower_raw = raw_clone.to_ascii_lowercase();
-        let is_single_syl_ctx = !effective_left.trim().is_empty()
-            && self.config.scheme == ShuangpinScheme::Full
-            && !raw_clone.contains('\'')
-            && chime_phonetics::is_valid_syllable(&lower_raw);
-
-        let lead_full_count = stage1_cands
-            .iter()
-            .take_while(|c| {
-                c.consumed_bytes == raw_clone.len()
-                    && !(c.kind == MatchKind::CodeSwitch && c.text == raw_clone)
-            })
-            .count();
-
-        let mut stage1_full: Vec<Candidate> = Vec::new();
-        let mut stage1_completions: Vec<Candidate> = Vec::new();
-        let mut middle_partial: Vec<Candidate> = Vec::new();
-        let mut raw_fallback: Vec<Candidate> = Vec::new();
-        for cand in stage1_cands {
-            if cand.consumed_bytes == raw_clone.len() {
-                if cand.kind == MatchKind::CodeSwitch && cand.text == raw_clone {
-                    raw_fallback.push(cand.clone());
-                } else if cand.kind == MatchKind::Completion {
-                    stage1_completions.push(cand.clone());
-                } else {
-                    stage1_full.push(cand.clone());
-                }
-            } else {
-                middle_partial.push(cand.clone());
-            }
-        }
-
-        let mut merged_full: Vec<Candidate> = Vec::with_capacity(ncands.len() + stage1_full.len());
-        let mut min_neural_score = f32::INFINITY;
-        // An omitted final (including inside the sentence) is not a spelling correction.
-        let abbreviated = self.config.scheme != ShuangpinScheme::Full
-            && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
-        for nc in ncands {
-            let habit_bonus = if nc.is_exact && nc.text.chars().count() >= 2 {
-                self.user_store
-                    .score_boost(&lower_raw, &nc.text, app_bundle_id, now_epoch_secs)
-                    .clamp(-0.55, 0.85)
-            } else {
-                0.0
-            };
-            let final_score = nc.score + habit_bonus;
-            min_neural_score = min_neural_score.min(final_score);
-            merged_full.push(Candidate {
-                text: nc.text,
-                score: final_score,
-                consumed_bytes: raw_clone.len(),
-                kind: if nc.is_exact {
-                    MatchKind::Exact
-                } else if abbreviated {
-                    MatchKind::Abbreviation
-                } else {
-                    MatchKind::TypoCorrected
-                },
-            });
-        }
-        merged_full.sort_by(|a, b| b.score.total_cmp(&a.score));
-
-        // Append remaining Stage-1 full-span candidates (e.g. full 5x5 single-char homophone grid
-        // or secondary dictionary words) strictly below the Route A neural frontier so no rare
-        // character or fallback word is ever unreachable!
-        let tail_base = if min_neural_score.is_finite() {
-            min_neural_score - 1.0
-        } else {
-            -100.0
-        };
-        let mut merged_seen: std::collections::HashSet<String> =
-            merged_full.iter().map(|c| c.text.clone()).collect();
-        let mut tail_step = 0.0_f32;
-        for s1 in stage1_full {
-            if merged_seen.insert(s1.text.clone()) {
-                tail_step += 0.01;
-                merged_full.push(Candidate {
-                    text: s1.text,
-                    score: tail_base - tail_step,
-                    consumed_bytes: s1.consumed_bytes,
-                    kind: s1.kind,
-                });
-            }
-        }
-
-        // Never re-inject `MatchKind::Completion` (`stage1_completions`) into the numbered
-        // candidate bar — completions live strictly in `sess.tab_completion` for Tab-only commit!
-        let _ = stage1_completions;
-        let _ = is_single_syl_ctx;
-
-        let is_single_syl_input = self.is_single_syllable_query(&lower_raw);
-
-        let keep_full = if middle_partial.is_empty() || is_single_syl_input {
-            merged_full.len()
-        } else {
-            // Preserve the #2 full-span neural candidate whenever `BI-12L` reports a genuinely
-            // tight exact runner-up (e.g. `我再来写一些字` vs `我再来写一些自`), so users can pick
-            // it directly with `2` instead of committing + backspacing the trailing character.
-            let tight_runner_up = merged_full.len() >= 2
-                && merged_full[0].kind == MatchKind::Exact
-                && merged_full[1].kind == MatchKind::Exact
-                && (merged_full[0].score - merged_full[1].score) <= 2.25;
-            let min_keep = if tight_runner_up { 2 } else { 1 };
-            lead_full_count.max(min_keep).min(merged_full.len())
-        };
-        let mut overflow = if merged_full.len() > keep_full {
-            merged_full.split_off(keep_full)
-        } else {
-            Vec::new()
-        };
-        overflow.truncate(24);
-        merged_full.extend(middle_partial);
-        merged_full.extend(overflow);
-        merged_full.extend(raw_fallback);
-        merged_full
-    }
-
-    #[cfg(feature = "neural-mlx")]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn rerank_candidates_with_budget(
-        worker: &AsyncRerankHandle,
-        session_id: u64,
-        generation_id: u64,
-        app_bundle_id: String,
-        effective_left: String,
-        raw_clone: &str,
-        mut cands: Vec<Candidate>,
-    ) -> Vec<Candidate> {
-        let has_left_ctx = !effective_left.trim().is_empty();
-        let lead_full_count = cands
-            .iter()
-            .take_while(|c| {
-                c.consumed_bytes == raw_clone.len()
-                    && !(c.kind == MatchKind::CodeSwitch && c.text == raw_clone)
-            })
-            .count();
-
-        // OOV stepwise mode (`玉` + `guigou`): `lead_full_count <= 1` on a short/fragmented query
-        // (NOT a coherent long sentence `>= 5` chars whose #2..#5 intentionally show prefix words),
-        // followed by leading single-character candidates (`consumed_bytes < raw_clone.len()`).
-        // Contextually rerank the top 16 leading single chars in `OpenContextual` mode so `桂`
-        // jumps to the top!
-        let is_long_sentence_lead = cands
-            .first()
-            .is_some_and(|c| c.consumed_bytes == raw_clone.len() && c.text.chars().count() >= 5);
-        if has_left_ctx && lead_full_count <= 1 && !is_long_sentence_lead {
-            let sc_indices: Vec<usize> = cands
-                .iter()
-                .enumerate()
-                .skip(lead_full_count)
-                .filter(|(_, c)| c.consumed_bytes < raw_clone.len() && c.text.chars().count() == 1)
-                .take(16)
-                .map(|(i, _)| i)
-                .collect();
-            if sc_indices.len() >= 2 {
-                let sc_texts: Vec<String> =
-                    sc_indices.iter().map(|&i| cands[i].text.clone()).collect();
-                let job = RerankJob {
-                    session_id,
-                    generation_id,
-                    app_bundle_id,
-                    left_context: effective_left,
-                    candidate_texts: sc_texts,
-                    scoring_mode: ScoringMode::OpenContextual,
-                    dispatched_at: Instant::now(),
-                };
-                if let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(25)) {
-                    let mut reranked: Vec<Candidate> = sc_indices
-                        .iter()
-                        .zip(bonuses)
-                        .map(|(&idx, bonus)| {
-                            let mut c = cands[idx].clone();
-                            c.score += bonus;
-                            c
-                        })
-                        .collect();
-                    reranked.sort_by(|a, b| {
-                        let a_exact = u8::from(a.kind == MatchKind::Exact);
-                        let b_exact = u8::from(b.kind == MatchKind::Exact);
-                        b_exact
-                            .cmp(&a_exact)
-                            .then_with(|| b.score.total_cmp(&a.score))
-                    });
-                    for (&idx, updated) in sc_indices.iter().zip(reranked) {
-                        cands[idx] = updated;
-                    }
-                }
-                return cands;
-            }
-        }
-
-        // Partition `cands` into ALL full-span non-raw candidates (leading + trailing overflow
-        // from Stage-1) vs. middle partial/prefix candidates and raw fallback. Reranking the full
-        // pool BEFORE re-applying `keep_full = lead_full_count` gives `Chime.app` 100% parity with
-        // synchronous `LatticeDecoder` so candidates ranked #7..#22 by Stage-1 (e.g. `上一版`,
-        // `我自己写一页纸`) can rise straight to #1!
-        let mut all_full: Vec<Candidate> = Vec::new();
-        let mut middle_partial: Vec<Candidate> = Vec::new();
-        let mut raw_fallback: Vec<Candidate> = Vec::new();
-        for cand in cands {
-            if cand.consumed_bytes == raw_clone.len() {
-                if cand.kind == MatchKind::CodeSwitch && cand.text == raw_clone {
-                    raw_fallback.push(cand);
-                } else {
-                    all_full.push(cand);
-                }
-            } else {
-                middle_partial.push(cand);
-            }
-        }
-
-        let is_single_syl_query = all_full
-            .iter()
-            .any(|c| c.kind == MatchKind::Exact && c.text.chars().count() == 1);
-        let is_single_syl_ctx = has_left_ctx && middle_partial.is_empty() && is_single_syl_query;
-
-        let reassemble = |mut full: Vec<Candidate>,
-                          middle: Vec<Candidate>,
-                          raw: Vec<Candidate>|
-         -> Vec<Candidate> {
-            let keep_full = if middle.is_empty() || is_single_syl_query {
-                full.len()
-            } else {
-                lead_full_count.max(1).min(full.len())
-            };
-            let mut overflow = if full.len() > keep_full {
-                full.split_off(keep_full)
-            } else {
-                Vec::new()
-            };
-            overflow.truncate(24);
-            full.extend(middle);
-            full.extend(overflow);
-            full.extend(raw);
-            full
-        };
-
-        let best_non_comp = all_full
-            .iter()
-            .find(|c| c.kind != MatchKind::Completion)
-            .map_or(f32::NEG_INFINITY, |c| c.score);
-        let score_margin = if is_single_syl_ctx { 8.5 } else { 6.8 };
-        let batch_cap = if is_single_syl_ctx { 20 } else { 22 };
-        let scored_indices: Vec<usize> = all_full
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                (is_single_syl_ctx || c.kind != MatchKind::Completion)
-                    && c.score >= best_non_comp - score_margin
-            })
-            .take(batch_cap)
-            .map(|(i, _)| i)
-            .collect();
-        if scored_indices.len() < 2 {
-            return reassemble(all_full, middle_partial, raw_fallback);
-        }
-        let full_texts: Vec<String> = scored_indices
-            .iter()
-            .map(|&i| all_full[i].text.clone())
-            .collect();
-        let has_fem_cue = effective_left.chars().any(|c| {
-            matches!(
-                c,
-                '她' | '女'
-                    | '妈'
-                    | '姐'
-                    | '妹'
-                    | '姑'
-                    | '娘'
-                    | '妻'
-                    | '婆'
-                    | '姨'
-                    | '嫂'
-                    | '妇'
-                    | '母'
-                    | '护'
-                    | '闺'
-                    | '它'
-                    | '猫'
-                    | '狗'
-            )
-        });
-        let job = RerankJob {
-            session_id,
-            generation_id,
-            app_bundle_id,
-            left_context: effective_left,
-            candidate_texts: full_texts,
-            scoring_mode: if is_single_syl_ctx {
-                ScoringMode::OpenContextual
-            } else {
-                ScoringMode::ClosedSentence
-            },
-            dispatched_at: Instant::now(),
-        };
-        let Some(bonuses) = worker.submit_with_budget(job, Duration::from_millis(35)) else {
-            return reassemble(all_full, middle_partial, raw_fallback);
-        };
-        let env_before = scored_indices
-            .iter()
-            .map(|&i| all_full[i].score)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let min_bonus = bonuses.iter().copied().fold(0.0_f32, f32::min);
-        let mut scored_mask = vec![false; all_full.len()];
-        let mut env_after = f32::NEG_INFINITY;
-        for (&idx, &bonus) in scored_indices.iter().zip(bonuses.iter()) {
-            all_full[idx].score += bonus;
-            env_after = env_after.max(all_full[idx].score);
-            scored_mask[idx] = true;
-        }
-        let unscored_shift = (min_bonus - 0.40).min(-0.40);
-        for (idx, cand) in all_full.iter_mut().enumerate() {
-            if !scored_mask[idx] && (is_single_syl_ctx || cand.kind != MatchKind::Completion) {
-                cand.score += unscored_shift;
-            }
-        }
-        let drift = env_after - env_before;
-        if drift.is_finite() {
-            for cand in &mut all_full {
-                if is_single_syl_ctx || cand.kind != MatchKind::Completion {
-                    cand.score -= drift;
-                }
-            }
-        }
-        all_full.sort_by(|a, b| b.score.total_cmp(&a.score));
-        if !has_fem_cue {
-            chime_decoder::apply_unmarked_pronoun_symmetry(&mut all_full, raw_clone.len());
-        }
-        let _ = is_single_syl_ctx;
-        reassemble(all_full, middle_partial, raw_fallback)
-    }
-
     #[allow(clippy::too_many_lines)]
     fn commit_candidate_global(
         &mut self,
@@ -3023,31 +2713,50 @@ impl ChimeEngine {
             && !self.sessions[idx].user_touched_candidates
             && self.sessions[idx].partial_prefix.is_empty()
             && !self.sessions[idx].raw_buffer.is_empty()
-            && self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id)
-            && self.sessions[idx]
-                .last_recompute_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(80))
         {
-            self.sessions[idx].pending_route_a_gen = None;
-            let session_id = self.sessions[idx].id;
-            let generation_id = self.sessions[idx].generation_id;
-            if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
-                worker.flush_and_wait_route_a(session_id, generation_id, Duration::from_millis(140))
-            }) && !ra.candidates.is_empty()
-            {
-                let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
-                let effective_left = self.effective_left_context(idx);
-                let raw_clone = self.sessions[idx].raw_buffer.clone();
-                let mut displayed = self.sessions[idx].all_candidates.clone();
-                emoji::strip_emoji_candidates(&mut displayed);
-                self.sessions[idx].all_candidates = self.merge_route_a_candidates(
-                    &app_bundle_id,
-                    &effective_left,
-                    &raw_clone,
-                    now_epoch_secs,
-                    &displayed,
-                    ra.candidates,
-                );
+            let route_a_pending =
+                self.sessions[idx].pending_route_a_gen == Some(self.sessions[idx].generation_id);
+            if route_a_pending {
+                let within_legacy_window = self.sessions[idx].last_recompute_at.is_some_and(|t| {
+                    t.elapsed() <= Duration::from_millis(self.tuning.timing.commit_flush_max_age_ms)
+                });
+                if self.tuning.timing.flush_whenever_route_a_pending || within_legacy_window {
+                    self.sessions[idx].pending_route_a_gen = None;
+                    self.sessions[idx].pending_tier2_gen = None;
+                    let session_id = self.sessions[idx].id;
+                    let generation_id = self.sessions[idx].generation_id;
+                    if let Some(ra) = self.async_reranker.as_ref().and_then(|worker| {
+                        worker.flush_and_wait_route_a(
+                            session_id,
+                            generation_id,
+                            Duration::from_millis(self.tuning.timing.commit_flush_timeout_ms),
+                        )
+                    }) && !ra.candidates.is_empty()
+                    {
+                        self.counters.inc_commit_route_a_flushed();
+                        let app_bundle_id = self.sessions[idx].app_bundle_id.clone();
+                        let effective_left = self.effective_left_context(idx);
+                        let raw_clone = self.sessions[idx].raw_buffer.clone();
+                        let mut displayed = self.sessions[idx].all_candidates.clone();
+                        emoji::strip_emoji_candidates(&mut displayed);
+                        self.sessions[idx].all_candidates = self.merge_route_a_candidates(
+                            &app_bundle_id,
+                            &effective_left,
+                            &raw_clone,
+                            now_epoch_secs,
+                            &displayed,
+                            ra.candidates,
+                        );
+                    } else {
+                        self.counters.inc_commit_route_a_timeout();
+                    }
+                } else {
+                    self.counters.inc_commit_stage1_under_80ms();
+                }
+            } else if self.async_reranker.is_some() {
+                self.counters.inc_commit_route_a_ready();
+            } else {
+                self.counters.inc_commit_stage1_only();
             }
         }
 
@@ -3121,103 +2830,102 @@ impl ChimeEngine {
         };
         let is_ephemeral_dt =
             datetime::is_ephemeral_date_time_expansion(&tail_reading, &chosen.text);
-        if !is_ephemeral_dt {
-            if global_idx > 0
-                && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
-                && top_rejected.consumed_bytes == chosen.consumed_bytes
-            {
-                self.user_store.record_negative_feedback(
-                    &tail_reading,
-                    &top_rejected.text,
-                    &chosen.text,
-                );
-                // 1-correction instant cross-modal promotion: when the user explicitly selects a
-                // non-#1 high-information entity on keyboard, immediately promote it to the shared
-                // live entity bus so BOTH Keyboard and Voice recall it on the very next turn
-                // (`0 ms`).
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                    let _ = self.promote_live_entity(&final_text);
-                }
-            } else if let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
-                && *prev_reading == full_keys
-                && *prev_word != final_text
-            {
-                self.user_store
-                    .record_negative_feedback(&full_keys, prev_word, &final_text);
-                if voice_bridge::is_high_information_entity(&self.lexicon, &final_text) {
-                    let _ = self.promote_live_entity(&final_text);
-                }
-            }
+        let top_rejected_pair = if !is_ephemeral_dt
+            && global_idx > 0
+            && let Some(top_rejected) = self.sessions[idx].all_candidates.first()
+            && top_rejected.consumed_bytes == chosen.consumed_bytes
+        {
+            Some(top_rejected.text.clone())
+        } else {
+            None
+        };
+        let auto_commit_override = if !is_ephemeral_dt
+            && top_rejected_pair.is_none()
+            && let Some((prev_reading, prev_word)) = &self.sessions[idx].last_auto_committed
+            && *prev_reading == full_keys
+            && *prev_word != final_text
+        {
+            Some(prev_word.clone())
+        } else {
+            None
+        };
+        let high_info_entity = !is_ephemeral_dt
+            && (top_rejected_pair.is_some() || auto_commit_override.is_some())
+            && voice_bridge::is_high_information_entity(&self.lexicon, &final_text);
 
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-        }
-
-        // Implicit post-voice keyboard correction feedback: if within 60s of a voice commit the
-        // user types a phonetically matching replacement word (`受精体` -> Backspace + `瘦金体`),
-        // immediately elevate the corrected entity AND record the exact `(wrong -> right)` pair
-        // on the unified millisecond input timeline for offline scoring & local adaptation.
         let now_ms = now_epoch_secs.saturating_mul(1000);
         let last_voice_log_id = self.sessions[idx].last_voice_log_id;
-        if let Some((voice_text, voice_ts)) = self.sessions[idx].last_voice_commit.clone()
-            && now_epoch_secs.saturating_sub(voice_ts) <= 60
-            && let Some(wrong_span) = find_phonetic_repair_span(&voice_text, &final_text)
+        let voice_repair_span = if let Some((voice_text, voice_ts)) =
+            self.sessions[idx].last_voice_commit.as_ref()
+            && now_epoch_secs.saturating_sub(*voice_ts) <= 60
         {
-            // 1-correction instant cross-modal promotion: purge the misrecognized span, boost
-            // SQLite weight 3x, AND push into the shared live entity bus so the next voice
-            // utterance recalls the exact fix at 0 ms!
-            if let Some(wrong_reading) = voice_bridge::derive_entity_reading(&wrong_span) {
-                self.user_store
-                    .demote_or_purge_misrecognition(&wrong_reading, &wrong_span);
-            }
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            self.user_store
-                .record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
-            let _ = self.promote_live_entity(&final_text);
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard_repair",
-                &app_id,
-                &final_text,
-                &wrong_span,
-                &final_text,
-                last_voice_log_id,
-            );
-        } else if self.config.record_training_samples || self.config.voice.debug_mode {
-            self.user_store.record_timeline_event(
-                now_ms,
-                "keyboard",
-                &app_id,
-                &final_text,
-                "",
-                "",
-                0,
-            );
-        }
-
-        // Online contextual bigram learning (`prev_word -> final_text`)!
+            find_phonetic_repair_span(voice_text, &final_text)
+        } else {
+            None
+        };
+        let voice_repair_wrong_reading = voice_repair_span
+            .as_deref()
+            .and_then(voice_bridge::derive_entity_reading);
         let prev_word = self.sessions[idx].last_committed_word.clone();
-        if !prev_word.is_empty() {
-            self.user_store
-                .record_bigram(&prev_word, &final_text, now_epoch_secs);
+        let left_ctx_snapshot = self.sessions[idx].left_context.clone();
+        let record_training = self.config.record_training_samples;
+        let record_timeline = record_training || self.config.voice.debug_mode;
+
+        // Batch all per-commit SQLite WAL writes into a single atomic transaction (`clade:RFC-64`
+        // M4.5).
+        self.user_store.with_batch_transaction(|store| {
+            if !is_ephemeral_dt {
+                if let Some(ref rejected) = top_rejected_pair {
+                    store.record_negative_feedback(&tail_reading, rejected, &chosen.text);
+                } else if let Some(ref prev_word_rej) = auto_commit_override {
+                    store.record_negative_feedback(&full_keys, prev_word_rej, &final_text);
+                }
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+            }
+
+            if let Some(ref wrong_span) = voice_repair_span {
+                if let Some(ref wrong_reading) = voice_repair_wrong_reading {
+                    store.demote_or_purge_misrecognition(wrong_reading, wrong_span);
+                }
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_commit(learn_key, &final_text, &app_id, now_epoch_secs);
+                store.record_timeline_event(
+                    now_ms,
+                    "keyboard_repair",
+                    &app_id,
+                    &final_text,
+                    wrong_span,
+                    &final_text,
+                    last_voice_log_id,
+                );
+            } else if record_timeline {
+                store.record_timeline_event(now_ms, "keyboard", &app_id, &final_text, "", "", 0);
+            }
+
+            if !prev_word.is_empty() {
+                store.record_bigram(&prev_word, &final_text, now_epoch_secs);
+            }
+
+            if record_training {
+                store.record_typing_sample(
+                    &TypingSample {
+                        left_context: left_ctx_snapshot,
+                        raw_keys: learn_key.clone(),
+                        committed_surface: final_text.clone(),
+                        app_bundle_id: app_id.clone(),
+                    },
+                    now_epoch_secs,
+                );
+            }
+        });
+
+        if high_info_entity || voice_repair_span.is_some() {
+            let _ = self.promote_live_entity(&final_text);
         }
         self.sessions[idx]
             .last_committed_word
             .clone_from(&final_text);
         self.record_session_entity(&final_text);
-
-        if self.config.record_training_samples {
-            self.user_store.record_typing_sample(
-                &TypingSample {
-                    left_context: self.sessions[idx].left_context.clone(),
-                    raw_keys: learn_key.clone(),
-                    committed_surface: final_text.clone(),
-                    app_bundle_id: app_id,
-                },
-                now_epoch_secs,
-            );
-        }
 
         let spaced_output = apply_boundary_pangu_spacing(
             &self.sessions[idx].left_context,
@@ -3378,6 +3086,7 @@ impl ChimeEngine {
         let now = Instant::now();
         // 1. Live screen/window/clipboard & 1-correction entities (highest priority, both ASCII &
         //    CJK, 10-min TTL, RAM-only).
+        let ent_cfg = self.tuning.entity;
         for entry in self.live_context_entities.iter().rev() {
             if now.saturating_duration_since(entry.last_seen) >= Duration::from_mins(10) {
                 continue;
@@ -3389,7 +3098,7 @@ impl ChimeEngine {
                 && raw_clean.contains(key.as_str())
                 && !out.iter().any(|(_, s, _)| s == surf)
             {
-                out.push((key.clone(), surf.clone(), 3.00));
+                out.push((key.clone(), surf.clone(), ent_cfg.live_session_boost));
                 if out.len() >= 16 {
                     break;
                 }
@@ -3419,14 +3128,14 @@ impl ChimeEngine {
                     .map(|b| char::from(b.to_ascii_lowercase()))
                     .collect();
                 if compact.len() >= 3 && raw_clean.contains(&compact) {
-                    out.push((compact, ent, 2.60));
+                    out.push((compact, ent, ent_cfg.ascii_entity_boost));
                 }
             } else if raw_clean.len() >= 4
                 && let Some(py_spaced) = chime_lexicon::annotate_chinese_word(&ent, &overrides)
             {
                 let compact: String = py_spaced.chars().filter(|c| !c.is_whitespace()).collect();
                 if compact.len() >= 4 && raw_clean.contains(&compact) {
-                    out.push((compact, ent, 2.80));
+                    out.push((compact, ent, ent_cfg.cjk_entity_boost));
                 }
             }
         }
@@ -3596,7 +3305,8 @@ impl ChimeEngine {
         if ch == 0 {
             if event.virtual_key() == VirtualKey::Return {
                 let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
-                let was_tainted = std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
+                let was_tainted =
+                    std::mem::replace(&mut self.sessions[idx].en_token_tainted, false);
                 if !was_tainted && !typed_word.is_empty() {
                     self.learn_inline_english_word(idx, &typed_word, now_epoch_secs);
                 }
@@ -3655,8 +3365,8 @@ impl ChimeEngine {
             return base_unhandled;
         }
 
-        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check
-        //    and cross-modal personal English entity learning (non-secure, untainted tokens only).
+        // 4. Word-boundary delimiters (`Space` or sentence punctuation) trigger spelling check and
+        //    cross-modal personal English entity learning (non-secure, untainted tokens only).
         if matches!(ch, b' ' | b',' | b'.' | b'!' | b'?' | b';' | b':') {
             self.sessions[idx].en_last_autocorrect = None;
             let typed_word = std::mem::take(&mut self.sessions[idx].en_word_buffer);
@@ -3987,1160 +3697,4 @@ fn extract_tab_only_completion(cands: &mut Vec<Candidate>) -> Option<Candidate> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::voice_bridge::{
-        generate_filler_deletion_proposals, is_high_information_entity,
-        is_phonetic_repair_of_voice, strip_custom_voice_fillers,
-    };
-
-    fn key(ascii_char: u8, key_code: u16) -> KeyEvent {
-        KeyEvent {
-            ascii_char,
-            key_code,
-            shift: false,
-            has_command_or_ctrl: false,
-            secure_input: false,
-        }
-    }
-
-    #[test]
-    fn test_should_auto_commit_candidate_and_fullwidth_punctuation_on_comma() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("md.obsidian");
-        for b in *b"nihao" {
-            let _ = engine.process_key(sid, key(b, 0), 100);
-        }
-        let resp = engine.process_key(sid, key(b',', 0x2B), 100);
-        assert_eq!(resp.committed_text, "你好，");
-        assert_eq!(resp.preedit_text, "");
-    }
-
-    #[test]
-    fn test_corner_quotes_commit_preedit_with_or_without_bracket_paging() {
-        for paging in [false, true] {
-            for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
-                let mut engine = ChimeEngine::default();
-                let mut cfg = engine.config().clone();
-                cfg.bracket_paging = paging;
-                engine
-                    .update_config(cfg)
-                    .unwrap_or_else(|_| std::process::abort());
-                let sid = engine.create_session("md.obsidian");
-                let shifted = KeyEvent {
-                    shift: true,
-                    ..key(ascii, code)
-                };
-                let idle = engine.process_key(sid, shifted, 100);
-                assert!(idle.handled);
-                assert_eq!(idle.committed_text, quote);
-                assert!(!idle.inline_english_mode);
-                engine.reset_session(sid);
-                for b in *b"nihao" {
-                    let _ = engine.process_key(sid, key(b, 0), 100);
-                }
-                let resp = engine.process_key(sid, shifted, 100);
-                assert!(resp.handled);
-                assert_eq!(resp.committed_text, format!("你好{quote}"));
-                assert_eq!(resp.preedit_text, "");
-                assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
-                assert!(!resp.inline_english_mode);
-            }
-        }
-    }
-
-    #[test]
-    fn test_corner_quotes_do_not_page_and_commit_the_highlighted_candidate() {
-        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
-            let mut engine = ChimeEngine::default();
-            let mut cfg = engine.config().clone();
-            cfg.bracket_paging = true;
-            cfg.pangu_spacing = false;
-            engine
-                .update_config(cfg)
-                .unwrap_or_else(|_| std::process::abort());
-            let sid = engine.create_session("md.obsidian");
-            for b in *b"shi" {
-                let _ = engine.process_key(sid, key(b, 0), 100);
-            }
-            let next = engine.process_key(sid, key(b']', 0x1E), 100);
-            assert_eq!(next.page_index, 1);
-            assert_eq!(next.committed_text, "");
-            let prev = engine.process_key(sid, key(b'[', 0x21), 100);
-            assert_eq!(prev.page_index, 0);
-            assert_eq!(prev.committed_text, "");
-            let paged = engine.process_key(sid, key(b']', 0x1E), 100);
-            assert_eq!(paged.page_index, 1);
-            let selected = paged.candidates[paged.highlighted_index].text.clone();
-            let resp = engine.process_key(
-                sid,
-                KeyEvent {
-                    shift: true,
-                    ..key(ascii, code)
-                },
-                100,
-            );
-            assert!(resp.handled);
-            assert_eq!(resp.committed_text, format!("{selected}{quote}"));
-            assert_eq!(resp.preedit_text, "");
-            assert_eq!(resp.candidates, [] as [chime_decoder::Candidate; 0]);
-        }
-    }
-
-    #[test]
-    fn test_corner_quotes_respect_punctuation_and_english_modes() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("md.obsidian");
-        assert!(!engine.toggle_punctuation(sid).chinese_punctuation);
-        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
-            let event = KeyEvent {
-                shift: true,
-                ..key(ascii, code)
-            };
-            let resp = engine.process_key(sid, event, 100);
-            assert!(!resp.handled);
-            assert_eq!(resp.committed_text, "");
-        }
-        assert!(engine.toggle_punctuation(sid).chinese_punctuation);
-        assert!(engine.toggle_inline_english(sid).inline_english_mode);
-        for (ascii, code) in [(b'{', 0x21), (b'}', 0x1E)] {
-            let event = KeyEvent {
-                shift: true,
-                ..key(ascii, code)
-            };
-            let resp = engine.process_key(sid, event, 100);
-            assert!(!resp.handled);
-            assert_eq!(resp.committed_text, "");
-            assert!(resp.inline_english_mode);
-        }
-        assert!(!engine.toggle_inline_english(sid).inline_english_mode);
-        for (ascii, code, quote) in [(b'{', 0x21, "「"), (b'}', 0x1E, "」")] {
-            let event = KeyEvent {
-                shift: true,
-                ..key(ascii, code)
-            };
-            for bypass in [
-                KeyEvent {
-                    has_command_or_ctrl: true,
-                    ..event
-                },
-                KeyEvent {
-                    secure_input: true,
-                    ..event
-                },
-            ] {
-                let resp = engine.process_key(sid, bypass, 100);
-                assert!(!resp.handled);
-                assert_eq!(resp.committed_text, "");
-            }
-            let resp = engine.process_key(sid, event, 100);
-            assert!(resp.handled);
-            assert_eq!(resp.committed_text, quote);
-        }
-    }
-
-    #[test]
-    fn test_should_rollback_typo_correction_on_tab_and_support_step_by_step_prefix() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("md.obsidian");
-        let mut last = EngineResponse::default();
-        for b in *b"shaung" {
-            last = engine.process_key(sid, key(b, 0), 100);
-        }
-        assert_eq!(last.candidates[0].text, "双");
-        assert_eq!(last.candidates[0].kind, MatchKind::TypoCorrected);
-
-        // Press Tab (0x30) -> jumps highlight to un-corrected raw `shaung`!
-        let rolled = engine.process_key(sid, key(0, 0x30), 100);
-        assert_eq!(rolled.candidates[rolled.highlighted_index].text, "shaung");
-
-        // Reset and test step-by-step partial prefix commit on `jintianwomen`!
-        engine.reset_session(sid);
-        for b in *b"jintianwomen" {
-            last = engine.process_key(sid, key(b, 0), 100);
-        }
-        assert_eq!(last.preedit_text, "jin'tian'wo'men");
-        // Find partial candidate "今天" and select it:
-        if let Some(pos) = last.candidates.iter().position(|c| c.text == "今天") {
-            let step1 = engine.select_candidate(sid, pos, 100);
-            assert_eq!(step1.committed_text, "");
-            assert_eq!(step1.preedit_text, "今天 wo'men");
-            // Now press Space (0x31) to finish remaining `women` -> commits `"今天我们"`!
-            let step2 = engine.process_key(sid, key(b' ', 0x31), 100);
-            assert_eq!(step2.committed_text, "今天我们");
-        }
-    }
-
-    #[test]
-    fn test_should_expand_5x5_grid_pick_single_chars_and_learn_online_habits() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("com.mitchellh.ghostty");
-
-        // 1. Cross-commit Pangu spacing (`调整` + `chatgpt` -> `调整 ChatGPT`)
-        for b in *b"tiaozheng" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let c1 = engine.process_key(sid, key(b' ', 0x31), 200);
-        assert_eq!(c1.committed_text, "调整");
-
-        for b in *b"chatgpt" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let c2 = engine.process_key(sid, key(b' ', 0x31), 200);
-        assert_eq!(c2.committed_text, " ChatGPT");
-
-        // 2. Press Down Arrow (`0x7D`) on `shi` to expand `5x5` grid (`candidates.len() > 5`)
-        for b in *b"shi" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let expanded = engine.process_key(sid, key(0, 0x7D), 200);
-        assert!(expanded.grid_expanded);
-        assert!(expanded.candidates.len() > 5);
-        let _ = engine.process_key(sid, key(0, 0x35), 200); // collapse grid
-        let _ = engine.process_key(sid, key(0, 0x35), 200); // cancel composition
-
-        // 3. Punctuation toggle (`chinese_punctuation = true -> false -> true`)
-        let p_off = engine.toggle_punctuation(sid);
-        assert!(!p_off.chinese_punctuation);
-        let p_on = engine.toggle_punctuation(sid);
-        assert!(p_on.chinese_punctuation);
-
-        // 4. `一路 Tab` poetry completion (`tianshengwocai` -> `天生我材必有用` ->
-        //    `，千金散尽还复来`)
-        engine.reset_session(sid);
-        for b in *b"tianshengwocai" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let t1 = engine.process_key(sid, key(0, 0x30), 200);
-        assert!(t1.committed_text.contains("必有用"));
-        assert_eq!(t1.ghost_text, "，千金散尽还复来");
-        let t2 = engine.process_key(sid, key(0, 0x30), 200);
-        assert_eq!(t2.committed_text, "，千金散尽还复来");
-        assert_eq!(t2.ghost_text, "。烹羊宰牛且为乐");
-
-        // 5. Verify `yueyoubeihuanlihe` -> Space -> `commit_composition_if_active` preserves
-        //    `ghost_text = "，人有旦夕祸福"` and `Tab` commits it!
-        engine.reset_session(sid);
-        for b in *b"yueyoubeihuanlihe" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let c_moon = engine.process_key(sid, key(b' ', 0x31), 200);
-        assert_eq!(c_moon.committed_text, "月有悲欢离合");
-        assert_eq!(c_moon.ghost_text, "，人有旦夕祸福");
-        // Simulate macOS TSM calling `commitComposition` right after `setMarkedText("")`:
-        let after_tsm = engine.commit_composition_if_active(sid);
-        assert_eq!(after_tsm.ghost_text, "，人有旦夕祸福");
-        let c_next = engine.process_key(sid, key(0, 0x30), 200);
-        assert_eq!(c_next.committed_text, "，人有旦夕祸福");
-
-        // 6. Verify single-char habit (`cheng -> 成`) does NOT poison `guochengzhong` (`过程中`),
-        //    and idle Backspace (`0x33`) reverts mistaken auto-commits & pops `left_context`!
-        for b in *b"cheng" {
-            let _ = engine.process_key(sid, key(b, 0), 200);
-        }
-        let _ = engine.process_key(sid, key(b' ', 0x31), 200);
-        let mut gc = EngineResponse::default();
-        for b in *b"guochengzhong" {
-            gc = engine.process_key(sid, key(b, 0), 200);
-        }
-        assert_eq!(gc.candidates[0].text, "过程中");
-    }
-
-    #[test]
-    fn test_pangu_spacing_strictly_cjk_english_boundary_only() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("com.mitchellh.ghostty");
-
-        // 1. Direct boundary helper: ONLY CJK <-> ASCII alnum gets a space; never EN+EN or after space!
-        assert_eq!(apply_boundary_pangu_spacing("你好", "Rust", true), " Rust");
-        assert_eq!(apply_boundary_pangu_spacing("Rust", "你好", true), " 你好");
-        assert_eq!(apply_boundary_pangu_spacing("hello", "world", true), "world");
-        assert_eq!(apply_boundary_pangu_spacing("你好 ", "Rust", true), "Rust");
-        assert_eq!(apply_boundary_pangu_spacing("Rust ", "你好", true), "你好");
-        assert_eq!(apply_boundary_pangu_spacing("", "Rust", true), "Rust");
-
-        // 2. Typing Chinese then moving cursor (`Left` arrow) or clearing context (`""`) must NOT
-        //    insert a stray leading space before an English letter in inline English mode.
-        engine.sync_surrounding_context(sid, "你好");
-        let _ = engine.toggle_inline_english(sid);
-        let _ = engine.process_key(sid, key(0, 0x7B), 300); // Left arrow clears stale CJK
-        let after_arrow = engine.process_key(sid, key(b'a', 0), 300);
-        assert!(!after_arrow.handled);
-        assert_eq!(after_arrow.committed_text, "");
-
-        // 3. After `sync_surrounding_context("hello")` (cursor right after English letter), typing
-        //    another English letter NEVER prepends a space!
-        engine.sync_surrounding_context(sid, "hello");
-        let after_en = engine.process_key(sid, key(b'x', 0), 300);
-        assert!(!after_en.handled);
-        assert_eq!(after_en.committed_text, "");
-
-        // 4. After `sync_surrounding_context("你好 ")` (space already present), typing English
-        //    NEVER inserts a second space!
-        engine.sync_surrounding_context(sid, "你好 ");
-        let after_space = engine.process_key(sid, key(b'y', 0), 300);
-        assert!(!after_space.handled);
-        assert_eq!(after_space.committed_text, "");
-
-        // 5. After `sync_surrounding_context("")` (empty field / start of line), typing English
-        //    clears stale CJK and NEVER inserts a leading space!
-        engine.sync_surrounding_context(sid, "你好");
-        engine.sync_surrounding_context(sid, "");
-        let at_start = engine.process_key(sid, key(b'z', 0), 300);
-        assert!(!at_start.handled);
-        assert_eq!(at_start.committed_text, "");
-    }
-
-    #[test]
-    fn test_should_support_sogou_doubao_usability_settings_pangu_numbers_shift_and_paging() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("md.obsidian");
-
-        // 1. Default `pangu_spacing = true`: symmetric spacing around numbers (`我有 100 个`)
-        for b in *b"woyou" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let r_woyou = engine.process_key(sid, key(b' ', 0x31), 300);
-        assert_eq!(r_woyou.committed_text, "我有");
-
-        let r_d1 = engine.process_key(sid, key(b'1', 0x12), 300);
-        assert!(r_d1.handled);
-        assert_eq!(r_d1.committed_text, " 1");
-        let r_d0 = engine.process_key(sid, key(b'0', 0x1D), 300);
-        assert!(!r_d0.handled); // subsequent digits pass through natively
-        let _ = engine.process_key(sid, key(b'0', 0x1D), 300);
-
-        for b in *b"ge" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let r_ge = engine.process_key(sid, key(b' ', 0x31), 300);
-        assert_eq!(r_ge.committed_text, " 个");
-
-        // 2. Toggle `pangu_spacing = false`: zero spaces inserted around numbers or English!
-        let _ = engine.toggle_pangu_spacing(sid);
-        assert!(!engine.config().pangu_spacing);
-        engine.reset_session(sid);
-        for b in *b"woyou" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let _ = engine.process_key(sid, key(b' ', 0x31), 300);
-        let r_no_space = engine.process_key(sid, key(b'5', 0x17), 300);
-        assert!(!r_no_space.handled);
-        assert_eq!(r_no_space.committed_text, "");
-        for b in *b"ge" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let r_ge_nospace = engine.process_key(sid, key(b' ', 0x31), 300);
-        assert_eq!(r_ge_nospace.committed_text, "个");
-
-        // Re-enable `pangu_spacing = true` and verify inline English mode (`Shift`) spacing!
-        let _ = engine.toggle_pangu_spacing(sid);
-        for b in *b"shiyong" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let _ = engine.process_key(sid, key(b' ', 0x31), 300); // commits `使用` (or ` 使用`)
-        let to_eng = engine.toggle_inline_english(sid);
-        assert!(to_eng.inline_english_mode);
-        let first_eng = engine.process_key(sid, key(b'R', 0x0F), 300);
-        assert!(first_eng.handled);
-        assert_eq!(first_eng.committed_text, " R");
-        let _ = engine.process_key(sid, key(b'u', 0), 300);
-        let _ = engine.process_key(sid, key(b's', 0), 300);
-        let _ = engine.process_key(sid, key(b't', 0), 300);
-        let back_zh = engine.toggle_inline_english(sid);
-        assert!(!back_zh.inline_english_mode);
-
-        // 3. Leading uppercase direct English (`Mac` -> exact `Mac` in bar; untyped `MacBook`
-        //    completion is strictly Tab-only and NEVER leaks into numbered bar slots!)
-        let mut up_resp = EngineResponse::default();
-        for b in *b"Mac" {
-            up_resp = engine.process_key(sid, key(b, 0), 300);
-        }
-        assert_eq!(up_resp.candidates[0].text, "Mac");
-        assert!(
-            up_resp
-                .candidates
-                .iter()
-                .all(|c| c.kind != MatchKind::Completion)
-        );
-        let committed_mac = engine.process_key(sid, key(b' ', 0x31), 300);
-        assert!(committed_mac.committed_text.ends_with("Mac"));
-        for b in *b"MacB" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let tab_macbook = engine.process_key(sid, key(0, 0x30), 300);
-        assert!(tab_macbook.committed_text.ends_with("MacBook"));
-
-        // 4. `ShiftCommitMode::CommitKeepChinese` commits raw ASCII while staying in Chinese mode!
-        let mut cfg = engine.config().clone();
-        cfg.shift_commit_mode = ShiftCommitMode::CommitKeepChinese;
-        cfg.bracket_paging = true;
-        cfg.semicolon_apostrophe_select = true;
-        engine
-            .update_config(cfg)
-            .unwrap_or_else(|_| std::process::abort());
-        for b in *b"dev" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let keep_zh = engine.toggle_inline_english(sid);
-        assert!(!keep_zh.inline_english_mode);
-        assert!(keep_zh.committed_text.ends_with("dev"));
-
-        // 5. Smart numeric colon exemption (`12:30` -> `:` stays half-width!)
-        let _ = engine.process_key(sid, key(b'1', 0x12), 300);
-        let _ = engine.process_key(sid, key(b'2', 0x13), 300);
-        let colon_resp = engine.process_key(sid, key(b':', 0x29), 300);
-        assert_eq!(colon_resp.committed_text, ":");
-
-        // 6. Bracket paging (`]`) and `;` 2nd-candidate quick selection + `clear_user_habits`
-        for b in *b"shi" {
-            let _ = engine.process_key(sid, key(b, 0), 300);
-        }
-        let paged = engine.process_key(sid, key(b']', 0x1E), 300);
-        assert_eq!(paged.page_index, 1);
-        let second_on_p2 = paged.candidates[1].text.clone();
-        let quick_sel = engine.process_key(sid, key(b';', 0x29), 300);
-        assert!(quick_sel.committed_text.ends_with(&second_on_p2));
-
-        assert!(engine.status().learned_habits > 0);
-        engine.clear_user_habits();
-        assert_eq!(engine.status().learned_habits, 0);
-        assert!(engine.config().auto_check_updates);
-    }
-
-    #[test]
-    fn test_should_report_and_remove_installed_imepack_safely() {
-        let support_dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
-        let pack_build_dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
-        let pack_src = pack_build_dir.path().join("demo-pack.imepack");
-        let _ = crate::personalize::build_imepack_v2(
-            &crate::personalize::PackBuildOptions {
-                id: "demo-pack",
-                name: "Demo Pack",
-                description: "Unit test pack",
-                version: "0.9.0",
-                routing: crate::personalize::LoraRouting::Developer,
-                lora_scale: 1.0,
-                lexicon_tsv: None,
-                continuations_tsv: None,
-                ngrams_tsv: None,
-                lora_safetensors: None,
-                neural_dir: None,
-                private_pack: false,
-            },
-            &pack_src,
-        )
-        .unwrap_or_else(|_| std::process::abort());
-
-        let mut engine = ChimeEngine::with_data_dir(support_dir.path(), None)
-            .unwrap_or_else(|_| std::process::abort());
-        let _ = engine
-            .import_external_asset(&pack_src)
-            .unwrap_or_else(|_| std::process::abort());
-
-        let st = engine.status();
-        assert_eq!(st.installed_packs, 1);
-        assert_eq!(st.pack_details.len(), 1);
-        assert_eq!(st.pack_details[0].id, "demo-pack");
-        assert_eq!(st.pack_details[0].version, "0.9.0");
-
-        // Reject path-traversal attempts cleanly
-        assert!(!engine.remove_installed_pack("../etc"));
-        assert!(engine.remove_installed_pack("demo-pack"));
-        assert_eq!(engine.status().installed_packs, 0);
-        assert_eq!(engine.status().pack_details.len(), 0);
-    }
-
-    #[test]
-    fn test_should_auto_correct_inline_english_preserve_case_exempt_terminals_and_undo_on_backspace()
-     {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("md.obsidian");
-        let toggled = engine.toggle_inline_english(sid);
-        assert!(toggled.inline_english_mode);
-
-        // 1. Capitalized `Teh ` -> `The ` (`replace_prev_chars == 3`, `toast_override == "Teh →
-        //    The"`)
-        for b in *b"Teh" {
-            let r = engine.process_key(sid, key(b, 0), 500);
-            assert!(!r.handled);
-        }
-        let r_space = engine.process_key(sid, key(b' ', 0x31), 500);
-        assert!(r_space.handled);
-        assert_eq!(r_space.replace_prev_chars, 3);
-        assert_eq!(r_space.committed_text, "The ");
-        assert_eq!(r_space.toast_override, "Teh → The");
-
-        // 2. Press single `Backspace` (`0x33`) -> instant undo back to `"Teh"` AND suppresses
-        //    future auto-correct on `"teh"`!
-        let r_undo = engine.process_key(sid, key(0, 0x33), 500);
-        assert!(r_undo.handled);
-        assert_eq!(r_undo.replace_prev_chars, 4);
-        assert_eq!(r_undo.committed_text, "Teh");
-        assert!(r_undo.toast_override.contains("Teh"));
-
-        // Pressing Space right after undo keeps `"Teh "` without re-correcting!
-        let r_retype_space = engine.process_key(sid, key(b' ', 0x31), 500);
-        assert!(!r_retype_space.handled);
-
-        // 3. Sentence punctuation boundary (`recieve.` -> `receive.`) & camelCase exemption
-        //    (`useEfect ` -> untouched)
-        for b in *b"recieve" {
-            let _ = engine.process_key(sid, key(b, 0), 500);
-        }
-        let r_dot = engine.process_key(sid, key(b'.', 0x2F), 500);
-        assert!(r_dot.handled);
-        assert_eq!(r_dot.replace_prev_chars, 7);
-        assert_eq!(r_dot.committed_text, "receive.");
-
-        let _ = engine.process_key(sid, key(b' ', 0x31), 500);
-        for b in *b"useEfect" {
-            let _ = engine.process_key(sid, key(b, 0), 500);
-        }
-        let r_camel = engine.process_key(sid, key(b' ', 0x31), 500);
-        assert!(!r_camel.handled);
-
-        // 4. Terminal apps (`com.mitchellh.ghostty`) are strictly exempted in `En` mode!
-        let term_sid = engine.create_session("com.mitchellh.ghostty");
-        for b in *b"definately" {
-            let _ = engine.process_key(term_sid, key(b, 0), 500);
-        }
-        let r_term = engine.process_key(term_sid, key(b' ', 0x31), 500);
-        assert!(!r_term.handled);
-    }
-
-    #[cfg(feature = "neural-mlx")]
-    #[test]
-    fn test_should_decode_with_route_a_constrained_neural_beam_in_engine() {
-        let support = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
-        let bundle = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
-        let neural_dir = bundle.path().join("neural");
-        chime_neural::TinyModelBuilder::write_demo_bundle(
-            &neural_dir,
-            &[("今天", "使用"), ("使用", "模型")],
-        )
-        .unwrap_or_else(|_| std::process::abort());
-
-        let vocab_bytes =
-            std::fs::read(neural_dir.join("vocab.json")).unwrap_or_else(|_| std::process::abort());
-        let vocab_tokens: Vec<String> =
-            serde_json::from_slice(&vocab_bytes).unwrap_or_else(|_| std::process::abort());
-        let tid_of = |s: &str| -> u32 {
-            u32::try_from(vocab_tokens.iter().position(|t| t == s).unwrap_or(0)).unwrap_or(0)
-        };
-        let tp_json = serde_json::json!({
-            "vocab_size": vocab_tokens.len(),
-            "cjk": [
-                [tid_of("今天"), [["jin", "tian"]]],
-                [tid_of("使用"), [["shi", "yong"]]],
-                [tid_of("模型"), [["mo", "xing"]]]
-            ],
-            "trad": [],
-            "en": [],
-            "en_multi": []
-        });
-        std::fs::write(
-            neural_dir.join("token_pinyin.json"),
-            serde_json::to_string(&tp_json).unwrap_or_else(|_| std::process::abort()),
-        )
-        .unwrap_or_else(|_| std::process::abort());
-
-        let mut engine = ChimeEngine::with_data_dir(support.path(), Some(bundle.path()))
-            .unwrap_or_else(|_| std::process::abort());
-        assert!(engine.status().neural_loaded);
-        assert!(
-            engine
-                .async_reranker
-                .as_ref()
-                .is_some_and(AsyncRerankHandle::has_constrained_decoder)
-        );
-
-        let sid = engine.create_session("md.obsidian");
-        let mut resp = EngineResponse::default();
-        for b in *b"jintianshiyongmoxing" {
-            resp = engine.process_key(sid, key(b, 0), 600);
-        }
-        assert_eq!(
-            resp.candidates.first().map(|c| c.text.as_str()),
-            Some("今天使用模型"),
-            "ChimeEngine should route through Route A constrained beam: {:?}",
-            resp.candidates
-        );
-
-        // Verify Backspace shrink still works seamlessly with `RouteABeamCache`!
-        let _ = engine.process_key(sid, key(0, 0x33), 600); // drop 'g' -> jintianshiyongmoxin
-        let resp_back = engine.process_key(sid, key(b'g', 0), 600); // re-type 'g'
-        assert_eq!(
-            resp_back.candidates.first().map(|c| c.text.as_str()),
-            Some("今天使用模型")
-        );
-    }
-
-    #[test]
-    fn test_should_suggest_offline_emoji_and_kaomoji_cleanly() {
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        let chat_sid = engine.create_session("com.tencent.xinWeChat");
-
-        // 1. Explicit browse keyword (`biaoqing` -> Emoji palette right after #1)
-        let mut resp = EngineResponse::default();
-        for b in *b"biaoqing" {
-            resp = engine.process_key(chat_sid, key(b, 0), 700);
-        }
-        assert!(
-            resp.candidates.len() >= 2,
-            "biaoqing should surface emoji candidates: {:?}",
-            resp.candidates
-        );
-        assert_ne!(
-            resp.candidates[0].kind,
-            MatchKind::Emoji,
-            "Emoji must never steal candidate #1"
-        );
-        let emoji_idx = resp
-            .candidates
-            .iter()
-            .position(|c| c.kind == MatchKind::Emoji)
-            .unwrap_or_else(|| std::process::abort());
-        let emoji_text = resp.candidates[emoji_idx].text.clone();
-
-        // Committing an emoji must emit the emoji without polluting left_context or learned habits
-        let habits_before = engine.status().learned_habits;
-        let commit_resp = engine.select_candidate(chat_sid, emoji_idx, 701);
-        assert_eq!(commit_resp.committed_text, emoji_text);
-        assert_eq!(engine.status().learned_habits, habits_before);
-        let pos = engine
-            .sessions
-            .iter()
-            .position(|s| s.id == chat_sid)
-            .unwrap_or_else(|| std::process::abort());
-        assert!(
-            !engine.sessions[pos].left_context.contains(&emoji_text),
-            "Emoji commit must not pollute neural LM left_context"
-        );
-
-        // 2. By default (`suppress_emoji_in_ide = false`), emojis work inside terminals too; when
-        //    the user enables `suppress_emoji_in_ide`, auto-emojis are suppressed in IDEs while
-        //    explicit `yanwenzi` still works.
-        let ide_sid = engine.create_session("com.mitchellh.ghostty");
-        let mut ide_haha_default = EngineResponse::default();
-        for b in *b"haha" {
-            ide_haha_default = engine.process_key(ide_sid, key(b, 0), 702);
-        }
-        assert!(
-            ide_haha_default
-                .candidates
-                .iter()
-                .skip(1)
-                .any(|c| c.kind == MatchKind::Emoji),
-            "Default config should allow emojis in terminals: {:?}",
-            ide_haha_default.candidates
-        );
-
-        let mut cfg_quiet = engine.config().clone();
-        cfg_quiet.suppress_emoji_in_ide = true;
-        let _ = engine.update_config(cfg_quiet);
-        let _ = engine.process_key(ide_sid, key(0, 0x35), 702);
-        let mut ide_haha = EngineResponse::default();
-        for b in *b"haha" {
-            ide_haha = engine.process_key(ide_sid, key(b, 0), 702);
-        }
-        assert!(
-            ide_haha
-                .candidates
-                .iter()
-                .all(|c| c.kind != MatchKind::Emoji),
-            "suppress_emoji_in_ide=true should suppress auto-emojis in IDE: {:?}",
-            ide_haha.candidates
-        );
-
-        let _ = engine.process_key(ide_sid, key(0, 0x35), 703); // Esc
-        let mut ide_ywz = EngineResponse::default();
-        for b in *b"yanwenzi" {
-            ide_ywz = engine.process_key(ide_sid, key(b, 0), 704);
-        }
-        assert!(
-            ide_ywz
-                .candidates
-                .iter()
-                .any(|c| c.kind == MatchKind::Emoji),
-            "Explicit yanwenzi browse should still work in IDE: {:?}",
-            ide_ywz.candidates
-        );
-
-        // 3. Disabling both toggles removes all emoji/kaomoji candidates immediately
-        let mut cfg = engine.config().clone();
-        cfg.emoji_suggestions = false;
-        cfg.kaomoji_suggestions = false;
-        let _ = engine.update_config(cfg);
-        let _ = engine.process_key(chat_sid, key(0, 0x35), 705);
-        let mut disabled = EngineResponse::default();
-        for b in *b"biaoqing" {
-            disabled = engine.process_key(chat_sid, key(b, 0), 706);
-        }
-        assert!(
-            disabled
-                .candidates
-                .iter()
-                .all(|c| c.kind != MatchKind::Emoji),
-            "Disabled config must not inject emojis: {:?}",
-            disabled.candidates
-        );
-    }
-
-    #[test]
-    fn test_voice_custom_fillers_and_proposals() {
-        // Custom fillers strip unquoted occurrences and clean dangling commas while preserving
-        // quoted mentions.
-        assert_eq!(
-            strip_custom_voice_fillers("可以，那个发布了。", "那个, 就是说"),
-            "可以发布了。"
-        );
-        assert_eq!(
-            strip_custom_voice_fillers("我说的词儿是“那个”，可以发布了。", "那个"),
-            "我说的词儿是“那个”，可以发布了。"
-        );
-        // Never erase the entire utterance if it only contains the custom filler.
-        assert_eq!(strip_custom_voice_fillers("那个。", "那个"), "那个。");
-
-        // Ambiguous filler proposal generator produces clean deletion variants outside quotes.
-        let props = generate_filler_deletion_proposals("可以，那个发布了。");
-        assert!(
-            props.iter().any(|p| p == "可以发布了。"),
-            "expected filler deletion proposal in {props:?}"
-        );
-        let quoted_props = generate_filler_deletion_proposals("我说的词儿是“那个”。");
-        assert!(
-            quoted_props.is_empty(),
-            "quoted filler must not generate deletion proposals: {quoted_props:?}"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_voice_closed_loop_entities_diff_and_phonetic_repair() {
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        engine
-            .lexicon
-            .insert_pinyin_word("我们", "wo men", -2.5, false);
-        engine
-            .lexicon
-            .insert_pinyin_word("基座", "ji zuo", -6.2, false);
-        engine
-            .lexicon
-            .insert_pinyin_word("瘦金体", "shou jin ti", -6.8, false);
-
-        // Information-theoretic entity selection: rare 2-char domain words & ASCII pass, common
-        // high-frequency 2-char stopwords (`我们`) and 2-letter English stopwords (`is`) do not.
-        assert!(is_high_information_entity(&engine.lexicon, "基座"));
-        assert!(is_high_information_entity(&engine.lexicon, "苹方"));
-        assert!(is_high_information_entity(&engine.lexicon, "Fn"));
-        assert!(!is_high_information_entity(&engine.lexicon, "我们"));
-        assert!(!is_high_information_entity(&engine.lexicon, "is"));
-
-        // Pre-speech surrounding document context extracts high-surprisal entities.
-        let sid = engine.create_session("com.apple.TextEdit");
-        let prompt = engine.voice_bias_prompt_with_context(
-            sid,
-            "我们在讨论北宋徽宗皇帝的瘦金体和基座字体，以及 Fn 键在 Qwen3-ASR 里的触发。",
-            1_700_000_000,
-        );
-        assert!(prompt.contains("瘦金体"), "prompt={prompt}");
-        assert!(prompt.contains("基座"), "prompt={prompt}");
-        assert!(prompt.contains("Fn"), "prompt={prompt}");
-        assert!(prompt.contains("Qwen3-ASR"), "prompt={prompt}");
-        assert!(!prompt.contains("我们"), "prompt={prompt}");
-
-        // Pure-voice `[REPLACE]` diff extraction & immediate bias promotion.
-        let learned_fn = engine.record_voice_correction(
-            sid,
-            "因为我们在说话的时候是一直摁住F1的。",
-            "因为我们在说话的时候是一直摁住Fn的。",
-            1_700_000_010,
-        );
-        assert_eq!(learned_fn.as_deref(), Some("Fn"));
-
-        let learned_jz =
-            engine.record_voice_correction(sid, "机作字体。", "基座字体。", 1_700_000_020);
-        assert_eq!(learned_jz.as_deref(), Some("基座"));
-
-        let next_prompt = engine.voice_bias_prompt(sid, 1_700_000_025);
-        assert!(next_prompt.contains("基座"), "next_prompt={next_prompt}");
-        assert!(next_prompt.contains("Fn"), "next_prompt={next_prompt}");
-
-        // Phonetic repair detection for passive keyboard Backspace+retype learning.
-        assert!(is_phonetic_repair_of_voice("机作字体很清晰。", "基座"));
-        assert!(is_phonetic_repair_of_voice(
-            "北宋徽宗皇帝的受精体。",
-            "瘦金体"
-        ));
-        assert!(!is_phonetic_repair_of_voice("今天天气很好。", "基座"));
-
-        // Common 3-char discourse phrases must not crowd out rare lifetime personal entities,
-        // and `瘦金体` split across multiple Pinyin readings must aggregate & surface in both
-        // pre-speech line 1 AND lifetime `memory:` line 2 (even months later!).
-        assert!(!is_high_information_entity(&engine.lexicon, "你看看"));
-        assert!(!is_high_information_entity(&engine.lexicon, "是不是"));
-        for _ in 0..15 {
-            engine
-                .user_store
-                .record_commit("nikankan", "你看看", "", 1_700_000_030);
-            engine
-                .user_store
-                .record_commit("shibushi", "是不是", "", 1_700_000_030);
-        }
-        engine
-            .user_store
-            .record_commit("shoujinti", "瘦金体", "", 1_690_000_000);
-        engine
-            .user_store
-            .record_commit("shoujingti", "瘦金体", "", 1_690_000_000);
-        let far_future_prompt = engine.voice_bias_prompt(sid, 1_710_000_000);
-        assert!(
-            far_future_prompt.contains("memory:") && far_future_prompt.contains("瘦金体"),
-            "expected lifetime memory recall for 瘦金体 months later, got: {far_future_prompt}"
-        );
-        assert!(
-            !far_future_prompt.contains("你看看") && !far_future_prompt.contains("是不是"),
-            "discourse stopwords should not pollute prompt: {far_future_prompt}"
-        );
-
-        // Flight-recorder #752/#753/#754/#756: raw ASR OOV hallucinations (`cineapps`, `cannap`)
-        // must NOT self-pollute Pass 1 pre-speech bias or `memory:` (`user_habits`), whereas typing
-        // `Synapse ` in inline English mode immediately learns `Synapse` AND detects the post-voice
-        // English phonetic repair!
-        engine.record_voice_commit(sid, "cineapps还有什么需要去做的事情呢？", 1_710_000_010);
-        let bias_after_asr = engine.voice_bias_prompt(sid, 1_710_000_012);
-        let non_history_lines: String = bias_after_asr
-            .lines()
-            .filter(|l| !l.starts_with("history:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !non_history_lines.contains("cineapps"),
-            "unverified ASR OOV hallucination must not pollute Pass 1 or personal memory: {non_history_lines}"
-        );
-        assert!(is_phonetic_repair_of_voice(
-            "cineapps还有什么需要去做的事情呢？",
-            "Synapse"
-        ));
-        assert!(is_phonetic_repair_of_voice("在Ligang的下面", "ligand"));
-        assert!(is_phonetic_repair_of_voice(
-            "另外，Phlour应用还没有注册到Cilera里面。",
-            "Fluor"
-        ));
-        assert!(is_phonetic_repair_of_voice(
-            "另外，Phlour应用还没有注册到Cilera里面。",
-            "Cilia"
-        ));
-        // Acronym, split-token, and compound-word phonetic repair capture (Stage 1B):
-        assert!(is_phonetic_repair_of_voice("写到IFC里面去。", "RFC"));
-        assert!(is_phonetic_repair_of_voice("写个FC文档。", "RFC"));
-        assert!(is_phonetic_repair_of_voice("网上没有一个ISDN的数据库吗？", "ISBN"));
-        assert!(is_phonetic_repair_of_voice("我现在自己的C NAPS怎么样？", "Synapse"));
-        assert!(is_phonetic_repair_of_voice("然后在TestFly里面设置。", "TestFlight"));
-        // Unverified ALLCAPS/CamelCase ASR commits must NEVER self-poison Pass 1 or `user_habits`:
-        engine.record_voice_commit(sid, "写到IFC里面然后在TestFly验证ISDN。", 1_710_000_015);
-        let after_raw_voice = engine.voice_bias_prompt(sid, 1_710_000_016);
-        let after_raw_non_history: String = after_raw_voice
-            .lines()
-            .filter(|l| !l.starts_with("history:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !after_raw_non_history.contains("IFC")
-                && !after_raw_non_history.contains("TestFly")
-                && !after_raw_non_history.contains("ISDN"),
-            "unverified ASR acronyms/CamelCase must not self-poison user_habits: {after_raw_non_history}"
-        );
-        // L2 Scene Memory isolation: Chrome `文体` preference must not overtake Ghostty's 20x `问题`.
-        for _ in 0..20 {
-            engine.user_store.record_commit(
-                "wenti",
-                "问题",
-                "com.mitchellh.ghostty",
-                1_710_000_018,
-            );
-        }
-        engine
-            .user_store
-            .record_negative_feedback("wenti", "问题", "文体");
-        let ghostty_wenti = engine
-            .user_store
-            .score_boost("wenti", "问题", "com.mitchellh.ghostty", 1_710_000_019);
-        let ghostty_wenti_alt = engine
-            .user_store
-            .score_boost("wenti", "文体", "com.mitchellh.ghostty", 1_710_000_019);
-        assert!(
-            ghostty_wenti > ghostty_wenti_alt,
-            "Ghostty L2 scene affinity for 问题 ({ghostty_wenti}) must beat cross-app override 文体 ({ghostty_wenti_alt})"
-        );
-        engine.inline_english_mode = true;
-        for &b in b"Synapse " {
-            let _ = engine.process_key(sid, key(b, 0), 1_710_000_020);
-        }
-        let after_en_type = engine.voice_bias_prompt(sid, 1_710_000_025);
-        assert!(
-            after_en_type.contains("Synapse"),
-            "typed inline English entity `Synapse` must enter voice memory immediately: {after_en_type}"
-        );
-    }
-
-    #[test]
-    fn test_should_apply_2d_touch_neighbor_hints_and_trim_on_memory_warning() {
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        engine
-            .lexicon_mut()
-            .insert_pinyin_word("你好", "ni hao", -2.0, false);
-        let sid = engine.create_session("com.apple.MobileSMS");
-
-        // Tap `n`, then `o` with 2D touch neighbor `i` (cost 0.18), then `h`, `a`, `o`.
-        let _ = engine.process_key_with_touch_hint(sid, key(b'n', 0), TouchKeyHint::default(), 100);
-        let mut o_hint = TouchKeyHint::default();
-        o_hint.neighbors.push(TouchKeyAlt {
-            key: b'i',
-            cost: 0.18,
-        });
-        let _ = engine.process_key_with_touch_hint(sid, key(b'o', 0), o_hint, 100);
-        let _ = engine.process_key_with_touch_hint(sid, key(b'h', 0), TouchKeyHint::default(), 100);
-        let _ = engine.process_key_with_touch_hint(sid, key(b'a', 0), TouchKeyHint::default(), 100);
-        let resp =
-            engine.process_key_with_touch_hint(sid, key(b'o', 0), TouchKeyHint::default(), 100);
-        assert!(
-            resp.candidates.iter().take(3).any(|c| c.text == "你好"),
-            "expected 你好 in top-3 for touch-hinted `nohao`, got {:?}",
-            resp.candidates
-        );
-
-        // Verify memory-warning trims excess inactive sessions without crashing active typing.
-        for _ in 0..5 {
-            let _ = engine.create_session("com.apple.mobilesafari");
-        }
-        engine.handle_memory_warning();
-        assert!(engine.sessions.len() <= 2);
-    }
-
-    #[test]
-    fn incomplete_syllable_tail_detects_mid_syllable_without_blocking_typos() {
-        // Common mid-syllable states while typing `zhongguo`, `jintian`, `xuanze`, `qiong`
-        assert!(has_incomplete_syllable_tail("zho"));
-        assert!(has_incomplete_syllable_tail("zhon"));
-        assert!(has_incomplete_syllable_tail("zhongg"));
-        assert!(has_incomplete_syllable_tail("jintia"));
-        assert!(has_incomplete_syllable_tail("jintianzhon"));
-        assert!(has_incomplete_syllable_tail("xua"));
-        assert!(has_incomplete_syllable_tail("qion"));
-        assert!(has_incomplete_syllable_tail("nia"));
-
-        // Real typos / non-prefixes must NOT be treated as incomplete tails
-        assert!(!has_incomplete_syllable_tail("zhog"));
-        assert!(!has_incomplete_syllable_tail("hucihou"));
-        assert!(!has_incomplete_syllable_tail("xyz"));
-    }
-
-    #[test]
-    fn test_live_context_entity_bus_privacy_stage1_and_voice_recall() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("com.mitchellh.ghostty");
-
-        // 1. Credentials / secrets must be rejected strictly before entering RAM entity bus.
-        assert_eq!(
-            engine.ingest_live_context_text("export OPENAI_API_KEY=sk-proj-1234567890abcdef"),
-            0
-        );
-        assert_eq!(
-            engine.ingest_live_context_text("contact user@example.com phone 13800138000"),
-            0
-        );
-        assert_eq!(engine.active_live_entities(), Vec::<String>::new());
-
-        // 2. Window title + clipboard technical/CJK entities enter the shared cross-modal bus.
-        let n = engine.ingest_live_context_text("BidirEditTagger.rs — Clade 架构评审 陈晓岚");
-        assert!(n >= 3, "expected >=3 live entities, got {n}");
-        let live = engine.active_live_entities();
-        assert!(live.iter().any(|e| e == "BidirEditTagger"), "live={live:?}");
-        assert!(live.iter().any(|e| e == "Clade"), "live={live:?}");
-        assert!(live.iter().any(|e| e == "陈晓岚"), "live={live:?}");
-
-        // 3. Frame-0 Stage-1 keeps untyped prefix completions strictly Tab-only (NEVER polluting
-        //    Space/1..9 candidate bar slots), while exact matches (`陈晓岚`) appear at #1.
-        let mut last = EngineResponse::default();
-        for ch in b"bidiredit" {
-            last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
-        }
-        assert!(
-            last.candidates
-                .iter()
-                .all(|c| c.kind != MatchKind::Completion),
-            "untyped Completion must NEVER enter numbered candidate bar: {:?}",
-            last.candidates
-        );
-        let tab_commit = engine.process_key(sid, key(0, 0x30), 1_700_000_000);
-        assert_eq!(tab_commit.committed_text, "BidirEditTagger");
-
-        engine.reset_session(sid);
-        for ch in b"chenxiaolan" {
-            last = engine.process_key(sid, key(*ch, 0), 1_700_000_000);
-        }
-        assert_eq!(
-            last.candidates.first().map(|c| c.text.as_str()),
-            Some("陈晓岚"),
-            "expected 陈晓岚 at #1 on Stage-1 from live screen context"
-        );
-
-        // 4. Voice bias prompt automatically receives the same live entities in Line 1 & memory:.
-        let prompt = engine.voice_bias_prompt(sid, 1_700_000_005);
-        assert!(prompt.contains("BidirEditTagger"), "prompt={prompt}");
-        assert!(prompt.contains("Clade"), "prompt={prompt}");
-        assert!(prompt.contains("陈晓岚"), "prompt={prompt}");
-        assert!(prompt.contains("memory:"), "prompt={prompt}");
-
-        // 5. Clear live context wipes RAM bus cleanly.
-        engine.clear_live_context();
-        assert_eq!(engine.active_live_entities(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_completions_never_enter_candidate_bar_and_only_trigger_on_tab() {
-        let mut engine = ChimeEngine::default();
-        let sid = engine.create_session("com.mitchellh.ghostty");
-
-        // Typing `tianshengwocai` (4 syllables): numbered bar MUST contain ZERO untyped
-        // `MatchKind::Completion` entries (`天生我材必有用`), so Space / `1` / `2` commit ONLY
-        // what the user typed, while pressing `Tab` explicitly triggers the completion.
-        let mut resp = EngineResponse::default();
-        for ch in b"tianshengwocai" {
-            resp = engine.process_key(sid, key(*ch, 0), 300);
-        }
-        assert!(
-            resp.candidates
-                .iter()
-                .all(|c| c.kind != MatchKind::Completion && c.text != "天生我材必有用"),
-            "untyped verse completion leaked into numbered candidate bar: {:?}",
-            resp.candidates
-        );
-        let tab_resp = engine.process_key(sid, key(0, 0x30), 300);
-        assert_eq!(tab_resp.committed_text, "天生我材必有用");
-    }
-
-    #[test]
-    fn test_polish_de_particles_preserves_original_top1_candidate() {
-        #[derive(Debug)]
-        struct PreferDeVerbReranker;
-        impl NeuralReranker for PreferDeVerbReranker {
-            fn score_batch(
-                &self,
-                _left_context: &str,
-                _app_bundle_id: &str,
-                candidates: &[Candidate],
-            ) -> Vec<f32> {
-                candidates
-                    .iter()
-                    .map(|c| match c.text.as_str() {
-                        "得" | "走得很快" => 1.0,
-                        "的" | "走的很快" => 0.2,
-                        _ => 0.0,
-                    })
-                    .collect()
-            }
-        }
-
-        let make_cand = |text: &str, score: f32| Candidate {
-            text: text.to_string(),
-            consumed_bytes: 2,
-            score,
-            kind: MatchKind::Exact,
-        };
-
-        // Single-char `de`: promoting `得` to Top-1 MUST keep `的` right at Top-2,
-        // NEVER erasing `的` from the candidate list.
-        let mut cands = vec![
-            make_cand("的", 10.0),
-            make_cand("得", 9.0),
-            make_cand("地", 8.0),
-            make_cand("德", 7.0),
-        ];
-        ChimeEngine::polish_top_candidate_de_particles(
-            "说",
-            "com.tencent.xin",
-            &PreferDeVerbReranker,
-            &mut cands,
-        );
-        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts, vec!["得", "的", "地", "德"]);
-
-        // Multi-char phrase: promoting swapped `走得很快` MUST also preserve original `走的很快`.
-        let mut phrase_cands = vec![make_cand("走的很快", 10.0), make_cand("走得很块", 8.0)];
-        ChimeEngine::polish_top_candidate_de_particles(
-            "他",
-            "com.tencent.xin",
-            &PreferDeVerbReranker,
-            &mut phrase_cands,
-        );
-        let phrase_texts: Vec<&str> = phrase_cands.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(phrase_texts, vec!["走得很快", "走的很快", "走得很块"]);
-    }
-
-    #[test]
-    fn test_block_sliding_discourse_history_preserves_kv_prefix_and_app_isolation() {
-        // 1. Append-only prefix stability up to 1,200 chars, then clean `\n`-aligned compaction
-        // down to ~600 chars so the GPU KV prefix cache keeps ~93% hit rate across turns.
-        let mut store: HashMap<String, (String, Instant)> = HashMap::new();
-        for i in 0..10 {
-            let line = format!("第{i}句测试内容用于验证前缀稳定。\n");
-            let prev = store
-                .get("com.apple.Terminal")
-                .map_or_default(|(s, _)| s.clone());
-            append_block_sliding_window(&mut store, "com.apple.Terminal", &line);
-            let cur = &store["com.apple.Terminal"].0;
-            assert!(
-                cur.starts_with(&prev),
-                "buffer under 1200 chars must stay strictly append-only for KV cache hits"
-            );
-        }
-        let turn_str = "这是一段用于测试块滑动压缩的较长对话内容，确保超出阈值后按换行边界对齐。\n";
-        let mut compacted = false;
-        for _ in 0..50 {
-            let prev_len = store["com.apple.Terminal"].0.chars().count();
-            append_block_sliding_window(&mut store, "com.apple.Terminal", turn_str);
-            let cur_len = store["com.apple.Terminal"].0.chars().count();
-            if cur_len < prev_len {
-                compacted = true;
-                break;
-            }
-        }
-        assert!(compacted, "exceeding 1200 chars must trigger block compaction");
-        let cur = &store["com.apple.Terminal"].0;
-        assert!(
-            cur.chars().count() <= 700,
-            "exceeding max_chars must compact oldest half down near 600 chars, got {} chars",
-            cur.chars().count()
-        );
-        assert!(
-            cur.starts_with("第") || cur.starts_with("这是一段"),
-            "compaction must align on a clean turn newline boundary, got: {cur}"
-        );
-
-        // 2. Per-app isolation & unified cross-modal (keyboard + voice) `history:` emission.
-        let mut engine = ChimeEngine::new(ChimeConfig::default());
-        let sid_a = engine.create_session("com.apple.Terminal");
-        let sid_b = engine.create_session("com.apple.Notes");
-        engine.record_voice_commit(sid_a, "先把代码跑一下。", 1_710_000_000);
-        engine.record_app_discourse_history("com.apple.Terminal", "cargo test --lib\n");
-
-        let prompt_a = engine.voice_bias_prompt(sid_a, 1_710_000_005);
-        let hist_a = prompt_a
-            .lines()
-            .find(|l| l.starts_with("history:"))
-            .unwrap_or("");
-        assert!(
-            hist_a.contains("先把代码跑一下。") && hist_a.contains("cargo test --lib"),
-            "Terminal history must unify voice and keyboard turns: {hist_a}"
-        );
-
-        let prompt_b = engine.voice_bias_prompt(sid_b, 1_710_000_005);
-        assert!(
-            !prompt_b.contains("先把代码跑一下") && !prompt_b.contains("cargo test"),
-            "Notes session must NOT leak Terminal discourse history: {prompt_b}"
-        );
-    }
-}
+mod tests;

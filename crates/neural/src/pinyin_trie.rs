@@ -8,14 +8,15 @@ use chime_phonetics::{
     can_segment_strict_orthography, canonical_syllable, expand_shuangpin_initial,
     expand_shuangpin_pair, generate_typo_variants, lookup_syllable,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::NeuralError;
 
 /// Acoustic and keystroke channel log-probability parameters for [`TokenPinyinIndex`] lattice
 /// construction (centralized to eliminate scattered magic numbers and length cliffs).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelConfig {
     /// Additional log-prob cost layered on top of `FuzzyConfig::fuzzy_penalty`.
     pub fuzzy_extra_cost: f32,
@@ -43,6 +44,16 @@ pub struct ChannelConfig {
     /// 我今天去`, `nzaigm -> 你在干嘛`, `tongguohomebrewanzhuangxbanben -> 通过 Homebrew
     /// 安装新版本`).
     pub allow_mixed_jianpin: bool,
+    /// Unified channel penalty applied when splitting contiguous lowercase English letters across
+    /// adjacent English tokens (`vs` + `code` vs `VSCode`), shared identically between beam search
+    /// and `exact_channel_cost_with_lattice` (`clade:RFC-64` M2.3).
+    pub english_split_penalty: f32,
+    /// Upper bound (nats) on any single dynamic session/personal entity span boost
+    /// (`clade:RFC-64` M2.5).
+    pub max_entity_bonus: f32,
+    /// Scale factor on `P(reading | char)` soft prior penalties for rare archaic polyphone
+    /// readings on single-character tokens (`clade:RFC-64` M2.7).
+    pub polyphone_prior_scale: f32,
 }
 
 impl Default for ChannelConfig {
@@ -58,7 +69,72 @@ impl Default for ChannelConfig {
             enable_canonical_neighbor_typos: false,
             canonical_neighbor_window: None,
             allow_mixed_jianpin: false,
+            english_split_penalty: -4.20,
+            max_entity_bonus: 4.50,
+            polyphone_prior_scale: 0.45,
         }
+    }
+}
+
+/// Soft log-prior `log P(reading | char)` penalty (`<= 0.0`) for rare/bound heteronym readings of
+/// high-frequency Mandarin polyphone characters on standalone single-character tokens
+/// (`clade:RFC-64` M2.7). Multi-character compounds (`会计`, `说服`, `秘鲁`) keep `0.0`.
+#[must_use]
+fn polyphone_reading_prior_cost(token_surface: &str, syllable: &str) -> f32 {
+    let mut chars = token_surface.chars();
+    let Some(ch) = chars.next() else {
+        return 0.0;
+    };
+    if chars.next().is_some() {
+        return 0.0;
+    }
+    match (ch, syllable) {
+        ('的', "di")
+        | ('会', "kuai")
+        | ('给' | '奇', "ji")
+        | ('说', "shui")
+        | ('大', "dai")
+        | ('数', "shuo")
+        | ('度', "duo")
+        | ('省', "xing")
+        | ('石', "dan")
+        | ('秘', "bi")
+        | ('吓', "he")
+        | ('埋', "man")
+        | ('脉', "mo")
+        | ('差', "ci") => -2.2,
+        ('和', "huo")
+        | ('没', "mo")
+        | ('着', "zhuo")
+        | ('宿', "xiu")
+        | ('落', "la" | "lao")
+        | ('卡', "qia") => -1.7,
+        ('了', "liao")
+        | ('得', "dei")
+        | ('着', "zhao")
+        | ('都', "du")
+        | ('传', "zhuan")
+        | ('藏', "zang")
+        | ('降', "xiang")
+        | ('差', "chai")
+        | ('率', "shuai")
+        | ('模', "mu")
+        | ('校', "jiao")
+        | ('血', "xie")
+        | ('露', "lou")
+        | ('壳', "qiao")
+        | ('削', "xue")
+        | ('塞', "se")
+        | ('称', "chen") => -1.2,
+        ('行', "hang")
+        | ('还', "huan")
+        | ('乐', "yue")
+        | ('便', "pian")
+        | ('角', "jue")
+        | ('薄', "bo")
+        | ('剥', "bao")
+        | ('盛', "cheng") => -0.7,
+        _ => 0.0,
     }
 }
 
@@ -818,7 +894,13 @@ impl TokenPinyinIndex {
                     } else {
                         0.0
                     };
-                    let eff_cost = acc_cost + trad_pen;
+                    let poly_pen = if depth == 1 && cfg.polyphone_prior_scale > 0.0 {
+                        polyphone_reading_prior_cost(self.token_str(tid), &lower[start..cur_end])
+                            * cfg.polyphone_prior_scale
+                    } else {
+                        0.0
+                    };
+                    let eff_cost = acc_cost + trad_pen + poly_pen;
                     let entry =
                         best_map
                             .entry((tid, cur_end))
@@ -1157,7 +1239,11 @@ impl TokenPinyinIndex {
                                 self.en_multi.contains_key(joined)
                                     || self.en_canonical_case.contains_key(joined)
                             });
-                        let en_split_pen = if splits_curated_en { -3.60 } else { 0.0 };
+                        let en_split_pen = if splits_curated_en {
+                            ChannelConfig::default().english_split_penalty
+                        } else {
+                            0.0
+                        };
                         let next_cost = cost + edge.channel_cost + en_split_pen;
                         let next_ex = ex && edge.is_exact;
                         let next_en_start = if edge.is_english {

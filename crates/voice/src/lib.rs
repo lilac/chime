@@ -13,6 +13,7 @@
 mod deliver_hygiene;
 mod edit_tagger;
 mod error;
+mod hotword_trie;
 mod mel;
 mod model;
 mod phonetic_rag;
@@ -22,17 +23,19 @@ mod session;
 mod tokenizer;
 mod vad;
 mod worker;
+mod worker_guards;
 
 pub use crate::{
     edit_tagger::{BidirEditTagger, EditTagDecision, reconstruct_from_tags, split_edit_atoms},
     error::VoiceError,
+    hotword_trie::{HotwordBiasTrie, HotwordTrieConfig, HotwordTrieState},
     mel::{
         HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
         has_speech_energy,
     },
     model::{
-        AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, VoiceModelConfig,
-        VoiceQuantConfig,
+        AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, TranscriptConfidence,
+        VoiceModelConfig, VoiceQuantConfig,
     },
     phonetic_rag::{PackDictRag, PhoneticMemoryIndex, normalize_fuzzy_syllable},
     postprocess::{VoiceOutputStyle, clean_transcript, clean_transcript_with_style},
