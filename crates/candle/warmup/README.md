@@ -15,7 +15,7 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | manifest | engine | common | `[nax]` | `[legacy]` |
 |---|---|---:|---:|---:|
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 21 | 18 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 64 | 7 | 4 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 64 | 7 | 5 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 38 | 20 |
 | `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 44 | 41 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 44 | 0 | 0 |
@@ -76,12 +76,12 @@ recording changed against the manifests that were committed before it:
   the final norm inside the head product of the 6 and 8 bit heads, the composed `silu` and `bmul` of the
   gate/up product of the Pro pack);
 * **pipelines that no recorded workload creates any more are gone**: `copy2d_bf16` and `copy2d_u32` of the tagger
-  and of the rewrite model, `affine_qmv_wide_5` of the tagger, `sdpa_vector_float_128` of the rewrite model and
+  and of the rewrite model, `sdpa_vector_float_128` of the rewrite model and
   of the decoder (the rewrite decoder takes the whole attention of a decode token in one dispatch up to a
   cache of 1,024 keys, below), `const_set_f32`, and `affine_qmv_few_m3_r1_s2` of the Pinyin engine and of
   the decoder's draft verification (the fork now runs three rows with a residual in another kernel,
   `affine_qmv_mma_wk8_tm1` / `wk16_tm1`). `rewrite_lm.txt` has 44 pipelines (47 before), `edit_tagger.txt`
-  64 + 7 + 4 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 41 (51 + 41 + 41).
+  64 + 7 + 5 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 41 (51 + 41 + 41).
 
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
