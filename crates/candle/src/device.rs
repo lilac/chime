@@ -240,11 +240,63 @@ fn apply_pipeline_cache(device: &Device) {
                 // created before the file is open waits for it, so none is compiled outside the
                 // cache.
                 let _span = profile::span("pipeline_cache");
-                metal.enable_pipeline_cache_in_background(directory);
+                enable_pipeline_cache_quietly(metal, directory.as_deref());
                 *asked = Some(wanted);
             }
         }
     }
+}
+
+/// `MetalDevice::enable_pipeline_cache_in_background` of the fork, without its line on stderr: a
+/// directory for the file of compiled pipelines that cannot be used (a caches directory that is
+/// read-only or sandboxed, a path that is not a directory) is not an error of the program, the
+/// pipelines are compiled as usual, and the load that preceded the background read said nothing
+/// about it. The reason is printed when `CANDLE_METAL_LOG_COMPILE` is set, the variable that makes
+/// the kernels say what they compile.
+///
+/// The steps are those of the fork's function (its documentation is the contract): the thread that
+/// decides says that a thread is about to enable the cache, so that no pipeline is created without
+/// it meanwhile, and the thread that does it drops that note when the cache is open or failed to
+/// be; when no thread can be started the cache is enabled here.
+#[cfg(target_vendor = "apple")]
+fn enable_pipeline_cache_quietly(
+    metal: &candle_core::MetalDevice,
+    directory: Option<&std::path::Path>,
+) {
+    let opening = metal.kernels().begin_pipeline_cache_opening();
+    let device = metal.clone();
+    let own = directory.map(std::path::Path::to_path_buf);
+    let spawned = std::thread::Builder::new()
+        .name("chime-candle-pipeline-cache".to_string())
+        .spawn(move || {
+            let _opening = opening;
+            if let Err(e) = device.enable_pipeline_cache(own.as_deref()) {
+                say_no_pipeline_cache(&e);
+            }
+        });
+    if spawned.is_err() {
+        // no thread (the closure and with it the note are gone): enable it here
+        if let Err(e) = metal.enable_pipeline_cache(directory) {
+            say_no_pipeline_cache(&e);
+        }
+    }
+}
+
+/// The reason why there is no file of compiled pipelines, when the kernels are asked to say what
+/// they compile.
+#[cfg(target_vendor = "apple")]
+fn say_no_pipeline_cache(e: &Error) {
+    if compile_log_requested() {
+        eprintln!("candle-metal: no pipeline cache: {e}");
+    }
+}
+
+/// Whether `CANDLE_METAL_LOG_COMPILE` asks the kernels to say what they compile (the values that
+/// the fork's kernels read as true: `true`, `t`, `yes`, `y`, `1`).
+#[cfg(target_vendor = "apple")]
+fn compile_log_requested() -> bool {
+    std::env::var("CANDLE_METAL_LOG_COMPILE")
+        .is_ok_and(|v| matches!(v.as_str(), "true" | "t" | "yes" | "y" | "1"))
 }
 
 /// The directory that `CHIME_CANDLE_PIPELINE_CACHE_DIR` names for the file of compiled pipelines,
@@ -279,9 +331,9 @@ fn apply_pipeline_cache(_device: &Device) {}
 /// for the 23 MB that the engines of a build fill it with): this function returns at once, the GPU
 /// is there before the file is, and a pipeline that is created meanwhile waits for it, so none
 /// is compiled outside the cache (`MetalDevice::enable_pipeline_cache_in_background` in the candle
-/// fork). The directory is the user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR`
-/// names another one (the repository's cargo configuration does, for the processes that cargo
-/// starts).
+/// fork, here without its line on stderr: `enable_pipeline_cache_quietly`). The directory is the
+/// user's caches directory unless `CHIME_CANDLE_PIPELINE_CACHE_DIR` names another one (the
+/// repository's cargo configuration does, for the processes that cargo starts).
 pub fn enable_pipeline_cache() {
     PIPELINE_CACHE.store(true, Ordering::SeqCst);
     if let Some(Some(device)) = GPU.get() {
