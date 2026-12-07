@@ -14,11 +14,11 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 
 | manifest | engine | common | `[nax]` | `[legacy]` |
 |---|---|---:|---:|---:|
-| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 18 | 18 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
-| `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 41 | 41 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 47 | 0 | 0 |
+| `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 21 | 18 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 64 | 7 | 4 |
+| `audio_tower.txt` | audio tower of the ASR engine | 37 | 38 | 20 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 44 | 42 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 44 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
 
@@ -38,7 +38,7 @@ serves them):
 
 `prewarm` warms up the common part and the part for the GPU it runs on, chosen with the fork's
 `nax_supported` (so also `CANDLE_METAL_DISABLE_NAX=1` and a build failure of the accelerator kernels
-select the other part): an M5 does not create the 41 legacy pipelines of the ASR decoder, an M4 does
+select the other part): an M5 does not create the 42 legacy pipelines of the ASR decoder, an M4 does
 not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5 serves every Mac.
 `PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
 M5 (the accelerators switched off with the process-wide override). The rewrite model computes in
@@ -47,30 +47,36 @@ engine): its manifest has one part. The tagger (`f32` too) has two small ones fo
 the residual add is fused into the product kernel only on a GPU with the accelerators
 (`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
-`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
+`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 4 pipelines).
 
-The decode step of a single sequence (the voice decoder, WS-O7B) runs the products of one row in the
-matrix-vector kernel of the fork that has the norm, the gated activation and the residual add inside
-(`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and fusion), on every GPU: the one-row kernels of the
-older recordings (`affine_qmv1`, `affine_qmv_fast`, `affine_qmv_wide_3`, the one-tile `mma` kernels with a
-fused residual of the accelerators' part) and the elementwise kernels around them (`silu`, the product, the
-reduction `argmax`) left `asr_decoder.txt`; `argmax_row` (the device argmax that leaves the token in
-memory for the next step, also the rewrite engine's greedy rule) replaced `fast_argmax` there and in
-`rewrite_lm.txt`. The two manifests were recorded again (both kinds of GPU, the recipe below with the
-tower's recordings of the earlier merge as the ones to subtract, and the product replay of the three packs
-recorded with the warm-up off, its f32 pipelines left to the tagger's manifest), and `pinyin_lm.txt`, `edit_tagger.txt`
-and `audio_tower.txt` were not touched: their engines run the same kernels (the Pinyin engine keeps the
-composed products of one row, `FusionPolicy::one_row`), which the held-out check below confirms, except for three
-pipelines of the Pinyin engine that the fork brought: its planner now runs the products of two and three rows with a
-fused residual (the `o_proj` and `down_proj` of a beam step with two or three beams, on a GPU with the accelerators)
-in the matrix-vector kernel (`affine_qmv_few_m2_r1_s2`, `_m3_`) where the simdgroup-matrix kernel was before, and the held-out
-run found them missing: they are in the `[nax]` part of `pinyin_lm.txt` now (the scores of such a step move in the
-last bits: the incremental dump of `dev60` differs from the one of the tree before the fork in all of its 295 candidate
-scores, by 0.022 at most, with the same candidates in the same order in all 59 queries: the tree before the fork built
-against this fork gives the same dump bit for bit as the tree of WS-O7B, so the products of one row of the voice and rewrite
-engines are not the cause). The third is the fused attention of a beam step with ONE beam, which the last commit of the
-fork (`6a57e605`) runs with a threadgroup per query head (`qk_rope_sdpa_ragged_float16_128_g1`, next to the `_g2` of two beams
-and more): a pipeline of every GPU, found missing by the held-out run of that fork, in the common part now.
+All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the
+binaries of commit `ed111a2` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and
+`candle/o7c`, the fork at `7733495a`) with the recipe below and the generator of
+`tools/candle_warmup_manifest.py`, whose enumeration of the alignment variants now covers the kernels of the
+neural accelerators too (see below; `python3 tools/candle_warmup_manifest.py --self-test`). What the new
+recording changed against the manifests that were committed before it:
+
+* **the tile kernels of the accelerators are listed with every combination of their alignment constants**
+  (`affine_qmm_t_nax_*`: whole row tiles and whole column tiles, constants 5 and 6; `gemm_nax_*`:
+  constants 0 and 1): the `[nax]` part of `audio_tower.txt` went from 14 to 38 pipelines, that of
+  `pinyin_lm.txt` from 18 to 21. A clip of 25 s or longer (and any other shape that the recording had not
+  seen) created an `affine_qmm_t_nax_*` pipeline of another alignment at its first product: from the
+  precompiled library, but on the critical path of the first dictation that needs it. Creating one costs
+  about a millisecond on a background thread of the warm-up;
+* **the decode step of the voice engine follows the table of the engine** (`crates/voice/src/candle/one_row.rs`):
+  the products of one row run in the matrix-vector kernel of the fork that has the norm, the gated
+  activation and the residual add inside (`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and
+  fusion) for the 0.6B pack, and in the composed kernels for the Pro pack (`affine_qmv_fast`, the `mma`
+  kernels of one row, `silu`, the product: they are in `asr_decoder.txt` now), so the manifest has the
+  pipelines of both, and the variants of the fused kernel that no table asks for any more are gone (the
+  3-bit products of the Pro pack, the final norm inside the head product of the 6 and 8 bit heads);
+* **pipelines that no recorded workload creates any more are gone**: `copy2d_bf16` and `copy2d_u32` of the tagger
+  and of the rewrite model, `affine_qmv_wide_5` of the tagger, `sdpa_vector_float_128` of the rewrite model and
+  of the decoder (the rewrite decoder takes the whole attention of a decode token in one dispatch up to a
+  cache of 1,024 keys, below), `const_set_f32`, and `affine_qmv_few_m3_r1_s2` of the Pinyin engine and of
+  the decoder's draft verification (the fork now runs three rows with a residual in another kernel,
+  `affine_qmv_mma_wk8_tm1` / `wk16_tm1`). `rewrite_lm.txt` has 44 pipelines (47 before), `edit_tagger.txt`
+  64 + 7 + 4 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 42 (51 + 41 + 41).
 
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
@@ -82,10 +88,8 @@ dispatch is not shown to be above the 3 % line) (`CHIME_CANDLE_FUSED_DECODE_ATTN
 `OneRowOps::attention`; it is also not used from 1,024 keys, where the composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of
 the rewrite decoder's manifest (`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
 (`qk_rope_sdpa_ragged_float16_128_g1`, shared by the 0.6B and the Pro pack), not in `[legacy]`: a GPU without the
-accelerators that asks for the kernel by name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1`) creates its pipeline when the first
-token needs it, from the precompiled library. The two manifests were extended by hand with that one line each, from a recording of both kinds of GPU
-(`record_manifests.sh`, the voice gates of the V2 series and the rewrite goldens) that found no other difference than
-the ones that a smaller set of recorded tests leaves out.
+accelerators that asks for the kernel by name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1` with `CHIME_CANDLE_ONE_ROW` naming the attention) creates its pipeline when the first
+token needs it, from the precompiled library.
 
 ## What the three layers do (cold start of the Metal kernels)
 

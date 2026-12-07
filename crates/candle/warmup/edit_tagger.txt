@@ -1,7 +1,5 @@
 # candle-metal pipelines v1
 Cast	cast_bf16_f32		
-Unary	copy2d_u32		
-Unary	copy2d_bf16		
 Unary	copy2d_f32		
 Unary	const_set_f32		
 Binary	badd_f32		
@@ -41,8 +39,6 @@ Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:0
 Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:1,300=b:0	
 Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:0,300=b:0	
 Gemm	gemm_nt_f32_f32_32_64_16_1_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:1,300=b:0	
-AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
-AffineQuantized	affine_qmv_mma_wk8_bn16_tm3	0=b:0,1=b:1,2=h:1,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:0,300=b:0	
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:0,300=b:0	
@@ -51,7 +47,6 @@ Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:0
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:1,300=b:0	
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:0,300=b:0	
 Gemm	gemm_nn_f32_f32_64_32_32_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:1,300=b:0	
-AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:1,300=b:0	
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:0,202=b:0,300=b:0	
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:0,201=b:1,202=b:0,300=b:0	
@@ -60,6 +55,9 @@ Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:0
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:0,202=b:1,300=b:0	
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:0,300=b:0	
 Gemm	gemm_nn_f32_f32_32_32_16_2_2	10=b:0,100=b:0,110=b:0,200=b:1,201=b:1,202=b:1,300=b:0	
+AffineQuantized	affine_qmm_t_aligned	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_mma_wk8_tm3	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
+AffineQuantized	affine_qmv_mma_wk8_bn16_tm3	0=b:0,1=b:1,2=h:1,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 Cast	cast_f16_f32		
 Cast	cast_f32_f16		
 AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0,1=b:1,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
@@ -75,7 +73,6 @@ AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0,1=b:0,2=h:0,3=b:0,4=b:1	#define AFF
 AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0,1=b:0,2=h:0,3=b:0,4=b:1	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 # [legacy]
 AffineQuantized	affine_qmv_wide_6	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
-AffineQuantized	affine_qmv_wide_5	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 AffineQuantized	affine_qmv_mma_wk8_tm2	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 AffineQuantized	affine_qmv_mma_wk8_tm1	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
 AffineQuantized	affine_qmv_mma_wk16_tm1	0=b:0,1=b:0,2=h:0,3=b:0,4=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T float\n#define AFFINE_S bfloat\n
