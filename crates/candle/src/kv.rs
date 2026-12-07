@@ -654,6 +654,12 @@ impl KvArena {
     ///
     /// Fails when a handle or a clone still sees one of the positions (they are not the owner's to
     /// overwrite), or on a device error.
+    ///
+    /// Public (and hidden from the documentation) and not `cfg(test)` because the pipeline tests of
+    /// `chime-voice`, another crate, poison the arena of a decoder that they run (a `cfg(test)` of
+    /// this crate is not set when it is a dependency); a `test-support` feature would have to be
+    /// switched on by a dev-dependency of the voice crate on this one, an edit of a manifest that
+    /// the MLX build reads as well, for a function of eleven lines that no engine calls.
     #[doc(hidden)]
     pub fn poison_unwritten(&mut self, value: f32) -> Result<()> {
         self.adopt_grown();
