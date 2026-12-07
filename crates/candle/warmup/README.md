@@ -17,7 +17,7 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 18 | 18 |
 | `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 66 | 7 | 5 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 14 | 20 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 51 | 40 | 41 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs: the products of one row of `CHIME_CANDLE_ONE_ROW`, both the default and `all`) next to the plain one-row kernels of the products that the default composes, and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 53 | 40 | 41 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`) | 46 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
@@ -49,18 +49,26 @@ the residual add is fused into the product kernel only on a GPU with the acceler
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
 `[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
 
-The decode step of a single sequence (the voice decoder, WS-O7B) runs the products of one row in the
-matrix-vector kernel of the fork that has the norm, the gated activation and the residual add inside
-(`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and fusion), on every GPU: the one-row kernels of the
-older recordings (`affine_qmv1`, `affine_qmv_fast`, `affine_qmv_wide_3`, the one-tile `mma` kernels with a
-fused residual of the accelerators' part) and the elementwise kernels around them (`silu`, the product, the
-reduction `argmax`) left `asr_decoder.txt`; `argmax_row` (the device argmax that leaves the token in
-memory for the next step, also the rewrite engine's greedy rule) replaced `fast_argmax` there and in
-`rewrite_lm.txt`. The two manifests were recorded again (both kinds of GPU, the recipe below with the
-tower's recordings of the earlier merge as the ones to subtract, and the product replay of the three packs
-recorded with the warm-up off, its f32 pipelines left to the tagger's manifest), and `pinyin_lm.txt`, `edit_tagger.txt`
-and `audio_tower.txt` were not touched: their engines run the same kernels (the Pinyin engine keeps the
-composed products of one row, `FusionPolicy::one_row`), which the held-out check below confirms, except for three
+The decode step of a single sequence (the voice decoder, WS-O7B) runs the gate/up product and the head of
+one row in the matrix-vector kernel of the fork that has the norm and the gated activation inside
+(`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and fusion), on every GPU, and keeps the input norm +
+QKV product and the residual adds composed (the plain one-row kernels of the quantized products,
+`affine_qmv1_r1_s2` for the 4 bit decoder of the 0.6B pack and `affine_qmv_fast` for the 3 bit decoder of
+the Pro pack): that is the default of `CHIME_CANDLE_ONE_ROW` (the crate's README), the set that keeps the
+product replay of the voice worker at the transcripts of the real engine on the three packs. `all` fuses the
+other two products as well and creates their `affine_qmv_few_m1_r1_s2` pipelines (the norm + QKV product and
+the residual of the 3 and 4 bit decoders), which stay in the manifest, so that it is complete for both
+choices. The elementwise kernels around the fused ones (`silu`, the product, the reduction `argmax`) left
+`asr_decoder.txt`; `argmax_row` (the device argmax that leaves the token in memory for the next step, also the
+rewrite engine's greedy rule) replaced `fast_argmax` there and in `rewrite_lm.txt`. The two manifests were
+recorded for the products of one row of every kind (both kinds of GPU, the recipe below with the tower's
+recordings of the earlier merge as the ones to subtract, and the product replay of the three packs recorded
+with the warm-up off, its f32 pipelines left to the tagger's manifest), and the decoder's one was recorded
+again for the default (the gates of the ASR packs with the warm-up off on an M5 with the accelerators on and
+off, merged with the file as it was, which is how the two plain pipelines above came in: the held-out run of
+the default found them missing). `pinyin_lm.txt`, `edit_tagger.txt` and `audio_tower.txt` were not touched:
+their engines run the same kernels (the Pinyin engine keeps the composed products of one row,
+`FusionPolicy::one_row`), which the held-out check below confirms, except for three
 pipelines of the Pinyin engine that the fork brought: its planner now runs the products of two and three rows with a
 fused residual (the `o_proj` and `down_proj` of a beam step with two or three beams, on a GPU with the accelerators)
 in the matrix-vector kernel (`affine_qmv_few_m2_r1_s2`, `_m3_`) where the simdgroup-matrix kernel was before, and the held-out

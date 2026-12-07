@@ -49,6 +49,8 @@ AffineQuantized	affine_qmv_wide_4	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GR
 AffineQuantized	affine_qmv_wide_4	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv_wide_3	0=b:0	#define AFFINE_BITS 6\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 AffineQuantized	affine_qmv1_r1_s2	0=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv1_r1_s2	0=b:0	#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
+AffineQuantized	affine_qmv_fast		#define AFFINE_BITS 3\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
 Gemv	gemv_float16_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0		
 # [nax]
 AffineQuantizedNax	affine_qmv_nax_wk8_bn16	1=b:0,2=h:0,3=b:0,4=b:0,7=b:0	#define AFFINE_BITS 8\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n
