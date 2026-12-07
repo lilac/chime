@@ -112,6 +112,32 @@ Pinyin reranker 161 to 74 ms. The rewrite model is held up by its tokenizer (`By
 the others by the first command submission of the process. `crates/voice/src/candle/asr.rs` has the
 conditions and the phases.
 
+**The one change of this work that is not in a candle module** is the commit `perf(voice,rewrite):
+build the tokenizer while the backend loads the weights ...` (f0dbac7 on this branch), in code that
+every backend runs: `AsrEngine::load_from_dir` (`crates/voice/src/engine.rs`),
+`EditTagger::load_from_dir` (`crates/voice/src/edit_tagger.rs`) and `Qwen3RewriteModel::load`
+(`crates/rewrite/src/model.rs`) build their tokenizer on a scoped thread while the backend loads
+its weights (a backend whose load is lazy, MLX, returns at once; one that reads the weights during
+the load, candle, hides the shorter of the two behind the longer), and the rewrite tokenizer takes
+the 26 `added_tokens` of `tokenizer.json` from a struct with that one field instead of a
+`serde_json::Value` of the whole 11 MB file (the same entries as the value gives, on the three
+`tokenizer.json` of the packs here and on the test of odd documents). `crates/mlx`, `apps`,
+`crates/core`, `crates/ffi`, the Makefile and the manifests are as they were, and the output of the
+MLX engines is what it was: the gates of `design/FINAL.md` 6.2 on the merge of this branch with
+`candle/int3` (ed56b3f) have the Route-A candidates byte-identical to `golden/product` (3,194
+queries), `ab_voice` (0.6B, Pro, Pro with the acoustic LoRA), `ab_tagger` and `ab_rewrite` (with and
+without the LoRA) identical to the output of the shipped engine, the replays of the real-engine
+dumps (asr, deliver, streaming, tagger, rewrite, sampler) without a mismatch, and the workspace
+tests with all features, both clippy forms, the graph guard and `make -n` unchanged. Six tests on
+the mock backends (`load_reports_the_error_of_...`) say which error a load reports when the
+tokenizer and the backend both fail (the error of the tokenizer, as when it was built first); they
+pass on the sequential loaders too. The MLX engines load sooner for the same reason. A build that
+has to keep the load of the MLX engines exactly as it was reverts that commit: the tokenizer is then
+built before the weights are read, and its time is added to the load of the candle engines (25 to
+40 ms for the voice engine, 60 to 120 ms for the rewrite model, about 50 ms of which are the read of
+`added_tokens` through a value of the whole file). `CHIME_CANDLE_LOAD_PROFILE=1` shows the
+tokenizer thread next to the reads.
+
 ## Environment variables of the kit
 
 | variable | meaning |
