@@ -85,3 +85,84 @@ fn a_manifest_that_is_stale_unreadable_or_empty_does_no_harm() {
     // a handle that is dropped at once (what the engines do) leaves the thread to run to its end
     drop(prewarm(&device, manifests::EDIT_TAGGER));
 }
+
+/// The pipelines of each part of a manifest: `(common, [nax], [legacy])`.
+fn parts(manifest: &str) -> (usize, usize, usize) {
+    let (mut counts, mut part) = ([0_usize; 3], 0);
+    for line in manifest.lines() {
+        match line.trim() {
+            manifests::COMMON_MARKER => part = 0,
+            manifests::NAX_MARKER => part = 1,
+            manifests::LEGACY_MARKER => part = 2,
+            _ => {}
+        }
+        counts[part] += usize::from(!line.trim().is_empty() && !line.starts_with('#'));
+    }
+    (counts[0], counts[1], counts[2])
+}
+
+/// What `warmup/README.md` says about the number of pipelines of a manifest is what the files hold:
+/// the table of the five manifests (common, `[nax]`, `[legacy]`) and the sentences that quote one
+/// of the counts again. (A README that said 42 legacy pipelines of the ASR decoder where the file
+/// has 41, and 4 legacy pipelines of the tagger where it has 5, is what this test is for: the files
+/// are the truth, change the README.)
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+fn the_readme_quotes_the_counts_of_the_manifests() {
+    let readme = include_str!("../warmup/README.md");
+    let counts: Vec<(&str, (usize, usize, usize))> = manifests::ALL
+        .iter()
+        .map(|(name, text)| (*name, parts(text)))
+        .collect();
+    let of = |name: &str| {
+        counts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| panic!("no manifest {name}"), |(_, c)| *c)
+    };
+    // the table: one row per manifest, the last three cells are its three parts
+    for (name, (common, nax, legacy)) in &counts {
+        let key = format!("| `{name}.txt` |");
+        let row = readme
+            .lines()
+            .find(|l| l.starts_with(&key))
+            .unwrap_or_else(|| panic!("the table of warmup/README.md has no row `{name}.txt`"));
+        let cells: Vec<&str> = row
+            .trim()
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        let quoted = &cells[cells.len() - 3..];
+        let held = [common.to_string(), nax.to_string(), legacy.to_string()];
+        assert!(
+            quoted == held,
+            "warmup/README.md quotes {quoted:?} (common, [nax], [legacy]) for {name}.txt, the \
+             file has {held:?}"
+        );
+    }
+    // the sentences that repeat a count (line breaks of the file do not matter)
+    let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (_, _, asr_legacy) = of("asr_decoder");
+    let (_, tagger_nax, tagger_legacy) = of("edit_tagger");
+    let (rewrite_common, _, _) = of("rewrite_lm");
+    let (tagger_common, _, _) = of("edit_tagger");
+    let (asr_common, asr_nax, _) = of("asr_decoder");
+    let (_, audio_nax, _) = of("audio_tower");
+    let (_, pinyin_nax, _) = of("pinyin_lm");
+    for want in [
+        format!("does not create the {asr_legacy} legacy pipelines of the ASR decoder"),
+        format!("are in `[legacy]` ({tagger_nax} and {tagger_legacy} pipelines)"),
+        format!("`[nax]` part of `audio_tower.txt` went from 14 to {audio_nax} pipelines"),
+        format!("`pinyin_lm.txt` from 18 to {pinyin_nax}"),
+        format!("`rewrite_lm.txt` has {rewrite_common} pipelines"),
+        format!("`edit_tagger.txt` {tagger_common} + {tagger_nax} + {tagger_legacy} ("),
+        format!("`asr_decoder.txt` {asr_common} + {asr_nax} + {asr_legacy} ("),
+    ] {
+        assert!(
+            flat.contains(&want),
+            "warmup/README.md does not say `{want}`: a count that it quotes is not the one of the \
+             file"
+        );
+    }
+}

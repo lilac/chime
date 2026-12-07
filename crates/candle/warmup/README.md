@@ -38,7 +38,7 @@ serves them):
 
 `prewarm` warms up the common part and the part for the GPU it runs on, chosen with the fork's
 `nax_supported` (so also `CANDLE_METAL_DISABLE_NAX=1` and a build failure of the accelerator kernels
-select the other part): an M5 does not create the 42 legacy pipelines of the ASR decoder, an M4 does
+select the other part): an M5 does not create the 41 legacy pipelines of the ASR decoder, an M4 does
 not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5 serves every Mac.
 `PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
 M5 (the accelerators switched off with the process-wide override). The rewrite model computes in
@@ -47,7 +47,7 @@ engine): its manifest has one part. The tagger (`f32` too) has two small ones fo
 the residual add is fused into the product kernel only on a GPU with the accelerators
 (`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
-`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 4 pipelines).
+`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
 
 All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the
 binaries of commit `4c89771` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and
