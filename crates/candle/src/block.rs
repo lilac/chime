@@ -1823,6 +1823,126 @@ mod tests {
         }
     }
 
+    /// The products of one row with an active adapter, one token at a time (the decode step of a
+    /// single sequence: no shipped decoder mounts adapters on the layers that fuse the products of
+    /// one row, the policy must still be right for one that does): with an adapter on each of the
+    /// seven projections in turn, a decode step after a prefill answers what the composed layer
+    /// answers, the update of the adapter being in the answer (it moves it, which the composed
+    /// layers without and with it show), and the fused op of the projection that the adapter sits
+    /// on stays out of the step while the others run (an adapter of scale zero is not active: every
+    /// fusion runs).
+    #[test]
+    fn an_active_adapter_is_applied_by_a_layer_whose_products_of_one_row_are_fused() {
+        let c = COVERED;
+        let dims = |which: &str| match which {
+            "q" => (c.hidden, c.q_dim()),
+            "k" | "v" => (c.hidden, c.kv_dim()),
+            "o" => (c.q_dim(), c.hidden),
+            "gate" | "up" => (c.hidden, c.intermediate),
+            _ => (c.intermediate, c.hidden),
+        };
+        for device in devices() {
+            let on = device.is_metal();
+            let mut raw = layer_raw_for(&c, "l", false, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", c, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(c.head_dim, THETA, 64, &device).unwrap();
+            let x_all = layer_input(&c, 4, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: c.n_kv_heads,
+                head_dim: c.head_dim,
+                dtype: DType::F16,
+            };
+            // a prefill of three tokens, then the decode step of the fourth: its output and the
+            // fused ops that it ran
+            let decode_step = |block: &Qwen3Block, scales: &[f32]| {
+                let mut arena = KvArena::new(shape, 16, &device).unwrap();
+                for (from, to) in [(0usize, 3usize), (3, 4)] {
+                    let x = x_all.narrow(1, from, to - from).unwrap();
+                    let pos = rope.offset(from, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: scales,
+                    };
+                    let step = arena.begin(to - from).unwrap();
+                    let before = crate::ops::fused_calls();
+                    let y = block
+                        .forward_layer(&x, &ctx, step.layer(0, c.attn_scale()))
+                        .unwrap();
+                    let calls = crate::ops::fused_calls().since(before);
+                    arena.commit(step).unwrap();
+                    if to == 4 {
+                        return (to_f32(&y).unwrap(), calls);
+                    }
+                }
+                unreachable!()
+            };
+            block.set_fusion(FusionPolicy::none());
+            let (bare, _) = decode_step(&block, &[]);
+            for which in ["q", "k", "v", "o", "gate", "up", "down"] {
+                let (n_in, n_out) = dims(which);
+                let a = tensor(&noise(4 * n_in, 7, 0.2), &[4, n_in], DType::F16, &device).unwrap();
+                let b =
+                    tensor(&noise(n_out * 4, 8, 0.2), &[n_out, 4], DType::F16, &device).unwrap();
+                let overlay = LoraOverlay::from_raw(&a, &b, DType::F16).unwrap();
+                let mut layer = LoraAdapterLayer::default();
+                match which {
+                    "q" => layer.q = Some(overlay),
+                    "k" => layer.k = Some(overlay),
+                    "v" => layer.v = Some(overlay),
+                    "o" => layer.o = Some(overlay),
+                    "gate" => layer.gate = Some(overlay),
+                    "up" => layer.up = Some(overlay),
+                    _ => layer.down = Some(overlay),
+                }
+                block.set_loras(BlockLoras::stack(&[&layer]).unwrap());
+                for (scale, active) in [(0.5f32, true), (0.0, false)] {
+                    block.set_fusion(FusionPolicy::none());
+                    let (composed, _) = decode_step(&block, &[scale]);
+                    let peak = composed.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let (moved, _) = diff(&composed, &bare);
+                    if active {
+                        assert!(
+                            moved > 0.002 * peak,
+                            "{} adapter on {which}: the adapter does not move the decode step \
+                             ({moved} of {peak}), the comparison below would say nothing",
+                            crate::device::name(&device)
+                        );
+                    } else {
+                        assert!(
+                            moved < 1e-6 * peak.max(1.0),
+                            "{} adapter on {which} of scale zero moved the step by {moved}",
+                            crate::device::name(&device)
+                        );
+                    }
+                    block.set_fusion(FusionPolicy::all().with_one_row(true));
+                    let (fused, calls) = decode_step(&block, &[scale]);
+                    let name = format!(
+                        "{} one row, adapter on {which} (scale {scale})",
+                        crate::device::name(&device)
+                    );
+                    assert_close(&name, &fused, &composed);
+                    let want_norm =
+                        usize::from(on && !(active && matches!(which, "q" | "k" | "v")));
+                    let want_gate_up =
+                        usize::from(on && !(active && matches!(which, "gate" | "up")));
+                    let want_residual = if on {
+                        2 - usize::from(active && matches!(which, "o" | "down"))
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        (calls.norm_linear, calls.gate_up, calls.residual),
+                        (want_norm, want_gate_up, want_residual),
+                        "{name}: ran {calls:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The fused norm products are guarded where the layer calls them and not only in the answer of
     /// `effective_fusion`: a layer whose input norm weight is beyond the bound of `f16` never sends
     /// its QKV product to the fused kernel (it runs the composed norm), and the same for the
