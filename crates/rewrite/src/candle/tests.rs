@@ -60,6 +60,7 @@ mod golden;
 mod latency;
 mod reference;
 mod sampling;
+mod wiring;
 
 use std::{
     collections::HashMap,

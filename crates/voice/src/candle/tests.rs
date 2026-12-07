@@ -976,3 +976,4 @@ mod memory;
 mod pipeline;
 mod synthetic;
 mod timing;
+mod wiring;

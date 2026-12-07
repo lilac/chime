@@ -163,6 +163,75 @@ mod engine {
         }
     }
 
+    /// Set for the child of
+    /// `the_pinyin_load_reads_in_parallel_fuses_in_the_loader_and_computes_the_bounds`.
+    const WIRING_CHILD: &str = "CHIME_NEURAL_WIRING_CHILD";
+
+    /// The real Pinyin pack (`CHIME_REAL_MODEL_DIR`), when the fixtures are there.
+    fn real_pack() -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("CHIME_REAL_MODEL_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = dir.filter(|d| d.join("model.safetensors").is_file()) {
+            return Some(dir);
+        }
+        assert!(
+            std::env::var_os("CHIME_REQUIRE_FIXTURES").is_none_or(|v| v.is_empty() || v == "0"),
+            "CHIME_REQUIRE_FIXTURES is set but CHIME_REAL_MODEL_DIR (the Pinyin pack) is not"
+        );
+        eprintln!("SKIP: CHIME_REAL_MODEL_DIR (the Pinyin pack)");
+        None
+    }
+
+    /// The child: loads the real pack (nothing in the normal run of the test binary).
+    #[test]
+    fn child_loads_the_real_pack() {
+        if chime_candle::hostile::child_value(WIRING_CHILD).is_none() {
+            return;
+        }
+        let dir = real_pack().unwrap();
+        let cfg: ModelConfig =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let _lm = Lm::load_dir(&cfg, &dir).unwrap();
+    }
+
+    /// What the profile of the Pinyin engine's load shows when it loads through the options of the
+    /// kit: the tensors are read on the threads of the loader (`chime-candle-load-*`), the QKV and
+    /// gate/up projections come fused from the loader (no `fuse` phase in the layers), and the
+    /// bounds of the norm check are computed from the bytes that were read (a `bounds` phase). The
+    /// results are the same bit for bit without all of it. The load runs in a child process with
+    /// `CHIME_CANDLE_LOAD_PROFILE=1` and the table is read from its stderr.
+    #[test]
+    fn the_pinyin_load_reads_in_parallel_fuses_in_the_loader_and_computes_the_bounds() {
+        if real_pack().is_none() {
+            return;
+        }
+        let run = chime_candle::hostile::run_test(
+            "candle::tests::engine::child_loads_the_real_pack",
+            &[(WIRING_CHILD, "1"), ("CHIME_CANDLE_LOAD_PROFILE", "1")],
+            chime_candle::hostile::Limits {
+                rss_mib: 4096,
+                time: std::time::Duration::from_secs(120),
+            },
+        );
+        assert!(run.passed(), "{run}");
+        let rows = chime_candle::profile::parse_tables(&run.stderr);
+        let phases: Vec<&str> = rows.iter().map(|r| r.phase.as_str()).collect();
+        assert!(
+            rows.iter().any(|r| r.phase == "read"
+                && r.threads
+                    .iter()
+                    .any(|t| t.starts_with("chime-candle-load-"))),
+            "no `read` phase on the threads of the loader: {rows:?}"
+        );
+        assert!(
+            phases.contains(&"bounds"),
+            "no `bounds` phase: the load did not ask for the bounds: {phases:?}"
+        );
+        assert!(
+            !phases.contains(&"fuse"),
+            "the layers concatenated projections that the loader should have fused: {phases:?}"
+        );
+    }
+
     /// Gate N.5: no `dyn` anywhere in the engine (code, not comments).
     #[test]
     fn the_engine_sources_have_no_dyn_dispatch() {

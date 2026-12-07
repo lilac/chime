@@ -223,6 +223,7 @@ impl RewriteLayer {
                 let q = Linear::load(raw, &name("self_attn.q_proj"), quant)?;
                 let k = Linear::load(raw, &name("self_attn.k_proj"), quant)?;
                 let v = Linear::load(raw, &name("self_attn.v_proj"), quant)?;
+                let _fuse = profile::span("fuse");
                 Linear::concat_outputs(&[&q, &k, &v])?
             };
         let optional = |raw: &mut RawTensors, key: &str| {
@@ -239,6 +240,7 @@ impl RewriteLayer {
         } else {
             let gate = Linear::load(raw, &name("mlp.gate_proj"), quant)?;
             let up = Linear::load(raw, &name("mlp.up_proj"), quant)?;
+            let _fuse = profile::span("fuse");
             Linear::concat_outputs(&[&gate, &up])?
         };
         let down = Linear::load(raw, &name("mlp.down_proj"), quant)?;
