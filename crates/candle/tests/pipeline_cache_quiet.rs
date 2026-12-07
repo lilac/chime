@@ -59,6 +59,16 @@ fn child(dir: &str, log: bool) -> (bool, String) {
     .env(CHILD, "1")
     .env("CHIME_CANDLE_PIPELINE_CACHE_DIR", dir)
     .env_remove("CANDLE_METAL_PIPELINE_CACHE");
+    // The kit leaves the file of pipelines alone under Metal's validation layers (`device.rs`,
+    // `apply_pipeline_cache`): the child runs without them, whatever the environment of the run
+    // says (this test runs in the validation-layer legs of the matrix too).
+    for layer in [
+        "MTL_DEBUG_LAYER",
+        "MTL_SHADER_VALIDATION",
+        "METAL_DEVICE_WRAPPER_TYPE",
+    ] {
+        cmd.env_remove(layer);
+    }
     if log {
         cmd.env("CANDLE_METAL_LOG_COMPILE", "1");
     } else {
