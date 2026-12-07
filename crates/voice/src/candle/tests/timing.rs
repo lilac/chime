@@ -646,7 +646,10 @@ fn time_decode(
 /// and the table's sets. A decode of `n` tokens is timed in full and as `max_tokens = 1`,
 /// the time per token is `(full - first) / (n - 1)` as in `bench_o7b_loops`. The summary lines
 /// (`ONEROW`) give the median and the tenth percentile per token and the ratio to `none` and to
-/// `all`. `CHIME_BENCH_ROUNDS` (default 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3).
+/// `all`. `CHIME_BENCH_ROUNDS` (default 12), `CHIME_BENCH_ITERS` (decodes per sample, default 3),
+/// `CHIME_BENCH_VARIANTS` (a comma-separated list of the names above, exactly as the summary prints
+/// them: only those and the two references `none` and `all` run, which spends the time of a session
+/// on more rounds of the few variants of one question).
 #[test]
 #[ignore = "benchmark: run under with-bench-lock in release mode"]
 fn bench_one_row_products() {
@@ -690,7 +693,7 @@ fn bench_one_row_products() {
                 attention,
                 ..OneRowOps::ALL
             };
-            let variants: [(&str, OneRowOps); 15] = [
+            let every: [(&str, OneRowOps); 15] = [
                 ("none", OneRowOps::NONE),
                 ("all", OneRowOps::ALL),
                 ("norm_linear alone", alone(|o| o.norm_linear = true)),
@@ -707,6 +710,29 @@ fn bench_one_row_products() {
                 ("table (nl+gu+res+attention)", table(true, true)),
                 ("table but norm_linear", table(false, true)),
             ];
+            // the variants a session asks for (all of them by default); `none` and `all` are the
+            // references of the columns and always run
+            let asked: Option<Vec<String>> = std::env::var("CHIME_BENCH_VARIANTS")
+                .ok()
+                .map(|v| v.split(',').map(|name| name.trim().to_owned()).collect());
+            if let Some(asked) = &asked {
+                for name in asked {
+                    assert!(
+                        every.iter().any(|(known, _)| known == name),
+                        "CHIME_BENCH_VARIANTS names {name:?}, which is not a variant"
+                    );
+                }
+            }
+            let variants: Vec<(&str, OneRowOps)> = every
+                .iter()
+                .filter(|(name, _)| {
+                    matches!(*name, "none" | "all")
+                        || asked
+                            .as_ref()
+                            .is_none_or(|asked| asked.iter().any(|a| a == name))
+                })
+                .copied()
+                .collect();
             let n = golden.len();
             for (_, ops) in &variants {
                 for _ in 0..3 {
@@ -732,8 +758,21 @@ fn bench_one_row_products() {
                 s.sort_by(f64::total_cmp);
                 s[((s.len() - 1) as f64 * q).round() as usize]
             };
-            let (none50, all50) = (quantile(&per_token[0], 0.5), quantile(&per_token[1], 0.5));
-            let (none10, all10) = (quantile(&per_token[0], 0.1), quantile(&per_token[1], 0.1));
+            let at = |name: &str| {
+                variants
+                    .iter()
+                    .position(|(known, _)| *known == name)
+                    .unwrap()
+            };
+            let (none_at, all_at) = (at("none"), at("all"));
+            let (none50, all50) = (
+                quantile(&per_token[none_at], 0.5),
+                quantile(&per_token[all_at], 0.5),
+            );
+            let (none10, all10) = (
+                quantile(&per_token[none_at], 0.1),
+                quantile(&per_token[all_at], 0.1),
+            );
             for (i, (name, _)) in variants.iter().enumerate() {
                 let (p50, p10) = (quantile(&per_token[i], 0.5), quantile(&per_token[i], 0.1));
                 eprintln!(
