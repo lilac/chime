@@ -119,15 +119,22 @@ use crate::{
 /// call (a cache that is reused, not a leak), given back by `clear_cache`.
 ///
 /// What the cache is worth to a dictation depends on the cap (end to end `transcribe` of the 0.6B
-/// pack, p10 over 32 calls per cap in interleaved blocks, M5 Max, `with-bench-lock` acquired at a
-/// load of 20 to 30 so INDICATIVE, `bench_the_cache_cap`): a window of 22 s (the longest of the
-/// product, a peak of about 800 MB) takes 146.5 ms with no cap (the allocator's limit is 6 GB here,
-/// never reached), 148.6 ms with a cap of 1 GiB (+1.4 %), 156.5 ms with 512 MiB (+7 %), 166.7 ms
-/// with 256 MiB (+14 %), 168.5 ms with 64 MiB (+15 %) and 181.3 ms with no cache (+24 %); a 15 s
-/// window 122.8, 125.3, 123.3, 130.4, 133.6 and 140.7 ms; a 5 s window 37.9, 37.9, 37.4, 37.4,
-/// 40.4 and 43.6 ms. A cap of 1 GiB keeps every window of the product cached, and bounds what a
-/// longer one leaves behind (60 s: at most 1 GiB instead of 2 GB; the machines with less than
-/// 16 GB have a smaller limit of their own).
+/// pack, the interleaved blocks of `bench_the_cache_cap` over the same window per cap, M5 Max,
+/// `with-bench-lock` acquired at a load of 18.6 on AC power with the GPU quiet gate passed, one
+/// session, so INDICATIVE; the arm "no cap" is run with `CHIME_CANDLE_VOICE_CACHE_CAP_MB=100000`,
+/// which the benchmark asserts, so that it is the allocator's own limit (6 GB here, never
+/// reached) and not this cap). p10 / p50 per call: a window of 22 s (the longest of the product, a
+/// peak of about 800 MB above the weights) takes 123 / 137 ms with no cap, 128 / 133 ms with a cap
+/// of 1 GiB (+4 % at p10), 138 / 249 ms with 512 MiB (+12 %), 146 / 239 ms with 256 MiB (+19 %),
+/// 149 / 249 ms with 64 MiB (+21 %) and 158 / 268 ms with no cache (+28 %); a 15 s window 157 /
+/// 243, 192 / 239, 192 / 248, 203 / 258, 212 / 271 and 212 / 258 ms (the first two arms leave the
+/// same 1,332 MiB behind and their medians agree: the lower p10 of the first is the spread of the
+/// samples); a 5 s window 47 / 69, 48 / 60, 52 / 63, 51 / 61, 49 / 66 and 50 / 67 ms (the cap does
+/// not matter for a window of that size). A cap of 1 GiB keeps every window of the product cached
+/// (the footprint of 1,593 MiB after the 22 s window includes the weights, 834 MiB: the cache it
+/// leaves behind is about 760 MiB) and bounds what a longer one leaves behind (60 s: at most 1 GiB
+/// instead of 2 GB; the machines with less than 16 GB have a smaller limit of their own). The
+/// numbers were taken with the binary of commit 895fe56 of this branch and the fork at `33891b32`.
 pub(super) const CACHE_CAP: usize = 1024 << 20;
 
 /// [`CACHE_CAP`], or what `CHIME_CANDLE_VOICE_CACHE_CAP_MB` says (in MiB, `0` for no cache at all):
