@@ -24,6 +24,16 @@
 #     update it.
 # The copy is reproducible: the same checkout gives the same bytes. It refuses a checkout with local changes
 # (the commit named in PROVENANCE.md must be the tree that is copied).
+#
+# The destination is replaced wholesale (`rm -rf`), so it is checked before anything is touched, and the
+# script stops with status 2 and a message that names the rule when the destination
+#   * is not strictly below the root of this repository (after `..` and symbolic links are resolved), or
+#     is `/` or the home directory;
+#   * exists and is a symbolic link or not a directory, or is a directory that is not named like the default
+#     (`candle`);
+#   * exists, is not empty and has no PROVENANCE.md of this script (what the script replaces is a vendored
+#     copy of the fork, never another directory of the repository such as crates/candle).
+# `tools/ci/vendor-fork-test.sh` tests the refusals (a scratch repository, a stand-in for `rm`).
 set -euo pipefail
 
 CRATES=(candle-core candle-nn candle-metal-kernels)
@@ -39,11 +49,43 @@ FORK=$(cd "$1" 2>/dev/null && pwd) || {
   echo "vendor-fork: $1 is not a directory" >&2
   exit 2
 }
-DEST_ARG=${2:-vendor/candle}
+DEFAULT_DEST=vendor/candle
+DEST_ARG=${2:-$DEFAULT_DEST}
 case "$DEST_ARG" in
   /*) DEST=$DEST_ARG ;;
   *) DEST=$ROOT/$DEST_ARG ;;
 esac
+
+# `$1` as an absolute path with `..` and symbolic links resolved (the path need not exist).
+resolve() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+refuse() {
+  echo "vendor-fork: refusing to replace $DEST_ARG: $1" >&2
+  exit 2
+}
+# Refuses a destination that `rm -rf` must not touch (see the header). Nothing has been touched yet.
+check_dest() {
+  local root real
+  root=$(resolve "$ROOT")
+  real=$(resolve "$DEST")
+  if [ "$real" = / ]; then refuse "that is the root of the file system"; fi
+  if [ -n "${HOME:-}" ] && [ "$real" = "$(resolve "$HOME")" ]; then refuse "that is the home directory"; fi
+  case "$real" in
+    "$root"/?*) ;;
+    *) refuse "$real is not below the root of this repository ($root)" ;;
+  esac
+  if [ -L "$DEST" ]; then refuse "it is a symbolic link"; fi
+  if [ -e "$DEST" ]; then
+    [ -d "$DEST" ] || refuse "it exists and is not a directory"
+    [ "$(basename "$real")" = "$(basename "$DEFAULT_DEST")" ] ||
+      refuse "it exists and is not a directory named like the default ($(basename "$DEFAULT_DEST"))"
+    if [ -n "$(ls -A "$DEST")" ] && ! grep -qs '^# The candle fork, vendored' "$DEST/PROVENANCE.md"; then
+      refuse "it is not empty and is not a vendored copy (no PROVENANCE.md of this script)"
+    fi
+  fi
+}
+check_dest
 
 for member in "${CRATES[@]}"; do
   [ -f "$FORK/$member/Cargo.toml" ] || {
