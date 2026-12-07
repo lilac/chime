@@ -22,8 +22,9 @@ fn probe() {
     if std::env::var_os(PROBE).is_none() {
         return;
     }
+    // (a line of its own: with `--nocapture` the harness has printed `test probe ... ` before)
     println!(
-        "ONE_ROW {:?} decoder_fuses_the_row={}",
+        "\nONE_ROW {:?} decoder_fuses_the_row={}",
         one_row_ops(),
         FusionPolicy::decode().one_row
     );
