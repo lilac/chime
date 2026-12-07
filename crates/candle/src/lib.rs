@@ -52,6 +52,9 @@ pub mod eagle;
 #[cfg(chime_fork)]
 pub mod embedding;
 #[cfg(chime_fork)]
+#[doc(hidden)]
+pub mod hostile;
+#[cfg(chime_fork)]
 pub mod kv;
 #[cfg(chime_fork)]
 pub mod loader;

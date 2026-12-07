@@ -37,7 +37,7 @@ use crate::{
     attn::{self, Mask},
     block::{BlockConfig, Qwen3Block, StepCtx},
     device::{DType, Device, Error, Result, Tensor},
-    loader::{RawTensors, take},
+    loader::{RawTensors, layer_keys, take},
     norm::rms_norm,
     quant::{Linear, QuantSpec},
     rope::{RopeTables, RowPositions},
@@ -159,7 +159,9 @@ impl BidirEncoder {
             return Err(Error::Msg("bidirectional encoder without layers".into()));
         }
         cast_norms(raw, cfg.layers, activation)?;
-        let mut blocks = Vec::with_capacity(cfg.layers);
+        // (no capacity from the count: it is a hostile file's to set, and the loop ends at the
+        // first layer that the file lacks)
+        let mut blocks = Vec::new();
         for i in 0..cfg.layers {
             blocks.push(BidirBlock::load(
                 raw,
@@ -309,22 +311,26 @@ fn to_dtype(t: &Tensor, dtype: DType) -> Result<Tensor> {
 }
 
 /// Converts the norm weights of the first `layers` layers to `dtype` in place, so that no layer
-/// converts them again on every call.
+/// converts them again on every call. The weights are the ones that the file HAS below `layers`
+/// ([`layer_keys`]): the count is a hostile file's to set, and a walk up to it is not.
 fn cast_norms(raw: &mut RawTensors, layers: usize, dtype: DType) -> Result<()> {
-    for i in 0..layers {
-        for name in [
+    let keys = layer_keys(
+        raw,
+        "model.layers",
+        layers,
+        &[
             "input_layernorm.weight",
             "post_attention_layernorm.weight",
             "self_attn.q_norm.weight",
             "self_attn.k_norm.weight",
-        ] {
-            let key = format!("model.layers.{i}.{name}");
-            if let Some(t) = raw.get(&key)
-                && t.dtype() != dtype
-            {
-                let converted = t.to_dtype(dtype)?;
-                raw.insert(key, converted);
-            }
+        ],
+    );
+    for key in keys {
+        if let Some(t) = raw.get(&key)
+            && t.dtype() != dtype
+        {
+            let converted = t.to_dtype(dtype)?;
+            raw.insert(key, converted);
         }
     }
     Ok(())
@@ -622,6 +628,57 @@ mod tests {
                 shape.clone(),
                 to_f32(&t).unwrap().iter().map(|&x| f64::from(x)).collect(),
             )
+        }
+    }
+
+    /// What the child of `a_hostile_layer_count_is_an_error_at_once` is told: the layer count.
+    const HOSTILE_LAYERS: &str = "CHIME_BIDIR_HOSTILE_LAYERS";
+
+    /// The child: a load of the encoder of a file of `LAYERS` layers whose configuration says
+    /// another count (nothing in the normal run of the test binary).
+    #[test]
+    fn child_loads_with_a_hostile_layer_count() {
+        let Some(count) = crate::hostile::child_value(HOSTILE_LAYERS) else {
+            return;
+        };
+        let layers: usize = count.parse().unwrap();
+        let mut raw = Weights::new().raw(DType::F32, &Device::Cpu);
+        let started = std::time::Instant::now();
+        let err = BidirEncoder::load(
+            &mut raw,
+            BidirConfig { layers, ..config() },
+            None,
+            DType::F32,
+        )
+        .unwrap_err()
+        .to_string();
+        // the first layer that the file lacks, not a count that the file does not back
+        assert!(err.contains(&format!("model.layers.{LAYERS}")), "{err}");
+        eprintln!(
+            "HOSTILE {layers} layers: `{err}` in {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The layer count of a configuration file is what a hostile pack says it is. A load of the
+    /// encoder with 50 million, 10^9 or `usize::MAX` layers is the same error as one with the
+    /// layer the file lacks, at once and with the memory of the file: the conversion of the norm
+    /// weights walked the numbers up to the count (4 keys formatted and looked up per layer:
+    /// minutes of a core for 10^9, before the first error of a load that was bound to fail at the
+    /// first layer that the file lacks), and a vector reserved room for the count. The load runs in
+    /// a child that is killed past 1 GiB or 20 s.
+    #[test]
+    fn a_hostile_layer_count_is_an_error_at_once() {
+        for count in ["50000000", "1000000000", &usize::MAX.to_string()] {
+            let run = crate::hostile::run_test(
+                "bidir::tests::child_loads_with_a_hostile_layer_count",
+                &[(HOSTILE_LAYERS, count)],
+                crate::hostile::Limits {
+                    rss_mib: 1024,
+                    time: std::time::Duration::from_secs(20),
+                },
+            );
+            assert!(run.passed(), "{count} layers: {run}");
         }
     }
 

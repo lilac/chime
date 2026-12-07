@@ -632,6 +632,41 @@ pub fn take_bound(raw: &mut RawTensors, name: &str) -> Option<f32> {
         .and_then(|t| t.to_scalar::<f32>().ok())
 }
 
+/// The keys of `raw` that name one of `names` inside a layer: `{layer_prefix}.{index}.{name}` with
+/// the layer `index` below `layers`, in no particular order.
+///
+/// `layers` is the layer count of a configuration file, which a hostile pack can set to anything.
+/// The walk is over the names that the FILE has, never over the numbers up to the count (a loop
+/// `for index in 0..layers` that builds a key per index took minutes and gigabytes for a count of
+/// 10^9, before the first error of a load that was bound to fail at the first layer the file
+/// lacks): a count of 10^9 costs what the file costs, and a file with fewer layers than the count
+/// has fewer keys.
+#[must_use]
+pub fn layer_keys(
+    raw: &RawTensors,
+    layer_prefix: &str,
+    layers: usize,
+    names: &[&str],
+) -> Vec<String> {
+    let under = format!("{layer_prefix}.");
+    raw.keys()
+        .filter(|key| {
+            let Some((index, name)) = key
+                .strip_prefix(under.as_str())
+                .and_then(|rest| rest.split_once('.'))
+            else {
+                return false;
+            };
+            // (the index as the loops write it: no sign, no leading zeros)
+            names.contains(&name)
+                && index
+                    .parse::<usize>()
+                    .is_ok_and(|i| i < layers && i.to_string() == index)
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -680,6 +715,68 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `layer_keys` names the tensors of the layers that the FILE has below the count, whatever
+    /// the count is, and only those the loops would ask for (`{prefix}.{index}.{name}` with the
+    /// index written as a loop writes it).
+    #[test]
+    fn layer_keys_walks_the_names_of_the_file_and_not_the_numbers_up_to_the_count() {
+        let mut raw = RawTensors::new();
+        for key in [
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.1.input_layernorm.weight",
+            "model.layers.1.self_attn.q_norm.weight",
+            "model.layers.2.input_layernorm.weight",
+            "model.layers.10.input_layernorm.weight",
+            // not the ones a loop asks for: another name, a spelling of the index that a loop does
+            // not write, another prefix, no name at all
+            "model.layers.1.mlp.up_proj.weight",
+            "model.layers.01.input_layernorm.weight",
+            "model.layers.+2.input_layernorm.weight",
+            "model.layers.x.input_layernorm.weight",
+            "model.layers..input_layernorm.weight",
+            "model.layers.1",
+            "other.0.input_layernorm.weight",
+            "model.norm.weight",
+        ] {
+            raw.insert(
+                key.to_string(),
+                Tensor::zeros(1, crate::device::DType::F32, &Device::Cpu).unwrap(),
+            );
+        }
+        let names = ["input_layernorm.weight", "self_attn.q_norm.weight"];
+        let keys = |layers: usize| {
+            let mut k = layer_keys(&raw, "model.layers", layers, &names);
+            k.sort();
+            k
+        };
+        assert!(keys(0).is_empty(), "no layer below a count of 0");
+        assert_eq!(keys(1), ["model.layers.0.input_layernorm.weight"]);
+        assert_eq!(
+            keys(2),
+            [
+                "model.layers.0.input_layernorm.weight",
+                "model.layers.1.input_layernorm.weight",
+                "model.layers.1.self_attn.q_norm.weight",
+            ]
+        );
+        // a count beyond the file, up to the largest there is: what the file has
+        let all = [
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.1.input_layernorm.weight",
+            "model.layers.1.self_attn.q_norm.weight",
+            "model.layers.10.input_layernorm.weight",
+            "model.layers.2.input_layernorm.weight",
+        ];
+        for layers in [11, 1 << 20, 1_000_000_000, usize::MAX] {
+            assert_eq!(keys(layers), all, "{layers}");
+        }
+        // another prefix is another set of layers
+        assert_eq!(
+            layer_keys(&raw, "other", usize::MAX, &names),
+            ["other.0.input_layernorm.weight"]
+        );
     }
 
     /// One tensor of a test file: name, dtype, shape, bytes.
