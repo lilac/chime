@@ -31,13 +31,16 @@
 //! `rope`, `kv`, `attn`, [`silu_mul`], `ops`) so that further fused kernels replace the composed
 //! code one by one.
 //!
-//! The decode step of a single sequence (one row, [`FusionPolicy::decode`]: the voice and the
-//! rewrite engines) fuses the products of that row as well, which the policy of the Pinyin engine
-//! does not (a beam step has one row only when one beam is alive, and its numbers must not depend
-//! on that): the input norm inside the QKV product, the residual add inside `o_proj` and
-//! `down_proj`, the post-attention norm, the gate/up product and `silu(gate) * up` in one kernel,
-//! and the layer handle of the KV owner takes the attention in two dispatches: **6 dispatches per
-//! layer** (12 composed; 8 with `CHIME_CANDLE_ONE_ROW=nax` on a GPU without the accelerators).
+//! The decode step of a single sequence (one row, [`FusionPolicy::decode`]: the voice decoder)
+//! fuses the products of that row as well, which the policy of the Pinyin engine does not (a beam
+//! step has one row only when one beam is alive, and its numbers must not depend on that). Which
+//! of them is the choice of [`OneRowOps`](crate::ops::OneRowOps) (`CHIME_CANDLE_ONE_ROW`). By
+//! default the post-attention norm, the gate/up product and `silu(gate) * up` are one kernel, and
+//! the layer handle of the KV owner takes the attention in two dispatches: **9 dispatches per
+//! layer**, the set that keeps the product replay of the voice worker at the transcripts of the
+//! real engine. With `all` the input norm runs inside the QKV product and the residual add inside
+//! `o_proj` and `down_proj` as well: **6 dispatches per layer** (12 composed; 8 with `nax` on a GPU
+//! without the accelerators), and a near tie of that replay moves.
 
 use crate::{
     attn::{LayerAttend, RawQkv},
@@ -731,7 +734,10 @@ mod tests {
         },
         kv::{KvArena, KvShape, RaggedStep},
         lora::{LoraAdapterLayer, LoraOverlay},
-        ops::testing::{encoders, private_gpu},
+        ops::{
+            OneRowOps, set_one_row_ops,
+            testing::{encoders, force_one_row_ops, private_gpu},
+        },
         quant::AffineQTensor,
     };
 
@@ -1130,6 +1136,8 @@ mod tests {
     /// with 1 to 18 rows (kernels on Metal for the sizes they cover).
     #[test]
     fn every_fusion_policy_matches_the_reference() {
+        // (the policies of one row fuse every product of one row: whatever the environment says)
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         for device in devices() {
             let mut raw = layer_raw("model.layers.3", false, &device);
             let reference = Reference::from_raw("model.layers.3", &raw);
@@ -1207,6 +1215,7 @@ mod tests {
     /// fusion on is finite and as close to the f64 reference as the composed code.
     #[test]
     fn massive_activations_stay_finite_and_accurate_through_the_fused_block() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         for device in devices() {
             let mut raw = layer_raw("l", false, &device);
             vector(
@@ -1289,6 +1298,7 @@ mod tests {
     /// bit.
     #[test]
     fn a_norm_weight_beyond_the_bound_of_f16_runs_the_composed_norm_products() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         let one_large_channel = |raw: &mut RawTensors, name: &str, seed: u64, device: &Device| {
             let mut v: Vec<f32> = noise(CFG.hidden, seed, 0.3)
                 .iter()
@@ -1415,6 +1425,18 @@ mod tests {
 
     #[test]
     fn cached_incremental_decode_equals_the_full_forward() {
+        cached_incremental_decode_with(OneRowOps::ALL);
+    }
+
+    /// The same with the products of one row that a decoder fuses by default (the gate/up product;
+    /// the input norm + QKV product and the residual adds composed).
+    #[test]
+    fn cached_incremental_decode_with_the_default_products_of_one_row_equals_the_full_forward() {
+        cached_incremental_decode_with(OneRowOps::DEFAULT);
+    }
+
+    fn cached_incremental_decode_with(ops: OneRowOps) {
+        let _one_row = force_one_row_ops(ops);
         for device in devices() {
             let mut raw = layer_raw("l", true, &device);
             let reference = Reference::from_raw("l", &raw);
@@ -1466,14 +1488,17 @@ mod tests {
         }
     }
 
-    /// A decode step of one row is six dispatches per layer with the products of one row fused
-    /// (the input norm and the QKV product, the fused q / k norm + rope + cache write, the
-    /// attention, `o_proj` and its residual, the post-attention norm with the gate/up product and
-    /// `silu(gate) * up`, `down_proj` and its residual) and twelve without them, on Metal; with
-    /// `CHIME_CANDLE_ONE_ROW=nax` on a GPU without accelerators the two residual adds stay
-    /// separate (eight).
+    /// The dispatches of a decode step of one row per layer, on Metal. Twelve composed (the input
+    /// norm, the QKV product, the fused q / k norm + rope + cache write, the attention, `o_proj`,
+    /// its residual add, the post-attention norm, the gate/up product, `silu`, the product with
+    /// `up`, `down_proj`, its residual add: also what a policy without the products of one row
+    /// runs). Nine with the products that a decoder fuses by default: the post-attention norm, the
+    /// gate/up product and `silu(gate) * up` are one dispatch. Six with every product fused (the
+    /// input norm and the QKV product, the residual adds inside `o_proj` and `down_proj`), and
+    /// eight with `nax` on a GPU without accelerators (the two residual adds stay separate).
     #[test]
-    fn a_decode_step_of_one_row_is_six_dispatches_per_layer() {
+    fn a_decode_step_of_one_row_costs_the_dispatches_of_the_products_that_are_fused() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         if let Some(device) = private_gpu() {
             if !crate::ops::qk_rope_append::enabled() {
                 return; // a run that turned the fused attention off has more dispatches
@@ -1488,9 +1513,21 @@ mod tests {
                 head_dim: CFG.head_dim,
                 dtype: DType::F16,
             };
-            let accelerators = crate::ops::residual_fusion_allowed(&device)
-                || crate::ops::one_row_residual_everywhere();
-            for (one_row, want) in [(false, 12u64), (true, if accelerators { 6 } else { 8 })] {
+            let nax = OneRowOps {
+                residual_everywhere: false,
+                ..OneRowOps::ALL
+            };
+            let accelerators = crate::ops::residual_fusion_allowed(&device);
+            // (what is asked, whether the policy fuses the products of one row, the products of one
+            // row in force, the dispatches per layer)
+            for (what, one_row, ops, want) in [
+                ("policy of the Pinyin engine", false, OneRowOps::ALL, 12u64),
+                ("no product of one row", true, OneRowOps::NONE, 12),
+                ("default products", true, OneRowOps::DEFAULT, 9),
+                ("every product", true, OneRowOps::ALL, 6),
+                ("nax", true, nax, if accelerators { 6 } else { 8 }),
+            ] {
+                set_one_row_ops(ops);
                 block.set_fusion(FusionPolicy::all().with_one_row(one_row));
                 let mut arena = KvArena::new(shape, 16, &device).unwrap();
                 let (x_all, _) = inputs(10, 8, &device);
@@ -1515,7 +1552,7 @@ mod tests {
                 // the first step may create pipelines (no dispatch), every step has the count
                 assert!(
                     counts.iter().all(|&c| c == want),
-                    "one row {one_row}: {counts:?}, want {want} per layer"
+                    "{what}: {counts:?}, want {want} per layer"
                 );
             }
         }

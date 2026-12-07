@@ -91,15 +91,17 @@ mod tests {
             testing::{devices, to_f32},
         },
         ops::{
-            one_row_residual_everywhere, residual_fusion_allowed,
+            OneRowOps, one_row_residual_everywhere, residual_fusion_allowed,
             testing::{
-                activations, dense, encoders, errors, floor, linear, linear_truth, private_gpu,
+                activations, dense, encoders, errors, floor, force_one_row_ops, linear,
+                linear_truth, private_gpu,
             },
         },
     };
 
     #[test]
     fn matches_the_composed_code() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         for device in devices() {
             let (k, n) = (384usize, 256usize);
             for (bias, decode) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -153,6 +155,7 @@ mod tests {
     /// ([`residual_fusion_allowed`]).
     #[test]
     fn only_the_decode_variant_fuses_the_product_of_one_row() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         if let Some(device) = private_gpu() {
             let (k, n) = (384usize, 256usize);
             let lin = linear(n, k, 9, false, &device);

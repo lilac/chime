@@ -484,14 +484,14 @@ fn count_step_dispatches() {
 ///
 /// * `before`: the composed layers (twelve dispatches per layer), every token read back before the
 ///   next step is encoded (the integrated tree at `candle/int3`);
-/// * `fused rows`: the products of one row fused (six dispatches per layer), the same sequential
-///   loop;
+/// * `default products, sequential`: the products of one row that the decoder fuses by default (the
+///   gate/up product and the head: nine dispatches per layer), the same sequential loop;
 /// * `composed, ahead`: the composed layers, the loop that encodes a step before it has read the
 ///   token;
 /// * `now`: both (the product);
-/// * `now, gate_up + head` and `now, no residual`: the loop that runs ahead with only some of the
-///   products of one row fused (`CHIME_CANDLE_ONE_ROW` names them: the ones that leave a near tie
-///   of the product replay where it was).
+/// * `all products` (sequential and ahead): every product of one row fused (six dispatches per
+///   layer, `CHIME_CANDLE_ONE_ROW=all`, which moves a near tie of the product replay of the Pro
+///   pack with the acoustic adapter).
 ///
 /// A decode of `n` tokens is timed in full and as `max_tokens = 1` (the prefill and the first token
 /// only); the time per token is `(full - first) / (n - 1)`, and the whole decode is reported too.
@@ -526,19 +526,30 @@ fn bench_o7b_loops() {
             let (x, golden) = clip_prompt(fx, pack, "zh_long_15s", &new);
             let x_old = x.clone();
             let tag = format!("{} {}", pack.tag(), device_name(&device));
-            let some = |norm_linear, residual| OneRowOps {
-                norm_linear,
-                residual,
-                ..OneRowOps::ALL
-            };
-            // (name, device of the layers, run a step ahead, products of one row)
+            // (name, device of the layers, run a step ahead, products of one row; the layers of
+            // `old` run the composed code whatever the products of one row are)
             let variants: [(&str, &CandleAsrDevice, bool, OneRowOps); 6] = [
-                ("before (composed, sequential)", &old, false, OneRowOps::ALL),
-                ("fused rows, sequential", &new, false, OneRowOps::ALL),
-                ("composed, ahead", &old, true, OneRowOps::ALL),
-                ("now (fused rows, ahead)", &new, true, OneRowOps::ALL),
-                ("now, gate_up + head only", &new, true, some(false, false)),
-                ("now, no residual fused", &new, true, some(true, false)),
+                (
+                    "before (composed, sequential)",
+                    &old,
+                    false,
+                    OneRowOps::DEFAULT,
+                ),
+                (
+                    "default products, sequential",
+                    &new,
+                    false,
+                    OneRowOps::DEFAULT,
+                ),
+                ("composed, ahead", &old, true, OneRowOps::DEFAULT),
+                (
+                    "now (default products, ahead)",
+                    &new,
+                    true,
+                    OneRowOps::DEFAULT,
+                ),
+                ("all products, sequential", &new, false, OneRowOps::ALL),
+                ("all products, ahead", &new, true, OneRowOps::ALL),
             ];
             let n = golden.len();
             let time = |dev: &CandleAsrDevice, ahead: bool, ops: OneRowOps, tokens: usize| {
@@ -583,7 +594,7 @@ fn bench_o7b_loops() {
                     per_token[i].push((full - one) / (got.max(2) - 1) as f64);
                 }
             }
-            set_one_row_ops(OneRowOps::ALL);
+            set_one_row_ops(OneRowOps::DEFAULT);
             for (i, (name, ..)) in variants.iter().enumerate() {
                 report(
                     &format!("{tag}: {name}: ms per token ({n} tokens)"),

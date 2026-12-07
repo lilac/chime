@@ -15,9 +15,9 @@
 )]
 
 use super::{
-    gate_up_swiglu, linear_residual, linear_residual_decode, rms_norm_gate_up_swiglu_decode,
-    rms_norm_linear, rms_norm_linear_decode,
-    testing::{activations, dense, linear},
+    OneRowOps, gate_up_swiglu, linear_residual, linear_residual_decode,
+    rms_norm_gate_up_swiglu_decode, rms_norm_linear, rms_norm_linear_decode,
+    testing::{activations, dense, force_one_row_ops, linear},
 };
 use crate::device::{
     DType, Tensor,
@@ -78,6 +78,9 @@ fn all_three_equal_the_composed_code(
 /// kernels round once, the composed `bf16` expression does not: see `super::fusable`).
 #[test]
 fn bf16_activations_of_one_row_run_the_composed_code() {
+    // (the guards are the guards of the products that are fused: every product, whatever the
+    // environment says, or a guard that is gone would not show)
+    let _one_row = force_one_row_ops(OneRowOps::ALL);
     for device in devices() {
         let weight = tensor(
             &noise(K, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),
@@ -110,6 +113,7 @@ fn bf16_activations_of_one_row_run_the_composed_code() {
 /// the activations' run the composed code, at one row as at more.
 #[test]
 fn dense_weights_and_another_norm_dtype_at_one_row_run_the_composed_code() {
+    let _one_row = force_one_row_ops(OneRowOps::ALL);
     for device in devices() {
         let weight = tensor(
             &noise(K, 3, 0.4).iter().map(|v| v + 1.0).collect::<Vec<_>>(),

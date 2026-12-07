@@ -123,9 +123,12 @@ mod tests {
             DType,
             testing::{devices, noise, tensor, to_f32},
         },
-        ops::testing::{
-            activations, activations_with_outliers, dense, encoders, errors, floor, linear,
-            linear_truth, norm_truth, private_gpu,
+        ops::{
+            OneRowOps,
+            testing::{
+                activations, activations_with_outliers, dense, encoders, errors, floor,
+                force_one_row_ops, linear, linear_truth, norm_truth, private_gpu,
+            },
         },
     };
 
@@ -133,6 +136,9 @@ mod tests {
     /// composed code on the CPU and for dense weights, with and without the projection's bias.
     #[test]
     fn matches_the_composed_code() {
+        // (the decode variant fuses the product of one row: every product, whatever the
+        // environment)
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         for device in devices() {
             let (k, n) = (256usize, 512usize);
             let weight = tensor(
@@ -189,6 +195,7 @@ mod tests {
     /// rounds `x * weight` to `f16` first gives infinities).
     #[test]
     fn activations_beyond_the_range_of_f16_stay_finite_and_accurate() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         for device in devices() {
             let (k, n) = (256usize, 512usize);
             let weight = tensor(
@@ -230,6 +237,7 @@ mod tests {
     /// there) and from four rows on for both.
     #[test]
     fn only_the_decode_variant_fuses_the_product_of_one_row() {
+        let _one_row = force_one_row_ops(OneRowOps::ALL);
         if let Some(device) = private_gpu() {
             let (k, n) = (256usize, 512usize);
             let weight = tensor(

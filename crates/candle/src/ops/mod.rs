@@ -31,16 +31,19 @@
 //!
 //! The kernels that [`FusedRows`] chooses for two rows and more waste most of their tile on one
 //! row, so the three block ops leave the product of ONE row to the composed code unless the policy
-//! asks for it ([`FusionPolicy::one_row`], set by the engines that decode a single sequence, voice
-//! and rewrite: [`FusionPolicy::decode`]). The ops take the matrix-vector kernel of the fork
+//! asks for it ([`FusionPolicy::one_row`], set by the engine that decodes a single sequence, the
+//! voice decoder: [`FusionPolicy::decode`]). The ops take the matrix-vector kernel of the fork
 //! (`affine_qmv_few`: the RMS norm of the activations, the gated `SiLU`, the bias and the residual
-//! add run inside the product, every intermediate value in `f32`, rounded once) for that row: 6
-//! dispatches per layer of a decode step instead of 12, see [`rms_norm_linear_decode`],
-//! [`rms_norm_gate_up_swiglu_decode`] and [`linear_residual_decode`]. The Pinyin engine, whose
-//! steps have one row only when a beam search has one beam, keeps the default (off), so that its
-//! numbers do not depend on how many beams are alive. The guards are the same as for every other
-//! row count (`bf16`, the safety of the norm product, adapters, kernels that do not cover the
-//! shape).
+//! add run inside the product, every intermediate value in `f32`, rounded once) for that row, see
+//! [`rms_norm_linear_decode`], [`rms_norm_gate_up_swiglu_decode`] and [`linear_residual_decode`].
+//! Which of the products is a choice of [`OneRowOps`] (`CHIME_CANDLE_ONE_ROW`): by default the
+//! gate/up product and the head, 9 dispatches per layer of a decode step instead of 12, the set
+//! that keeps the product replay of the voice worker at the transcripts of the real engine; `all`
+//! fuses the input norm + QKV product and the residual adds too (6 dispatches per layer) and moves
+//! a near tie of that replay. The Pinyin engine, whose steps have one row only when a beam search
+//! has one beam, keeps the default policy (off), so that its numbers do not depend on how many
+//! beams are alive. The guards are the same as for every other row count (`bf16`, the safety of
+//! the norm product, adapters, kernels that do not cover the shape).
 //!
 //! The three attention ops are not part of that policy: each has a process wide switch of its own
 //! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
@@ -247,15 +250,27 @@ const fn residual_decision(explicit: bool, accelerators: bool) -> bool {
 /// Which products of ONE row the decode variants fuse ([`rms_norm_linear_decode`] and the others,
 /// the head of the voice decoder), and on which GPUs: the value of `CHIME_CANDLE_ONE_ROW`.
 ///
-/// Unset, `1`, `on`, `all` or `true`: every product, the residual add on every GPU (the
-/// matrix-vector kernel of one row is the same on all of them, and the reason for which
-/// [`residual_fusion_allowed`] keeps the residual of more rows composed on the GPUs without the
-/// accelerators, the near ties of the beam search of the Pinyin model, is not one of a greedy
-/// decode). `0`, `off`, `none` or `false`: none. `nax`: every product, the residual add only on the
-/// GPUs with the accelerators like the products of more rows. A comma separated list of
-/// `norm_linear`, `gate_up`, `residual`, `head` (and `nax`) fuses only the products it names: an
-/// A/B switch per product, for the measurements that say which fused epilogue moves a greedy
-/// decision.
+/// Unset, empty, `1`, `on`, `default` or `true`: [`Self::DEFAULT`], the post-attention norm +
+/// gate/up product + `silu(gate) * up` of every layer, and the final norm + head. `all`:
+/// [`Self::ALL`], every product, the residual add on every GPU (the matrix-vector kernel of one row
+/// is the same on all of them, and the reason for which [`residual_fusion_allowed`] keeps the
+/// residual of more rows composed on the GPUs without the accelerators, the near ties of the beam
+/// search of the Pinyin model, is not one of a greedy decode). `0`, `off`, `none` or `false`: none.
+/// `nax`: every product, the residual add only on the GPUs with the accelerators like the products
+/// of more rows. A comma separated list of `norm_linear`, `gate_up`, `residual`, `head` (and `nax`)
+/// fuses only the products it names: an A/B switch per product, for the measurements that say
+/// which fused epilogue moves a greedy decision.
+///
+/// Why the default is not `all`: with the input norm + QKV product or the residual adds fused, the
+/// product replay of the voice worker (14 clips in 3 styles against the transcripts of the real
+/// engine, `oracle/voice/worker_driver.py product`) moves one clip of the Pro pack with the
+/// acoustic adapter (`zh_tech_01`, a near tie of the greedy decode, in all three styles: 39 of 42
+/// transcripts). The composed products and the gate/up + head subset keep all 42, and the 0.6B and
+/// the Pro pack are 42 of 42 with every product fused. What moves the tie is not the single
+/// rounding of the epilogue (a kernel that rounds the product to `f16` before the residual add
+/// moves it as well), presumably the order in which the kernel adds the products of a row. The
+/// default is the set that keeps the gate; `all` has three dispatches per layer fewer, a faster
+/// step and the moved tie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one switch per fused product
 pub struct OneRowOps {
@@ -272,7 +287,19 @@ pub struct OneRowOps {
 }
 
 impl OneRowOps {
-    /// Every product, the residual add on every GPU.
+    /// The products that keep the product replay of the voice worker at the transcripts of the real
+    /// engine on all three packs (see the type): the gate/up product of every layer and the head.
+    /// 9 dispatches per layer of a decode step instead of 12.
+    pub const DEFAULT: Self = Self {
+        norm_linear: false,
+        gate_up: true,
+        residual: false,
+        head: true,
+        residual_everywhere: true,
+    };
+
+    /// Every product, the residual add on every GPU: 6 dispatches per layer, and the near tie of
+    /// the Pro pack with the acoustic adapter that the replay moves (see the type).
     pub const ALL: Self = Self {
         norm_linear: true,
         gate_up: true,
@@ -301,7 +328,8 @@ impl OneRowOps {
     pub fn parse(value: &str) -> Self {
         let v = value.trim().to_ascii_lowercase();
         match v.as_str() {
-            "" | "1" | "on" | "all" | "true" => Self::ALL,
+            "" | "1" | "on" | "default" | "true" => Self::DEFAULT,
+            "all" => Self::ALL,
             "0" | "off" | "none" | "false" => Self::NONE,
             "nax" => Self {
                 residual_everywhere: false,
@@ -318,6 +346,13 @@ impl OneRowOps {
                 }
             }
         }
+    }
+}
+
+impl Default for OneRowOps {
+    /// [`Self::DEFAULT`].
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -351,7 +386,7 @@ pub fn one_row_ops() -> OneRowOps {
         return OneRowOps::from_bits(bits);
     }
     let ops =
-        std::env::var("CHIME_CANDLE_ONE_ROW").map_or(OneRowOps::ALL, |v| OneRowOps::parse(&v));
+        std::env::var("CHIME_CANDLE_ONE_ROW").map_or(OneRowOps::DEFAULT, |v| OneRowOps::parse(&v));
     // (a race between two first calls stores the same value)
     ONE_ROW_OPS.store(ops.bits(), Ordering::Relaxed);
     ops
@@ -492,10 +527,10 @@ impl FusionPolicy {
         }
     }
 
-    /// The policy of an engine that decodes a single sequence token by token (the voice and the
-    /// rewrite decoder): [`Self::default`] (the environment's choice of fusions) with the
-    /// products of one row fused as `CHIME_CANDLE_ONE_ROW` says ([`OneRowOps`]: all of them by
-    /// default, none with `0`).
+    /// The policy of an engine that decodes a single sequence token by token (the voice decoder):
+    /// [`Self::default`] (the environment's choice of fusions) with the products of one row fused
+    /// as `CHIME_CANDLE_ONE_ROW` says ([`OneRowOps::DEFAULT`] when it is not set: the gate/up
+    /// product and the head; `all`: every product; `0`: none).
     #[must_use]
     pub fn decode() -> Self {
         Self {
@@ -553,6 +588,9 @@ impl Default for FusionPolicy {
 pub(crate) mod testing {
     //! Helpers of the tests of the fused ops: affine-quantized projections and the f64 truth.
 
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use super::{OneRowOps, one_row_ops, set_one_row_ops};
     use crate::{
         device::{
             DType, Device, Tensor,
@@ -561,6 +599,37 @@ pub(crate) mod testing {
         loader::RawTensors,
         quant::{AffineQTensor, Linear, QuantSpec},
     };
+
+    /// The products of one row held at one choice while it lives ([`force_one_row_ops`]).
+    pub(crate) struct OneRowGuard {
+        before: OneRowOps,
+        _alone: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for OneRowGuard {
+        fn drop(&mut self) {
+            // (before the lock is released: the fields drop after this)
+            set_one_row_ops(self.before);
+        }
+    }
+
+    /// Makes `ops` the products of one row of the process until the guard is dropped, and keeps
+    /// every other test that takes a guard out meanwhile. The choice is process wide
+    /// ([`set_one_row_ops`]) and the tests of a binary run on several threads: a test whose outcome
+    /// depends on it (it fuses a product of one row to look at the kernel, or counts the dispatches
+    /// of a step) takes a guard first, so that neither the default of the environment nor another
+    /// test's choice decides what it runs. Only one guard per test: a second one would wait for the
+    /// first.
+    pub(crate) fn force_one_row_ops(ops: OneRowOps) -> OneRowGuard {
+        static ALONE: Mutex<()> = Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = one_row_ops();
+        set_one_row_ops(ops);
+        OneRowGuard {
+            before,
+            _alone: alone,
+        }
+    }
 
     /// A quantized projection `[n, k]` with random weights (and a bias when asked) on `device`.
     pub(crate) fn linear(n: usize, k: usize, seed: u64, bias: bool, device: &Device) -> Linear {
@@ -855,8 +924,11 @@ mod tests {
     #[test]
     fn the_products_of_one_row_parse_the_environment_value() {
         use super::OneRowOps;
-        for on in ["", "1", " On ", "ALL", "true"] {
-            assert_eq!(OneRowOps::parse(on), OneRowOps::ALL, "{on:?}");
+        for on in ["", "1", " On ", "DEFAULT", "true"] {
+            assert_eq!(OneRowOps::parse(on), OneRowOps::DEFAULT, "{on:?}");
+        }
+        for all in ["all", " ALL "] {
+            assert_eq!(OneRowOps::parse(all), OneRowOps::ALL, "{all:?}");
         }
         for off in ["0", "off", "None", "false"] {
             assert_eq!(OneRowOps::parse(off), OneRowOps::NONE, "{off:?}");
@@ -873,6 +945,46 @@ mod tests {
         assert!(!some.residual_everywhere);
         // a list that names nothing known fuses nothing
         assert!(!OneRowOps::parse("bogus").any());
+    }
+
+    /// The products of one row that a process fuses when `CHIME_CANDLE_ONE_ROW` does not say are
+    /// the set that keeps the product replay of the voice worker at the transcripts of the real
+    /// engine on the three packs, the Pro pack with the acoustic adapter included (42 of 42, on a
+    /// GPU with the accelerators): the gate/up product and the head. The input norm + QKV product
+    /// and the residual adds move a near tie of that pack (39 of 42), so they are asked for by
+    /// name (`all`). A change of this set needs that replay on the three packs.
+    #[test]
+    fn the_default_products_of_one_row_are_the_set_that_keeps_the_replay() {
+        use super::OneRowOps;
+        let default = OneRowOps::DEFAULT;
+        assert_eq!(OneRowOps::default(), default);
+        assert_eq!(default, OneRowOps::parse("gate_up,head"));
+        assert!(default.gate_up && default.head);
+        assert!(!default.norm_linear && !default.residual);
+        assert!(default.residual_everywhere && default.any());
+        // every product is the opt-in, and it is more than the default
+        let all = OneRowOps::ALL;
+        assert!(all.norm_linear && all.gate_up && all.residual && all.head);
+        assert_ne!(all, default);
+    }
+
+    #[test]
+    fn the_policy_of_a_decoder_fuses_the_row_when_a_product_is_asked_for() {
+        use super::{OneRowOps, testing::force_one_row_ops};
+        let _guard = force_one_row_ops(OneRowOps::DEFAULT);
+        assert!(FusionPolicy::decode().one_row, "the default products");
+        super::set_one_row_ops(OneRowOps::ALL);
+        assert!(FusionPolicy::decode().one_row, "every product");
+        super::set_one_row_ops(OneRowOps::NONE);
+        assert!(
+            !FusionPolicy::decode().one_row,
+            "no product: the composed layers"
+        );
+        assert_eq!(
+            FusionPolicy::decode().with_one_row(false),
+            FusionPolicy::default().with_one_row(false),
+            "the rest of the policy is the environment's"
+        );
     }
 
     #[test]

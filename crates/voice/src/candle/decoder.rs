@@ -50,11 +50,13 @@
 //!
 //! # One row per step
 //!
-//! The layers run the products of one row fused ([`FusionPolicy::decode`]): the input norm inside
-//! the QKV product, the residual add inside the `o_proj` and `down_proj` products, the
-//! post-attention norm, the gate/up product and `silu(gate) * up` in one kernel, and the final
-//! norm inside the head product: six dispatches per layer (twelve composed), `f32` inside, one
-//! rounding. A verification pass of 8 rows and a prefill keep the kernels they had.
+//! The layers run the products of one row fused ([`FusionPolicy::decode`], the choice of
+//! `CHIME_CANDLE_ONE_ROW`, `chime_candle::ops::OneRowOps`): by default the post-attention norm, the
+//! gate/up product and `silu(gate) * up` in one kernel, and the final norm inside the head product:
+//! nine dispatches per layer (twelve composed), `f32` inside, one rounding. `all` fuses the input
+//! norm inside the QKV product and the residual add inside the `o_proj` and `down_proj` products as
+//! well (six dispatches per layer), which moves a near tie of the product replay (see
+//! "Numerics"). A verification pass of 8 rows and a prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
@@ -81,16 +83,19 @@
 //! intermediate value in `f32` and rounds once, where the reference rounds the normalized
 //! activations, the product and the residual sum to `f16` one after the other. The ids of the
 //! 13 clips x 3 models of the dumps are still equal to the reference's (`V2.2`: no deviation, near
-//! tie or not), and so are the transcripts of the worker replay (14 clips x 3 styles) of the 0.6B
-//! and the Pro pack on both kinds of GPU; the Pro pack with the acoustic adapter moves one clip
-//! (`zh_tech_01`, 39 of 42 transcripts, a near tie that the same replay already moves without the
-//! accelerators) as soon as the norm + QKV product OR the residual adds of one row are fused, and
-//! keeps all 42 with only the gate/up and the head fused (`CHIME_CANDLE_ONE_ROW=gate_up,head`,
-//! the switch per product of `chime_candle::ops::OneRowOps`). The single rounding is not what
-//! moves that tie (a copy of the kernel that rounds the product to `f16` before the residual add
-//! moves it as well, measured on the replay): another kernel divides the sum over `K` differently
-//! (the lanes of a simdgroup take consecutive chunks of 32 values) than the one of the composed
-//! code, and a different order of the `f32` sum is presumably enough to move a near tie.
+//! tie or not), and so are the transcripts of the worker replay (14 clips x 3 styles) of the three
+//! packs, 42 of 42 each, with the default products (the gate/up product and the head) on a GPU with
+//! the accelerators. Without the accelerators the Pro pack with the acoustic adapter is 39 of 42
+//! with every kernel, the composed ones included (`zh_tech_01`, a near tie that the replay moves
+//! there). With every product fused (`CHIME_CANDLE_ONE_ROW=all`) that pack moves the same clip on
+//! the accelerators too (39 of 42 transcripts, all three styles) as soon as the norm + QKV product
+//! OR the residual adds of one row are fused, which is why they are not the default: the gate/up
+//! product and the head do not move it (`chime_candle::ops::OneRowOps`, the switch per product).
+//! The single rounding is not what moves that tie (a copy of the kernel that rounds the product to
+//! `f16` before the residual add moves it as well, measured on the replay): another kernel divides
+//! the sum over `K` differently (the lanes of a simdgroup take consecutive chunks of 32 values)
+//! than the one of the composed code, and a different order of the `f32` sum is presumably enough
+//! to move a near tie.
 
 use std::{
     ops::{Deref, DerefMut},
