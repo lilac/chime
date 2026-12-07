@@ -435,6 +435,15 @@ fn load_bpe_from_tokenizer_json(
     Ok(ByteLevelBpe::from_parts(token_to_id, &merges_raw))
 }
 
+/// Adds the `{content, id}` entries of the `added_tokens` of a `tokenizer.json` to `special_map`.
+///
+/// Only that field is parsed. For the `tokenizer.json` of the packs, and for any document that has
+/// the key once and numbers that fit an `f64`, the entries are the ones that
+/// [`extract_added_tokens`] finds in the `serde_json::Value` of the whole file (the test
+/// `added_tokens_are_read_without_a_value_of_the_whole_file`). The two differ for a document with
+/// the key twice (the value keeps the last one, this read fails) and for one with a number outside
+/// the range of an `f64` (the value fails, this read skips it); the `tokenizers` library writes
+/// neither, and `load_dir` ignores the error.
 fn ingest_added_tokens_from_tokenizer_json(
     path: &Path,
     special_map: &mut HashMap<String, u32>,
@@ -1152,6 +1161,38 @@ mod tests {
         // what is not JSON is an error, as before (`load_dir` ignores the result)
         fs::write(&path, r#"{"added_tokens":[{"id":1,"content":"a"}"#).unwrap();
         assert!(ingest_added_tokens_from_tokenizer_json(&path, &mut HashMap::new()).is_err());
+    }
+
+    /// The two documents on which the typed read of `added_tokens` and the value of the whole file
+    /// do not agree (see `ingest_added_tokens_from_tokenizer_json`), pinned down: neither is
+    /// written by a tokenizer, and an error of the typed read is ignored by `load_dir`.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn added_tokens_are_read_differently_only_from_documents_no_tokenizer_writes() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("tokenizer.json");
+        let both = |text: &str| {
+            fs::write(&path, text).unwrap();
+            let mut typed = HashMap::new();
+            let typed_ok = ingest_added_tokens_from_tokenizer_json(&path, &mut typed).is_ok();
+            let mut value = HashMap::new();
+            let value_ok = serde_json::from_str::<serde_json::Value>(text)
+                .map(|root| extract_added_tokens(&root, &mut value))
+                .is_ok();
+            (typed_ok, typed, value_ok, value)
+        };
+        // the key twice: the value keeps the last one, the typed read fails and adds nothing
+        let (typed_ok, typed, value_ok, value) = both(
+            r#"{"added_tokens":[{"id":1,"content":"a"}],"added_tokens":[{"id":2,"content":"b"}]}"#,
+        );
+        assert!(!typed_ok && typed.is_empty());
+        assert!(value_ok && value == HashMap::from([("b".to_owned(), 2)]));
+        // a number that is not an `f64` outside `added_tokens`: the value fails, the typed read
+        // skips it
+        let (typed_ok, typed, value_ok, value) =
+            both(r#"{"model":{"x":1e999},"added_tokens":[{"id":1,"content":"a"}]}"#);
+        assert!(typed_ok && typed == HashMap::from([("a".to_owned(), 1)]));
+        assert!(!value_ok && value.is_empty());
     }
 
     fn sharded_safetensors_and_tokenizer_json_load_end_to_end<B: RewriteBackend>() {
