@@ -1454,6 +1454,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the bounds of a load spare, and what notices a block that stops using them: the results
+    /// are the same bit for bit with and without (the test above), so the evidence is what the
+    /// load leaves behind and what it asks of the device. `Qwen3Block::load` of a layer that the
+    /// loader fused and gave the bounds to takes every side entry and reads NOTHING back for the
+    /// check of the fused norm products (`ops::norm_readbacks`); the same file loaded without the
+    /// bounds leaves no side entry to take and reads three tensors back for each of the two checks
+    /// of the layer (the positive control: the count does see the read-backs). A block that took
+    /// the entries and checked the products from the device anyway would pass every other test.
+    #[test]
+    fn a_load_with_bounds_takes_every_side_entry_and_reads_nothing_back() {
+        use crate::{
+            loader::{BOUND_SUFFIX, load_raw_tensors_with},
+            ops::norm_readbacks,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("chime-candle-block-bounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layer.safetensors");
+        candle_core::safetensors::save(&layer_raw("model.layers.0", false, &Device::Cpu), &path)
+            .unwrap();
+        let spec = Some(QuantSpec::new(4, 64));
+        for device in devices() {
+            let on = crate::device::name(&device);
+            // with the bounds: the two norm weights and the scales and biases of the two fused
+            // projections have a side entry, all of them are taken, nothing is read back
+            let options = Qwen3Block::load_options("model.layers", 1);
+            let mut raw = load_raw_tensors_with(&path, &device, &options).unwrap();
+            let entries = raw.keys().filter(|k| k.ends_with(BOUND_SUFFIX)).count();
+            assert_eq!(
+                entries,
+                6,
+                "{on}: the loader gave the bounds: {:?}",
+                raw.keys()
+            );
+            let before = norm_readbacks();
+            Qwen3Block::load(&mut raw, "model.layers.0", CFG, spec).unwrap();
+            assert_eq!(
+                norm_readbacks(),
+                before,
+                "{on}: a load with the bounds read tensors back for the norm check"
+            );
+            assert!(raw.is_empty(), "{on}: side entries left: {:?}", raw.keys());
+            // the same file without the bounds: no side entry, and every check reads back
+            let options = Qwen3Block::fusion_options("model.layers", 1);
+            let mut raw = load_raw_tensors_with(&path, &device, &options).unwrap();
+            assert_eq!(raw.keys().filter(|k| k.ends_with(BOUND_SUFFIX)).count(), 0);
+            let before = norm_readbacks();
+            Qwen3Block::load(&mut raw, "model.layers.0", CFG, spec).unwrap();
+            assert_eq!(
+                norm_readbacks() - before,
+                6,
+                "{on}: scales, biases and norm weight, for the QKV and for the gate/up check"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every combination of the fused ops gives the result of the composed block (the
     /// `FusionPolicy` is the only difference), within the tolerance of the reference comparison,
     /// with 1 to 18 rows (kernels on Metal for the sizes they cover).

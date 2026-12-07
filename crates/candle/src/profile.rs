@@ -349,12 +349,83 @@ fn report(label: &str, records: &[Record]) -> String {
     out
 }
 
+/// One row of a printed table: the phase (without its indentation) and the threads that ran it.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseRow {
+    /// The name of the phase (the last name of its path).
+    pub phase: String,
+    /// The names of the threads that ran spans of it.
+    pub threads: Vec<String>,
+}
+
+/// The rows of the tables that profiled loads printed (`CHIME_CANDLE_LOAD_PROFILE`), read back from
+/// their text: tests that pin what an engine's load does (reads on the threads of the loader, the
+/// bounds of the norm check, no fusion left to the layers) run the load in a child process and read
+/// the table from its stderr. The lines that are not a row (the title, the header) are skipped.
+#[doc(hidden)]
+#[must_use]
+pub fn parse_tables(text: &str) -> Vec<PhaseRow> {
+    text.lines()
+        .filter_map(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            // start ms, wall ms, sum ms, n, then the phase (and the bytes, which a row may have),
+            // and the threads last
+            let numbers = tokens.iter().take(3).all(|t| t.parse::<f64>().is_ok());
+            if tokens.len() < 6 || !numbers || tokens[3].parse::<usize>().is_err() {
+                return None;
+            }
+            Some(PhaseRow {
+                phase: tokens[4].to_string(),
+                threads: tokens[tokens.len() - 1]
+                    .split(',')
+                    .map(str::to_string)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// The rows that `parse_tables` reads are the rows that `report` wrote: phases at every depth,
+    /// with and without bytes, on one thread and on several.
+    #[test]
+    fn a_printed_table_is_read_back_row_by_row() {
+        let at = |path: &str, thread: &str, bytes: u64| Record {
+            path: path.to_string(),
+            thread: thread.to_string(),
+            start: Duration::from_millis(1),
+            elapsed: Duration::from_millis(2),
+            bytes,
+        };
+        let records = vec![
+            at("voice load", "main", 0),
+            at("voice load/weights", "main", 0),
+            at("voice load/weights/read", "chime-candle-load-1", 1_000_000),
+            at("voice load/weights/read", "chime-candle-load-2", 1_000_000),
+            at("voice load/weights/read", "main", 1_000_000),
+            at("voice load/weights/bounds", "main", 0),
+        ];
+        let rows = parse_tables(&report("voice load", &records));
+        let row = |phase: &str| rows.iter().find(|r| r.phase == phase).unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            row("voice").threads,
+            ["main"],
+            "(the title is no row: `load`)"
+        );
+        let mut read = row("read").threads.clone();
+        read.sort();
+        assert_eq!(read, ["chime-candle-load-1", "chime-candle-load-2", "main"]);
+        assert_eq!(row("bounds").threads, ["main"]);
+        assert!(rows.iter().all(|r| r.phase != "weights/read"));
+    }
 
     /// The profile is process-wide state: these tests run one after the other.
     static SERIAL: Mutex<()> = Mutex::new(());

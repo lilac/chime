@@ -545,6 +545,7 @@ pub fn norm_product_is_safe(norm_weight: &Tensor, linear: &Linear) -> Result<boo
     };
     // the largest magnitude of the values of `t`; a value that is not finite makes it infinite
     let largest = |t: &Tensor| -> Result<f64> {
+        NORM_READBACKS.set(NORM_READBACKS.get() + 1);
         let values = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
         Ok(if values.iter().all(|v| v.is_finite()) {
             values
@@ -560,6 +561,24 @@ pub fn norm_product_is_safe(norm_weight: &Tensor, linear: &Linear) -> Result<boo
         w.bits(),
         largest(norm_weight)?,
     ))
+}
+
+thread_local! {
+    static NORM_READBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tensors [`norm_product_is_safe`] has read back from the device **on the calling
+/// thread** since it started (per thread, like [`fused_calls`], so that what a test counts is the
+/// load that it runs and not another test's). A load that knew the bounds of the norm weights and
+/// of the quantization parameters (`LoadOptions::with_bounds`: computed from the bytes that were
+/// read) asks the device for none; one that did not reads three tensors for each of the two checks
+/// of a layer (the scales, the biases and the norm weight: 60 ms for the 28 layers of the 0.6B
+/// voice decoder). The verdicts are the same either way, so this count is what notices a load that
+/// stopped using what the loader computed.
+#[doc(hidden)]
+#[must_use]
+pub fn norm_readbacks() -> usize {
+    NORM_READBACKS.get()
 }
 
 /// [`norm_product_is_safe`] from the largest magnitudes of the scales and of the biases of a
