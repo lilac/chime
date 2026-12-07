@@ -85,7 +85,7 @@ pub(super) fn verify_loop<D: SpeculativeDrafter<Tensor>>(
     cancel: Option<PreviewCancel<'_>>,
 ) -> Result<SpecVerifyOutcome, VoiceError> {
     while out_ids.len() < total_cap {
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+        if super::decoder::cancelled(cancel) {
             return Ok(SpecVerifyOutcome::cancelled(next_tok, false));
         }
         if dec.is_eos(next_tok) {

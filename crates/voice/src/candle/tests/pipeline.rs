@@ -28,15 +28,21 @@
 )]
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+// (only the tests that count the dispatches of a GPU use it)
+#[cfg(target_vendor = "apple")]
+use chime_candle::ops::FusionPolicy;
 use chime_candle::{
     device::{DType, Device, Tensor, select},
     loader::RawTensors,
     ops::{
-        FusionPolicy, OneRowOps,
+        OneRowOps,
         fused_attention::{self, DecodeSwitch, scoped_decode_switch},
     },
     quant::AffineQTensor,
@@ -49,7 +55,7 @@ use super::{
         asr::CandleAsrDevice,
         audio_lora::OverlayMap,
         decoder::{Decoded, Decoder},
-        one_row,
+        one_row, poll_hook,
     },
     fixtures::{
         Pack, asr_json, clip_prompt, device_name, fixtures, load_device, serial, speech_clips,
@@ -528,6 +534,113 @@ fn a_raised_flag_cancels_the_loop_that_runs_ahead_within_a_few_tokens() {
     }
 }
 
+/// What the three loops answer when the flag is raised at poll number `at` (`None`: never) of the
+/// decode, and how many polls each of them made.
+fn three_cancelled(
+    dec: &Decoder,
+    x: &Tensor,
+    draft: &[i32],
+    max_tokens: usize,
+    at: Option<usize>,
+) -> ([Decoded; 3], [usize; 3]) {
+    let run = |decode: &dyn Fn(Option<PreviewCancel<'_>>) -> Decoded| {
+        let generation = Arc::new(AtomicU64::new(1));
+        let _hook = poll_hook::install(at, &generation);
+        let out = decode(Some(PreviewCancel::new(&generation, 1)));
+        (out, poll_hook::polls())
+    };
+    let (reference, p0) = run(&|cancel| {
+        dec.decode_synchronous(x, &[], draft, max_tokens, cancel)
+            .unwrap()
+    });
+    dec.set_pipelined(false);
+    let (plain, p1) = run(&|cancel| dec.decode(x, &[], draft, max_tokens, cancel).unwrap());
+    dec.set_pipelined(true);
+    let (ahead, p2) = run(&|cancel| dec.decode(x, &[], draft, max_tokens, cancel).unwrap());
+    ([reference, plain, ahead], [p0, p1, p2])
+}
+
+/// The flag raised before EVERY poll of one decode (the poll counter of `poll_hook`, so
+/// that the step index is chosen and not the time at which a sleeping thread wakes up): the
+/// sequential loop, the loop that reads every token before it encodes the next step and the loop
+/// that runs a step ahead make the same polls, answer the same (cancelled with no ids when the
+/// flag came before the end of the decode, the whole decode when it came after), and the next
+/// decode on the arena that the cancelled one left is the uncancelled one.
+fn sweep_the_polls(what: &str, dec: &Decoder, x: &Tensor, draft: &[i32], max_tokens: usize) {
+    let (full, polls) = three_cancelled(dec, x, draft, max_tokens, None);
+    same(&format!("{what}: no flag"), &full);
+    assert_eq!(polls[0], polls[1], "{what}: polls of the loops {polls:?}");
+    assert_eq!(polls[1], polls[2], "{what}: polls of the loops {polls:?}");
+    let total = polls[0];
+    assert!(total >= 2, "{what}: only {total} polls");
+    for at in 0..=total + 1 {
+        let (got, made) = three_cancelled(dec, x, draft, max_tokens, Some(at));
+        let label = format!("{what}: flag before poll {at} of {total}");
+        same(&label, &got);
+        if at < total {
+            assert!(got[2].cancelled && got[2].ids.is_empty(), "{label}");
+            assert_eq!(made, [at + 1; 3], "{label}: polls made");
+        } else {
+            assert!(!got[2].cancelled, "{label}: the decode was over");
+            assert_eq!(got[2].ids, full[0].ids, "{label}");
+            assert_eq!(made, polls, "{label}: polls made");
+        }
+        let after = dec.decode(x, &[], draft, max_tokens, None).unwrap();
+        assert_eq!(after.ids, full[0].ids, "{label}: the decode after it");
+        assert_eq!(
+            after.hit_loop, full[0].hit_loop,
+            "{label}: the decode after it"
+        );
+    }
+}
+
+#[test]
+fn a_flag_raised_before_every_poll_cancels_all_three_loops_alike() {
+    let Some(device) = gpu() else {
+        return;
+    };
+    let _serial = serial();
+    for seed in healthy_seeds(&device).into_iter().take(2) {
+        let dec = decoder(seed, &[NO_EOS], &device);
+        let x = prompt(seed, 6, &dec, &device);
+        let free = dec.decode_synchronous(&x, &[], &[], 24, None).unwrap();
+        sweep_the_polls(&format!("seed {seed}"), &dec, &x, &[], 10);
+        // the verification loop (its own polls) hands off to the plain loop
+        sweep_the_polls(
+            &format!("seed {seed}, drafted"),
+            &dec,
+            &x,
+            &free.ids[..6],
+            10,
+        );
+        // an end of sequence at the fourth distinct token
+        let k = (3..free.ids.len())
+            .find(|&k| !free.ids[..k].contains(&free.ids[k]))
+            .unwrap();
+        let ending = decoder(seed, &[free.ids[k]], &device);
+        sweep_the_polls(&format!("seed {seed}, eos at {k}"), &ending, &x, &[], 30);
+    }
+    // a repetition loop that the guard trims
+    let (seed, dec) = (0..80)
+        .map(|seed| (seed, decoder(seed, &[NO_EOS], &device)))
+        .find(|(seed, dec)| {
+            let x = prompt(*seed, 5, dec, &device);
+            dec.decode_synchronous(&x, &[], &[], 200, None)
+                .unwrap()
+                .hit_loop
+        })
+        .expect("a tiny model that loops");
+    let x = prompt(seed, 5, &dec, &device);
+    sweep_the_polls(
+        &format!("seed {seed}, a repetition loop"),
+        &dec,
+        &x,
+        &[],
+        200,
+    );
+    dec.set_pipelined(true);
+}
+
 #[test]
 fn a_decode_that_is_cancelled_before_it_starts_launches_nothing_and_the_pool_is_fine() {
     let Some(device) = gpu() else {
@@ -981,7 +1094,8 @@ fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
 /// The final norm and the head of a decode step are one dispatch when the switch of the head
 /// says so, by itself (`CHIME_CANDLE_ONE_ROW=gate_up,head` leaves the input norm + QKV product of
 /// the layers composed), and two when it does not: the switch of the head is not the one of the
-/// norm + QKV product.
+/// norm + QKV product. The policies are explicit (`FusionPolicy::all()`, not `default()`, which
+/// reads `CHIME_CANDLE_FUSION`): the test holds whatever the environment says.
 #[cfg(target_vendor = "apple")]
 #[test]
 fn the_switch_of_the_head_fuses_the_head_by_itself() {
@@ -998,7 +1112,7 @@ fn the_switch_of_the_head_fuses_the_head_by_itself() {
             &mut OverlayMap::new(),
             &config(&[NO_EOS]),
             &device,
-            FusionPolicy::default().with_one_row(true),
+            FusionPolicy::all().with_one_row(true),
         )
         .unwrap()
     };
@@ -1009,7 +1123,7 @@ fn the_switch_of_the_head_fuses_the_head_by_itself() {
         .to_dtype(dec.dtype())
         .unwrap();
     let mut count = |ops: OneRowOps| {
-        dec.set_fusion(FusionPolicy::default().with_one_row_ops(ops));
+        dec.set_fusion(FusionPolicy::all().with_one_row_ops(ops));
         let _ = dec.argmax_last_device(&h).unwrap(); // the pipelines exist from here on
         let before = encoders(&device);
         let _ = dec.argmax_last_device(&h).unwrap();

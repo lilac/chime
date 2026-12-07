@@ -23,6 +23,8 @@ mod decoder;
 mod eagle;
 mod one_row;
 #[cfg(test)]
+mod poll_hook;
+#[cfg(test)]
 mod probe;
 mod spec;
 mod stream;

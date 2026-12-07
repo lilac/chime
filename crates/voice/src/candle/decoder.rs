@@ -980,7 +980,7 @@ impl Decoder {
         max_tokens: usize,
         cancel: Option<PreviewCancel<'_>>,
     ) -> Result<Decoded, VoiceError> {
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+        if cancelled(cancel) {
             return Ok(Decoded::cancelled());
         }
         let (_, prompt_len, _) = x.dims3().map_err(|e| backend_err("prompt embeddings", e))?;
@@ -1104,7 +1104,7 @@ impl Decoder {
         // Step 0: `first` is known to the host, so the decisions come first (a decode that ends
         // here, an empty transcript for instance, costs no step) and the step is launched from an
         // uploaded id.
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+        if cancelled(cancel) {
             tail.cancelled = true;
             return Ok(tail);
         }
@@ -1158,7 +1158,7 @@ impl Decoder {
                     break;
                 }
             };
-            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            if cancelled(cancel) {
                 tail.cancelled = true;
                 break;
             }
@@ -1228,7 +1228,7 @@ impl Decoder {
         max_tokens: usize,
         cancel: Option<PreviewCancel<'_>>,
     ) -> Result<Decoded, VoiceError> {
-        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+        if cancelled(cancel) {
             return Ok(Decoded::cancelled());
         }
         let (_, prompt_len, _) = x.dims3().map_err(|e| backend_err("prompt embeddings", e))?;
@@ -1267,7 +1267,7 @@ impl Decoder {
 
         let remaining = total_cap.saturating_sub(out_ids.len());
         for step in 0..remaining {
-            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            if cancelled(cancel) {
                 return Ok(Decoded::cancelled());
             }
             if self.is_eos(cur_tok) {
@@ -1299,6 +1299,16 @@ pub(super) struct GreedyTail {
     pub(super) hit_loop: bool,
     /// `PreviewCancel` fired.
     pub(super) cancelled: bool,
+}
+
+/// Whether the decode was cancelled: the flag of `cancel`, looked at once per token by every loop
+/// (and once per round of the verification loop of `spec.rs`). In the tests a hook can raise the
+/// flag at a chosen poll (`poll_hook`), so that a cancellation is tested at every step index of a
+/// decode and not at the moment when a sleeping thread happens to wake up.
+pub(super) fn cancelled(cancel: Option<PreviewCancel<'_>>) -> bool {
+    #[cfg(test)]
+    super::poll_hook::before_poll();
+    cancel.is_some_and(PreviewCancel::is_cancelled)
 }
 
 /// A step that has been committed to the device (see [`Decoder::launch`]).
