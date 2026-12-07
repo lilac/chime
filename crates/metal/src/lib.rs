@@ -3,6 +3,7 @@
 //! Isolates the minimal `objc2-metal` `unsafe` FFI boundary in one crate so all higher-level
 //! Chime crates remain `#![forbid(unsafe_code)]`.
 
+pub mod asr;
 pub mod buffer;
 pub mod context;
 pub mod error;
@@ -12,7 +13,13 @@ pub mod lora;
 pub mod model;
 pub mod qwen3;
 
+pub use half::f16;
+
 pub use crate::{
+    asr::{
+        AsrAudioConfig, AsrQuantConfig, AsrTextConfig, AsrVoiceConfig, MetalAsrAudioCache,
+        MetalQwen3Asr, asr_feat_out_len,
+    },
     buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
     context::{CommandBatch, ComputePipeline, MetalContext},
     error::{MetalError, Result},

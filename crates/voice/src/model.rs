@@ -7,9 +7,13 @@ use std::{
     collections::HashMap,
     fs,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
+use chime_metal::{MetalAsrAudioCache, MetalQwen3Asr};
 use chime_mlx::{
     ChunkedKvCache as KvCache, EagleBackboneShape, EagleDraftHead, EagleKvState, Embedding, Linear,
     LoraOverlay, QuantConfig, configure_metallib, eval_batch, take_tensor,
@@ -492,6 +496,7 @@ pub struct StreamCache {
     cached_full_windows: usize,
     cached_mel_max: f32,
     cached_window_feats: Option<Array>,
+    metal_audio_cache: MetalAsrAudioCache,
     last_system_prompt: String,
     prev_out_ids: Vec<i32>,
     stable_prefix_ids: Vec<i32>,
@@ -512,6 +517,7 @@ impl StreamCache {
         self.cached_full_windows = 0;
         self.cached_mel_max = 0.0;
         self.cached_window_feats = None;
+        self.metal_audio_cache.reset();
         self.last_system_prompt.clear();
         self.prev_out_ids.clear();
         self.stable_prefix_ids.clear();
@@ -525,17 +531,13 @@ impl StreamCache {
         self.cached_full_windows = 0;
         self.cached_mel_max = 0.0;
         self.cached_window_feats = None;
+        self.metal_audio_cache.reset();
         self.stable_prefix_ids.clear();
     }
 }
 
-/// Complete on-device MLX `Qwen3-ASR-0.6B` engine (Mel + `AuT` Encoder + Qwen3 Decoder +
-/// Tokenizer).
 #[derive(Debug)]
-pub struct Qwen3AsrEngine {
-    cfg: VoiceModelConfig,
-    mel: WhisperMelExtractor,
-    tokenizer: Qwen3Tokenizer,
+struct MlxAsrInner {
     conv_w: [Array; 3],
     conv_b: [Array; 3],
     conv_out: LinearWeight,
@@ -549,6 +551,56 @@ pub struct Qwen3AsrEngine {
     decoder_layers: Vec<DecoderLayer>,
     final_norm: Array,
     eagle: Option<EagleDraftHead>,
+}
+
+#[derive(Debug)]
+enum AsrBackend {
+    NativeMetal(Box<Mutex<MetalQwen3Asr>>),
+    Mlx(Box<MlxAsrInner>),
+}
+
+/// Default max KV length for native Metal 3.1 `Qwen3-ASR` (`~16s` audio `208` tok + prompt +
+/// decoded output, generous safety margin for up to `30s` rolling windows).
+const METAL_ASR_MAX_KV_SLOTS: usize = 2048;
+
+fn should_use_native_metal_asr(cfg: &VoiceModelConfig, dir: &Path) -> bool {
+    if std::env::var("CHIME_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("mlx")) {
+        return false;
+    }
+    let q = &cfg.quantization;
+    if q.group_size != 64
+        || !matches!(q.audio_bits, 4 | 8)
+        || !matches!(q.embed_bits, 4 | 6 | 8)
+        || !matches!(q.decoder_bits, 3 | 4 | 8)
+    {
+        return false;
+    }
+    // Keep legacy MLX fallback if an optional EAGLE draft head is explicitly mounted.
+    let has_eagle = [
+        dir.join("eagle_draft_q4.safetensors"),
+        dir.join("eagle_draft_fp16.safetensors"),
+        dir.join("eagle_draft.safetensors"),
+    ]
+    .iter()
+    .any(|p| p.is_file());
+    !has_eagle
+}
+
+fn ids_to_u32(ids: &[i32]) -> Vec<u32> {
+    ids.iter()
+        .map(|&id| u32::try_from(id).unwrap_or(0))
+        .collect()
+}
+
+/// Complete on-device Apple Silicon `Qwen3-ASR` engine (pure-Rust Mel + `AuT` Encoder + Qwen3
+/// Decoder + Tokenizer), running natively on AOT Metal 3.1 (`clade:RFC-67` Stage 3B) by default
+/// with `CHIME_BACKEND=mlx` fallback.
+#[derive(Debug)]
+pub struct Qwen3AsrEngine {
+    cfg: VoiceModelConfig,
+    mel: WhisperMelExtractor,
+    tokenizer: Qwen3Tokenizer,
+    backend: AsrBackend,
     active_lora_count: usize,
     model_version: String,
     /// `(language_id, zh_id, none_id, asr_tag_id)` whitelist for normalizing Pass 1 Token 1
@@ -561,16 +613,16 @@ pub struct Qwen3AsrEngine {
 }
 
 impl Qwen3AsrEngine {
-    /// Loads a quantized Chime `Qwen3-ASR-0.6B` voice pack directory into Metal GPU memory.
+    /// Loads a quantized Chime `Qwen3-ASR` voice pack directory into Metal GPU memory.
+    ///
+    /// Uses the zero-MLX native Metal 3.1 runtime (`chime-metal`) by default unless
+    /// `CHIME_BACKEND=mlx` is explicitly set.
     ///
     /// # Errors
     ///
-    /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on MLX.
+    /// Returns [`VoiceError`] if required files are missing, corrupted, or fail to load on Metal.
     #[allow(clippy::too_many_lines)]
     pub fn load_from_dir(dir: &Path) -> Result<Self, VoiceError> {
-        configure_metallib(dir);
-        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
-
         let cfg_path = dir.join("voice_config.json");
         let cfg_raw = fs::read_to_string(&cfg_path).map_err(|e| {
             VoiceError::InvalidPack(format!("cannot read {}: {e}", cfg_path.display()))
@@ -588,6 +640,34 @@ impl Qwen3AsrEngine {
 
         let mel = WhisperMelExtractor::new()?;
         let tokenizer = Qwen3Tokenizer::from_dir(dir)?;
+        let asr_tag_id = tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
+        let asr_lang_whitelist = match (
+            tokenizer.encode_plain("language").as_slice(),
+            tokenizer.encode_plain(" Chinese").as_slice(),
+            tokenizer.encode_plain(" None").as_slice(),
+        ) {
+            ([lang_id], [zh_id], [none_id]) => Some((*lang_id, *zh_id, *none_id, asr_tag_id)),
+            _ => None,
+        };
+
+        if should_use_native_metal_asr(&cfg, dir) {
+            let metal_asr = MetalQwen3Asr::load_from_dir(dir, METAL_ASR_MAX_KV_SLOTS)?;
+            let lora_names = metal_asr.active_lora_names().to_vec();
+            let active_lora_count = lora_names.len();
+            let model_version = resolve_model_version(dir, &lora_names);
+            return Ok(Self {
+                cfg,
+                mel,
+                tokenizer,
+                backend: AsrBackend::NativeMetal(Box::new(Mutex::new(metal_asr))),
+                active_lora_count,
+                model_version,
+                asr_lang_whitelist,
+            });
+        }
+
+        configure_metallib(dir);
+        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
 
         let mut raw = Array::load_safetensors(&st_path)
             .map_err(|e| VoiceError::Mlx(format!("MLX load_safetensors failed: {e}")))?;
@@ -729,43 +809,67 @@ impl Qwen3AsrEngine {
 
         let eagle = load_optional_eagle_draft(dir, &cfg)?;
 
-        let asr_tag_id = tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
-        let asr_lang_whitelist = match (
-            tokenizer.encode_plain("language").as_slice(),
-            tokenizer.encode_plain(" Chinese").as_slice(),
-            tokenizer.encode_plain(" None").as_slice(),
-        ) {
-            ([lang_id], [zh_id], [none_id]) => Some((*lang_id, *zh_id, *none_id, asr_tag_id)),
-            _ => None,
-        };
-
         Ok(Self {
             cfg,
             mel,
             tokenizer,
-            conv_w,
-            conv_b,
-            conv_out,
-            pos_emb,
-            audio_layers,
-            ln_post_w,
-            ln_post_b,
-            proj1,
-            proj2,
-            embed,
-            decoder_layers,
-            final_norm,
-            eagle,
+            backend: AsrBackend::Mlx(Box::new(MlxAsrInner {
+                conv_w,
+                conv_b,
+                conv_out,
+                pos_emb,
+                audio_layers,
+                ln_post_w,
+                ln_post_b,
+                proj1,
+                proj2,
+                embed,
+                decoder_layers,
+                final_norm,
+                eagle,
+            })),
             active_lora_count,
             model_version,
             asr_lang_whitelist,
         })
     }
 
+    fn mlx(&self) -> Result<&MlxAsrInner, VoiceError> {
+        match &self.backend {
+            AsrBackend::Mlx(inner) => Ok(inner),
+            AsrBackend::NativeMetal(_) => Err(VoiceError::Mlx(
+                "internal error: MLX backend method called on NativeMetal ASR engine".into(),
+            )),
+        }
+    }
+
+    /// Returns `true` when running on the zero-MLX native Metal 3.1 runtime (`chime-metal`).
+    #[must_use]
+    pub const fn is_native_metal(&self) -> bool {
+        matches!(self.backend, AsrBackend::NativeMetal(_))
+    }
+
+    /// Releases transient GPU scratch buffers & KV pool between idle periods.
+    pub fn trim_memory(&self) {
+        match &self.backend {
+            AsrBackend::NativeMetal(m) => {
+                if let Ok(mut guard) = m.lock() {
+                    guard.trim_memory();
+                }
+            }
+            AsrBackend::Mlx(_) => {
+                let _ = mlx_rs::memory::clear_cache();
+            }
+        }
+    }
+
     /// Returns `true` when an optional 1L/2L `EAGLE-3` speculative draft head is mounted.
     #[must_use]
     pub const fn has_eagle_drafter(&self) -> bool {
-        self.eagle.is_some()
+        match &self.backend {
+            AsrBackend::NativeMetal(_) => false,
+            AsrBackend::Mlx(inner) => inner.eagle.is_some(),
+        }
     }
 
     /// Returns the loaded voice pack version stamp (e.g. `wave9-a8e8d4@fb1977f5`, plus any active
@@ -800,11 +904,36 @@ impl Qwen3AsrEngine {
     /// while the user is speaking their first syllable, eliminating first-utterance cold jitter.
     pub fn warmup(&self) {
         let silence = vec![0.0_f32; 3200]; // 0.2s
-        if let Ok(mel) = self.mel.extract(&silence)
-            && let Ok(feats) = self.encode_audio(&mel)
-        {
-            let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts("");
-            let _ = self.decode_greedy(&prefix_ids, &feats, &suffix_ids, 2);
+        match &self.backend {
+            AsrBackend::NativeMetal(m) => {
+                let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(&silence);
+                if feat_len > 0
+                    && let Ok(mut guard) = m.lock()
+                    && let Ok((feats, seq_len)) =
+                        guard.encode_audio_f32(&mel_f32, feat_len, mel_max, None)
+                {
+                    let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts("");
+                    let p_u32 = ids_to_u32(&prefix_ids);
+                    let s_u32 = ids_to_u32(&suffix_ids);
+                    let _ = guard.prefill_prompt_and_audio(
+                        &p_u32,
+                        &feats,
+                        seq_len,
+                        &s_u32,
+                        &[],
+                        &[],
+                        false,
+                    );
+                }
+            }
+            AsrBackend::Mlx(_) => {
+                if let Ok(mel) = self.mel.extract(&silence)
+                    && let Ok(feats) = self.encode_audio(&mel)
+                {
+                    let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts("");
+                    let _ = self.decode_greedy(&prefix_ids, &feats, &suffix_ids, 2);
+                }
+            }
         }
         if self.supports_deliver_mode() {
             // Pre-compile the fixed `L = 8` (`qmv` warp-aligned) Prompt-Lookup Speculative
@@ -831,25 +960,75 @@ impl Qwen3AsrEngine {
         if !has_speech_energy(pcm_16k) {
             return Ok(String::new());
         }
-        let mel = self.mel.extract(pcm_16k)?;
-        let audio_feats = self.encode_audio(&mel)?;
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
-        let (mut out_ids, mut hit_loop) =
-            self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
-        let raw_check = self.tokenizer.decode_raw(&out_ids);
-        let (_, text_check) = parse_asr_output(&raw_check);
-        if !system_prompt.is_empty()
-            && (is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
-                || is_pass1_prompt_echo(&text_check, system_prompt))
-        {
-            let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
-            let (retry_ids, retry_loop) =
-                self.decode_greedy(&empty_prefix, &audio_feats, &empty_suffix, max_tokens)?;
-            out_ids = retry_ids;
-            hit_loop = retry_loop;
-        }
-        let _ = hit_loop;
+        let (mut out_ids, mut hit_loop) = match &self.backend {
+            AsrBackend::NativeMetal(m) => {
+                let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(pcm_16k);
+                let mut guard = m
+                    .lock()
+                    .map_err(|_| VoiceError::Mlx("native Metal ASR mutex poisoned".into()))?;
+                let (audio_feats, audio_len) =
+                    guard.encode_audio_f32(&mel_f32, feat_len, mel_max, None)?;
+                let (mut ids, _lps, mut lp_hit, _) = self.decode_metal_with_prefix_inner(
+                    &mut guard,
+                    &prefix_ids,
+                    &audio_feats,
+                    audio_len,
+                    &suffix_ids,
+                    &[],
+                    &[],
+                    max_tokens,
+                    None,
+                    false,
+                    None,
+                )?;
+                let raw_check = self.tokenizer.decode_raw(&ids);
+                let (_, text_check) = parse_asr_output(&raw_check);
+                if !system_prompt.is_empty()
+                    && (is_suspicious_asr_output(&ids, lp_hit, asr_tag_id, pcm_16k.len())
+                        || is_pass1_prompt_echo(&text_check, system_prompt))
+                {
+                    let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
+                    let (retry_ids, _, retry_loop, _) = self.decode_metal_with_prefix_inner(
+                        &mut guard,
+                        &empty_prefix,
+                        &audio_feats,
+                        audio_len,
+                        &empty_suffix,
+                        &[],
+                        &[],
+                        max_tokens,
+                        None,
+                        false,
+                        None,
+                    )?;
+                    ids = retry_ids;
+                    lp_hit = retry_loop;
+                }
+                (ids, lp_hit)
+            }
+            AsrBackend::Mlx(_) => {
+                let mel = self.mel.extract(pcm_16k)?;
+                let audio_feats = self.encode_audio(&mel)?;
+                let (mut ids, mut lp_hit) =
+                    self.decode_greedy(&prefix_ids, &audio_feats, &suffix_ids, max_tokens)?;
+                let raw_check = self.tokenizer.decode_raw(&ids);
+                let (_, text_check) = parse_asr_output(&raw_check);
+                if !system_prompt.is_empty()
+                    && (is_suspicious_asr_output(&ids, lp_hit, asr_tag_id, pcm_16k.len())
+                        || is_pass1_prompt_echo(&text_check, system_prompt))
+                {
+                    let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
+                    let (retry_ids, retry_loop) =
+                        self.decode_greedy(&empty_prefix, &audio_feats, &empty_suffix, max_tokens)?;
+                    ids = retry_ids;
+                    lp_hit = retry_loop;
+                }
+                (ids, lp_hit)
+            }
+        };
+        let _ = (&mut out_ids, &mut hit_loop);
         let raw = self.tokenizer.decode_raw(&out_ids);
         let (_lang, text) = parse_asr_output(&raw);
         Ok(text)
@@ -903,22 +1082,44 @@ impl Qwen3AsrEngine {
         let prompt_ids = self
             .tokenizer
             .build_chat_prompt_ids(system_prompt, user_text);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
-        let p_emb = self.embed.lookup_ids(&p_arr)?;
-        let cs = p_emb.shape();
-        let x = p_emb
-            .reshape(&[1, cs[0], cs[1]])
-            .map_err(|e| VoiceError::Mlx(format!("deliver prompt reshape failed: {e}")))?;
-        let (out_ids, _hit_loop) = if speculative {
-            let draft_ids = self.tokenizer.encode_plain(user_text);
-            let prev_ids = system_prompt
-                .lines()
-                .find_map(|ln| ln.strip_prefix("prev:"))
-                .map_or_default(|p| self.tokenizer.encode_plain(p.trim()));
-            self.decode_speculative_from_embeds(&x, &prev_ids, &draft_ids, max_tokens)?
-        } else {
-            self.decode_greedy_from_embeds(&x, &[], max_tokens)?
+        let (out_ids, _hit_loop) = match &self.backend {
+            AsrBackend::NativeMetal(m) => {
+                let mut guard = m
+                    .lock()
+                    .map_err(|_| VoiceError::Mlx("native Metal ASR mutex poisoned".into()))?;
+                let p_u32 = ids_to_u32(&prompt_ids);
+                if speculative {
+                    let draft_ids = self.tokenizer.encode_plain(user_text);
+                    let prev_ids = system_prompt
+                        .lines()
+                        .find_map(|ln| ln.strip_prefix("prev:"))
+                        .map_or_default(|p| self.tokenizer.encode_plain(p.trim()));
+                    self.decode_metal_speculative_text(
+                        &mut guard, &p_u32, &prev_ids, &draft_ids, max_tokens,
+                    )?
+                } else {
+                    self.decode_metal_greedy_text(&mut guard, &p_u32, max_tokens)?
+                }
+            }
+            AsrBackend::Mlx(mlx) => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let p_arr = Array::from_slice(&prompt_ids, &[prompt_ids.len() as i32]);
+                let p_emb = mlx.embed.lookup_ids(&p_arr)?;
+                let cs = p_emb.shape();
+                let x = p_emb
+                    .reshape(&[1, cs[0], cs[1]])
+                    .map_err(|e| VoiceError::Mlx(format!("deliver prompt reshape failed: {e}")))?;
+                if speculative {
+                    let draft_ids = self.tokenizer.encode_plain(user_text);
+                    let prev_ids = system_prompt
+                        .lines()
+                        .find_map(|ln| ln.strip_prefix("prev:"))
+                        .map_or_default(|p| self.tokenizer.encode_plain(p.trim()));
+                    self.decode_speculative_from_embeds(&x, &prev_ids, &draft_ids, max_tokens)?
+                } else {
+                    self.decode_greedy_from_embeds(&x, &[], max_tokens)?
+                }
+            }
         };
         Ok(self.tokenizer.decode_raw(&out_ids).trim().to_string())
     }
@@ -1024,6 +1225,180 @@ impl Qwen3AsrEngine {
         if cache.last_system_prompt != system_prompt {
             cache.reset();
             system_prompt.clone_into(&mut cache.last_system_prompt);
+        }
+
+        if let AsrBackend::NativeMetal(m) = &self.backend {
+            let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(pcm_16k);
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok(None);
+            }
+            let mut guard = m
+                .lock()
+                .map_err(|_| VoiceError::Mlx("native Metal ASR mutex poisoned".into()))?;
+            let (audio_feats, audio_len) = guard.encode_audio_f32(
+                &mel_f32,
+                feat_len,
+                mel_max,
+                Some(&mut cache.metal_audio_cache),
+            )?;
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok(None);
+            }
+            let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
+            let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
+
+            let trie_owned = if is_final && !hotword_terms.is_empty() {
+                let t = HotwordBiasTrie::build(
+                    hotword_terms,
+                    &self.tokenizer,
+                    HotwordTrieConfig::default(),
+                );
+                (!t.is_empty()).then_some(t)
+            } else {
+                None
+            };
+            let hotword_trie = trie_owned.as_ref();
+
+            let forced_len = if is_final {
+                0
+            } else {
+                cache.stable_prefix_ids.len()
+            };
+            let had_forced_prefix = forced_len > 0;
+            let forced_prefix = &cache.stable_prefix_ids[..forced_len];
+            let decode_budget = max_tokens.saturating_sub(forced_prefix.len()).max(24);
+            let verify_draft: &[i32] = if is_final && !cache.prev_out_ids.is_empty() {
+                &cache.prev_out_ids
+            } else if !is_final && cache.prev_out_ids.len() > forced_len + 1 {
+                let tail_end = cache.prev_out_ids.len().saturating_sub(1);
+                &cache.prev_out_ids[forced_len..tail_end]
+            } else {
+                &[]
+            };
+
+            let (mut out_ids, mut out_lps, mut hit_loop, cancelled) = self
+                .decode_metal_with_prefix_inner(
+                    &mut guard,
+                    &prefix_ids,
+                    &audio_feats,
+                    audio_len,
+                    &suffix_ids,
+                    forced_prefix,
+                    verify_draft,
+                    decode_budget,
+                    cancel,
+                    is_final,
+                    hotword_trie,
+                )?;
+            if cancelled {
+                return Ok(None);
+            }
+            let is_echo = |ids: &[i32]| -> bool {
+                if system_prompt.is_empty() {
+                    return false;
+                }
+                let raw = self.tokenizer.decode_raw(ids);
+                let (_, txt) = parse_asr_output(&raw);
+                is_pass1_prompt_echo(&txt, system_prompt)
+            };
+            let mut suspicious =
+                is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+                    || is_echo(&out_ids);
+
+            if suspicious && had_forced_prefix {
+                cache.stable_prefix_ids.clear();
+                cache.prev_out_ids.clear();
+                let (r_ids, r_lps, r_loop, r_cancelled) = self.decode_metal_with_prefix_inner(
+                    &mut guard,
+                    &prefix_ids,
+                    &audio_feats,
+                    audio_len,
+                    &suffix_ids,
+                    &[],
+                    &[],
+                    max_tokens,
+                    cancel,
+                    is_final,
+                    hotword_trie,
+                )?;
+                if r_cancelled {
+                    return Ok(None);
+                }
+                out_ids = r_ids;
+                out_lps = r_lps;
+                hit_loop = r_loop;
+                suspicious =
+                    is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len())
+                        || is_echo(&out_ids);
+            }
+
+            if suspicious && (!system_prompt.is_empty() || hotword_trie.is_some()) {
+                cache.stable_prefix_ids.clear();
+                cache.prev_out_ids.clear();
+                let (empty_prefix, empty_suffix) = self.tokenizer.build_asr_prompt_parts("");
+                let (r_ids, r_lps, r_loop, r_cancelled) = self.decode_metal_with_prefix_inner(
+                    &mut guard,
+                    &empty_prefix,
+                    &audio_feats,
+                    audio_len,
+                    &empty_suffix,
+                    &[],
+                    &[],
+                    max_tokens,
+                    cancel,
+                    is_final,
+                    None,
+                )?;
+                if r_cancelled {
+                    return Ok(None);
+                }
+                out_ids = r_ids;
+                out_lps = r_lps;
+                hit_loop = r_loop;
+                suspicious =
+                    is_suspicious_asr_output(&out_ids, hit_loop, asr_tag_id, pcm_16k.len());
+            }
+
+            if is_final {
+                let content_start = out_ids
+                    .iter()
+                    .position(|&id| id == asr_tag_id)
+                    .map_or(0, |pos| pos + 1);
+                let content_lps = if content_start < out_lps.len() {
+                    out_lps[content_start..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                cache.last_confidence = Some(TranscriptConfidence::from_logprobs(content_lps));
+            }
+
+            if !is_final {
+                if suspicious {
+                    cache.stable_prefix_ids.clear();
+                    cache.prev_out_ids.clear();
+                } else {
+                    const MIN_STABLE_LOCK_SAMPLES: usize = 16_000;
+                    if pcm_16k.len() >= MIN_STABLE_LOCK_SAMPLES {
+                        let lcp = longest_common_prefix(&cache.prev_out_ids, &out_ids);
+                        if let Some(tag_pos) =
+                            out_ids[..lcp].iter().position(|&id| id == asr_tag_id)
+                        {
+                            const TAIL_SAFETY_MARGIN: usize = 6;
+                            let candidate_stable = lcp.saturating_sub(TAIL_SAFETY_MARGIN);
+                            if candidate_stable > cache.stable_prefix_ids.len()
+                                && candidate_stable > tag_pos + 1
+                            {
+                                cache.stable_prefix_ids = out_ids[..candidate_stable].to_vec();
+                            }
+                        }
+                    }
+                    cache.prev_out_ids.clone_from(&out_ids);
+                }
+            }
+
+            let raw = self.tokenizer.decode_raw(&out_ids);
+            let (_lang, text) = parse_asr_output(&raw);
+            return Ok(Some(text));
         }
 
         let (mel, mel_max) = self.mel.extract_with_max(pcm_16k)?;
@@ -1285,8 +1660,9 @@ impl Qwen3AsrEngine {
         #[allow(clippy::cast_precision_loss)]
         let attn_scale = (head_dim_i32 as f32).powf(-0.5);
 
+        let mlx = self.mlx()?;
         let mut h = input.clone();
-        for layer in &self.audio_layers {
+        for layer in &mlx.audio_layers {
             let res = h.clone();
             let hn = layer_norm(&h, Some(&layer.attn_ln_w), Some(&layer.attn_ln_b), 1e-5)
                 .map_err(|e| VoiceError::Mlx(format!("audio attn layernorm failed: {e}")))?;
@@ -1339,11 +1715,11 @@ impl Qwen3AsrEngine {
         let h2d = h
             .reshape(&[batch_i32 * seq_i32, d_model_i32])
             .map_err(|e| VoiceError::Mlx(format!("audio unbatch failed: {e}")))?;
-        let post = layer_norm(&h2d, Some(&self.ln_post_w), Some(&self.ln_post_b), 1e-5)
+        let post = layer_norm(&h2d, Some(&mlx.ln_post_w), Some(&mlx.ln_post_b), 1e-5)
             .map_err(|e| VoiceError::Mlx(format!("audio ln_post failed: {e}")))?;
-        let p1 = gelu(self.proj1.forward(&post)?)
+        let p1 = gelu(mlx.proj1.forward(&post)?)
             .map_err(|e| VoiceError::Mlx(format!("audio proj1 gelu failed: {e}")))?;
-        self.proj2.forward(&p1)
+        mlx.proj2.forward(&p1)
     }
 
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
@@ -1387,9 +1763,10 @@ impl Qwen3AsrEngine {
             .and_then(|a| a.as_dtype(Dtype::Float16))
             .map_err(|e| VoiceError::Mlx(format!("mel reshape/cast failed: {e}")))?;
 
+        let mlx = self.mlx()?;
         for ci in 0..3 {
-            x = conv2d(&x, &self.conv_w[ci], Some((2, 2)), Some((1, 1)), None, None)
-                .and_then(|a| a.add(&self.conv_b[ci]))
+            x = conv2d(&x, &mlx.conv_w[ci], Some((2, 2)), Some((1, 1)), None, None)
+                .and_then(|a| a.add(&mlx.conv_b[ci]))
                 .and_then(|a| gelu(&a))
                 .map_err(|e| VoiceError::Mlx(format!("audio conv2d{} failed: {e}", ci + 1)))?;
         }
@@ -1400,9 +1777,9 @@ impl Qwen3AsrEngine {
             .transpose_axes(&[0, 2, 3, 1])
             .and_then(|a| a.reshape(&[b, t, c * f]))
             .map_err(|e| VoiceError::Mlx(format!("audio conv reshape failed: {e}")))?;
-        x = self.conv_out.forward(&x)?;
+        x = mlx.conv_out.forward(&x)?;
 
-        let pe_slice = self
+        let pe_slice = mlx
             .pos_emb
             .try_index((..t, ..))
             .and_then(|a| a.reshape(&[1, t, a.shape()[1]]))
@@ -1516,13 +1893,14 @@ impl Qwen3AsrEngine {
         collect_logprobs: bool,
         hotword_trie: Option<&HotwordBiasTrie>,
     ) -> Result<(Vec<i32>, Vec<f32>, bool, bool), VoiceError> {
+        let mlx = self.mlx()?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let p_arr = Array::from_slice(prefix_ids, &[prefix_ids.len() as i32]);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let s_arr = Array::from_slice(suffix_ids, &[suffix_ids.len() as i32]);
 
-        let p_emb = self.embed.lookup_ids(&p_arr)?;
-        let s_emb = self.embed.lookup_ids(&s_arr)?;
+        let p_emb = mlx.embed.lookup_ids(&p_arr)?;
+        let s_emb = mlx.embed.lookup_ids(&s_arr)?;
         let af = audio_feats
             .as_dtype(p_emb.dtype())
             .map_err(|e| VoiceError::Mlx(format!("audio_feats cast failed: {e}")))?;
@@ -1532,7 +1910,7 @@ impl Qwen3AsrEngine {
         } else {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let f_arr = Array::from_slice(forced_prefix, &[forced_prefix.len() as i32]);
-            let f_emb = self.embed.lookup_ids(&f_arr)?;
+            let f_emb = mlx.embed.lookup_ids(&f_arr)?;
             concatenate(&[&p_emb, &af, &s_emb, &f_emb], 0)
                 .map_err(|e| VoiceError::Mlx(format!("concat forced prompt embeds failed: {e}")))?
         };
@@ -1583,7 +1961,8 @@ impl Qwen3AsrEngine {
         if cancel.is_some_and(PreviewCancel::is_cancelled) {
             return Ok((Vec::new(), Vec::new(), false, true));
         }
-        let n_layers = self.decoder_layers.len();
+        let mlx = self.mlx()?;
+        let n_layers = mlx.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
@@ -1609,7 +1988,7 @@ impl Qwen3AsrEngine {
 
         // Prefill (including any agreed stable prefix tokens) and obtain token 0 (+ optional
         // logprob).
-        let use_eagle = verify_draft.is_empty() && self.eagle.is_some() && hotword_trie.is_none();
+        let use_eagle = verify_draft.is_empty() && mlx.eagle.is_some() && hotword_trie.is_none();
         let (mut cur_tok, mut cur_lp, prefill_normed_h) = if use_eagle {
             let (tok, normed_h) = self.decoder_prefill_with_hidden(x, &mut caches, &mut offset)?;
             (tok, 0.0_f32, Some(normed_h))
@@ -1660,7 +2039,7 @@ impl Qwen3AsrEngine {
             }
             cur_tok = Array::from_int(outcome.next_tok);
             cur_lp = outcome.next_lp;
-        } else if let (Some(eagle), Some(normed_prefill)) = (self.eagle.as_ref(), prefill_normed_h)
+        } else if let (Some(eagle), Some(normed_prefill)) = (mlx.eagle.as_ref(), prefill_normed_h)
             && out_ids.len() < total_cap
         {
             let next_tok = cur_tok.item_cast::<i32>();
@@ -1749,7 +2128,7 @@ impl Qwen3AsrEngine {
                     Vec::new()
                 };
                 let id_arr = Array::from_slice(&[tid], &[1]);
-                let emb = self.embed.lookup_ids(&id_arr)?;
+                let emb = mlx.embed.lookup_ids(&id_arr)?;
                 let step_in = emb
                     .reshape(&[1, 1, emb.shape()[1]])
                     .map_err(|e| VoiceError::Mlx(format!("decode embed reshape failed: {e}")))?;
@@ -1787,7 +2166,7 @@ impl Qwen3AsrEngine {
                 let id_arr = cur_tok
                     .reshape(&[1])
                     .map_err(|e| VoiceError::Mlx(format!("tok reshape failed: {e}")))?;
-                let emb = self.embed.lookup_ids(&id_arr)?;
+                let emb = mlx.embed.lookup_ids(&id_arr)?;
                 let step_in = emb
                     .reshape(&[1, 1, emb.shape()[1]])
                     .map_err(|e| VoiceError::Mlx(format!("decode embed reshape failed: {e}")))?;
@@ -1827,7 +2206,8 @@ impl Qwen3AsrEngine {
         draft_ids: &[i32],
         max_tokens: usize,
     ) -> Result<(Vec<i32>, bool), VoiceError> {
-        let n_layers = self.decoder_layers.len();
+        let mlx = self.mlx()?;
+        let n_layers = mlx.decoder_layers.len();
         let mut caches: Vec<KvCache> = (0..n_layers).map(|_| KvCache::new()).collect();
         let mut offset: i32 = 0;
 
@@ -1866,10 +2246,11 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<(Vec<i32>, Vec<f32>, Option<Array>), VoiceError> {
+        let mlx = self.mlx()?;
         let step_ids = pack_spec_verify_ids(anchor_tok, spec_draft);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let id_arr = Array::from_slice(&step_ids, &[step_ids.len() as i32]);
-        let emb = self.embed.lookup_ids(&id_arr)?;
+        let emb = mlx.embed.lookup_ids(&id_arr)?;
         let es = emb.shape();
         let step_in = emb
             .reshape(&[1, es[0], es[1]])
@@ -2113,8 +2494,9 @@ impl Qwen3AsrEngine {
         #[allow(clippy::cast_precision_loss)]
         let scale = (head_dim as f32).powf(-0.5);
 
+        let mlx = self.mlx()?;
         let mut h = inp.clone();
-        for (li, layer) in self.decoder_layers.iter().enumerate() {
+        for (li, layer) in mlx.decoder_layers.iter().enumerate() {
             let res = h.clone();
             let hn = rms_norm(&h, Some(&layer.input_ln), eps)
                 .map_err(|e| VoiceError::Mlx(format!("decoder input rms_norm failed: {e}")))?;
@@ -2219,13 +2601,14 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<Array, VoiceError> {
+        let mlx = self.mlx()?;
         let l = inp.shape()[1];
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
         let last_h = h
             .try_index((.., (l - 1)..l, ..))
             .map_err(|e| VoiceError::Mlx(format!("slice last hidden failed: {e}")))?;
-        let normed = rms_norm(&last_h, Some(&self.final_norm), eps)
+        let normed = rms_norm(&last_h, Some(&mlx.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder final norm failed: {e}")))?;
         self.project_argmax_scalar(&normed)
     }
@@ -2236,10 +2619,11 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<(Array, Array), VoiceError> {
+        let mlx = self.mlx()?;
         let l = inp.shape()[1];
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
-        let normed_all = rms_norm(&h, Some(&self.final_norm), eps)
+        let normed_all = rms_norm(&h, Some(&mlx.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder prefill norm failed: {e}")))?;
         let last_normed = normed_all
             .try_index((.., (l - 1)..l, ..))
@@ -2257,13 +2641,14 @@ impl Qwen3AsrEngine {
         offset: &mut i32,
         biases: &[(i32, f32)],
     ) -> Result<(Array, Array), VoiceError> {
+        let mlx = self.mlx()?;
         let l = inp.shape()[1];
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
         let last_h = h
             .try_index((.., (l - 1)..l, ..))
             .map_err(|e| VoiceError::Mlx(format!("slice last hidden failed: {e}")))?;
-        let normed = rms_norm(&last_h, Some(&self.final_norm), eps)
+        let normed = rms_norm(&last_h, Some(&mlx.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder final norm failed: {e}")))?;
         self.project_argmax_with_logprob(&normed, biases)
     }
@@ -2305,7 +2690,8 @@ impl Qwen3AsrEngine {
         normed_last: &Array,
         biases: &[(i32, f32)],
     ) -> Result<(Array, Array), VoiceError> {
-        let raw_logits = self.embed.project_logits(normed_last)?;
+        let mlx = self.mlx()?;
+        let raw_logits = mlx.embed.project_logits(normed_last)?;
         let logits = if biases.is_empty() {
             raw_logits
         } else {
@@ -2345,9 +2731,10 @@ impl Qwen3AsrEngine {
         } else {
             h
         };
-        let normed = rms_norm(&active_h, Some(&self.final_norm), eps)
+        let mlx = self.mlx()?;
+        let normed = rms_norm(&active_h, Some(&mlx.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder verify norm failed: {e}")))?;
-        let raw_logits = self.embed.project_logits(&normed)?;
+        let raw_logits = mlx.embed.project_logits(&normed)?;
         let logits = match step_biases {
             Some(bs) => Self::apply_step_biases_to_logits(&raw_logits, bs)?,
             None => raw_logits,
@@ -2371,7 +2758,8 @@ impl Qwen3AsrEngine {
     }
 
     fn project_argmax_scalar(&self, normed_last: &Array) -> Result<Array, VoiceError> {
-        let logits = self.embed.project_logits(normed_last)?;
+        let mlx = self.mlx()?;
+        let logits = mlx.embed.project_logits(normed_last)?;
         argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
@@ -2396,6 +2784,7 @@ impl Qwen3AsrEngine {
         caches: &mut [KvCache],
         offset: &mut i32,
     ) -> Result<(Array, Array), VoiceError> {
+        let mlx = self.mlx()?;
         let eps = self.cfg.text.rms_norm_eps;
         let h = self.decoder_forward_hidden(inp, caches, offset)?;
         let active_h = if valid_len < h.shape()[1] {
@@ -2404,14 +2793,405 @@ impl Qwen3AsrEngine {
         } else {
             h
         };
-        let normed = rms_norm(&active_h, Some(&self.final_norm), eps)
+        let normed = rms_norm(&active_h, Some(&mlx.final_norm), eps)
             .map_err(|e| VoiceError::Mlx(format!("decoder verify norm failed: {e}")))?;
-        let logits = self.embed.project_logits(&normed)?;
+        let logits = mlx.embed.project_logits(&normed)?;
         let preds = argmax_axis(&logits, -1, false)
             .and_then(|a| a.reshape(&[valid_len]))
             .and_then(|a| a.as_dtype(Dtype::Int32))
             .map_err(|e| VoiceError::Mlx(format!("verify argmax failed: {e}")))?;
         Ok((preds, normed))
+    }
+
+    /// Native Metal 3.1 decoder path mirroring [`Self::decode_greedy_with_prefix_inner`]:
+    /// supports forced prefix, lossless parallel `PreviewVerifyDrafter`, sparse GPU
+    /// `HotwordBiasTrie`, fused GPU `argmax + logsumexp`, `asr_lang_whitelist`, repetition-loop
+    /// detection, and lock-free `PreviewCancel`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn decode_metal_with_prefix_inner(
+        &self,
+        metal: &mut MetalQwen3Asr,
+        prefix_ids: &[i32],
+        audio_feats: &[chime_metal::f16],
+        audio_len: usize,
+        suffix_ids: &[i32],
+        forced_prefix: &[i32],
+        verify_draft: &[i32],
+        max_tokens: usize,
+        cancel: Option<PreviewCancel<'_>>,
+        collect_logprobs: bool,
+        hotword_trie: Option<&HotwordBiasTrie>,
+    ) -> Result<(Vec<i32>, Vec<f32>, bool, bool), VoiceError> {
+        if cancel.is_some_and(PreviewCancel::is_cancelled) {
+            return Ok((Vec::new(), Vec::new(), false, true));
+        }
+
+        let total_cap = forced_prefix.len().saturating_add(max_tokens);
+        let mut out_ids = Vec::with_capacity(forced_prefix.len() + max_tokens.min(256));
+        out_ids.extend_from_slice(forced_prefix);
+        let mut out_lps: Vec<f32> = if collect_logprobs {
+            vec![0.0_f32; forced_prefix.len()]
+        } else {
+            Vec::new()
+        };
+        let mut hit_repetition_loop = false;
+
+        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
+        let mut trie_state = hotword_trie.map(HotwordBiasTrie::new_state);
+        if let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_mut())
+            && let Some(pos) = out_ids.iter().position(|&id| id == asr_tag_id)
+        {
+            for &id in &out_ids[pos + 1..] {
+                trie.advance(st, id);
+            }
+        }
+
+        let p_u32 = ids_to_u32(prefix_ids);
+        let s_u32 = ids_to_u32(suffix_ids);
+        let f_u32 = ids_to_u32(forced_prefix);
+        let (first_u32, mut cur_lp, mut kv_pos) = metal.prefill_prompt_and_audio(
+            &p_u32,
+            audio_feats,
+            audio_len,
+            &s_u32,
+            &f_u32,
+            &[],
+            collect_logprobs,
+        )?;
+        let mut cur_tok = i32::try_from(first_u32).unwrap_or(0);
+
+        // 1. Lossless parallel speculative verification over `verify_draft`
+        if !verify_draft.is_empty() && out_ids.len() < total_cap {
+            let mut drafter = PreviewVerifyDrafter::new(verify_draft);
+            let outcome = self.run_metal_speculative_verify_loop(
+                metal,
+                &mut drafter,
+                cur_tok,
+                cur_lp,
+                &mut out_ids,
+                if collect_logprobs {
+                    Some(&mut out_lps)
+                } else {
+                    None
+                },
+                total_cap,
+                &mut kv_pos,
+                cancel,
+                hotword_trie,
+                trie_state.as_mut(),
+            )?;
+            hit_repetition_loop |= outcome.hit_repetition_loop;
+            if outcome.cancelled {
+                return Ok((Vec::new(), Vec::new(), false, true));
+            }
+            if outcome.stopped
+                || out_ids.len() >= total_cap
+                || self.cfg.eos_token_ids.contains(&outcome.next_tok)
+            {
+                return Ok((out_ids, out_lps, hit_repetition_loop, false));
+            }
+            cur_tok = outcome.next_tok;
+            cur_lp = outcome.next_lp;
+        }
+
+        // 2. Remaining tail tokens (fused GPU sparse hotword bias + argmax + logprob)
+        let remaining_steps = total_cap.saturating_sub(out_ids.len());
+        let mut past_asr_tag = out_ids.contains(&asr_tag_id);
+        for step in 0..remaining_steps {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok((Vec::new(), Vec::new(), false, true));
+            }
+            if out_ids.len() == 1 && self.asr_lang_whitelist.is_some() {
+                cur_tok = normalize_asr_lang_token(
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
+                    &out_ids,
+                    cur_tok,
+                );
+            }
+            if self.cfg.eos_token_ids.contains(&cur_tok) {
+                break;
+            }
+            out_ids.push(cur_tok);
+            if collect_logprobs {
+                out_lps.push(cur_lp);
+            }
+            if cur_tok == asr_tag_id {
+                past_asr_tag = true;
+            } else if past_asr_tag
+                && let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_mut())
+            {
+                trie.advance(st, cur_tok);
+            }
+            if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                out_ids.truncate(trimmed_len);
+                if collect_logprobs {
+                    out_lps.truncate(trimmed_len);
+                }
+                hit_repetition_loop = true;
+                break;
+            }
+            if step + 1 >= remaining_steps {
+                break;
+            }
+            let biases_u32: Vec<(u32, f32)> = if past_asr_tag
+                && let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_ref())
+            {
+                trie.next_biases(st)
+                    .into_iter()
+                    .filter_map(|(id, b)| u32::try_from(id).ok().map(|u| (u, b)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tid_u32 = u32::try_from(cur_tok).unwrap_or(0);
+            let (next_u32, next_lp) =
+                metal.decode_step_with_biases(tid_u32, kv_pos, &biases_u32, collect_logprobs)?;
+            kv_pos += 1;
+            cur_tok = i32::try_from(next_u32).unwrap_or(0);
+            cur_lp = next_lp;
+        }
+        Ok((out_ids, out_lps, hit_repetition_loop, false))
+    }
+
+    fn decode_metal_greedy_text(
+        &self,
+        metal: &mut MetalQwen3Asr,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+    ) -> Result<(Vec<i32>, bool), VoiceError> {
+        let (first_u32, _lp, mut kv_pos) = metal.prefill_text_only(prompt_ids)?;
+        let mut cur_tok = i32::try_from(first_u32).unwrap_or(0);
+        let mut out_ids = Vec::with_capacity(max_tokens.min(256));
+        let mut hit_loop = false;
+        for step in 0..max_tokens {
+            if self.cfg.eos_token_ids.contains(&cur_tok) {
+                break;
+            }
+            out_ids.push(cur_tok);
+            if let Some(trimmed_len) = detect_repetition_loop(&out_ids) {
+                out_ids.truncate(trimmed_len);
+                hit_loop = true;
+                break;
+            }
+            if step + 1 >= max_tokens {
+                break;
+            }
+            let tid_u32 = u32::try_from(cur_tok).unwrap_or(0);
+            let (next_u32, _) = metal.decode_step_with_biases(tid_u32, kv_pos, &[], false)?;
+            kv_pos += 1;
+            cur_tok = i32::try_from(next_u32).unwrap_or(0);
+        }
+        Ok((out_ids, hit_loop))
+    }
+
+    fn decode_metal_speculative_text(
+        &self,
+        metal: &mut MetalQwen3Asr,
+        prompt_ids: &[u32],
+        prev_ids: &[i32],
+        draft_ids: &[i32],
+        max_tokens: usize,
+    ) -> Result<(Vec<i32>, bool), VoiceError> {
+        let (first_u32, _lp, mut kv_pos) = metal.prefill_text_only(prompt_ids)?;
+        let next_tok = i32::try_from(first_u32).unwrap_or(0);
+        let mut out_ids = Vec::with_capacity(max_tokens.min(256));
+        let append_tag = self.tokenizer.encode_plain("[APPEND]");
+        let rewrite_tag = self.tokenizer.encode_plain("[REWRITE]");
+        let mut drafter = PromptLookupDrafter::new(prev_ids, draft_ids, append_tag, rewrite_tag);
+        let outcome = self.run_metal_speculative_verify_loop(
+            metal,
+            &mut drafter,
+            next_tok,
+            0.0,
+            &mut out_ids,
+            None,
+            max_tokens,
+            &mut kv_pos,
+            None,
+            None,
+            None,
+        )?;
+        Ok((out_ids, outcome.hit_repetition_loop))
+    }
+
+    /// Native Metal 3.1 speculative verification loop with O(1) `kv_pos` rewind, sparse GPU
+    /// hotword biases, and fused GPU `argmax + logsumexp`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn run_metal_speculative_verify_loop<D: SpeculativeDrafter>(
+        &self,
+        metal: &mut MetalQwen3Asr,
+        drafter: &mut D,
+        mut next_tok: i32,
+        mut next_lp: f32,
+        out_ids: &mut Vec<i32>,
+        mut out_lps: Option<&mut Vec<f32>>,
+        total_cap: usize,
+        kv_pos: &mut usize,
+        cancel: Option<PreviewCancel<'_>>,
+        hotword_trie: Option<&HotwordBiasTrie>,
+        mut trie_state: Option<&mut crate::hotword_trie::HotwordTrieState>,
+    ) -> Result<SpecVerifyOutcome, VoiceError> {
+        let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
+        let mut past_asr_tag = out_ids.contains(&asr_tag_id);
+        while out_ids.len() < total_cap {
+            if cancel.is_some_and(PreviewCancel::is_cancelled) {
+                return Ok(SpecVerifyOutcome::cancelled(next_tok, next_lp, false));
+            }
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, false));
+            }
+            if !drafter.can_accept_anchor(next_tok) {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, next_lp, false));
+            }
+
+            let room_after = total_cap.saturating_sub(out_ids.len() + 1);
+            let spec_draft = drafter.propose(out_ids, next_tok, room_after.min(MAX_SPEC_DRAFT))?;
+            if spec_draft.is_empty() && drafter.stop_when_empty() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, next_lp, false));
+            }
+
+            out_ids.push(next_tok);
+            if let Some(lps) = out_lps.as_deref_mut() {
+                lps.push(next_lp);
+            }
+            if next_tok == asr_tag_id {
+                past_asr_tag = true;
+            } else if past_asr_tag
+                && let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_deref_mut())
+            {
+                trie.advance(st, next_tok);
+            }
+            if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
+                out_ids.truncate(trimmed_len);
+                if let Some(lps) = out_lps.as_deref_mut() {
+                    lps.truncate(trimmed_len);
+                }
+                return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, true));
+            }
+            if out_ids.len() >= total_cap {
+                return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, false));
+            }
+
+            let step_biases_owned: Option<Vec<Vec<(u32, f32)>>> =
+                if let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_deref()) {
+                    let mut sim = st.clone();
+                    let mut sim_past_tag = past_asr_tag;
+                    let mut per_pos = Vec::with_capacity(spec_draft.len() + 1);
+                    let map_b = |v: Vec<(i32, f32)>| -> Vec<(u32, f32)> {
+                        v.into_iter()
+                            .filter_map(|(id, b)| u32::try_from(id).ok().map(|u| (u, b)))
+                            .collect()
+                    };
+                    per_pos.push(if sim_past_tag {
+                        map_b(trie.next_biases(&sim))
+                    } else {
+                        Vec::new()
+                    });
+                    for &draft_tok in &spec_draft {
+                        if draft_tok == asr_tag_id {
+                            sim_past_tag = true;
+                        } else if sim_past_tag {
+                            trie.advance(&mut sim, draft_tok);
+                        }
+                        per_pos.push(if sim_past_tag {
+                            map_b(trie.next_biases(&sim))
+                        } else {
+                            Vec::new()
+                        });
+                    }
+                    Some(per_pos)
+                } else {
+                    None
+                };
+
+            let mut verify_tokens = Vec::with_capacity(spec_draft.len() + 1);
+            verify_tokens.push(u32::try_from(next_tok).unwrap_or(0));
+            for &dt in &spec_draft {
+                verify_tokens.push(u32::try_from(dt).unwrap_or(0));
+            }
+
+            let base_pos = *kv_pos;
+            let (preds_u32, lps_batch) = metal.verify_batch_with_biases(
+                &verify_tokens,
+                base_pos,
+                step_biases_owned.as_deref(),
+                out_lps.is_some(),
+            )?;
+
+            let mut matched_all = true;
+            let mut accepted = 0usize;
+            for (j, &expected_tok) in spec_draft.iter().enumerate() {
+                let raw_pred = i32::try_from(preds_u32[j]).unwrap_or(0);
+                let cand = normalize_asr_lang_token(
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
+                    out_ids,
+                    raw_pred,
+                );
+                let cand_lp = lps_batch.get(j).copied().unwrap_or(0.0);
+                if self.cfg.eos_token_ids.contains(&cand) {
+                    return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, false));
+                }
+                if cand == expected_tok {
+                    out_ids.push(cand);
+                    if let Some(lps) = out_lps.as_deref_mut() {
+                        lps.push(cand_lp);
+                    }
+                    if cand == asr_tag_id {
+                        past_asr_tag = true;
+                    } else if past_asr_tag
+                        && let (Some(trie), Some(st)) = (hotword_trie, trie_state.as_deref_mut())
+                    {
+                        trie.advance(st, cand);
+                    }
+                    accepted += 1;
+                    if let Some(trimmed_len) = detect_repetition_loop(out_ids) {
+                        out_ids.truncate(trimmed_len);
+                        if let Some(lps) = out_lps.as_deref_mut() {
+                            lps.truncate(trimmed_len);
+                        }
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, true));
+                    }
+                    if out_ids.len() >= total_cap {
+                        return Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, false));
+                    }
+                } else {
+                    *kv_pos = base_pos + j + 1;
+                    next_tok = cand;
+                    next_lp = cand_lp;
+                    matched_all = false;
+                    break;
+                }
+            }
+
+            if matched_all {
+                *kv_pos = base_pos + spec_draft.len() + 1;
+                let last_raw = i32::try_from(preds_u32[spec_draft.len()]).unwrap_or(0);
+                next_tok = normalize_asr_lang_token(
+                    self.asr_lang_whitelist,
+                    &self.cfg.eos_token_ids,
+                    out_ids,
+                    last_raw,
+                );
+                next_lp = lps_batch.get(spec_draft.len()).copied().unwrap_or(0.0);
+            }
+
+            drafter.on_verify_result(
+                out_ids,
+                &spec_draft,
+                accepted,
+                matched_all,
+                next_tok,
+                None,
+            )?;
+
+            if !matched_all && drafter.stop_on_mismatch() {
+                return Ok(SpecVerifyOutcome::handoff(next_tok, next_lp, false));
+            }
+        }
+
+        Ok(SpecVerifyOutcome::stopped(next_tok, next_lp, false))
     }
 }
 
@@ -2814,7 +3594,7 @@ impl<'a> EagleVoiceDrafter<'a> {
     ) -> Result<Self, VoiceError> {
         let p_len = prefill_normed_h.shape()[1];
         let first_arr = Array::from_slice(&[first_tok], &[1]);
-        let first_emb = engine.embed.lookup_ids(&first_arr)?;
+        let first_emb = engine.mlx()?.embed.lookup_ids(&first_arr)?;
         let first_emb_3d = first_emb
             .reshape(&[1, 1, first_emb.shape()[1]])
             .map_err(|e| VoiceError::Mlx(format!("eagle first emb reshape failed: {e}")))?;
@@ -2884,7 +3664,7 @@ impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
                 break;
             }
             let id_arr = Array::from_slice(&[tid], &[1]);
-            let emb = self.engine.embed.lookup_ids(&id_arr)?;
+            let emb = self.engine.mlx()?.embed.lookup_ids(&id_arr)?;
             let emb_3d = emb
                 .reshape(&[1, 1, emb.shape()[1]])
                 .map_err(|e| VoiceError::Mlx(format!("eagle rollout emb reshape failed: {e}")))?;
@@ -2918,7 +3698,7 @@ impl SpeculativeDrafter for EagleVoiceDrafter<'_> {
         true_toks.push(next_tok);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let id_arr = Array::from_slice(&true_toks, &[true_toks.len() as i32]);
-        let emb = self.engine.embed.lookup_ids(&id_arr)?;
+        let emb = self.engine.mlx()?.embed.lookup_ids(&id_arr)?;
         let es = emb.shape();
         let true_emb = emb
             .reshape(&[1, es[0], es[1]])

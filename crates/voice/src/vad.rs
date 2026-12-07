@@ -17,7 +17,7 @@ use std::{
     time::Instant,
 };
 
-use mlx_rs::{Array, Dtype, transforms::eval};
+use chime_metal::load_optional_tensors_f32;
 
 use crate::{
     VoiceError,
@@ -285,40 +285,41 @@ impl CausalMelVad {
     /// Returns [`VoiceError`] if the file cannot be read or any expected tensor shape mismatches.
     #[allow(clippy::similar_names)]
     pub fn load_from_file(path: &Path) -> Result<Self, VoiceError> {
-        let mut raw = Array::load_safetensors(path).map_err(|e| {
+        const VAD_TENSORS: &[&str] = &[
+            "conv1.weight",
+            "conv1.bias",
+            "conv2.weight",
+            "conv2.bias",
+            "gru.weight_ih_l0",
+            "gru.bias_ih_l0",
+            "gru.weight_hh_l0",
+            "gru.bias_hh_l0",
+            "head.weight",
+            "head.bias",
+        ];
+        let mut raw = load_optional_tensors_f32(path, VAD_TENSORS).map_err(|e| {
             VoiceError::Mlx(format!(
                 "failed loading VAD safetensors {}: {e}",
                 path.display()
             ))
         })?;
 
-        let read_vec = |map: &mut std::collections::HashMap<String, Array>,
+        let read_vec = |map: &mut std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>,
                         key: &str,
-                        expected_shape: &[i32]|
+                        expected_shape: &[usize]|
          -> Result<Vec<f32>, VoiceError> {
-            let arr = map
+            let (shape, values) = map
                 .remove(key)
                 .ok_or_else(|| VoiceError::InvalidPack(format!("VAD missing tensor {key}")))?;
-            if arr.shape() != expected_shape {
+            if shape != expected_shape {
                 return Err(VoiceError::InvalidPack(format!(
-                    "VAD tensor {key} shape {:?} != expected {expected_shape:?}",
-                    arr.shape()
+                    "VAD tensor {key} shape {shape:?} != expected {expected_shape:?}"
                 )));
             }
-            let f32_arr = arr
-                .as_dtype(Dtype::Float32)
-                .map_err(|e| VoiceError::Mlx(format!("VAD f32 cast {key} failed: {e}")))?;
-            eval([&f32_arr]).map_err(|e| VoiceError::Mlx(format!("VAD eval {key} failed: {e}")))?;
-            Ok(f32_arr.as_slice::<f32>().to_vec())
+            Ok(values)
         };
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let (h, m, k, g) = (
-            HIDDEN_DIM as i32,
-            NUM_MEL_BINS as i32,
-            KERNEL_SIZE as i32,
-            GRU_GATES as i32,
-        );
+        let (h, m, k, g) = (HIDDEN_DIM, NUM_MEL_BINS, KERNEL_SIZE, GRU_GATES);
 
         let c1_raw = read_vec(&mut raw, "conv1.weight", &[h, m, k])?;
         let c1_b_vec = read_vec(&mut raw, "conv1.bias", &[h])?;

@@ -1131,3 +1131,219 @@ fn des372_dual_channel_self_repair_gate5() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires local installed Qwen3-ASR voice packs and voice-debug WAV recordings"]
+fn stage3b_asr_live_wav_bench() {
+    let home = std::env::var("HOME").expect("HOME");
+    let main_pack = Path::new(&home)
+        .join("Library/Application Support/Chime/voice-models/qwen3-asr-0.6b-a4e8d4-g64");
+    let backup_3b_pack = Path::new(&home)
+        .join("Library/Application Support/Chime/voice-models-backup/pro-s22-3bit-v51k");
+    let wav_dir = Path::new(&home).join("Library/Application Support/Chime/voice-debug");
+
+    let wav_files = [
+        "utt_1796682509593.wav", // ~3.6s
+        "utt_1796682752562.wav", // ~7.2s
+        "utt_1796682502169.wav", // ~12.2s
+        "utt_1796682722128.wav", // ~18.4s
+    ];
+
+    let t0 = Instant::now();
+    let engine = Qwen3AsrEngine::load_from_dir(&main_pack).expect("load main pack");
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let backend_name = if engine.is_native_metal() {
+        "NativeMetal31"
+    } else {
+        "MLX"
+    };
+    println!(
+        "\n=== [{backend_name}] main pack ({}) loaded in {load_ms:.1} ms (loras={}) ===",
+        engine.model_version(),
+        engine.active_lora_count()
+    );
+    let tw = Instant::now();
+    engine.warmup();
+    println!("  warmup: {:.1} ms", tw.elapsed().as_secs_f64() * 1000.0);
+
+    let hotwords: Vec<String> = vec![
+        "Chime",
+        "Metal",
+        "MLX",
+        "Qwen3",
+        "Apple Silicon",
+        "Rust",
+        "Swift",
+        "GitHub",
+        "AudioTower",
+        "GPU",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for wf in wav_files {
+        let wp = wav_dir.join(wf);
+        if !wp.is_file() {
+            continue;
+        }
+        let pcm = read_pcm16_wav(&wp);
+        let dur_s = pcm.len() as f64 / SAMPLE_RATE as f64;
+        let t1 = Instant::now();
+        let cold_text = engine.transcribe(&pcm, "", 256).expect("cold transcribe");
+        let cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  [COLD {wf}] dur={dur_s:.1}s time={cold_ms:.1}ms RTF={:.4} | {cold_text}",
+            (cold_ms / 1000.0) / dur_s
+        );
+
+        // Simulated live streaming (2s steps -> final flush with hotwords & confidence)
+        let mut cache = StreamCache::default();
+        let mut step = SAMPLE_RATE * 2;
+        let mut tick_ms = Vec::new();
+        while step < pcm.len() {
+            let tt = Instant::now();
+            let _ = engine
+                .transcribe_streaming_with_hotwords(
+                    &pcm[..step],
+                    "",
+                    &[],
+                    256,
+                    &mut cache,
+                    false,
+                    None,
+                )
+                .expect("stream tick");
+            tick_ms.push(tt.elapsed().as_secs_f64() * 1000.0);
+            step += SAMPLE_RATE * 2;
+        }
+        let tf = Instant::now();
+        let final_text = engine
+            .transcribe_streaming_with_hotwords(&pcm, "", &hotwords, 256, &mut cache, true, None)
+            .expect("final flush")
+            .unwrap_or_default();
+        let final_ms = tf.elapsed().as_secs_f64() * 1000.0;
+        let conf = cache.last_confidence().cloned().unwrap_or_default();
+        let avg_tick = if tick_ms.is_empty() {
+            0.0
+        } else {
+            tick_ms.iter().sum::<f64>() / tick_ms.len() as f64
+        };
+        println!(
+            "  [STREAM {wf}] ticks={} avg_tick={avg_tick:.1}ms ticks={tick_ms:.0?} \
+             final={final_ms:.1}ms conf=(n={} mean={:.3} min={:.3}) | {final_text}",
+            tick_ms.len(),
+            conf.token_count,
+            conf.mean_logprob,
+            conf.min_logprob
+        );
+    }
+
+    // Backup 3/6/4-bit pack verification (3-bit decoder + 6-bit embed/LM head + 4-bit audio +
+    // deliver_text)
+    if backup_3b_pack.join("model.safetensors").is_file() {
+        let t0 = Instant::now();
+        let eng3 = Qwen3AsrEngine::load_from_dir(&backup_3b_pack).expect("load 3bit pack");
+        let load3_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eng3.warmup();
+        println!(
+            "\n=== [{backend_name}] 3-bit pack ({}) loaded in {load3_ms:.1} ms ===",
+            eng3.model_version()
+        );
+        let wp = wav_dir.join("utt_1796682509593.wav");
+        if wp.is_file() {
+            let pcm = read_pcm16_wav(&wp);
+            let t1 = Instant::now();
+            let text = eng3.transcribe(&pcm, "", 256).expect("3bit transcribe");
+            let ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!("  [3BIT COLD] time={ms:.1}ms | {text}");
+        }
+        if eng3.supports_deliver_mode() {
+            let draft = "我现在测试一下原生 Metal 3.1 的三比特量化交付速度。";
+            let t_g = Instant::now();
+            let out_g = eng3
+                .deliver_text_greedy("mode: deliver", draft, 64)
+                .expect("deliver greedy");
+            let ms_g = t_g.elapsed().as_secs_f64() * 1000.0;
+            let t_s = Instant::now();
+            let out_s = eng3
+                .deliver_text("mode: deliver", draft, 64)
+                .expect("deliver spec");
+            let ms_s = t_s.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "  [3BIT DELIVER] greedy={ms_g:.1}ms spec={ms_s:.1}ms | greedy={out_g:?} | \
+                 spec={out_s:?}"
+            );
+            assert_eq!(
+                out_g, out_s,
+                "speculative PLD must be bit-exact with greedy!"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "micro-profiler for Native Metal 3.1 Qwen3-ASR stage breakdown"]
+fn stage3b_profile_breakdown() {
+    let home = std::env::var("HOME").expect("HOME");
+    let main_pack = Path::new(&home)
+        .join("Library/Application Support/Chime/voice-models/qwen3-asr-0.6b-a4e8d4-g64");
+    let wav_dir = Path::new(&home).join("Library/Application Support/Chime/voice-debug");
+
+    let mut metal = chime_metal::MetalQwen3Asr::load_from_dir(&main_pack, 2048).expect("load");
+    let mel = chime_voice::WhisperMelExtractor::new().expect("mel");
+
+    // Warmup
+    let sil = vec![0.0_f32; 3200];
+    let (mf, fl, mm) = mel.extract_f32_with_max(&sil);
+    let _ = metal.encode_audio_f32(&mf, fl, mm, None).expect("w");
+
+    for wf in ["utt_1796682509593.wav", "utt_1796682722128.wav"] {
+        let pcm = read_pcm16_wav(&wav_dir.join(wf));
+        let t_mel = Instant::now();
+        let (mel_f32, feat_len, mel_max) = mel.extract_f32_with_max(&pcm);
+        let mel_ms = t_mel.elapsed().as_secs_f64() * 1000.0;
+
+        let t_enc = Instant::now();
+        let (feats, seq_len) = metal
+            .encode_audio_f32(&mel_f32, feat_len, mel_max, None)
+            .expect("enc");
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+        let prefix = vec![151644u32, 8948, 198, 151645, 198, 151644, 872, 198, 151669];
+        let suffix = vec![151670u32, 151645, 198, 151644, 77091, 198];
+        let t_pre = Instant::now();
+        let (tok0, _lp0, pos) = metal
+            .prefill_prompt_and_audio(&prefix, &feats, seq_len, &suffix, &[], &[], false)
+            .expect("pre");
+        let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let mut cur = tok0;
+        let mut p = pos;
+        for _ in 0..40 {
+            let (nt, _) = metal
+                .decode_step_with_biases(cur, p, &[], false)
+                .expect("dec");
+            cur = nt;
+            p += 1;
+        }
+        let dec40_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+        let verify_toks = vec![cur; 8];
+        let t_ver = Instant::now();
+        for _ in 0..5 {
+            let _ = metal
+                .verify_batch_with_biases(&verify_toks, pos, None, false)
+                .expect("ver");
+        }
+        let ver8_ms = t_ver.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        println!(
+            "[{wf}] feat_len={feat_len} seq_len={seq_len} | mel={mel_ms:.2}ms enc={enc_ms:.1}ms \
+             prefill={pre_ms:.1}ms dec40={dec40_ms:.1}ms ({:.2}ms/tok) \
+             verify8={ver8_ms:.2}ms/batch",
+            dec40_ms / 40.0
+        );
+    }
+}

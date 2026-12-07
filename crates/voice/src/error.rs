@@ -34,3 +34,12 @@ impl From<chime_mlx::MlxError> for VoiceError {
         }
     }
 }
+
+impl From<chime_metal::MetalError> for VoiceError {
+    fn from(err: chime_metal::MetalError) -> Self {
+        match err {
+            chime_metal::MetalError::Weights(msg) => Self::InvalidPack(msg),
+            other => Self::Mlx(format!("native Metal 3.1 voice error: {other}")),
+        }
+    }
+}

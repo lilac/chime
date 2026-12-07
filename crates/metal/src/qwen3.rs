@@ -63,6 +63,17 @@ struct QkRopeParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct CausalAttnParams {
+    m: u32,
+    start_pos: u32,
+    n_heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PagedAttnParams {
     m: u32,
     n_heads: u32,
@@ -124,6 +135,7 @@ struct Qwen3Pipelines {
     qmm_tiled_4b: Option<ComputePipeline>,
     qk_rope_scatter: ComputePipeline,
     paged_attn: ComputePipeline,
+    causal_gqa_attn: ComputePipeline,
     swiglu_interleaved: Option<ComputePipeline>,
     lora_down: Option<ComputePipeline>,
     lora_up_add: Option<ComputePipeline>,
@@ -147,6 +159,7 @@ impl Qwen3Pipelines {
             qmm_tiled_4b: None,
             qk_rope_scatter: ctx.pipeline("qk_norm_rope_scatter_kv")?,
             paged_attn: ctx.pipeline("paged_gqa_attn")?,
+            causal_gqa_attn: ctx.pipeline("causal_gqa_attn_f16")?,
             swiglu_interleaved: None,
             lora_down: None,
             lora_up_add: None,
@@ -302,7 +315,7 @@ impl Qwen3Pipelines {
 
         if proj.bits == 4
             && !fused_gate_up
-            && m >= 8
+            && m > 8
             && proj.in_dim.is_multiple_of(64)
             && let Some(ref tiled) = self.qmm_tiled_4b
         {
@@ -338,7 +351,7 @@ impl Qwen3Pipelines {
         batch.set_buffer(3, proj.biases.view(wa)?)?;
         batch.set_buffer(4, y)?;
         batch.set_bytes(5, &qp)?;
-        batch.dispatch_threads((32, sgs, m_tiles), (32, 1, 1))?;
+        batch.dispatch_threads((32, sgs, m_tiles), (32, 4.min(sgs.max(1)), 1))?;
         Ok(())
     }
 
@@ -831,8 +844,6 @@ pub struct MetalCausalQwen3 {
     token_ids_buf: MetalBuffer,
     rope_offsets_buf: MetalBuffer,
     write_slots_buf: MetalBuffer,
-    slot_tables_buf: MetalBuffer,
-    seq_lens_buf: MetalBuffer,
     last_logits_buf: MetalBuffer,
     argmax_out_buf: MetalBuffer,
     /// Cached linear KV prefix tokens occupying slots `0..cached_prefix.len()`.
@@ -878,16 +889,8 @@ impl MetalCausalQwen3 {
         let token_ids_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
         let rope_offsets_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
         let write_slots_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-        let mut slot_tables_buf = ctx.alloc_buffer(max_slots * 4, StorageMode::Shared)?;
-        let seq_lens_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
         let last_logits_buf = ctx.alloc_buffer(cfg.vocab_size * 2, StorageMode::Shared)?;
         let argmax_out_buf = ctx.alloc_buffer(PREFILL_CHUNK * 4, StorageMode::Shared)?;
-
-        // Linear KV pool: physical slot `t` always maps to logical sequence position `t`.
-        let identity: Vec<u32> = (0..max_slots)
-            .map(|i| u32::try_from(i).unwrap_or(0))
-            .collect();
-        slot_tables_buf.write_slice(&identity)?;
 
         Ok(Self {
             ctx,
@@ -902,8 +905,6 @@ impl MetalCausalQwen3 {
             token_ids_buf,
             rope_offsets_buf,
             write_slots_buf,
-            slot_tables_buf,
-            seq_lens_buf,
             last_logits_buf,
             argmax_out_buf,
             cached_prefix: Vec::new(),
@@ -1180,15 +1181,12 @@ impl MetalCausalQwen3 {
 
         self.token_ids_buf.write_slice(tokens)?;
         let mut offsets = Vec::with_capacity(m);
-        let mut seq_lens = Vec::with_capacity(m);
         for i in 0..m {
             let pos = start_pos + i;
             offsets.push(u32::try_from(pos).unwrap_or(0));
-            seq_lens.push(u32::try_from(pos + 1).unwrap_or(1));
         }
         self.rope_offsets_buf.write_slice(&offsets)?;
         self.write_slots_buf.write_slice(&offsets)?;
-        self.seq_lens_buf.write_slice(&seq_lens)?;
 
         let cfg = &self.weights.config;
         let head_dim = cfg.effective_head_dim();
@@ -1218,7 +1216,7 @@ impl MetalCausalQwen3 {
                 .max()
                 .unwrap_or(0)
         });
-        let need_gate_up_raw = m >= 8
+        let need_gate_up_raw = m > 8
             || self.lora.as_ref().is_some_and(|(a, _)| {
                 a.layers
                     .iter()
@@ -1322,13 +1320,12 @@ impl MetalCausalQwen3 {
             d: h_u32,
             eps: cfg.rms_norm_eps,
         };
-        let attn_p = PagedAttnParams {
+        let attn_p = CausalAttnParams {
             m: m_u32,
+            start_pos: u32::try_from(start_pos).unwrap_or(0),
             n_heads: n_heads_u32,
             n_kv: n_kv_u32,
             head_dim: head_dim_u32,
-            // `0` shares the single static `[0, 1, ..., max_kv_slots - 1]` table across all rows!
-            max_seq_stride: 0,
             scale: attn_scale,
         };
 
@@ -1429,15 +1426,13 @@ impl MetalCausalQwen3 {
                 (head_dim / 2, 1, 1),
             )?;
 
-            batch.set_pipeline(&self.pipes.paged_attn)?;
+            batch.set_pipeline(&self.pipes.causal_gqa_attn)?;
             batch.set_buffer(0, v_q_rot)?;
             batch.set_buffer(1, k_view)?;
             batch.set_buffer(2, v_view)?;
-            batch.set_buffer(3, self.slot_tables_buf.view())?;
-            batch.set_buffer(4, self.seq_lens_buf.view())?;
-            batch.set_buffer(5, v_attn)?;
-            batch.set_bytes(6, &attn_p)?;
-            batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (32, 1, 1))?;
+            batch.set_buffer(3, v_attn)?;
+            batch.set_bytes(4, &attn_p)?;
+            batch.dispatch_threadgroups((cfg.num_attention_heads, m, 1), (128, 1, 1))?;
 
             self.pipes.encode_quant_matmul(
                 &mut batch,
@@ -1479,7 +1474,7 @@ impl MetalCausalQwen3 {
                 .lora
                 .as_ref()
                 .is_some_and(|(a, _)| a.layers[l_idx].has_gate_or_up());
-            let use_tiled_gu = m >= 8
+            let use_tiled_gu = m > 8
                 && layer.gate_up_proj.bits == 4
                 && layer.gate_up_proj.in_dim.is_multiple_of(64);
             if (has_gu_lora || use_tiled_gu)

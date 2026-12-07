@@ -265,6 +265,11 @@ impl<'a> ArenaBuilder<'a> {
         WeightSpan { offset, len }
     }
 
+    pub(crate) fn push_slices_borrowed(&mut self, slices: Vec<&'a [u8]>) -> WeightSpan {
+        let chunks = slices.into_iter().map(ArenaChunk::Borrowed).collect();
+        self.push_chunks(chunks)
+    }
+
     pub(crate) fn build(self, ctx: &MetalContext) -> Result<(MetalBuffer, usize)> {
         let mut buf = ctx.alloc_buffer(self.cursor.max(16), StorageMode::Shared)?;
         for (offset, chunks) in self.chunks {
