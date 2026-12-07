@@ -326,6 +326,11 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         let gen = nextGeneration()
         audioQueue.async { [self] in
             guard currentGeneration() == gen else { return }
+            // Idempotent: if an un-promoted pre-roll engine is already running, reuse it instead
+            // of tearing down and rebuilding CoreAudio HAL (~200 ms stall).
+            if engine != nil, activeSink != nil {
+                return
+            }
             try? startEngineOnQueue(handle: nil, gen: gen)
         }
     }
@@ -877,6 +882,11 @@ public final class ChimeVoiceController {
     // MARK: - Session lifecycle
 
     private func beginArming(_ spec: VoiceHotkeySpec) {
+        // Guard against RunLoop re-entrancy: dual-delivered `.flagsChanged` events from IMK and
+        // the global monitor can arrive 1-2 ms apart while `editableVoiceClient()` pumps the
+        // RunLoop during synchronous IMK Mach IPC. Setting `phase = .arming` BEFORE any IPC
+        // prevents double `AVAudioEngine` spin-up/teardown and generation races in `promoteOrStart`.
+        guard phase == .idle else { return }
         let voiceCfg = ChimeEngineBridge.shared.currentConfig.voice
         guard !IsSecureEventInputEnabled() else {
             voiceLog.notice("arm blocked: secure event input active")
@@ -886,6 +896,8 @@ public final class ChimeVoiceController {
             voiceLog.notice("arm skipped: Chime not selected in TIS")
             return
         }
+
+        phase = .arming
 
         // Start microphone pre-roll IMMEDIATELY at t=0 ms (BEFORE cross-process IMK/AX focus
         // probing!) so slow Electron/Codex caret checks never delay capture or clip the first
@@ -900,6 +912,9 @@ public final class ChimeVoiceController {
         }
 
         let check = ChimeEngineBridge.shared.editableVoiceClient()
+        // If `Fn` was released or focus left while IMK IPC pumped the RunLoop, `cancelArming()`
+        // already reset `phase` back to `.idle` — do not arm a stale timer!
+        guard phase == .arming else { return }
         if let active = check.target {
             armedTarget = (active.key, active.client, active.caret)
         } else if voiceCfg.allow_clipboard_fallback || check.blockReason == "no_live_caret" {
@@ -909,11 +924,11 @@ public final class ChimeVoiceController {
             armedTarget = nil
         } else {
             capture.stop()
+            phase = .idle
             voiceLog.notice("arm skipped: non-editable target (\(check.blockReason ?? "unknown", privacy: .public))")
             return
         }
 
-        phase = .arming
         voiceLog.notice("arming hold-to-talk for \(spec.label, privacy: .public)")
 
         let threshold = spec.flag == .function ? Self.fnHoldThreshold : Self.modifierHoldThreshold

@@ -41,6 +41,7 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
         var memoryCooldownUntil: Date = .distantPast
         var filesPresent: Bool = false
         var isModelWarm: Bool = false
+        var asyncInFlightCount: Int = 0
     }
 
     private let customModelDirectory: URL?
@@ -178,10 +179,14 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             return
         }
 
+        stateLock.withLock { $0.asyncInFlightCount += 1 }
         workerQueue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion(nil) }
                 return
+            }
+            defer {
+                self.stateLock.withLock { $0.asyncInFlightCount = max(0, $0.asyncInFlightCount - 1) }
             }
             let result = self.performRescoreOnWorkerQueue(
                 leftContext: leftContext,
@@ -213,10 +218,14 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
             DispatchQueue.main.async { completion(false) }
             return
         }
+        stateLock.withLock { $0.asyncInFlightCount += 1 }
         workerQueue.async { [weak self] in
             guard let self else {
                 DispatchQueue.main.async { completion(false) }
                 return
+            }
+            defer {
+                self.stateLock.withLock { $0.asyncInFlightCount = max(0, $0.asyncInFlightCount - 1) }
             }
             let ready = self.isRequestCurrent(generation: generation, expectedEpoch: capturedEpoch)
                 && self.ensureModelLoadedOnWorkerQueue()
@@ -231,13 +240,18 @@ public final class CoreMLMicroReranker: @unchecked Sendable {
     /// already-warm ANE model in fixed `[6, 48]` chunks (`~0.8 ms` per chunk), returning scaled
     /// additive log-likelihood bonuses for Rust mid-sentence beam guidance (`Wave 11c`).
     ///
-    /// Never performs a cold model load; returns `nil` if the model is unloaded or headroom `< 24 MB`.
+    /// Never performs a cold model load and immediately returns `nil` if an async worker task is
+    /// already in flight so `@MainActor` never stalls waiting on `workerQueue`.
     public func scoreBatchSync(
         leftContext: String,
         candidates: [String],
         scale: Float = CoreMLMicroReranker.guidedBeamScale
     ) -> [Float]? {
         guard #available(iOS 18.0, *), !candidates.isEmpty, Self.hasSufficientMemory() else {
+            return nil
+        }
+        let canRunWithoutWaiting = stateLock.withLock { $0.isModelWarm && $0.asyncInFlightCount == 0 }
+        guard canRunWithoutWaiting else {
             return nil
         }
         return workerQueue.sync { [weak self] () -> [Float]? in

@@ -3,7 +3,10 @@ import UIKit
 /// Pure UIKit candidate strip, inline preedit display, quick mode/mic toolbar, and expandable
 /// homophone grid overlay (`DES-359 §4.1` — strictly zero SwiftUI to stay under 28 MB Jetsam).
 @MainActor
-final class CandidateBarView: UIView {
+final class CandidateBarView: UIView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+    var hapticsEnabled: Bool = true
+
     var onSelectCandidate: ((Int) -> Void)?
     var onAcceptGhost: (() -> Void)?
     var onInsertQuickPunctuation: ((String) -> Void)?
@@ -13,16 +16,36 @@ final class CandidateBarView: UIView {
     var onRequestVoiceDictation: (() -> Void)?
     var onDismissKeyboard: (() -> Void)?
 
+    /// Scroll view that delivers taps to child buttons on frame 0 without UIKit's 150 ms
+    /// `delaysContentTouches` swallow, while still allowing smooth horizontal drags.
+    private final class CandidateScrollView: UIScrollView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delaysContentTouches = false
+            canCancelContentTouches = true
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        override func touchesShouldCancel(in view: UIView) -> Bool {
+            true
+        }
+    }
+
     private let separatorLine = UIView()
     private let preeditLabel = UILabel()
-    private let scrollView = UIScrollView()
+    private let scrollView = CandidateScrollView()
     private let candidateStack = UIStackView()
     private let rightAccessoryStack = UIStackView()
+    private var rightAccessoryEmptyWidthConstraint: NSLayoutConstraint?
     private let composingGhostChip = UIButton(type: .system)
 
     // Post-commit zero-switch smart punctuation + mobile Tab continuation bar (Wave 12b)
     private let postCommitStack = UIStackView()
-    private var postCommitPunctButtons: [UIButton] = []
+    private var postCommitPunctButtons: [QuickPunctButton] = []
     private let postCommitGhostButton = UIButton(type: .system)
     private let postCommitMicButton = UIButton(type: .system)
     private var currentPostCommitPuncts: [String] = []
@@ -39,15 +62,100 @@ final class CandidateBarView: UIView {
     private let expandButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
+    private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+
     private struct IndexedCandidate: Equatable {
         let engineIndex: Int
         let candidate: ChimeCandidate
     }
 
     private final class CandidatePillButton: UIButton {
+        var normalBgColor: UIColor = .clear {
+            didSet { updateHighlightAppearance() }
+        }
+        var highlightedBgColor: UIColor = UIColor.label.withAlphaComponent(0.10) {
+            didSet { updateHighlightAppearance() }
+        }
+
+        override var isHighlighted: Bool {
+            didSet { updateHighlightAppearance() }
+        }
+
+        private func updateHighlightAppearance() {
+            backgroundColor = isHighlighted ? highlightedBgColor : normalBgColor
+        }
+
         override var intrinsicContentSize: CGSize {
             let base = super.intrinsicContentSize
-            return CGSize(width: max(36, base.width + 20), height: max(30, base.height + 4))
+            return CGSize(width: max(50, ceil(base.width) + 26), height: max(36, ceil(base.height) + 8))
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            // Eliminate inter-candidate dead gaps and extend vertically across the full strip.
+            bounds.insetBy(dx: -2, dy: -10).contains(point)
+        }
+    }
+
+    /// Full-height quick punctuation pill that optically centers bottom-left CJK full-width glyphs
+    /// (`，`, `。`, `、`) and expands its touch target to eliminate vertical/horizontal dead zones.
+    private final class QuickPunctButton: UIButton {
+        private let glyphLabel = UILabel()
+        private static let bottomLeftCJKPuncts: Set<String> = ["，", "。", "、"]
+
+        var normalBgColor: UIColor = .clear {
+            didSet { updateHighlightAppearance() }
+        }
+        var highlightedBgColor: UIColor = UIColor.label.withAlphaComponent(0.14) {
+            didSet { updateHighlightAppearance() }
+        }
+        var glyphText: String = "" {
+            didSet {
+                glyphLabel.text = glyphText
+                setNeedsLayout()
+            }
+        }
+        var glyphColor: UIColor = .label {
+            didSet { glyphLabel.textColor = glyphColor }
+        }
+        var glyphFont: UIFont = .systemFont(ofSize: 20, weight: .regular) {
+            didSet { glyphLabel.font = glyphFont }
+        }
+
+        override var isHighlighted: Bool {
+            didSet { updateHighlightAppearance() }
+        }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.cornerRadius = 10
+            glyphLabel.textAlignment = .center
+            glyphLabel.isUserInteractionEnabled = false
+            addSubview(glyphLabel)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        private func updateHighlightAppearance() {
+            backgroundColor = isHighlighted ? highlightedBgColor : normalBgColor
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if Self.bottomLeftCJKPuncts.contains(glyphText) {
+                // Full-width CJK `，`/`。`/`、` glyphs sit in the bottom-left quadrant of their
+                // em-square in PingFang SC; nudge optically so ink aligns dead-center in the pill.
+                glyphLabel.frame = bounds.offsetBy(dx: 4.5, dy: -3.5)
+            } else {
+                glyphLabel.frame = bounds
+            }
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            // Cover the entire 56 pt bar height and close inter-button spacing gaps completely.
+            bounds.insetBy(dx: -3, dy: -8).contains(point)
         }
     }
 
@@ -75,11 +183,12 @@ final class CandidateBarView: UIView {
         systemName: "chevron.up",
         withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
     )
-    private let regularCandidateFont = UIFont.systemFont(ofSize: 18, weight: .regular)
-    private let primaryCandidateFont = UIFont.systemFont(ofSize: 18, weight: .semibold)
+    private let regularCandidateFont = UIFont.systemFont(ofSize: 19.5, weight: .regular)
+    private let primaryCandidateFont = UIFont.systemFont(ofSize: 19.5, weight: .semibold)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        impactGenerator.prepare()
         setupViews()
         applyTheme()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
@@ -92,6 +201,38 @@ final class CandidateBarView: UIView {
         fatalError("init(coder:) is not supported")
     }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01, bounds.contains(point) else {
+            return nil
+        }
+        // When composing, taps in the thin top preedit strip above the candidate strip fall through
+        // cleanly to the candidate directly underneath so the entire 56 pt bar height is live.
+        if !scrollView.isHidden,
+           point.y < scrollView.frame.minY,
+           point.x >= scrollView.frame.minX,
+           point.x <= scrollView.frame.maxX
+        {
+            let mapped = CGPoint(x: point.x - scrollView.frame.minX, y: scrollView.bounds.midY)
+            if let hit = scrollView.hitTest(mapped, with: event) {
+                return hit
+            }
+        }
+        // When showing post-commit quick punctuation, redirect any vertical margin taps straight
+        // into the postCommitStack row so top/bottom edges of the 56 pt bar never swallow taps.
+        if !postCommitStack.isHidden,
+           (point.y < postCommitStack.frame.minY || point.y > postCommitStack.frame.maxY)
+        {
+            let mapped = CGPoint(
+                x: min(max(point.x - postCommitStack.frame.minX, 1), max(1, postCommitStack.bounds.width - 1)),
+                y: postCommitStack.bounds.midY
+            )
+            if let hit = postCommitStack.hitTest(mapped, with: event) {
+                return hit
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+
     private func setupViews() {
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -101,13 +242,18 @@ final class CandidateBarView: UIView {
         preeditLabel.translatesAutoresizingMaskIntoConstraints = false
         preeditLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         preeditLabel.lineBreakMode = .byTruncatingHead
+        preeditLabel.isUserInteractionEnabled = false
+        preeditLabel.setContentHuggingPriority(.init(200), for: .horizontal)
+        preeditLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         preeditLabel.isHidden = true
         addSubview(preeditLabel)
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
-        scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.bounces = true
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.clipsToBounds = true
         if #available(iOS 26.0, *) {
@@ -122,7 +268,7 @@ final class CandidateBarView: UIView {
         candidateStack.translatesAutoresizingMaskIntoConstraints = false
         candidateStack.axis = .horizontal
         candidateStack.alignment = .fill
-        candidateStack.spacing = 4
+        candidateStack.spacing = 2
         scrollView.addSubview(candidateStack)
 
         toolbarStack.translatesAutoresizingMaskIntoConstraints = false
@@ -188,7 +334,7 @@ final class CandidateBarView: UIView {
         toolbarStack.addArrangedSubview(spacer)
         toolbarStack.addArrangedSubview(micButton)
 
-        // Post-commit smart punctuation + mobile Tab continuation bar (calm, borderless native style).
+        // Post-commit smart punctuation + mobile Tab continuation bar (generous 44 pt HIG targets).
         postCommitStack.translatesAutoresizingMaskIntoConstraints = false
         postCommitStack.axis = .horizontal
         postCommitStack.alignment = .center
@@ -197,12 +343,13 @@ final class CandidateBarView: UIView {
         addSubview(postCommitStack)
 
         for idx in 0..<5 {
-            let btn = UIButton(type: .system)
+            let btn = QuickPunctButton(type: .custom)
             btn.tag = idx
-            btn.titleLabel?.font = .systemFont(ofSize: 18, weight: idx == 0 ? .semibold : .regular)
-            btn.layer.cornerRadius = 8
-            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 38 : 32).isActive = true
-            btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            btn.glyphFont = .systemFont(ofSize: 20, weight: idx == 0 ? .semibold : .regular)
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 46 : 44).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 42).isActive = true
             btn.addTarget(self, action: #selector(handleQuickPunctTap(_:)), for: .touchUpInside)
             postCommitPunctButtons.append(btn)
             postCommitStack.addArrangedSubview(btn)
@@ -210,20 +357,24 @@ final class CandidateBarView: UIView {
 
         let postCommitSpacer = UIView()
         postCommitSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        postCommitSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         postCommitStack.addArrangedSubview(postCommitSpacer)
 
         var pcGhostCfg = UIButton.Configuration.plain()
-        pcGhostCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        pcGhostCfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
         pcGhostCfg.titleLineBreakMode = .byTruncatingTail
         postCommitGhostButton.configuration = pcGhostCfg
         postCommitGhostButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         postCommitGhostButton.layer.cornerRadius = 10
+        postCommitGhostButton.setContentCompressionResistancePriority(.init(240), for: .horizontal)
         postCommitGhostButton.isHidden = true
         postCommitGhostButton.addTarget(self, action: #selector(handleGhostTap), for: .touchUpInside)
         postCommitStack.addArrangedSubview(postCommitGhostButton)
 
         postCommitMicButton.configuration = micCfg
-        postCommitMicButton.layer.cornerRadius = 14
+        postCommitMicButton.layer.cornerRadius = 15
+        postCommitMicButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        postCommitMicButton.setContentHuggingPriority(.required, for: .horizontal)
         postCommitMicButton.accessibilityLabel = "Chime 离线语音听写"
         postCommitMicButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
         postCommitStack.addArrangedSubview(postCommitMicButton)
@@ -232,11 +383,13 @@ final class CandidateBarView: UIView {
         rightAccessoryStack.axis = .horizontal
         rightAccessoryStack.alignment = .center
         rightAccessoryStack.spacing = 4
+        rightAccessoryStack.setContentHuggingPriority(.required, for: .horizontal)
+        rightAccessoryStack.setContentCompressionResistancePriority(.required, for: .horizontal)
         rightAccessoryStack.isHidden = true
         addSubview(rightAccessoryStack)
 
         expandButton.translatesAutoresizingMaskIntoConstraints = false
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
         expandButton.setImage(
             UIImage(systemName: "chevron.down", withConfiguration: chevronCfg),
             for: .normal
@@ -248,6 +401,10 @@ final class CandidateBarView: UIView {
         rightAccessoryStack.addArrangedSubview(composingGhostChip)
         rightAccessoryStack.addArrangedSubview(expandButton)
 
+        let emptyAccessoryWidth = rightAccessoryStack.widthAnchor.constraint(equalToConstant: 0)
+        emptyAccessoryWidth.isActive = true
+        rightAccessoryEmptyWidthConstraint = emptyAccessoryWidth
+
         NSLayoutConstraint.activate([
             separatorLine.topAnchor.constraint(equalTo: topAnchor),
             separatorLine.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -257,12 +414,12 @@ final class CandidateBarView: UIView {
             preeditLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             preeditLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             preeditLabel.trailingAnchor.constraint(equalTo: rightAccessoryStack.leadingAnchor, constant: -6),
-            preeditLabel.heightAnchor.constraint(equalToConstant: 14),
+            preeditLabel.heightAnchor.constraint(equalToConstant: 13),
 
             scrollView.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 0),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             scrollView.trailingAnchor.constraint(equalTo: rightAccessoryStack.leadingAnchor, constant: -4),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
 
             candidateStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
             candidateStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
@@ -273,8 +430,8 @@ final class CandidateBarView: UIView {
             rightAccessoryStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             rightAccessoryStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             composingGhostChip.widthAnchor.constraint(lessThanOrEqualToConstant: 148),
-            expandButton.widthAnchor.constraint(equalToConstant: 36),
-            expandButton.heightAnchor.constraint(equalToConstant: 36),
+            expandButton.widthAnchor.constraint(equalToConstant: 40),
+            expandButton.heightAnchor.constraint(equalToConstant: 40),
 
             toolbarStack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             toolbarStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
@@ -283,13 +440,13 @@ final class CandidateBarView: UIView {
 
             postCommitStack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             postCommitStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
-            postCommitStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            postCommitStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            postCommitStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            postCommitStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
 
             ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 196),
-            postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 132),
-            micButton.heightAnchor.constraint(equalToConstant: 28),
-            postCommitMicButton.heightAnchor.constraint(equalToConstant: 28),
+            postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 112),
+            micButton.heightAnchor.constraint(equalToConstant: 32),
+            postCommitMicButton.heightAnchor.constraint(equalToConstant: 32),
         ])
     }
 
@@ -406,17 +563,26 @@ final class CandidateBarView: UIView {
                     postCommitGhostButton.isHidden = true
                 }
             }
-            if showPostCommit && currentPostCommitPuncts != postCommitPunctuations {
-                currentPostCommitPuncts = postCommitPunctuations
+            if showPostCommit {
+                let maxVisiblePuncts = postCommitGhostButton.isHidden ? 5 : 4
+                let punctsChanged = currentPostCommitPuncts != postCommitPunctuations
+                if punctsChanged {
+                    currentPostCommitPuncts = postCommitPunctuations
+                }
                 for (idx, btn) in postCommitPunctButtons.enumerated() {
-                    if idx < postCommitPunctuations.count {
-                        btn.setTitle(postCommitPunctuations[idx], for: .normal)
-                        btn.isHidden = false
-                    } else {
+                    if idx < min(postCommitPunctuations.count, maxVisiblePuncts) {
+                        let mark = postCommitPunctuations[idx]
+                        if btn.glyphText != mark {
+                            btn.glyphText = mark
+                            btn.accessibilityLabel = mark
+                        }
+                        if btn.isHidden { btn.isHidden = false }
+                    } else if !btn.isHidden {
                         btn.isHidden = true
                     }
                 }
             }
+            rightAccessoryEmptyWidthConstraint?.isActive = true
             currentCandidates = []
             lastHighlightedIndex = -1
             lastPreeditText = ""
@@ -435,6 +601,13 @@ final class CandidateBarView: UIView {
                 composingGhostChip.isHidden = true
             }
         }
+        // Keep `rightAccessoryStack` pinned at 0 width whenever both its subviews are hidden so
+        // `preeditLabel`'s hugging priority can NEVER collapse `scrollView` and clip a single candidate.
+        let accessoryEmpty = composingGhostChip.isHidden && expandButton.isHidden
+        if rightAccessoryEmptyWidthConstraint?.isActive != accessoryEmpty {
+            rightAccessoryEmptyWidthConstraint?.isActive = accessoryEmpty
+        }
+
         if lastPreeditText != response.preeditText {
             lastPreeditText = response.preeditText
             preeditLabel.text = response.preeditText
@@ -445,7 +618,7 @@ final class CandidateBarView: UIView {
             currentCandidates = primaryCandidates
             lastHighlightedIndex = response.highlightedIndex
             rebuildCandidateButtons(candidates: primaryCandidates, highlighted: response.highlightedIndex)
-            if scrollView.contentOffset.x != 0 {
+            if scrollView.contentOffset != .zero {
                 scrollView.setContentOffset(.zero, animated: false)
             }
         }
@@ -473,8 +646,11 @@ final class CandidateBarView: UIView {
         let count = candidates.count
         while candidateButtons.count < count {
             let btn = CandidatePillButton(type: .custom)
-            btn.layer.cornerRadius = 8
-            btn.titleLabel?.lineBreakMode = .byClipping
+            btn.layer.cornerRadius = 9
+            btn.contentHorizontalAlignment = .center
+            btn.titleLabel?.lineBreakMode = .byTruncatingTail
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
             btn.addTarget(self, action: #selector(handleCandidateTap(_:)), for: .touchUpInside)
             candidateButtons.append(btn)
             candidateStack.addArrangedSubview(btn)
@@ -485,24 +661,40 @@ final class CandidateBarView: UIView {
         let highlightBg: UIColor = isDark
             ? UIColor.systemBlue.withAlphaComponent(0.32)
             : UIColor.systemBlue.withAlphaComponent(0.14)
+        let pressedNormalBg: UIColor = isDark
+            ? UIColor.white.withAlphaComponent(0.16)
+            : UIColor.black.withAlphaComponent(0.08)
+        let pressedPrimaryBg: UIColor = isDark
+            ? UIColor.systemBlue.withAlphaComponent(0.48)
+            : UIColor.systemBlue.withAlphaComponent(0.24)
 
         for (idx, btn) in candidateButtons.enumerated() {
             if idx < count {
                 let item = candidates[idx]
                 if btn.isHidden { btn.isHidden = false }
                 btn.tag = item.engineIndex
+                let isPrimary = item.engineIndex == highlighted
+                let targetFont = isPrimary ? primaryCandidateFont : regularCandidateFont
+                let fontChanged = btn.titleLabel?.font != targetFont
+                if fontChanged {
+                    btn.titleLabel?.font = targetFont
+                }
                 let title = item.candidate.text
-                if btn.currentTitle != title {
+                let titleChanged = btn.currentTitle != title
+                if titleChanged {
                     btn.setTitle(title, for: .normal)
                 }
-                let isPrimary = item.engineIndex == highlighted
-                btn.titleLabel?.font = isPrimary ? primaryCandidateFont : regularCandidateFont
+                if titleChanged || fontChanged {
+                    btn.invalidateIntrinsicContentSize()
+                }
                 btn.setTitleColor(isPrimary ? .systemBlue : normalTextColor, for: .normal)
-                btn.backgroundColor = isPrimary ? highlightBg : .clear
+                btn.normalBgColor = isPrimary ? highlightBg : .clear
+                btn.highlightedBgColor = isPrimary ? pressedPrimaryBg : pressedNormalBg
             } else if !btn.isHidden {
                 btn.isHidden = true
             }
         }
+        candidateStack.setNeedsLayout()
     }
 
     private func applyTheme() {
@@ -522,17 +714,27 @@ final class CandidateBarView: UIView {
             btn.setTitleColor(fg, for: .normal)
         }
         let ghostBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.14)
+        let ghostPressedBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.44 : 0.24)
+        let secondaryPunctBg = isDark
+            ? UIColor.white.withAlphaComponent(0.09)
+            : UIColor.black.withAlphaComponent(0.05)
+        let secondaryPunctPressedBg = isDark
+            ? UIColor.white.withAlphaComponent(0.20)
+            : UIColor.black.withAlphaComponent(0.13)
+
         for chip in [ghostButton, composingGhostChip, postCommitGhostButton] {
             chip.backgroundColor = ghostBg
             chip.setTitleColor(.systemBlue, for: .normal)
         }
         for (idx, btn) in postCommitPunctButtons.enumerated() {
             if idx == 0 {
-                btn.backgroundColor = ghostBg
-                btn.setTitleColor(.systemBlue, for: .normal)
+                btn.normalBgColor = ghostBg
+                btn.highlightedBgColor = ghostPressedBg
+                btn.glyphColor = .systemBlue
             } else {
-                btn.backgroundColor = .clear
-                btn.setTitleColor(fg, for: .normal)
+                btn.normalBgColor = secondaryPunctBg
+                btn.highlightedBgColor = secondaryPunctPressedBg
+                btn.glyphColor = fg
             }
         }
 
@@ -546,33 +748,48 @@ final class CandidateBarView: UIView {
         }
     }
 
+    private func fireTapFeedback() {
+        UIDevice.current.playInputClick()
+        if hapticsEnabled {
+            impactGenerator.impactOccurred(intensity: 0.34)
+            impactGenerator.prepare()
+        }
+    }
+
     @objc private func handleCandidateTap(_ sender: UIButton) {
+        fireTapFeedback()
         onSelectCandidate?(sender.tag)
     }
 
     @objc private func handleQuickPunctTap(_ sender: UIButton) {
         let idx = sender.tag
         guard idx >= 0, idx < currentPostCommitPuncts.count else { return }
+        fireTapFeedback()
         onInsertQuickPunctuation?(currentPostCommitPuncts[idx])
     }
 
     @objc private func handleGhostTap() {
+        fireTapFeedback()
         onAcceptGhost?()
     }
 
     @objc private func handleExpandTap() {
+        fireTapFeedback()
         onToggleExpandGrid?()
     }
 
     @objc private func handleModeTap() {
+        fireTapFeedback()
         onToggleEnglish?()
     }
 
     @objc private func handlePunctTap() {
+        fireTapFeedback()
         onTogglePunctuation?()
     }
 
     @objc private func handleMicTap() {
+        fireTapFeedback()
         onRequestVoiceDictation?()
     }
 
@@ -589,7 +806,24 @@ final class CandidateGridOverlayView: UIView {
     var onLoadMore: (() -> Void)?
     var onCollapse: (() -> Void)?
 
-    private let scrollView = UIScrollView()
+    private final class GridScrollView: UIScrollView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delaysContentTouches = false
+            canCancelContentTouches = true
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+
+        override func touchesShouldCancel(in view: UIView) -> Bool {
+            true
+        }
+    }
+
+    private let scrollView = GridScrollView()
     private let gridStack = UIStackView()
     private let footerBar = UIStackView()
     private let moreButton = UIButton(type: .system)

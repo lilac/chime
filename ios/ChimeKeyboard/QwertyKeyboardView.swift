@@ -6,7 +6,8 @@ import UIKit
 /// - Long-press Backspace repeat + accelerated word deletion
 /// - Light haptic feedback & automatic light/dark trait adaptation
 @MainActor
-final class QwertyKeyboardView: UIView {
+final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
     enum Page {
         case letters
         case numbers
@@ -177,11 +178,11 @@ final class QwertyKeyboardView: UIView {
         init(spec: KeySpec) {
             self.spec = spec
             super.init(frame: .zero)
-            layer.cornerRadius = 6
+            layer.cornerRadius = 5
             layer.shadowColor = UIColor.black.cgColor
             layer.shadowOffset = CGSize(width: 0, height: 1)
             layer.shadowRadius = 0
-            layer.shadowOpacity = 0.28
+            layer.shadowOpacity = 0.24
             isUserInteractionEnabled = false
 
             label.textAlignment = .center
@@ -207,7 +208,7 @@ final class QwertyKeyboardView: UIView {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 6).cgPath
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 5).cgPath
             if subLabel.isHidden {
                 label.frame = bounds.insetBy(dx: 2, dy: 2)
             } else {
@@ -230,8 +231,10 @@ final class QwertyKeyboardView: UIView {
     private var normalActionBg: UIColor = UIColor(red: 0.68, green: 0.71, blue: 0.76, alpha: 1.0)
     private var pressedBg: UIColor = UIColor(white: 0.82, alpha: 1.0)
 
-    // Key pop-up preview bubble
+    // Elevated iOS-style key pop-up preview callout with brief post-lift dwell
+    private let popupContainer = UIView()
     private let popupBubble = UILabel()
+    private var popupHideWorkItem: DispatchWorkItem?
 
     // Multi-touch rollover tracking (enables native two-thumb overlapping typing)
     private struct TrackedTouch {
@@ -256,6 +259,9 @@ final class QwertyKeyboardView: UIView {
     /// inserts it and immediately snaps back to `.letters` (`RES-150 Wave 12b`).
     private weak var oneStrokeNumbersTouch: UITouch?
     private var oneStrokeDraggedOntoSymbol: Bool = false
+    /// Tracks a `Shift` one-stroke press-drag-release gesture (Apple native Shift-to-letter).
+    private weak var oneStrokeShiftTouch: UITouch?
+    private var oneStrokeShiftDraggedOntoLetter: Bool = false
 
     // Backspace repeat timer
     private var backspaceTimer: Timer?
@@ -288,14 +294,21 @@ final class QwertyKeyboardView: UIView {
     }
 
     private func setupPopupBubble() {
+        popupContainer.isHidden = true
+        popupContainer.isUserInteractionEnabled = false
+        popupContainer.layer.shadowColor = UIColor.black.cgColor
+        popupContainer.layer.shadowOffset = CGSize(width: 0, height: 2)
+        popupContainer.layer.shadowRadius = 5
+        popupContainer.layer.shadowOpacity = 0.22
+        addSubview(popupContainer)
+
         popupBubble.textAlignment = .center
-        popupBubble.font = .systemFont(ofSize: 28, weight: .regular)
-        popupBubble.layer.cornerRadius = 8
+        popupBubble.font = .systemFont(ofSize: 32, weight: .regular)
+        popupBubble.layer.cornerRadius = 10
         popupBubble.layer.masksToBounds = true
         popupBubble.layer.borderWidth = 0.5
-        popupBubble.isHidden = true
         popupBubble.isUserInteractionEnabled = false
-        addSubview(popupBubble)
+        popupContainer.addSubview(popupBubble)
     }
 
     private func buildRowSpecs() -> [[KeySpec]] {
@@ -303,21 +316,21 @@ final class QwertyKeyboardView: UIView {
             var row: [KeySpec] = []
             switch currentPage {
             case .letters:
-                row.append(KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.35))
+                row.append(KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.30))
             case .numbers, .symbols:
-                row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.35))
+                row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.30))
             }
             if needsGlobeKey {
-                row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.10))
+                row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.05))
             }
-            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.10))
+            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.15))
             if currentPage == .letters {
-                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 3.55 : 4.65))
-                row.append(KeySpec(label: (isChinesePunctuation && !isEnglishMode) ? "，" : ",", kind: .quickPunct, widthWeight: 1.05))
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 3.50 : 4.55))
+                row.append(KeySpec(label: (isChinesePunctuation && !isEnglishMode) ? "，" : ",", kind: .quickPunct, widthWeight: 1.00))
             } else {
-                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.60 : 5.70))
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.50 : 5.55))
             }
-            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 1.85))
+            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 2.00))
             return row
         }()
 
@@ -375,10 +388,12 @@ final class QwertyKeyboardView: UIView {
             trackedTouches.removeAll(keepingCapacity: true)
             oneStrokeNumbersTouch = nil
             oneStrokeDraggedOntoSymbol = false
+            oneStrokeShiftTouch = nil
+            oneStrokeShiftDraggedOntoLetter = false
         }
         spaceTrackpadTouch = nil
         backspaceTouch = nil
-        hidePopup()
+        hidePopupImmediately()
         for cap in keyCaps {
             cap.removeFromSuperview()
         }
@@ -392,7 +407,7 @@ final class QwertyKeyboardView: UIView {
                 keyCaps.append(cap)
             }
         }
-        bringSubviewToFront(popupBubble)
+        bringSubviewToFront(popupContainer)
         applyTheme()
         updateDynamicLabels()
         setNeedsLayout()
@@ -405,27 +420,81 @@ final class QwertyKeyboardView: UIView {
         super.layoutSubviews()
         let hPad: CGFloat = 3
         let vPad: CGFloat = 6
-        let keyGapX: CGFloat = 5
-        let keyGapY: CGFloat = 10
+        let keyGapX: CGFloat = 6
+        let keyGapY: CGFloat = 11
         let rows = rowSpecs.count
         guard rows > 0, bounds.width > 0, bounds.height > 0 else { return }
 
         let usableHeight = bounds.height - vPad * 2 - keyGapY * CGFloat(rows - 1)
         let rowHeight = max(36, usableHeight / CGFloat(rows))
 
+        // Uniform 10-column letter key width (matches Apple native iOS portrait QWERTY across
+        // all three letter rows Q..P, A..L, and Z..M so muscle memory never drifts).
+        let fullRowWidth = bounds.width - hPad * 2
+        let uniformLetterWidth = (fullRowWidth - keyGapX * 9) / 10
+
         var capIndex = 0
         for (rIdx, row) in rowSpecs.enumerated() {
-            let totalWeight = row.reduce(CGFloat(0)) { $0 + $1.widthWeight }
-            // Row 1 on QWERTY (9 keys: A..L) gets classic centered half-key side inset.
-            let isQwertyHomeRow = currentPage == .letters && rIdx == 1
-            let extraSideInset: CGFloat = isQwertyHomeRow ? (bounds.width * 0.048) : 0
-            let rowLeft = hPad + extraSideInset
-            let rowWidth = bounds.width - (hPad + extraSideInset) * 2
-            let totalGaps = keyGapX * CGFloat(max(0, row.count - 1))
-            let unitWidth = (rowWidth - totalGaps) / max(1, totalWeight)
             let y = vPad + CGFloat(rIdx) * (rowHeight + keyGapY)
 
-            var x = rowLeft
+            if currentPage == .letters && rIdx == 1 && row.count == 9 {
+                // Row 1 (`A..L`): centered 9 keys at exact `uniformLetterWidth`.
+                let lettersSpan = uniformLetterWidth * 9 + keyGapX * 8
+                var x = (bounds.width - lettersSpan) * 0.5
+                for _ in row {
+                    if capIndex < keyCaps.count {
+                        keyCaps[capIndex].frame = CGRect(x: x, y: y, width: uniformLetterWidth, height: rowHeight)
+                    }
+                    x += uniformLetterWidth + keyGapX
+                    capIndex += 1
+                }
+                continue
+            }
+
+            if currentPage == .letters && rIdx == 2 && row.count == 9 {
+                // Row 2 (`Shift` + `Z..M` + `Backspace`): center 7 letter keys at exact
+                // `uniformLetterWidth`, with an Apple-style ~12 pt safety gap isolating Shift &
+                // Backspace so fast thumb typing never clips Backspace when reaching for `M`.
+                let lettersSpan = uniformLetterWidth * 7 + keyGapX * 6
+                let lettersLeft = (bounds.width - lettersSpan) * 0.5
+                let sideBudget = lettersLeft - hPad
+                let safetyGap = min(13, max(keyGapX, sideBudget - 42))
+                let sideKeyWidth = max(34, sideBudget - safetyGap)
+
+                // Shift key (left)
+                if capIndex < keyCaps.count {
+                    keyCaps[capIndex].frame = CGRect(x: hPad, y: y, width: sideKeyWidth, height: rowHeight)
+                }
+                capIndex += 1
+
+                // Z..M centered
+                var x = lettersLeft
+                for _ in 0..<7 {
+                    if capIndex < keyCaps.count {
+                        keyCaps[capIndex].frame = CGRect(x: x, y: y, width: uniformLetterWidth, height: rowHeight)
+                    }
+                    x += uniformLetterWidth + keyGapX
+                    capIndex += 1
+                }
+
+                // Backspace key (right)
+                if capIndex < keyCaps.count {
+                    keyCaps[capIndex].frame = CGRect(
+                        x: bounds.width - hPad - sideKeyWidth,
+                        y: y,
+                        width: sideKeyWidth,
+                        height: rowHeight
+                    )
+                }
+                capIndex += 1
+                continue
+            }
+
+            let totalWeight = row.reduce(CGFloat(0)) { $0 + $1.widthWeight }
+            let totalGaps = keyGapX * CGFloat(max(0, row.count - 1))
+            let unitWidth = (fullRowWidth - totalGaps) / max(1, totalWeight)
+
+            var x = hPad
             for spec in row {
                 let w = unitWidth * spec.widthWeight
                 if capIndex < keyCaps.count {
@@ -703,59 +772,51 @@ final class QwertyKeyboardView: UIView {
     }
 
     private func hitKey(at point: CGPoint, applyGravity: Bool = true) -> KeyCapView? {
-        // 1. Direct hit inside a key's confident inner core always wins deterministically.
+        // 1. Direct hit inside any visible keycap always wins deterministically — never visually
+        // hijack an in-bounds tap onto an adjacent key (Rust's 2D Gaussian `touchNeighbors` handles
+        // border ambiguity cleanly without fighting the user's eyes or breaking inline English).
         if let direct = keyCaps.first(where: { $0.frame.contains(point) }) {
-            let core = direct.frame.insetBy(
-                dx: direct.bounds.width * 0.22,
-                dy: direct.bounds.height * 0.20
-            )
-            if !applyGravity || validNextKeyMask == 0 || core.contains(point) {
-                return direct
-            }
-            if case .letter(let ch) = direct.spec.kind, !isValidNextLetter(ch) {
-                // Touch landed on the edge of an invalid next letter: check if a phonotactically
-                // valid adjacent letter is within subtle Apple-style dynamic gravity range!
-                if let gravityHit = nearestKeyWithGravity(at: point, maxRadius: 46) {
-                    return gravityHit
-                }
-            }
             return direct
         }
-        // 2. Inter-key gutter tap: choose nearest key with gentle validNextKeyMask gravity.
-        return nearestKeyWithGravity(at: point, maxRadius: 64)
+        // 2. Inter-key gutter / bezel tap: clamp to keyboard bounds and pick the closest keycap
+        // by true Euclidean distance to the key's bounding rect (zero wide-key bias for Space,
+        // Return, Shift, or Backspace), with subtle validNextKeyMask pull only between nearby letters.
+        let clamped = CGPoint(
+            x: min(max(point.x, 4), max(4, bounds.width - 4)),
+            y: min(max(point.y, 6), max(6, bounds.height - 6))
+        )
+        if let edgeDirect = keyCaps.first(where: { $0.frame.contains(clamped) }) {
+            return edgeDirect
+        }
+        return nearestKeyInGutter(at: clamped, maxEdgeDistance: 32, applyGravity: applyGravity)
     }
 
-    private func nearestKeyWithGravity(at point: CGPoint, maxRadius: CGFloat) -> KeyCapView? {
+    private func nearestKeyInGutter(
+        at point: CGPoint,
+        maxEdgeDistance: CGFloat,
+        applyGravity: Bool
+    ) -> KeyCapView? {
         var best: KeyCapView?
-        var bestNLL = Double.greatestFiniteMagnitude
-        let maxDistSq = maxRadius * maxRadius
+        var bestScore = CGFloat.greatestFiniteMagnitude
 
         for cap in keyCaps {
-            let pitchX = max(cap.bounds.width, 24)
-            let pitchY = max(cap.bounds.height, 36)
-            let center: CGPoint
-            let varXY: (varX: Double, varY: Double)
-            if case .letter(let ch) = cap.spec.kind {
-                center = calibratedCenter(for: cap, key: ch, keyPitchX: pitchX, keyPitchY: pitchY)
-                varXY = effectiveVariance(for: ch)
-            } else {
-                center = cap.center
-                varXY = (Self.priorTouchVariance, Self.priorTouchVariance)
-            }
-            let rawDX = point.x - center.x
-            let rawDY = point.y - center.y
-            let rawDistSq = rawDX * rawDX + rawDY * rawDY
-            guard rawDistSq <= maxDistSq else { continue }
+            let f = cap.frame
+            let dx = max(f.minX - point.x, 0, point.x - f.maxX)
+            let dy = max(f.minY - point.y, 0, point.y - f.maxY)
+            let edgeDist = hypot(dx, dy)
+            guard edgeDist <= maxEdgeDistance else { continue }
 
-            let normDX = Double(rawDX / pitchX)
-            let normDY = Double(rawDY / pitchY)
-            // Bayesian MAP score: negative log-likelihood minus phonotactic prior bonus.
-            var score = gaussianNLL(dx: normDX, dy: normDY, varX: varXY.varX, varY: varXY.varY)
-            if case .letter(let ch) = cap.spec.kind, isValidNextLetter(ch) {
-                score -= 0.35
+            var score = edgeDist
+            // Gentle phonotactic tie-breaker strictly between adjacent letter keys in a narrow gutter.
+            if applyGravity,
+               edgeDist <= 12,
+               case .letter(let ch) = cap.spec.kind,
+               isValidNextLetter(ch)
+            {
+                score = max(0, score - 2.5)
             }
-            if score < bestNLL {
-                bestNLL = score
+            if score < bestScore {
+                bestScore = score
                 best = cap
             }
         }
@@ -869,8 +930,8 @@ final class QwertyKeyboardView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // Two-thumb rollover: commit any earlier held letter/symbol/space tap immediately when
-        // the next thumb lands so fast overlapping typing never stalls or drops keys.
+        // Two-thumb rollover: commit any earlier held letter/symbol/punct/space tap immediately
+        // when the next thumb lands so fast overlapping typing never stalls or drops keys.
         commitPendingRolloverTouches()
 
         for touch in touches {
@@ -880,7 +941,6 @@ final class QwertyKeyboardView: UIView {
             // `123` One-Stroke Flick (`RES-150 Wave 12b`): immediately reveal `.numbers` on
             // touchdown so dragging onto any digit/punctuation and releasing auto-returns to `.letters`.
             if currentPage == .letters, case .switchPage(.numbers, _) = cap.spec.kind {
-                fireHaptic()
                 currentPage = .numbers
                 oneStrokeNumbersTouch = touch
                 oneStrokeDraggedOntoSymbol = false
@@ -889,28 +949,57 @@ final class QwertyKeyboardView: UIView {
                     trackedTouches[touch] = TrackedTouch(initialCap: originCap, cap: originCap, startPoint: pt, lastPoint: pt)
                     highlight(cap: originCap, pressed: true)
                 }
+                fireKeyFeedback(isAction: true)
+                continue
+            }
+
+            // Apple-native instant Shift response on touch-down + Shift-drag-to-letter one-stroke.
+            if case .shift = cap.spec.kind {
+                let now = Date().timeIntervalSinceReferenceDate
+                if shiftState == .off {
+                    shiftState = .shifted
+                    oneStrokeShiftTouch = touch
+                    oneStrokeShiftDraggedOntoLetter = false
+                } else if shiftState == .shifted && (now - lastShiftTapTime) < 0.35 {
+                    shiftState = .capsLock
+                    oneStrokeShiftTouch = nil
+                    oneStrokeShiftDraggedOntoLetter = false
+                } else {
+                    shiftState = .off
+                    oneStrokeShiftTouch = nil
+                    oneStrokeShiftDraggedOntoLetter = false
+                }
+                lastShiftTapTime = now
+                updateDynamicLabels()
+                trackedTouches[touch] = TrackedTouch(initialCap: cap, cap: cap, startPoint: pt, lastPoint: pt)
+                highlight(cap: cap, pressed: true)
+                fireKeyFeedback(isAction: true)
                 continue
             }
 
             trackedTouches[touch] = TrackedTouch(initialCap: cap, cap: cap, startPoint: pt, lastPoint: pt)
+            // Update visual highlight and popup on frame 0 before audio/haptic feedback.
             highlight(cap: cap, pressed: true)
-            fireHaptic()
 
             switch cap.spec.kind {
             case .letter, .symbol:
                 showPopup(for: cap)
+                fireKeyFeedback(isAction: false)
             case .quickPunct:
                 showPopup(for: cap, overrideText: quickPunctSymbol(from: pt, to: pt))
+                fireKeyFeedback(isAction: false)
             case .backspace:
+                fireKeyFeedback(isAction: true)
                 backspaceTouch = touch
                 markBackspaceInCurrentSequence()
                 onBackspaceTap?(false)
                 startBackspaceRepeat()
             case .space:
+                fireKeyFeedback(isAction: false)
                 spaceTrackpadTouch = touch
                 startSpaceTrackpadTimer(anchorX: pt.x)
             default:
-                break
+                fireKeyFeedback(isAction: true)
             }
         }
     }
@@ -955,6 +1044,7 @@ final class QwertyKeyboardView: UIView {
 
             // Top-row swipe-up numbers (`q..p` -> `1..0`) with zero `123` page switching!
             if touch !== oneStrokeNumbersTouch,
+               touch !== oneStrokeShiftTouch,
                swipeUpNumbersEnabled,
                currentPage == .letters,
                case .letter(let ch) = entry.initialCap.spec.kind,
@@ -983,6 +1073,7 @@ final class QwertyKeyboardView: UIView {
             // Lock-key hysteresis: for normal letter taps, ignore minor thumb roll-off (< 26 pt)
             // so fast typing never accidentally switches to a neighbor key on lift-off!
             if touch !== oneStrokeNumbersTouch,
+               touch !== oneStrokeShiftTouch,
                case .letter = entry.initialCap.spec.kind,
                entry.cap === entry.initialCap
             {
@@ -1000,7 +1091,12 @@ final class QwertyKeyboardView: UIView {
                 entry.swipedUpDigit = nil
                 highlight(cap: hovered, pressed: true)
                 switch hovered.spec.kind {
-                case .letter, .symbol:
+                case .letter:
+                    if touch === oneStrokeShiftTouch {
+                        oneStrokeShiftDraggedOntoLetter = true
+                    }
+                    showPopup(for: hovered)
+                case .symbol:
                     if touch === oneStrokeNumbersTouch {
                         oneStrokeDraggedOntoSymbol = true
                     }
@@ -1009,7 +1105,10 @@ final class QwertyKeyboardView: UIView {
                     if touch === oneStrokeNumbersTouch {
                         oneStrokeDraggedOntoSymbol = false
                     }
-                    hidePopup()
+                    if touch === oneStrokeShiftTouch {
+                        oneStrokeShiftDraggedOntoLetter = false
+                    }
+                    hidePopupImmediately()
                 }
             }
             trackedTouches[touch] = entry
@@ -1021,6 +1120,7 @@ final class QwertyKeyboardView: UIView {
             let pt = touch.location(in: self)
             let wasSpaceTrackpad = (touch === spaceTrackpadTouch && isSpaceTrackpadActive)
             let wasOneStrokeNumbers = (touch === oneStrokeNumbersTouch)
+            let wasOneStrokeShift = (touch === oneStrokeShiftTouch)
 
             if touch === backspaceTouch {
                 stopBackspaceRepeat()
@@ -1036,6 +1136,9 @@ final class QwertyKeyboardView: UIView {
             }
             if wasOneStrokeNumbers {
                 oneStrokeNumbersTouch = nil
+            }
+            if wasOneStrokeShift {
+                oneStrokeShiftTouch = nil
             }
 
             guard let entry = trackedTouches.removeValue(forKey: touch) else { continue }
@@ -1053,6 +1156,15 @@ final class QwertyKeyboardView: UIView {
                     }
                     continue
                 }
+                if wasOneStrokeShift {
+                    let dragged = oneStrokeShiftDraggedOntoLetter
+                    oneStrokeShiftDraggedOntoLetter = false
+                    if dragged, case .letter = entry.cap.spec.kind {
+                        commitKey(cap: entry.cap, at: pt)
+                    }
+                    // Plain tap on `Shift` already toggled `.shifted` on touchesBegan.
+                    continue
+                }
                 if !wasSpaceTrackpad {
                     if let digit = entry.swipedUpDigit {
                         onSymbolTap?(digit)
@@ -1064,7 +1176,7 @@ final class QwertyKeyboardView: UIView {
                               (pt.x - entry.startPoint.x) >= 26,
                               abs(pt.y - entry.startPoint.y) < 34
                     {
-                        fireHaptic()
+                        fireKeyFeedback(isAction: true)
                         onSpaceSwipeRight?()
                     } else {
                         // Use initial touchdown point for 2D spatial error modeling when key stayed locked
@@ -1076,7 +1188,7 @@ final class QwertyKeyboardView: UIView {
             }
         }
         if trackedTouches.isEmpty {
-            hidePopup()
+            scheduleHidePopup()
         }
     }
 
@@ -1098,12 +1210,16 @@ final class QwertyKeyboardView: UIView {
                 oneStrokeNumbersTouch = nil
                 oneStrokeDraggedOntoSymbol = false
             }
+            if touch === oneStrokeShiftTouch {
+                oneStrokeShiftTouch = nil
+                oneStrokeShiftDraggedOntoLetter = false
+            }
             if let entry = trackedTouches.removeValue(forKey: touch) {
                 unhighlightIfUnused(cap: entry.cap)
             }
         }
         if trackedTouches.isEmpty {
-            hidePopup()
+            hidePopupImmediately()
         }
     }
 
@@ -1123,6 +1239,12 @@ final class QwertyKeyboardView: UIView {
                     let samplePoint = (entry.cap === entry.initialCap) ? entry.startPoint : entry.lastPoint
                     commitKey(cap: entry.cap, at: samplePoint)
                 }
+            case .quickPunct:
+                entry.committedEarly = true
+                trackedTouches[touch] = entry
+                unhighlightIfUnused(cap: entry.cap)
+                let sym = quickPunctSymbol(from: entry.startPoint, to: entry.lastPoint)
+                onSymbolTap?(sym)
             case .space:
                 if !isSpaceTrackpadActive {
                     cancelSpaceTrackpadTimer()
@@ -1167,16 +1289,8 @@ final class QwertyKeyboardView: UIView {
         case .quickPunct:
             onSymbolTap?((isChinesePunctuation && !isEnglishMode) ? "，" : ",")
         case .shift:
-            let now = Date().timeIntervalSinceReferenceDate
-            if shiftState == .shifted && (now - lastShiftTapTime) < 0.35 {
-                shiftState = .capsLock
-            } else if shiftState == .off {
-                shiftState = .shifted
-            } else {
-                shiftState = .off
-            }
-            lastShiftTapTime = now
-            updateDynamicLabels()
+            // Shift state already toggled immediately on touchesBegan for zero-latency feel.
+            break
         case .backspace:
             // Initial delete already fired on touchesBegan.
             break
@@ -1214,36 +1328,56 @@ final class QwertyKeyboardView: UIView {
     }
 
     private func showPopup(for cap: KeyCapView, overrideText: String? = nil) {
+        popupHideWorkItem?.cancel()
+        popupHideWorkItem = nil
         popupBubble.text = overrideText ?? cap.label.text
-        let w = max(cap.bounds.width * 1.45, 44)
-        let h = cap.bounds.height * 1.22
+        let w = max(cap.bounds.width * 1.55, 50)
+        let h = max(cap.bounds.height * 1.28, 54)
         let x = min(max(2, cap.center.x - w * 0.5), bounds.width - w - 2)
-        let y = cap.frame.minY - h - 4
-        popupBubble.frame = CGRect(x: x, y: y, width: w, height: h)
-        popupBubble.isHidden = false
+        let y = cap.frame.minY - h - 5
+        popupContainer.frame = CGRect(x: x, y: y, width: w, height: h)
+        popupBubble.frame = popupContainer.bounds
+        popupContainer.layer.shadowPath = UIBezierPath(roundedRect: popupContainer.bounds, cornerRadius: 10).cgPath
+        popupContainer.isHidden = false
     }
 
-    private func hidePopup() {
-        popupBubble.isHidden = true
+    /// Brief 45 ms post-lift dwell matching Apple's native iOS keyboard so rapid taps remain
+    /// visibly crisp and confirmed instead of vanishing in 1 frame.
+    private func scheduleHidePopup() {
+        popupHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.popupContainer.isHidden = true
+            self?.popupHideWorkItem = nil
+        }
+        popupHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: work)
     }
 
-    private func fireHaptic() {
+    private func hidePopupImmediately() {
+        popupHideWorkItem?.cancel()
+        popupHideWorkItem = nil
+        popupContainer.isHidden = true
+    }
+
+    private func fireKeyFeedback(isAction: Bool) {
+        UIDevice.current.playInputClick()
         guard hapticsEnabled else { return }
-        impactGenerator.impactOccurred(intensity: 0.42)
+        impactGenerator.impactOccurred(intensity: isAction ? 0.44 : 0.34)
         impactGenerator.prepare()
     }
 
     private func startBackspaceRepeat() {
         stopBackspaceRepeat()
         backspaceTickCount = 0
-        backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.36, repeats: false) { [weak self] _ in
+        backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.34, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
+                self.backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.backspaceTickCount += 1
                         let wordDelete = self.backspaceTickCount > 10
+                        self.fireKeyFeedback(isAction: false)
                         self.onBackspaceTap?(wordDelete)
                     }
                 }
@@ -1264,7 +1398,7 @@ final class QwertyKeyboardView: UIView {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSpaceTrackpadActive = true
-                self.fireHaptic()
+                self.fireKeyFeedback(isAction: true)
                 self.updateDynamicLabels()
             }
         }

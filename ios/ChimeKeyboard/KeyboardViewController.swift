@@ -134,7 +134,7 @@ final class KeyboardViewController: UIInputViewController {
     private func setupKeyboardHierarchy() {
         guard let root = inputView ?? view else { return }
 
-        let totalHeight: CGFloat = 274
+        let totalHeight: CGFloat = 278
         let hc = root.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = .defaultHigh
         hc.isActive = true
@@ -156,7 +156,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
             candidateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             candidateBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            candidateBar.heightAnchor.constraint(equalToConstant: 52),
+            candidateBar.heightAnchor.constraint(equalToConstant: 56),
 
             qwertyView.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
             qwertyView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -291,6 +291,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func applyCurrentSettings() {
+        candidateBar.hapticsEnabled = settings.hapticsEnabled
         qwertyView.hapticsEnabled = settings.hapticsEnabled
         qwertyView.isChinesePunctuation = settings.chinesePunctuation
         qwertyView.shuangpinScheme = settings.scheme
@@ -705,7 +706,9 @@ final class KeyboardViewController: UIInputViewController {
                 self.refreshUI()
             }
             microRerankWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(26), execute: work)
+            // Debounce 55 ms so rapid continuous keystrokes (~80-120 ms/key) never stall `@MainActor`;
+            // once the thumb pauses briefly, warm ANE guidance still finishes well inside the 140 ms lock.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55), execute: work)
             return
         }
 
