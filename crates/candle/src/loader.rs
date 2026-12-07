@@ -534,7 +534,9 @@ fn read_index(index_path: &Path) -> Result<IndexJson> {
 ///
 /// The index is checked as well: a shard name must be a plain file name of the directory, the
 /// `weight_map` must not be empty or repeat a tensor name, every tensor it lists must exist in
-/// the shard it names, and a tensor must not exist in two shards.
+/// the shard it names, and a tensor must not exist in two shards (the names in the headers of the
+/// shards are compared: a fusion that took the first copy into a tensor of another name does not
+/// hide the second one).
 ///
 /// # Errors
 ///
@@ -570,6 +572,11 @@ pub fn load_sharded_with(dir: &Path, device: &Device, options: &LoadOptions) -> 
         )));
     }
     let mut all = RawTensors::new();
+    // The names in the HEADERS of the shards read so far. The duplicate check is made on them and
+    // not only on the names of the result: a fusion replaces its parts by one tensor, and a second
+    // copy of a part in another shard (`a.q.weight` twice, the first one fused into `a.qkv.weight`)
+    // would not be seen there.
+    let mut in_headers: HashSet<String> = HashSet::new();
     for (shard, listed) in by_shard {
         let file = SafetensorsFile::open(&dir.join(shard))?;
         // the tensors of the file (a fusion takes some of them into one tensor of the result)
@@ -582,15 +589,24 @@ pub fn load_sharded_with(dir: &Path, device: &Device, options: &LoadOptions) -> 
                 shown(shard)
             )));
         }
+        let in_two_shards = |name: &str| {
+            Error::Msg(format!(
+                "{}: tensor `{}` exists in more than one shard (`{}` is one of them)",
+                index_path.display(),
+                shown(name),
+                shown(shard)
+            ))
+        };
+        for tensor in file.tensors() {
+            if !in_headers.insert(tensor.name.clone()) {
+                return Err(in_two_shards(&tensor.name));
+            }
+        }
         let tensors = file.load(device, options)?;
         for (name, tensor) in tensors {
+            // (a name that a fusion made up and that another shard has as a tensor of its own)
             if all.contains_key(&name) {
-                return Err(Error::Msg(format!(
-                    "{}: tensor `{}` exists in more than one shard (`{}` is one of them)",
-                    index_path.display(),
-                    shown(&name),
-                    shown(shard)
-                )));
+                return Err(in_two_shards(&name));
             }
             all.insert(name, tensor);
         }
@@ -1076,6 +1092,78 @@ mod tests {
             LoadOptions::new().fuse([Fusion::new("x.weight", ["a.q.weight", "b.o.weight"])]);
         let raw = load_sharded_with(&dir.0, &Device::Cpu, &across).unwrap();
         assert_eq!(raw.len(), 4);
+    }
+
+    /// A tensor that two shards hold is an error also when a fusion took the first copy: the first
+    /// shard's `a.q.weight` is read into `a.qkv.weight`, the result has no tensor of that name any
+    /// more, and a check on the names of the result alone let a stray second `a.q.weight` of
+    /// another shard through (the load went on with the fused copy and ignored the other one).
+    #[test]
+    fn a_tensor_that_two_shards_hold_is_an_error_also_when_a_fusion_took_the_first_copy() {
+        fn tensor(data: &[u8], n: usize) -> TensorView<'_> {
+            TensorView::new(Dtype::U8, vec![n, 4], data).unwrap()
+        }
+        let dir = Scratch::new("sharded-duplicate");
+        let rows = |seed: u8, n: usize| -> Vec<u8> {
+            (0..n * 4).map(|i| seed.wrapping_add(i as u8)).collect()
+        };
+        let (q, k, v, o, stray) = (rows(1, 8), rows(2, 4), rows(3, 4), rows(4, 2), rows(9, 8));
+        safetensors::serialize_to_file(
+            [
+                ("a.q.weight".to_string(), tensor(&q, 8)),
+                ("a.k.weight".to_string(), tensor(&k, 4)),
+                ("a.v.weight".to_string(), tensor(&v, 4)),
+            ],
+            None,
+            &dir.join("one.safetensors"),
+        )
+        .unwrap();
+        // the second shard holds `b.o.weight` and, unlisted by the index, a second `a.q.weight`
+        safetensors::serialize_to_file(
+            [
+                ("a.q.weight".to_string(), tensor(&stray, 8)),
+                ("b.o.weight".to_string(), tensor(&o, 2)),
+            ],
+            None,
+            &dir.join("two.safetensors"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a.q.weight":"one.safetensors","a.k.weight":"one.safetensors","a.v.weight":"one.safetensors","b.o.weight":"two.safetensors"}}"#,
+        )
+        .unwrap();
+        let fuse = LoadOptions::new().fuse([Fusion::new(
+            "a.qkv.weight",
+            ["a.q.weight", "a.k.weight", "a.v.weight"],
+        )]);
+        for (what, result) in [
+            ("no options", load_sharded(&dir.0, &Device::Cpu)),
+            (
+                "with the fusion",
+                load_sharded_with(&dir.0, &Device::Cpu, &fuse),
+            ),
+        ] {
+            let e = result.expect_err(what).to_string();
+            assert!(
+                e.contains("a.q.weight") && e.contains("more than one shard"),
+                "{what}: {e}"
+            );
+        }
+        // a second shard without the stray copy loads, fused or not
+        safetensors::serialize_to_file(
+            [("b.o.weight".to_string(), tensor(&o, 2))],
+            None,
+            &dir.join("two.safetensors"),
+        )
+        .unwrap();
+        assert_eq!(load_sharded(&dir.0, &Device::Cpu).unwrap().len(), 4);
+        assert_eq!(
+            load_sharded_with(&dir.0, &Device::Cpu, &fuse)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
