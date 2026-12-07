@@ -116,6 +116,53 @@ mod engine {
         );
     }
 
+    /// What the child of `a_hostile_layer_count_is_an_error_at_once` is told: the layer count.
+    const HOSTILE_LAYERS: &str = "CHIME_NEURAL_HOSTILE_LAYERS";
+
+    /// The child: a load of a bundle of one layer whose `config.json` says another count (nothing
+    /// in the normal run of the test binary).
+    #[test]
+    fn child_loads_the_bundle_with_a_hostile_layer_count() {
+        let Some(count) = chime_candle::hostile::child_value(HOSTILE_LAYERS) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")]).unwrap();
+        let mut cfg: ModelConfig =
+            serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap())
+                .unwrap();
+        let real = cfg.num_hidden_layers;
+        cfg.num_hidden_layers = count.parse().unwrap();
+        let started = Instant::now();
+        let err = match Lm::load_dir(&cfg, dir.path()) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a bundle of {real} layers loaded with a count of {count}"),
+        };
+        // the first layer that the file lacks, not a count that the file does not back
+        assert!(err.contains(&format!("model.layers.{real}")), "{err}");
+        eprintln!("HOSTILE {count} layers: `{err}` in {:?}", started.elapsed());
+    }
+
+    /// The layer count of `config.json` is what a hostile pack says it is: the Pinyin engine's
+    /// load with 50 million, 10^9 or `usize::MAX` layers is the error of the first layer that the
+    /// file lacks, at once and with the memory of the file. The load runs in a child that is
+    /// killed past 1 GiB or 20 s.
+    #[test]
+    fn a_hostile_layer_count_is_an_error_at_once() {
+        for count in ["50000000", "1000000000", &usize::MAX.to_string()] {
+            let run = chime_candle::hostile::run_test(
+                "candle::tests::engine::child_loads_the_bundle_with_a_hostile_layer_count",
+                &[(HOSTILE_LAYERS, count)],
+                chime_candle::hostile::Limits {
+                    rss_mib: 1024,
+                    time: std::time::Duration::from_secs(20),
+                },
+            );
+            eprintln!("pinyin, {count} layers: {run}");
+            assert!(run.passed(), "{count} layers: {run}");
+        }
+    }
+
     /// Gate N.5: no `dyn` anywhere in the engine (code, not comments).
     #[test]
     fn the_engine_sources_have_no_dyn_dispatch() {

@@ -665,6 +665,50 @@ fn a_broken_pack_is_an_invalid_pack_error() {
     ));
 }
 
+/// What the child of `a_hostile_layer_count_is_an_error_at_once` is told: the layer count.
+const HOSTILE_LAYERS: &str = "CHIME_REWRITE_HOSTILE_LAYERS";
+
+/// The child: a load of a pack of `LAYERS` layers whose `config.json` says another count (nothing
+/// in the normal run of the test binary).
+#[test]
+fn child_loads_the_pack_with_a_hostile_layer_count() {
+    let Some(count) = chime_candle::hostile::child_value(HOSTILE_LAYERS) else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let mut cfg = write_tiny_pack(dir.path(), SPECS[0], 1);
+    cfg.num_hidden_layers = count.parse().unwrap();
+    let started = std::time::Instant::now();
+    let err = match CandleChatLm::load_on(dir.path(), &cfg, &Device::Cpu) {
+        Err(RewriteError::InvalidPack(m)) => m,
+        Err(other) => panic!("not an invalid pack: {other}"),
+        Ok(_) => panic!("a pack of {LAYERS} layers loaded with a count of {count}"),
+    };
+    // the first layer that the file lacks, not a count that the file does not back
+    assert!(err.contains(&format!("layers.{LAYERS}")), "{err}");
+    eprintln!("HOSTILE {count} layers: `{err}` in {:?}", started.elapsed());
+}
+
+/// The layer count of `config.json` is what a hostile pack says it is: the rewrite engine's load
+/// with 50 million, 10^9 or `usize::MAX` layers is the `InvalidPack` error of the first layer that
+/// the file lacks, at once and with the memory of the file, like the MLX engine's. The load runs
+/// in a child that is killed past 1 GiB or 20 s.
+#[test]
+fn a_hostile_layer_count_is_an_error_at_once() {
+    for count in ["50000000", "1000000000", &usize::MAX.to_string()] {
+        let run = chime_candle::hostile::run_test(
+            "candle::tests::reference::child_loads_the_pack_with_a_hostile_layer_count",
+            &[(HOSTILE_LAYERS, count)],
+            chime_candle::hostile::Limits {
+                rss_mib: 1024,
+                time: std::time::Duration::from_secs(20),
+            },
+        );
+        eprintln!("rewrite, {count} layers: {run}");
+        assert!(run.passed(), "{count} layers: {run}");
+    }
+}
+
 #[test]
 fn rope_tables_grow_on_demand() {
     let dir = tempdir().unwrap();

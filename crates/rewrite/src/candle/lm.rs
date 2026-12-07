@@ -215,7 +215,9 @@ impl CandleChatLm {
         }
 
         let layers_span = profile::span("layers");
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        // (no capacity from the count, which `config.json` can set to anything: the loop ends at
+        // the first layer that the file lacks)
+        let mut layers = Vec::new();
         for idx in 0..cfg.num_hidden_layers {
             let prefix = format!("model.layers.{idx}");
             layers.push(

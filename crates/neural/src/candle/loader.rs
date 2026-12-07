@@ -272,7 +272,9 @@ pub(super) fn assemble(
         None
     };
     let block_cfg = block_config(cfg);
-    let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
+    // (no capacity from the count, which `config.json` can set to anything: the loop ends at the
+    // first layer that the file lacks)
+    let mut blocks = Vec::new();
     let layers_span = profile::span("layers");
     for idx in 0..cfg.num_hidden_layers {
         blocks.push(
