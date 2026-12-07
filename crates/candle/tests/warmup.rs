@@ -50,8 +50,8 @@ fn a_second_warm_up_creates_nothing() {
 
 /// The engines start the warm-up when they load and drop its handle: whatever a manifest holds, it
 /// must neither panic nor fail nor block anything. A kernel that no longer exists is counted, the
-/// lines that cannot be read are skipped, an empty manifest has nothing to do, and with no GPU
-/// there is nothing to create.
+/// lines that cannot be read are counted in `failed` and not in `requested`, an empty manifest has
+/// nothing to do, and with no GPU there is nothing to create.
 #[test]
 fn a_manifest_that_is_stale_unreadable_or_empty_does_no_harm() {
     let device = default_device();

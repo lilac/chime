@@ -419,7 +419,10 @@ pub struct PrewarmSummary {
     pub requested: usize,
     /// Pipelines that did not exist yet and were created.
     pub created: usize,
-    /// Pipelines that could not be created (the manifest is out of date with the kernels).
+    /// Pipelines that could not be created (the manifest is out of date with the kernels), and the
+    /// lines of the manifest that cannot be read at all (they are in this count and not in
+    /// `requested`, which counts the lines that can be read: the fork's contract of
+    /// `MetalDevice::prewarm_kernels`).
     pub failed: usize,
     /// Pipelines that the kernels left out because this GPU or system cannot use them (a part of
     /// the manifest that is not for it; zero when the parts are chosen right).

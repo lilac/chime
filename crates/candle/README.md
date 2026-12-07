@@ -132,14 +132,21 @@ heads of the tagger): they need the first pipelines, so they wait for the file o
 the first command buffer of the process. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a
 load goes, per phase and per thread.
 
-What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, 7
-interleaved processes of each build, M5 Max, `with-bench-lock` acquired at a load of 13 with the quiet
-gate passed, AC power; the load before this work against after): voice 0.6B 262 to 66 ms, voice Pro
-591 to 79 ms, rewrite 560 to 166 ms (with the LoRA 609 to 153 ms), edit tagger 136 to 64 ms,
-Pinyin reranker 161 to 74 ms. The rewrite model is held up by its tokenizer (`ByteLevelBpe` of
-`chime-nn`: 70 to 145 ms for the 150k tokens of Qwen3, built on a thread while the weights load);
-the others by the first command submission of the process. `crates/voice/src/candle/asr.rs` has the
-conditions and the phases.
+What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, 9 interleaved
+fresh processes of each of the two builds below, M5 Max, `with-bench-lock` acquired at a load of 5 on AC power,
+the quiet gate NOT passed (the idle GPU's round trip read 250 to 290 us with no one else on it): INDICATIVE).
+This tree loads the voice 0.6B pack in 68 ms (64 to 74), the voice Pro pack in 70 ms (67 to 74), the rewrite
+model in 139 ms (with the LoRA 150 ms), the edit tagger in 68 ms and the Pinyin reranker in 100 ms. The build
+that builds the tokenizer beside the weights (commit `f0dbac7` of `candle/o8`, taken out of this tree again
+because it changes code that every backend runs, `engine.rs`, `edit_tagger.rs` and `model.rs`: `git revert
+d270f47` brings it back for both backends, a decision of the maintainer) loads the same packs in 59, 64, 86
+(94 with the LoRA), 66 and 102 ms: what this tree gives up is 6 to 9 ms of the voice load, 53 to 56 ms of the
+rewrite load (the rewrite model is held up by its tokenizer, `ByteLevelBpe` of `chime-nn`: 70 to 145 ms for the
+150k tokens of Qwen3) and 3 ms of the tagger's, and the MLX engines would load 30 to 60 % sooner with it (the
+A/B of the load work, indicative). Before the load work (the loader that copied every tensor twice, on one
+thread, ran forward passes at the end and read six tensors back per layer) the loads were 262, 591, 560 (609
+with the LoRA), 136 and 161 ms, the quiet session of the load work, 7 interleaved processes, lock acquired at a
+load of 13. `crates/voice/src/candle/asr.rs` has the conditions and the phases.
 
 ## The decode loops of the voice and the rewrite engines
 

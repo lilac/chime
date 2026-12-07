@@ -52,41 +52,49 @@
 //! against 1,313 ms). The first dictation after such an event pays about 0.15 to 0.5 s more than
 //! the ones after it, and `CHIME_CANDLE_WARMUP=1` restores the passes.
 //!
-//! What a load of the 0.6B pack costs, system shader cache warm: 7 fresh processes of each build,
-//! interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired at a load of
-//! 13 (quiet gate passed, GPU round trip 92 us, AC power; the file of compiled pipelines was the 22
-//! MB that all the engines of a build fill it with): 66 ms (58.7 to 69.8), the Pro pack 79 ms (75.0
-//! to 99.6), against 262 ms (253.9 to 314.2) and 591 ms (519.0 to 624.1) of the loader that copied
-//! every tensor twice, on one thread, ran forward passes at the end and read six tensors back per
-//! layer. The loads that were measured while the other agents of the machine were busy (a load of
-//! 100 to 190, the quiet gate passed, the CPUs are shared) take 86 to 106 ms and 122 to 164 ms
-//! against 608 to 1239 ms and 1433 to 1502 ms. What is left is the creation of the GPU and its
-//! first command submission, which the driver charges whatever the model is (`device::start_gpu`,
-//! on a thread that starts with the load; see its profile with `CHIME_CANDLE_LOAD_PROFILE=1`):
-//! `new_metal` 12 to 13 ms, then the first blit (8 to 10 ms of `fillBuffer` alone, in isolation)
-//! and the first wait of the process, 35 to 55 ms with the weights being read and made resident (20
-//! ms) on the same queue; the steps of the load that run a kernel (the convolutions of the audio
-//! tower) wait for it. The file of compiled pipelines is read on a thread of its own (2 ms per MB,
-//! `MetalDevice::enable_pipeline_cache_in_background` of the fork): that took 9 to 40 ms off the
-//! path to the first allocation (7 interleaved processes, load 12, quiet gate passed, the same
-//! binary with the file read before the device is handed out against after: 54.4 ms to 45.1 ms for
-//! the 0.6B pack, 65.8 to 52.7 ms for Pro, with a prototype that did not make pipelines wait for
-//! the file; with the wait, which keeps every pipeline in the file, 73.2 to 69.3 ms and 93.8 to
-//! 70.9 ms in the session above). In the harness's cold-start cell (`bin/final-bench --cells
-//! cold-start`, state W, `with-bench-lock` acquired at a load of 20, 12 of 12 rounds valid under
-//! the calibration thresholds, the build before the background read of the file) `load + warm-up +
-//! first clip` takes 126 to 131 ms on candle and 179 to 230 ms on the shipped MLX engine; the final
-//! build in a later session (lock acquired at a load of 44, 3 of 5 rounds valid, the engines of
-//! other agents busy on the GPU) takes 0.31 of the time of MLX, where the build before this work
-//! was at 1.04 (5 of 5 rounds valid, lock acquired at a load of 200). Without the system shader
-//! cache (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after a system update sees;
-//! three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock` acquired at a load of
-//! 31, so INDICATIVE, measured before the loader read its tensors in place, with the warm-up on):
-//! 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product build (the Pro pack 0.80
-//! to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with `CHIME_CANDLE_PREWARM=0`,
-//! where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to 0.10 s with the libraries
-//! compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build without the Metal compiler
-//! does).
+//! What a load of the 0.6B pack costs, system shader cache warm. This tree, which builds the
+//! tokenizer before it reads the weights: 68 ms (64.1 to 74.4), the Pro pack 70 ms (66.7 to 74.0)
+//! (9 fresh processes of each build, interleaved with the build below, the `load_ms` of the
+//! engine's load, M5 Max, `with-bench-lock` acquired at a load of 5, AC power, the quiet gate NOT
+//! passed: the idle GPU's round trip read 250 to 290 us with no one else on it, INDICATIVE; the
+//! file of compiled pipelines was the 22 MB that all the engines of a build fill it with). The
+//! build that builds the tokenizer beside the weights (`f0dbac7` of `candle/o8`, not in this tree:
+//! it is code of every backend, see the README of the kit) took 59 ms (55.0 to 65.7) and 64 ms
+//! (58.8 to 65.9) in the same session. The loader before the load work took 262 ms (253.9 to 314.2)
+//! and 591 ms (519.0 to 624.1) (7 fresh processes of each build, `with-bench-lock` acquired at a
+//! load of 13, quiet gate passed, GPU round trip 92 us, AC power): it copied every tensor twice, on
+//! one thread, ran forward passes at the end and read six tensors back per layer. Loads of the
+//! build with the tokenizer beside the weights that were measured while the other agents of the
+//! machine were busy (a load of 100 to 190, the quiet gate passed, the CPUs are shared) took 86 to
+//! 106 ms and 122 to 164 ms against 608 to 1239 ms and 1433 to 1502 ms. What is left is the
+//! creation of the GPU and its first command submission, which the driver charges whatever the
+//! model is (`device::start_gpu`, on a thread that starts with the load; see its profile with
+//! `CHIME_CANDLE_LOAD_PROFILE=1`): `new_metal` 12 to 13 ms, then the first blit (8 to 10 ms of
+//! `fillBuffer` alone, in isolation) and the first wait of the process, 35 to 55 ms with the
+//! weights being read and made resident (20 ms) on the same queue; the steps of the load that run a
+//! kernel (the convolutions of the audio tower) wait for it. The file of compiled pipelines is read
+//! on a thread of its own (2 ms per MB, `device::enable_pipeline_cache`, which does what
+//! `MetalDevice::enable_pipeline_cache_in_background` of the fork does without its line on stderr):
+//! that took 9 to 40 ms off the path to the first allocation (7 interleaved processes, load
+//! 12, quiet gate passed, the same binary with the file read before the device is handed out
+//! against after: 54.4 ms to 45.1 ms for the 0.6B pack, 65.8 to 52.7 ms for Pro, with a prototype
+//! that did not make pipelines wait for the file; with the wait, which keeps every pipeline in the
+//! file, 73.2 to 69.3 ms and 93.8 to 70.9 ms in the session above). In the harness's cold-start
+//! cell (`bin/final-bench --cells cold-start`, state W, `with-bench-lock` acquired at a load of 20,
+//! 12 of 12 rounds valid under the calibration thresholds, the build before the background read of
+//! the file) `load + warm-up + first clip` takes 126 to 131 ms on candle and 179 to 230 ms on the
+//! shipped MLX engine; the build of the load work with the tokenizer beside the weights in a later
+//! session (lock acquired at a load of 44, 3 of 5 rounds valid, the engines of other agents busy
+//! on the GPU) takes 0.31 of the time of MLX, where
+//! the build before this work was at 1.04 (5 of 5 rounds valid, lock acquired at a load of 200).
+//! Without the system shader cache (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after
+//! a system update sees; three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock`
+//! acquired at a load of 31, so INDICATIVE, measured before the loader read its tensors in place,
+//! with the warm-up on): 0.55 to 0.97 s and 0.11 to 0.15 s more for the warm-up with the product
+//! build (the Pro pack 0.80 to 0.82 s and 0.10 to 0.12 s); 1.2 to 1.5 s and 0.39 to 0.45 s with
+//! `CHIME_CANDLE_PREWARM=0`, where the warm-up creates the pipelines; 5.1 to 7.8 s and 0.09 to 0.10
+//! s with the libraries compiled from source (`CANDLE_METAL_ENABLE_AOT=0`: what a build without the
+//! Metal compiler does).
 //!
 //! # Provenance
 //!
