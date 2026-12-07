@@ -5,8 +5,8 @@
 //! (`[chunks, 128, 100, 1] -> [.., 64, 50, 480] -> [.., 32, 25, 480] -> [.., 16, 13, 480]`).
 //! candle computes convolutions in `NCHW`, so [`Conv2dNhwc`] converts the weight **once** at
 //! construction and the activations around the call; candle's Metal convolution is composed
-//! (im2col + matmul) and about 3.4x slower than MLX's, which makes it a WS-O target, hence the
-//! single entry point.
+//! (im2col + matmul), which makes it a candidate for a kernel of its own, hence the single entry
+//! point.
 //!
 //! The activation of that tower, [`gelu`], lives here too: it is the exact (erf) GELU of
 //! `mlx_rs::nn::gelu`, not candle's tanh approximation.

@@ -79,14 +79,10 @@
 //! 12, quiet gate passed, the same binary with the file read before the device is handed out
 //! against after: 54.4 ms to 45.1 ms for the 0.6B pack, 65.8 to 52.7 ms for Pro, with a prototype
 //! that did not make pipelines wait for the file; with the wait, which keeps every pipeline in the
-//! file, 73.2 to 69.3 ms and 93.8 to 70.9 ms in the session above). In the harness's cold-start
-//! cell (`bin/final-bench --cells cold-start`, state W, `with-bench-lock` acquired at a load of 20,
-//! 12 of 12 rounds valid under the calibration thresholds, the build before the background read of
-//! the file) `load + warm-up + first clip` takes 126 to 131 ms on candle and 179 to 230 ms on the
-//! shipped MLX engine; the build of the load work with the tokenizer beside the weights in a later
-//! session (lock acquired at a load of 44, 3 of 5 rounds valid, the engines of other agents busy
-//! on the GPU) takes 0.31 of the time of MLX, where
-//! the build before this work was at 1.04 (5 of 5 rounds valid, lock acquired at a load of 200).
+//! file, 73.2 to 69.3 ms and 93.8 to 70.9 ms in the session above). How the load compares with the
+//! shipped MLX engine's is not stated here: it is no property of this code, and the figures that
+//! were once quoted for it were of builds that are not this tree (the final benchmark session of
+//! the port measures it).
 //! Without the system shader cache (`MTL_SHADER_CACHE_SIZE=0`, which is what the first launch after
 //! a system update sees; three loads of a fresh copy of the test binary, M5 Max, `with-bench-lock`
 //! acquired at a load of 31, so INDICATIVE, measured before the loader read its tensors in place,
