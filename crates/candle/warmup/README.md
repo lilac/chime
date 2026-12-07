@@ -17,7 +17,7 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 21 | 18 |
 | `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 64 | 7 | 4 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 38 | 20 |
-| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 44 | 42 |
+| `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 44 | 41 |
 | `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 44 | 0 | 0 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
@@ -50,8 +50,9 @@ with it fused on the simdgroup-matrix kernels), so the pipelines of the fused pr
 `[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 4 pipelines).
 
 All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the
-binaries of commit `ed111a2` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and
-`candle/o7c`, the fork at `7733495a`) with the recipe below and the generator of
+binaries of commit `4c89771` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and
+`candle/o7c`, the revert of the tokenizer thread and the Pro entry of the table of products of one row, the
+fork at `7733495a`) with the recipe below and the generator of
 `tools/candle_warmup_manifest.py`, whose enumeration of the alignment variants now covers the kernels of the
 neural accelerators too (see below; `python3 tools/candle_warmup_manifest.py --self-test`). What the new
 recording changed against the manifests that were committed before it:
@@ -66,17 +67,21 @@ recording changed against the manifests that were committed before it:
 * **the decode step of the voice engine follows the table of the engine** (`crates/voice/src/candle/one_row.rs`):
   the products of one row run in the matrix-vector kernel of the fork that has the norm, the gated
   activation and the residual add inside (`affine_qmv_few_m1_r1_s2`, one pipeline per bit width and
-  fusion) for the 0.6B pack, and in the composed kernels for the Pro pack (`affine_qmv_fast`, the `mma`
-  kernels of one row, `silu`, the product: they are in `asr_decoder.txt` now), so the manifest has the
-  pipelines of both, and the variants of the fused kernel that no table asks for any more are gone (the
-  3-bit products of the Pro pack, the final norm inside the head product of the 6 and 8 bit heads);
+  fusion) for the 0.6B pack (the norm + QKV, gate/up and residual products) and for the gate/up product
+  of the Pro pack (3 bit), and in the composed kernels for the other products of the Pro pack
+  (`affine_qmv_fast`, the `mma` kernels of one row, the composed attention `sdpa_vector_float16_t_128`:
+  they are in `asr_decoder.txt`, the last one in the common part now because the Pro decoder takes the
+  one-dispatch attention on no GPU), so the manifest has the pipelines of both, and the variants of the
+  fused kernel that no table asks for are gone (the 3-bit norm + QKV and residual products of the Pro pack,
+  the final norm inside the head product of the 6 and 8 bit heads, the composed `silu` and `bmul` of the
+  gate/up product of the Pro pack);
 * **pipelines that no recorded workload creates any more are gone**: `copy2d_bf16` and `copy2d_u32` of the tagger
   and of the rewrite model, `affine_qmv_wide_5` of the tagger, `sdpa_vector_float_128` of the rewrite model and
   of the decoder (the rewrite decoder takes the whole attention of a decode token in one dispatch up to a
   cache of 1,024 keys, below), `const_set_f32`, and `affine_qmv_few_m3_r1_s2` of the Pinyin engine and of
   the decoder's draft verification (the fork now runs three rows with a residual in another kernel,
   `affine_qmv_mma_wk8_tm1` / `wk16_tm1`). `rewrite_lm.txt` has 44 pipelines (47 before), `edit_tagger.txt`
-  64 + 7 + 4 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 42 (51 + 41 + 41).
+  64 + 7 + 4 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 41 (51 + 41 + 41).
 
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`
@@ -87,7 +92,7 @@ decoder takes it only where its table entry asks for it (`CHIME_CANDLE_ONE_ROW=a
 dispatch is not shown to be above the 3 % line) (`CHIME_CANDLE_FUSED_DECODE_ATTN`, `ops::fused_attention::DecodeSwitch`,
 `OneRowOps::attention`; it is also not used from 1,024 keys, where the composed attention is the fork's 2-pass kernel). Its pipeline is in the common part of
 the rewrite decoder's manifest (`qk_rope_sdpa_ragged_float32_128_g1`) and in the `[nax]` part of the voice decoder's
-(`qk_rope_sdpa_ragged_float16_128_g1`, shared by the 0.6B and the Pro pack), not in `[legacy]`: a GPU without the
+(`qk_rope_sdpa_ragged_float16_128_g1`, the 0.6B pack's, and the Pro pack's when it asks for the attention), not in `[legacy]`: a GPU without the
 accelerators that asks for the kernel by name (`CHIME_CANDLE_FUSED_DECODE_ATTN=1` with `CHIME_CANDLE_ONE_ROW` naming the attention) creates its pipeline when the first
 token needs it, from the precompiled library.
 
