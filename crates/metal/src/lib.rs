@@ -10,6 +10,7 @@ pub mod heads;
 pub mod loader;
 pub mod lora;
 pub mod model;
+pub mod qwen3;
 
 pub use crate::{
     buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
@@ -17,8 +18,11 @@ pub use crate::{
     error::{MetalError, Result},
     heads::{MetalEagleHead, MetalLoraRouterHead, MetalSmartPunctHead},
     loader::{
-        LoadedBi12lWeights, MetalModelConfig, MetalQuantConfig, MetalQwen3Layer, QuantLinear,
+        LoadedBi12lWeights, LoadedQwen3Weights, MetalModelConfig, MetalQuantConfig,
+        MetalQwen3Layer, QuantLinear, load_optional_tensors_f32, load_qwen3_weights,
+        load_tensor_f32,
     },
     lora::{MetalLoraAdapter, MetalLoraLayer, MetalLoraPair},
     model::{MetalBeamKv, MetalBi12lModel},
+    qwen3::{MetalBidirQwen3, MetalCausalQwen3},
 };

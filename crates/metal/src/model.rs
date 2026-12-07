@@ -61,6 +61,7 @@ struct QkRopeParams {
     head_dim: u32,
     eps: f32,
     rope_theta: f32,
+    has_qk_norm: u32,
 }
 
 #[repr(C)]
@@ -1152,6 +1153,7 @@ impl MetalBi12lModel {
             head_dim: head_dim_u32,
             eps: eagle.rms_norm_eps,
             rope_theta: eagle.rope_theta,
+            has_qk_norm: 1,
         };
         let attn_p = PagedAttnParams {
             m: m_u32,
@@ -1527,6 +1529,7 @@ impl MetalBi12lModel {
             head_dim: head_dim_u32,
             eps: cfg.rms_norm_eps,
             rope_theta: cfg.rope_theta,
+            has_qk_norm: 1,
         };
         let attn_p = PagedAttnParams {
             m: m_u32,

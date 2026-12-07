@@ -284,6 +284,7 @@ dependencies = [
 name = "chime-rewrite"
 version = "0.36.0"
 dependencies = [
+ "chime-metal",
  "chime-mlx",
  "mlx-rs",
  "safetensors",
@@ -298,6 +299,7 @@ name = "chime-voice"
 version = "0.36.0"
 dependencies = [
  "chime-lexicon",
+ "chime-metal",
  "chime-mlx",
  "chime-phonetics",
  "chime-rewrite",

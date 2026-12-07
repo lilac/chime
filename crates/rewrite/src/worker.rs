@@ -693,7 +693,9 @@ fn handle_rewrite_command<W: Write>(
         },
     );
 
-    let _ = mlx_rs::memory::clear_cache();
+    if !model.is_native_metal() {
+        let _ = mlx_rs::memory::clear_cache();
+    }
 
     if let Some(err) = write_err {
         return Err(err);
@@ -814,8 +816,13 @@ where
         }
     }
 
+    let was_mlx = loaded_model
+        .as_ref()
+        .is_some_and(|(_, m)| !m.is_native_metal());
     drop(loaded_model);
-    let _ = mlx_rs::memory::clear_cache();
+    if was_mlx {
+        let _ = mlx_rs::memory::clear_cache();
+    }
     0
 }
 

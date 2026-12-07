@@ -343,7 +343,9 @@ impl MetalEagleHead {
         } else {
             EagleConfigFile::default()
         };
-        let qcfg = ecfg.quantization.unwrap_or(base_cfg.quantization);
+        let qcfg = ecfg
+            .quantization
+            .unwrap_or_else(|| base_cfg.effective_quant());
 
         let file = fs::File::open(&st_path)?;
         // SAFETY: Read-only immutable EAGLE safetensors bundle on local disk.
@@ -454,6 +456,7 @@ fn plan_eagle_layer<'a>(
         qkv_proj,
         q_norm,
         k_norm,
+        has_qk_norm: true,
         o_proj,
         post_attn_norm,
         gate_up_proj,

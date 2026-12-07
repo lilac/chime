@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 chime-lexicon = { workspace = true }
+chime-metal = { workspace = true }
 chime-mlx = { workspace = true }
 chime-phonetics = { workspace = true }
 chime-rewrite = { workspace = true }

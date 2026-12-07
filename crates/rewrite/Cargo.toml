@@ -10,6 +10,7 @@ description = "100% offline MLX Metal Qwen3 Instruct selected-text voice rewrite
 workspace = true
 
 [dependencies]
+chime-metal = { workspace = true }
 chime-mlx = { workspace = true }
 mlx-rs = { workspace = true }
 serde = { workspace = true }

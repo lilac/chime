@@ -3,7 +3,7 @@
 
 use std::{fs, path::Path};
 
-use half::f16;
+use half::{bf16, f16};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 
@@ -104,6 +104,14 @@ fn tensor_to_f16_bytes(st: &SafeTensors<'_>, name: &str) -> Result<Option<(Vec<u
     let shape = view.shape().to_vec();
     let bytes = match view.dtype() {
         Dtype::F16 => view.data().to_vec(),
+        Dtype::BF16 => {
+            let mut out = Vec::with_capacity(view.data().len());
+            for &chunk in view.data().as_chunks::<2>().0 {
+                let v = bf16::from_le_bytes(chunk).to_f32();
+                out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+            out
+        }
         Dtype::F32 => {
             let mut out = Vec::with_capacity(view.data().len() / 2);
             for &chunk in view.data().as_chunks::<4>().0 {

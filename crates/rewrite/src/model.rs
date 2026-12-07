@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+use chime_metal::MetalCausalQwen3;
 use chime_mlx::{
     ByteLevelBpe, ChunkedKvCache, Embedding, Linear, LoraOverlay, QuantConfig, Qwen3AttnConfig,
     Qwen3Layer, configure_metallib, eval_batch, mlx_dim, take_tensor, transpose_2d,
@@ -531,34 +532,43 @@ struct RawLoraBundle {
     keep_early_exit_margin: f32,
 }
 
-fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
+fn load_rewrite_lora_meta(
+    model_dir: &Path,
+) -> Result<Option<(std::path::PathBuf, f32, LoraCapabilities, f32)>, RewriteError> {
     let st_path = model_dir.join("rewrite_lora.safetensors");
     if !st_path.is_file() {
         return Ok(None);
     }
-    let (scale, capabilities, keep_early_exit_margin) = {
-        let cfg_path = model_dir.join("rewrite_lora_config.json");
-        if cfg_path.is_file() {
-            let bytes = fs::read(&cfg_path).map_err(|e| {
-                RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
-            })?;
-            let cfg: RewriteLoraConfig = serde_json::from_slice(&bytes)?;
-            let sc = cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
-                (Some(a), Some(r)) if r > 0.0 => a / r,
-                _ => 1.0,
-            });
-            let margin = cfg
-                .keep_early_exit_margin
-                .filter(|m| m.is_finite() && *m >= 0.0)
-                .unwrap_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN);
-            (sc, LoraCapabilities::from_config(&cfg), margin)
-        } else {
-            (
-                1.0,
-                LoraCapabilities::default(),
-                DEFAULT_KEEP_EARLY_EXIT_MARGIN,
-            )
-        }
+    let cfg_path = model_dir.join("rewrite_lora_config.json");
+    let (scale, capabilities, keep_early_exit_margin) = if cfg_path.is_file() {
+        let bytes = fs::read(&cfg_path).map_err(|e| {
+            RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let cfg: RewriteLoraConfig = serde_json::from_slice(&bytes)?;
+        let sc = cfg.scale.unwrap_or_else(|| match (cfg.alpha, cfg.rank) {
+            (Some(a), Some(r)) if r > 0.0 => a / r,
+            _ => 1.0,
+        });
+        let margin = cfg
+            .keep_early_exit_margin
+            .filter(|m| m.is_finite() && *m >= 0.0)
+            .unwrap_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN);
+        (sc, LoraCapabilities::from_config(&cfg), margin)
+    } else {
+        (
+            1.0,
+            LoraCapabilities::default(),
+            DEFAULT_KEEP_EARLY_EXIT_MARGIN,
+        )
+    };
+    Ok(Some((st_path, scale, capabilities, keep_early_exit_margin)))
+}
+
+fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
+    let Some((st_path, scale, capabilities, keep_early_exit_margin)) =
+        load_rewrite_lora_meta(model_dir)?
+    else {
+        return Ok(None);
     };
     let tensors = Array::load_safetensors(&st_path)
         .map_err(|e| RewriteError::Mlx(format!("failed to load {}: {e}", st_path.display())))?;
@@ -695,19 +705,164 @@ const MIN_REUSABLE_PREFIX_TOKENS: usize = 24;
 /// Hard ceiling for GPU Prompt KV Prefix Cache (`1536` tokens ~= `172 MB` worst-case on
 /// Qwen3-1.7B FP16; typical 1,024-token `[HISTORY]` window ~= `112 MB`).
 const MAX_CACHED_PREFIX_TOKENS: usize = 1536;
+/// Linear KV pool capacity for the native Metal 3.1 rewrite backend (`2048` tokens covers the
+/// `1536`-token cached prefix plus up to `512` suffix + generated tokens).
+const NATIVE_METAL_MAX_KV_SLOTS: usize = 2048;
+
+#[derive(Debug)]
+struct MlxRewriteInner {
+    embed_tokens: Embedding,
+    layers: Vec<Qwen3Layer>,
+    final_norm: Array,
+    lm_head: Linear,
+    prefix_cache: RefCell<Option<PromptPrefixCache>>,
+}
+
+#[derive(Debug)]
+enum RewriteBackend {
+    NativeMetal(Box<RefCell<MetalCausalQwen3>>),
+    Mlx(Box<MlxRewriteInner>),
+}
+
+enum RewriteKvState {
+    NativeMetal { pos: usize },
+    Mlx(Vec<ChunkedKvCache>),
+}
+
+impl RewriteKvState {
+    fn offset(&self) -> usize {
+        match self {
+            Self::NativeMetal { pos } => *pos,
+            Self::Mlx(caches) => caches
+                .first()
+                .and_then(|c| usize::try_from(c.offset()).ok())
+                .unwrap_or(0),
+        }
+    }
+
+    fn truncate(&mut self, keep_len: usize) {
+        match self {
+            Self::NativeMetal { pos } => {
+                *pos = (*pos).min(keep_len);
+            }
+            Self::Mlx(caches) => {
+                if let Ok(keep_i32) = i32::try_from(keep_len) {
+                    for c in caches.iter_mut() {
+                        c.truncate(keep_i32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum LogitsHandle {
+    HostF32(Vec<f32>),
+    Mlx(Array),
+}
+
+impl LogitsHandle {
+    fn argmax(&self) -> Result<u32, RewriteError> {
+        match self {
+            Self::HostF32(vals) => {
+                let mut best_i = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in vals.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                u32::try_from(best_i).map_err(|_| RewriteError::Mlx("argmax overflow".into()))
+            }
+            Self::Mlx(arr) => {
+                let tok_arr = argmax_axis(arr, -1, false)
+                    .and_then(|a| a.reshape(&[]))
+                    .and_then(|a| a.as_dtype(MlxDtype::Uint32))
+                    .map_err(mlx_err)?;
+                eval([&tok_arr]).map_err(mlx_err)?;
+                tok_arr
+                    .as_slice::<u32>()
+                    .first()
+                    .copied()
+                    .ok_or_else(|| RewriteError::Mlx("empty argmax output".into()))
+            }
+        }
+    }
+
+    fn sample(&self, sampling: &SamplingConfig, rng_state: &mut u64) -> Result<u32, RewriteError> {
+        if sampling.temperature <= 1e-5 {
+            return self.argmax();
+        }
+        match self {
+            Self::HostF32(vals) => sample_from_f32_slice(vals, sampling, rng_state),
+            Self::Mlx(arr) => {
+                let logits_f32 = if arr.dtype() == MlxDtype::Float32 {
+                    arr.clone()
+                } else {
+                    arr.as_dtype(MlxDtype::Float32).map_err(mlx_err)?
+                };
+                eval([&logits_f32]).map_err(mlx_err)?;
+                sample_from_f32_slice(logits_f32.as_slice::<f32>(), sampling, rng_state)
+            }
+        }
+    }
+
+    fn logits_at_ids(&self, token_ids: &[i32]) -> Result<Vec<f32>, RewriteError> {
+        match self {
+            Self::HostF32(vals) => Ok(token_ids
+                .iter()
+                .map(|&tid| {
+                    usize::try_from(tid)
+                        .ok()
+                        .and_then(|i| vals.get(i).copied())
+                        .unwrap_or(f32::NEG_INFINITY)
+                })
+                .collect()),
+            Self::Mlx(arr) => {
+                let f32_arr = arr.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
+                eval([&f32_arr]).map_err(mlx_err)?;
+                let slice = f32_arr.as_slice::<f32>();
+                Ok(token_ids
+                    .iter()
+                    .map(|&tid| {
+                        usize::try_from(tid)
+                            .ok()
+                            .and_then(|i| slice.get(i).copied())
+                            .unwrap_or(f32::NEG_INFINITY)
+                    })
+                    .collect())
+            }
+        }
+    }
+}
+
+fn prefer_native_metal_rewrite(cfg: &Qwen3Config) -> bool {
+    if std::env::var("CHIME_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("mlx")) {
+        return false;
+    }
+    let Some(qc) = cfg.effective_quant() else {
+        return false;
+    };
+    let eb = qc.embed_bits.unwrap_or(qc.bits);
+    matches!(qc.bits, 4 | 8) && matches!(eb, 4 | 8) && matches!(cfg.effective_head_dim(), 64 | 128)
+}
+
+fn i32_slice_to_u32(tokens: &[i32]) -> Vec<u32> {
+    tokens
+        .iter()
+        .map(|&t| u32::try_from(t).unwrap_or(0))
+        .collect()
+}
 
 /// Pure-Rust Apple Silicon Metal Qwen3 Instruct model for local streaming text rewriting.
 #[derive(Debug)]
 pub struct Qwen3RewriteModel {
     config: Qwen3Config,
     tokenizer: RewriteTokenizer,
-    embed_tokens: Embedding,
-    layers: Vec<Qwen3Layer>,
-    final_norm: Array,
-    lm_head: Linear,
+    backend: RewriteBackend,
     capabilities: LoraCapabilities,
     keep_early_exit_margin: f32,
-    prefix_cache: RefCell<Option<PromptPrefixCache>>,
 }
 
 impl Qwen3RewriteModel {
@@ -715,19 +870,28 @@ impl Qwen3RewriteModel {
     /// `vocab.json` + `merges.txt`, and `model.safetensors` or sharded
     /// `model.safetensors.index.json`) onto Apple Silicon Metal unified memory.
     ///
+    /// Defaults to native Metal 3.1 (zero MLX) for quantized 4-bit/8-bit checkpoints unless
+    /// `CHIME_BACKEND=mlx` is explicitly set.
+    ///
     /// # Errors
     ///
     /// Returns [`RewriteError`] if configuration, tokenizer, or safetensors loading fails.
     pub fn load(model_dir: &Path) -> Result<Self, RewriteError> {
-        configure_metallib(model_dir);
-        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
-
         let cfg_path = model_dir.join("config.json");
         let cfg_bytes = fs::read(&cfg_path).map_err(|e| {
             RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
         })?;
         let config: Qwen3Config = serde_json::from_slice(&cfg_bytes)?;
+        let use_metal = prefer_native_metal_rewrite(&config);
+        Self::load_inner(model_dir, config, use_metal)
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn load_inner(
+        model_dir: &Path,
+        config: Qwen3Config,
+        use_metal: bool,
+    ) -> Result<Self, RewriteError> {
         if config.num_attention_heads == 0
             || config.num_key_value_heads == 0
             || config.num_hidden_layers == 0
@@ -740,6 +904,37 @@ impl Qwen3RewriteModel {
         }
 
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
+
+        if use_metal {
+            let lora_meta = load_rewrite_lora_meta(model_dir)?;
+            let capabilities = lora_meta
+                .as_ref()
+                .map_or_else(LoraCapabilities::default, |m| m.2);
+            let keep_early_exit_margin = lora_meta
+                .as_ref()
+                .map_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN, |m| m.3);
+
+            let mut metal = MetalCausalQwen3::load(model_dir, NATIVE_METAL_MAX_KV_SLOTS)
+                .map_err(|e| RewriteError::Mlx(format!("native metal rewrite load failed: {e}")))?;
+            if let Some((st_path, scale, _, _)) = lora_meta {
+                metal
+                    .mount_lora("rewrite_lora", &st_path, scale)
+                    .map_err(|e| {
+                        RewriteError::Mlx(format!("native metal rewrite lora load failed: {e}"))
+                    })?;
+            }
+            return Ok(Self {
+                config,
+                tokenizer,
+                backend: RewriteBackend::NativeMetal(Box::new(RefCell::new(metal))),
+                capabilities,
+                keep_early_exit_margin,
+            });
+        }
+
+        configure_metallib(model_dir);
+        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
+
         let mut raw = load_safetensors_dir(model_dir)?;
         let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
         let capabilities = lora_raw
@@ -782,14 +977,35 @@ impl Qwen3RewriteModel {
         Ok(Self {
             config,
             tokenizer,
-            embed_tokens,
-            layers,
-            final_norm,
-            lm_head,
+            backend: RewriteBackend::Mlx(Box::new(MlxRewriteInner {
+                embed_tokens,
+                layers,
+                final_norm,
+                lm_head,
+                prefix_cache: RefCell::new(None),
+            })),
             capabilities,
             keep_early_exit_margin,
-            prefix_cache: RefCell::new(None),
         })
+    }
+
+    /// Returns `true` when running on the zero-MLX native Metal 3.1 backend.
+    #[must_use]
+    pub const fn is_native_metal(&self) -> bool {
+        matches!(self.backend, RewriteBackend::NativeMetal(_))
+    }
+
+    /// Releases transient GPU KV pool & scratchpad memory back to macOS unified memory while idle.
+    pub fn trim_memory(&self) {
+        match &self.backend {
+            RewriteBackend::NativeMetal(metal) => {
+                metal.borrow_mut().trim_memory();
+            }
+            RewriteBackend::Mlx(mlx) => {
+                *mlx.prefix_cache.borrow_mut() = None;
+                let _ = mlx_rs::memory::clear_cache();
+            }
+        }
     }
 
     /// Returns the loaded model's configuration.
@@ -879,7 +1095,7 @@ impl Qwen3RewriteModel {
     /// `POLISH:` decoding when `logit(KEEP) - logit(POLISH) < keep_early_exit_margin`.
     fn calibrate_token0_early_exit(
         &self,
-        first_logits: &Array,
+        first_logits: &LogitsHandle,
         first_tok: i32,
     ) -> (Option<VoiceRepairDecision>, i32) {
         if !self.supports_keep_early_exit() {
@@ -892,24 +1108,12 @@ impl Qwen3RewriteModel {
         let polish_id = self.tokenizer.encode_chatml("POLISH").first().copied();
         let cancel_id = self.tokenizer.encode_chatml("CANCEL").first().copied();
         if let (Some(kid), Some(pid), Some(cid)) = (keep_id, polish_id, cancel_id)
-            && let Ok(flat) = first_logits.reshape(&[-1])
-            && let (Ok(ka), Ok(pa), Ok(ca)) = (
-                flat.try_index(kid)
-                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
-                flat.try_index(pid)
-                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
-                flat.try_index(cid)
-                    .and_then(|a| a.as_dtype(MlxDtype::Float32)),
-            )
-            && eval([&ka, &pa, &ca]).is_ok()
+            && let Ok(vals) = first_logits.logits_at_ids(&[kid, pid, cid])
+            && vals.len() == 3
         {
-            let lk = ka.as_slice::<f32>().first().copied().unwrap_or(0.0);
-            let lp = pa.as_slice::<f32>().first().copied().unwrap_or(0.0);
-            let lc = ca
-                .as_slice::<f32>()
-                .first()
-                .copied()
-                .unwrap_or(f32::NEG_INFINITY);
+            let lk = vals[0];
+            let lp = vals[1];
+            let lc = vals[2];
             if lc >= lk - CANCEL_OVERRIDE_MARGIN && lc > lp + 3.0 {
                 return (Some(VoiceRepairDecision::Cancel), first_tok);
             }
@@ -951,14 +1155,7 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let first_tok_u32 = sample_next_token(
-            &first_logits,
-            &SamplingConfig {
-                temperature: 0.0,
-                ..SamplingConfig::default()
-            },
-            &mut 0u64,
-        )?;
+        let first_tok_u32 = first_logits.argmax()?;
         let first_tok = i32::try_from(first_tok_u32)
             .map_err(|_| RewriteError::Mlx("argmax token id exceeded i32".into()))?;
         let ttft_ms = elapsed_ms_u64(start);
@@ -1083,26 +1280,12 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
-        eval([&first_f32]).map_err(mlx_err)?;
+        let vals = first_logits.logits_at_ids(&[tok_keep, tok_edit, tok_replace, tok_cancel])?;
         let ttft_ms = elapsed_ms_u64(start);
-        let slice = first_f32.as_slice::<f32>();
-        let lg_keep = usize::try_from(tok_keep)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
-        let lg_edit = usize::try_from(tok_edit)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
-        let lg_replace = usize::try_from(tok_replace)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
-        let lg_cancel = usize::try_from(tok_cancel)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
+        let lg_keep = vals[0];
+        let lg_edit = vals[1];
+        let lg_replace = vals[2];
+        let lg_cancel = vals[3];
 
         let has_prev = prev_commit.is_some_and(|p| !p.trim().is_empty());
         let best_non_cancel = if has_prev {
@@ -1212,20 +1395,12 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let first_f32 = first_logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
-        eval([&first_f32]).map_err(mlx_err)?;
+        let vals = first_logits.logits_at_ids(&[tok_cmd, tok_ins])?;
         self.save_prefix_cache(&prompt_ids, caches);
         let latency_ms = elapsed_ms_u64(start);
 
-        let slice = first_f32.as_slice::<f32>();
-        let lg_cmd = usize::try_from(tok_cmd)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
-        let lg_ins = usize::try_from(tok_ins)
-            .ok()
-            .and_then(|i| slice.get(i).copied())
-            .unwrap_or(f32::NEG_INFINITY);
+        let lg_cmd = vals[0];
+        let lg_ins = vals[1];
 
         let decision = if lg_cmd > lg_ins {
             crate::intent::SelectionIntent::Rewrite {
@@ -1279,46 +1454,70 @@ impl Qwen3RewriteModel {
         Ok((VoiceRepairDecision::Keep, res.ttft_ms, res.total_ms))
     }
 
-    fn checkout_prefix_cache(&self, prompt_ids: &[i32]) -> (usize, Vec<ChunkedKvCache>) {
-        let prev_cached = self.prefix_cache.borrow_mut().take();
-        match prev_cached {
-            Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
-                let common = prev
-                    .tokens
-                    .iter()
-                    .zip(prompt_ids.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-                    .min(prompt_ids.len().saturating_sub(1));
-                if common >= MIN_REUSABLE_PREFIX_TOKENS
-                    && let Ok(common_i32) = i32::try_from(common)
-                {
-                    for c in &mut prev.caches {
-                        c.truncate(common_i32);
+    fn checkout_prefix_cache(&self, prompt_ids: &[i32]) -> (usize, RewriteKvState) {
+        match &self.backend {
+            RewriteBackend::NativeMetal(metal) => {
+                let ids_u32 = i32_slice_to_u32(prompt_ids);
+                let lcp = metal
+                    .borrow()
+                    .checkout_prefix_lcp(&ids_u32, MIN_REUSABLE_PREFIX_TOKENS);
+                (lcp, RewriteKvState::NativeMetal { pos: lcp })
+            }
+            RewriteBackend::Mlx(mlx) => {
+                let prev_cached = mlx.prefix_cache.borrow_mut().take();
+                match prev_cached {
+                    Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
+                        let common = prev
+                            .tokens
+                            .iter()
+                            .zip(prompt_ids.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                            .min(prompt_ids.len().saturating_sub(1));
+                        if common >= MIN_REUSABLE_PREFIX_TOKENS
+                            && let Ok(common_i32) = i32::try_from(common)
+                        {
+                            for c in &mut prev.caches {
+                                c.truncate(common_i32);
+                            }
+                            return (common, RewriteKvState::Mlx(prev.caches));
+                        }
                     }
-                    return (common, prev.caches);
+                    _ => {}
+                }
+                (
+                    0,
+                    RewriteKvState::Mlx(
+                        (0..self.config.num_hidden_layers)
+                            .map(|_| ChunkedKvCache::new())
+                            .collect(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn save_prefix_cache(&self, prompt_ids: &[i32], state: RewriteKvState) {
+        match (&self.backend, state) {
+            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { .. }) => {
+                let ids_u32 = i32_slice_to_u32(prompt_ids);
+                metal
+                    .borrow_mut()
+                    .save_prefix(&ids_u32, MAX_CACHED_PREFIX_TOKENS);
+            }
+            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(mut caches)) => {
+                let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
+                if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
+                    for c in &mut caches {
+                        c.truncate(keep_i32);
+                    }
+                    *mlx.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
+                        tokens: prompt_ids[..prompt_keep_len].to_vec(),
+                        caches,
+                    });
                 }
             }
             _ => {}
-        }
-        (
-            0,
-            (0..self.config.num_hidden_layers)
-                .map(|_| ChunkedKvCache::new())
-                .collect(),
-        )
-    }
-
-    fn save_prefix_cache(&self, prompt_ids: &[i32], mut caches: Vec<ChunkedKvCache>) {
-        let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
-        if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
-            for c in &mut caches {
-                c.truncate(keep_i32);
-            }
-            *self.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
-                tokens: prompt_ids[..prompt_keep_len].to_vec(),
-                caches,
-            });
         }
     }
 
@@ -1382,54 +1581,17 @@ impl Qwen3RewriteModel {
 
         // Reuse the longest matching prompt KV prefix (e.g. `~115` tokens of system prompt +
         // `VOICE_SELF_REPAIR_INSTRUCTION`) so only the ~20-token utterance suffix is prefilled.
-        let prev_cached = self.prefix_cache.borrow_mut().take();
-        let (lcp, mut caches) = match prev_cached {
-            Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
-                let common = prev
-                    .tokens
-                    .iter()
-                    .zip(prompt_ids.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-                    .min(prompt_ids.len().saturating_sub(1));
-                if common >= MIN_REUSABLE_PREFIX_TOKENS
-                    && let Ok(common_i32) = i32::try_from(common)
-                {
-                    for c in &mut prev.caches {
-                        c.truncate(common_i32);
-                    }
-                    (common, prev.caches)
-                } else {
-                    (
-                        0,
-                        (0..self.config.num_hidden_layers)
-                            .map(|_| ChunkedKvCache::new())
-                            .collect(),
-                    )
-                }
-            }
-            _ => (
-                0,
-                (0..self.config.num_hidden_layers)
-                    .map(|_| ChunkedKvCache::new())
-                    .collect(),
-            ),
-        };
+        let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
 
         // Prefill only the non-cached suffix in one causal Metal forward pass.
-        let mut logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
-        let save_prefix = |caches: Vec<ChunkedKvCache>| {
-            if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
-                let mut caches = caches;
-                for c in &mut caches {
-                    c.truncate(keep_i32);
-                }
-                *self.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
-                    tokens: prompt_ids[..prompt_keep_len].to_vec(),
-                    caches,
-                });
-            }
+        let is_greedy = sampling.temperature <= 1e-5;
+        let mut pending_greedy_tok: Option<u32> = None;
+        let mut logits: Option<LogitsHandle> = if is_greedy && self.is_native_metal() {
+            let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
+            pending_greedy_tok = Some(first_logits.argmax()?);
+            None
+        } else {
+            Some(self.forward_tokens(&prompt_ids[lcp..], &mut caches)?)
         };
 
         let mut rng_state = if sampling.seed == 0 {
@@ -1445,12 +1607,18 @@ impl Qwen3RewriteModel {
         let mut stopped_by_repetition_guard = false;
 
         for step in 0..max_tokens {
-            let next_tok = match sample_next_token(&logits, sampling, &mut rng_state) {
-                Ok(t) => t,
-                Err(e) => {
-                    save_prefix(caches);
-                    return Err(e);
+            let next_tok = if let Some(tok) = pending_greedy_tok.take() {
+                tok
+            } else if let Some(ref lg) = logits {
+                match lg.sample(sampling, &mut rng_state) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.save_prefix_cache(&prompt_ids, caches);
+                        return Err(e);
+                    }
                 }
+            } else {
+                break;
             };
             if self.tokenizer.is_eos(next_tok) {
                 break;
@@ -1478,29 +1646,41 @@ impl Qwen3RewriteModel {
                 {
                     emitted_valid_utf8_len = valid_len;
                     if !on_delta(chunk) {
-                        save_prefix(caches);
+                        self.save_prefix_cache(&prompt_ids, caches);
                         return Err(RewriteError::Cancelled);
                     }
                 }
             } else if !on_delta("") {
                 // Allow caller cancellation check even on partial multi-byte UTF-8 tokens.
-                save_prefix(caches);
+                self.save_prefix_cache(&prompt_ids, caches);
                 return Err(RewriteError::Cancelled);
             }
 
             if step + 1 < max_tokens {
                 let next_i32 = i32::try_from(next_tok).unwrap_or(0);
-                logits = match self.forward_tokens(&[next_i32], &mut caches) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        save_prefix(caches);
-                        return Err(e);
+                if is_greedy && self.is_native_metal() {
+                    match self.forward_tokens_argmax_seq(&[next_i32], &mut caches) {
+                        Ok(ids) => {
+                            pending_greedy_tok = ids.first().and_then(|&id| u32::try_from(id).ok());
+                        }
+                        Err(e) => {
+                            self.save_prefix_cache(&prompt_ids, caches);
+                            return Err(e);
+                        }
                     }
-                };
+                } else {
+                    logits = match self.forward_tokens(&[next_i32], &mut caches) {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            self.save_prefix_cache(&prompt_ids, caches);
+                            return Err(e);
+                        }
+                    };
+                }
             }
         }
 
-        save_prefix(caches);
+        self.save_prefix_cache(&prompt_ids, caches);
 
         let raw_text = self.tokenizer.decode_tokens(&generated);
         let final_text = strip_conversational_wrapper(original_text, &raw_text);
@@ -1525,7 +1705,7 @@ impl Qwen3RewriteModel {
         first_tok: i32,
         source_tokens: &[i32],
         max_tokens: usize,
-        caches: &mut [ChunkedKvCache],
+        caches: &mut RewriteKvState,
     ) -> Result<Vec<u32>, RewriteError> {
         const SPEC_K: usize = 8;
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens.min(128));
@@ -1543,7 +1723,7 @@ impl Qwen3RewriteModel {
                 &mut cursor,
                 SPEC_K.min(remaining.saturating_sub(1)),
             );
-            let base_offset = caches.first().map_or(0, ChunkedKvCache::offset);
+            let base_offset = caches.offset();
 
             let mut batch: Vec<i32> = Vec::with_capacity(1 + draft_slice.len());
             batch.push(current_tok);
@@ -1585,10 +1765,8 @@ impl Qwen3RewriteModel {
                     accepted += 1;
                 } else {
                     // Mismatch at `j`: keep KV up through `[current_tok, d_0..d_{j-1}]`.
-                    let keep_len = base_offset + 1 + i32::try_from(j).unwrap_or(0);
-                    for c in caches.iter_mut() {
-                        c.truncate(keep_len);
-                    }
+                    let keep_len = base_offset + 1 + j;
+                    caches.truncate(keep_len);
                     next_current = Some(pred);
                     break;
                 }
@@ -1645,13 +1823,8 @@ impl Qwen3RewriteModel {
         let source_tokens = self.tokenizer.encode_chatml(source_text);
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let first_idx = argmax_axis(&first_logits, -1, None).map_err(mlx_err)?;
-        eval([&first_idx]).map_err(mlx_err)?;
-        let first_tok = first_idx
-            .as_slice::<u32>()
-            .first()
-            .and_then(|&t| i32::try_from(t).ok())
-            .unwrap_or(0);
+        let first_tok_u32 = first_logits.argmax()?;
+        let first_tok = i32::try_from(first_tok_u32).unwrap_or(0);
         let ttft_ms = elapsed_ms_u64(start);
 
         let Ok(first_u32) = u32::try_from(first_tok) else {
@@ -1697,8 +1870,9 @@ impl Qwen3RewriteModel {
         })
     }
 
-    fn forward_hidden(
+    fn forward_hidden_mlx(
         &self,
+        mlx: &MlxRewriteInner,
         tokens: &[i32],
         caches: &mut [ChunkedKvCache],
     ) -> Result<(Array, i32), RewriteError> {
@@ -1718,11 +1892,11 @@ impl Qwen3RewriteModel {
             rope_theta: self.config.rope_theta,
         };
 
-        let mut hidden = self
+        let mut hidden = mlx
             .embed_tokens
             .lookup_batch(tokens, 1, step_len, d_model)?;
 
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer, cache) in mlx.layers.iter().zip(caches.iter_mut()) {
             let offset = cache.offset();
             hidden = layer.forward_causal_cached(&hidden, &attn_cfg, offset, cache)?;
         }
@@ -1733,21 +1907,37 @@ impl Qwen3RewriteModel {
     fn forward_tokens(
         &self,
         tokens: &[i32],
-        caches: &mut [ChunkedKvCache],
-    ) -> Result<Array, RewriteError> {
-        let vocab_size = mlx_dim("vocab_size", self.config.vocab_size)?;
-        let (hidden, step_len) = self.forward_hidden(tokens, caches)?;
-        let last_h = hidden
-            .try_index((.., (step_len - 1)..step_len, ..))
-            .map_err(mlx_err)?;
-        let out_norm =
-            rms_norm(&last_h, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)?;
-        let logits = self
-            .lm_head
-            .forward(&out_norm)?
-            .reshape(&[vocab_size])
-            .map_err(mlx_err)?;
-        Ok(logits)
+        state: &mut RewriteKvState,
+    ) -> Result<LogitsHandle, RewriteError> {
+        match (&self.backend, state) {
+            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { pos }) => {
+                let ids_u32 = i32_slice_to_u32(tokens);
+                let logits = metal
+                    .borrow_mut()
+                    .forward_last_logits(&ids_u32, *pos)
+                    .map_err(|e| {
+                        RewriteError::Mlx(format!("native metal forward_last_logits failed: {e}"))
+                    })?;
+                *pos += tokens.len();
+                Ok(LogitsHandle::HostF32(logits))
+            }
+            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(caches)) => {
+                let vocab_size = mlx_dim("vocab_size", self.config.vocab_size)?;
+                let (hidden, step_len) = self.forward_hidden_mlx(mlx, tokens, caches)?;
+                let last_h = hidden
+                    .try_index((.., (step_len - 1)..step_len, ..))
+                    .map_err(mlx_err)?;
+                let out_norm = rms_norm(&last_h, Some(&mlx.final_norm), self.config.rms_norm_eps)
+                    .map_err(mlx_err)?;
+                let logits = mlx
+                    .lm_head
+                    .forward(&out_norm)?
+                    .reshape(&[vocab_size])
+                    .map_err(mlx_err)?;
+                Ok(LogitsHandle::Mlx(logits))
+            }
+            _ => Err(RewriteError::Mlx("mismatched rewrite backend state".into())),
+        }
     }
 
     /// Evaluates `tokens` in one causal Metal forward pass and returns the greedy `argmax` next
@@ -1755,22 +1945,41 @@ impl Qwen3RewriteModel {
     fn forward_tokens_argmax_seq(
         &self,
         tokens: &[i32],
-        caches: &mut [ChunkedKvCache],
+        state: &mut RewriteKvState,
     ) -> Result<Vec<i32>, RewriteError> {
-        let (hidden, step_len) = self.forward_hidden(tokens, caches)?;
-        let out_norm =
-            rms_norm(&hidden, Some(&self.final_norm), self.config.rms_norm_eps).map_err(mlx_err)?;
-        let logits = self.lm_head.forward(&out_norm)?;
-        let ids = argmax_axis(&logits, -1, None)
-            .map_err(mlx_err)?
-            .reshape(&[step_len])
-            .map_err(mlx_err)?;
-        eval([&ids]).map_err(mlx_err)?;
-        Ok(ids
-            .as_slice::<u32>()
-            .iter()
-            .map(|&t| i32::try_from(t).unwrap_or(0))
-            .collect())
+        match (&self.backend, state) {
+            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { pos }) => {
+                let ids_u32 = i32_slice_to_u32(tokens);
+                let ids = metal
+                    .borrow_mut()
+                    .forward_argmax_seq(&ids_u32, *pos)
+                    .map_err(|e| {
+                        RewriteError::Mlx(format!("native metal forward_argmax_seq failed: {e}"))
+                    })?;
+                *pos += tokens.len();
+                Ok(ids
+                    .into_iter()
+                    .map(|t| i32::try_from(t).unwrap_or(0))
+                    .collect())
+            }
+            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(caches)) => {
+                let (hidden, step_len) = self.forward_hidden_mlx(mlx, tokens, caches)?;
+                let out_norm = rms_norm(&hidden, Some(&mlx.final_norm), self.config.rms_norm_eps)
+                    .map_err(mlx_err)?;
+                let logits = mlx.lm_head.forward(&out_norm)?;
+                let ids = argmax_axis(&logits, -1, None)
+                    .map_err(mlx_err)?
+                    .reshape(&[step_len])
+                    .map_err(mlx_err)?;
+                eval([&ids]).map_err(mlx_err)?;
+                Ok(ids
+                    .as_slice::<u32>()
+                    .iter()
+                    .map(|&t| i32::try_from(t).unwrap_or(0))
+                    .collect())
+            }
+            _ => Err(RewriteError::Mlx("mismatched rewrite backend state".into())),
+        }
     }
 }
 
@@ -1884,31 +2093,11 @@ fn load_safetensors_dir(model_dir: &Path) -> Result<HashMap<String, Array>, Rewr
     Ok(raw)
 }
 
-fn sample_next_token(
-    logits: &Array,
+fn sample_from_f32_slice(
+    vals: &[f32],
     sampling: &SamplingConfig,
     rng_state: &mut u64,
 ) -> Result<u32, RewriteError> {
-    if sampling.temperature <= 1e-5 {
-        let tok_arr = argmax_axis(logits, -1, false)
-            .and_then(|a| a.reshape(&[]))
-            .and_then(|a| a.as_dtype(MlxDtype::Uint32))
-            .map_err(mlx_err)?;
-        eval([&tok_arr]).map_err(mlx_err)?;
-        return tok_arr
-            .as_slice::<u32>()
-            .first()
-            .copied()
-            .ok_or_else(|| RewriteError::Mlx("empty argmax output".into()));
-    }
-
-    let logits_f32 = if logits.dtype() == MlxDtype::Float32 {
-        logits.clone()
-    } else {
-        logits.as_dtype(MlxDtype::Float32).map_err(mlx_err)?
-    };
-    eval([&logits_f32]).map_err(mlx_err)?;
-    let vals = logits_f32.as_slice::<f32>();
     if vals.is_empty() {
         return Err(RewriteError::Mlx("empty logits slice".into()));
     }
@@ -2502,6 +2691,105 @@ mod tests {
             total_ar_ms,
             total_spec_ms,
             total_ar_ms as f64 / total_spec_ms.max(1) as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local installed Qwen3-1.7B-Instruct 4-bit + rewrite_lora weights"]
+    #[allow(clippy::cast_precision_loss)]
+    fn rewrite_native_metal_vs_mlx_parity_and_speed() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = std::path::PathBuf::from(home)
+            .join("Library/Application Support/Chime/rewrite-models/qwen3-1.7b-instruct-4bit-g64");
+        let cfg_bytes = fs::read(dir.join("config.json")).expect("read rewrite config.json");
+        let cfg_m: Qwen3Config = serde_json::from_slice(&cfg_bytes).expect("parse cfg");
+        let cfg_x: Qwen3Config = serde_json::from_slice(&cfg_bytes).expect("parse cfg");
+
+        let t_load_m = Instant::now();
+        let metal = Qwen3RewriteModel::load_inner(&dir, cfg_m, true).expect("load native metal");
+        let load_m_ms = t_load_m.elapsed().as_millis();
+        assert!(metal.is_native_metal());
+
+        let t_load_x = Instant::now();
+        let mlx = Qwen3RewriteModel::load_inner(&dir, cfg_x, false).expect("load mlx");
+        let load_x_ms = t_load_x.elapsed().as_millis();
+        assert!(!mlx.is_native_metal());
+
+        metal.warmup_voice_polish_prefix();
+        mlx.warmup_voice_polish_prefix();
+
+        let cases: &[(&str, &[&str], Option<&str>)] = &[
+            (
+                "你也可以尝试着通过这些数据，思考如何生成足够大的测测试集，\
+                 然后来进一步的去训练和优化输入法。",
+                &[],
+                None,
+            ),
+            (
+                "呃，我们明天下午四点开一个小会，讨论一下这个问题吧。呃，不对，五点。",
+                &[],
+                None,
+            ),
+            (
+                "你可以把几种做法的 trade-off 都写到 RFC 里面，然后呃，最终就用最便宜的，也就 S3 \
+                 的这个方案吧。",
+                &["RFC", "S3"],
+                None,
+            ),
+            ("今天天气不错，我们去公园散步吧。", &[], None),
+            ("算了。", &[], None),
+        ];
+
+        let mut metal_ms = 0u64;
+        let mut mlx_ms = 0u64;
+        for (draft, terms, prev) in cases {
+            let terms_v: Vec<String> = terms.iter().map(|s| (*s).to_string()).collect();
+            let (dm, tm_ttft, tm_tot) = metal
+                .run_voice_unified_polish_speculative(draft, &terms_v, *prev)
+                .expect("metal polish");
+            let (dx, tx_ttft, tx_tot) = mlx
+                .run_voice_unified_polish_speculative(draft, &terms_v, *prev)
+                .expect("mlx polish");
+            metal_ms += tm_tot;
+            mlx_ms += tx_tot;
+            eprintln!(
+                "[polish] draft=`{draft}`\n  metal ({tm_ttft}/{tm_tot}ms): {dm:?}\n  mlx   \
+                 ({tx_ttft}/{tx_tot}ms): {dx:?}"
+            );
+            assert_eq!(dm, dx, "rewrite parity mismatch on `{draft}`");
+        }
+
+        // Also check AR vs SPEC bit-exactness on native Metal 3.1 directly!
+        let prompt = build_qwen3_chatml_prompt(
+            "呃，我们明天下午四点开一个小会，讨论一下这个问题吧。呃，不对，五点。",
+            metal.effective_voice_polish_instruction(),
+            &[],
+        );
+        let ar = metal
+            .generate_prompt_stream(&prompt, "", &SamplingConfig::greedy(), |_| true)
+            .expect("metal AR");
+        let spec = metal
+            .generate_prompt_speculative_greedy(
+                &prompt,
+                "呃，我们明天下午四点开一个小会，讨论一下这个问题吧。呃，不对，五点。",
+                160,
+            )
+            .expect("metal SPEC");
+        assert_eq!(
+            ar.raw_text, spec.raw_text,
+            "native metal AR vs SPEC must be 100% bit-identical"
+        );
+        eprintln!(
+            "=== REWRITE PARITY PASS ({}/{} exact) | load Metal={}ms vs MLX={}ms | steady total \
+             Metal={}ms vs MLX={}ms | AR={}ms vs SPEC={}ms ===",
+            cases.len(),
+            cases.len(),
+            load_m_ms,
+            load_x_ms,
+            metal_ms,
+            mlx_ms,
+            ar.total_ms,
+            spec.total_ms,
         );
     }
 }
