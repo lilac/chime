@@ -46,6 +46,7 @@ use serde_json::json;
 
 use super::{
     super::{
+        asr::CandleAsrDevice,
         audio_lora::OverlayMap,
         decoder::{Decoded, Decoder},
         one_row,
@@ -664,12 +665,18 @@ fn the_decode_steps_of_the_loops_run_the_one_dispatch_attention() {
     dec.set_pipelined(true);
 }
 
-/// The ids of the 13 clips of the dumps with the default of the product (the one-dispatch decode
-/// attention on a GPU with the neural accelerators, the two dispatches on the others) and without
-/// the kernel are the same bit for bit, and the golden ones (both through the loop that runs a
-/// step ahead and the sequential one): the fused kernel changes the rounding of the attention at
-/// the `1e-3` level, and no clip of the dumps sits on a tie that it moves.
-fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: DecodeSwitch) {
+/// The ids of the 13 clips of the dumps with the default of the product (what the table of
+/// `one_row.rs` says for the model on a GPU with the neural accelerators) or, with `ask_for_it`,
+/// with the one-dispatch decode attention asked for by name (what
+/// `CHIME_CANDLE_ONE_ROW=...,attention` does for a model whose entry leaves it out), and without
+/// the kernel are the same bit for bit, and the golden ones (both through the loop that runs a step
+/// ahead and the sequential one): the fused kernel changes the rounding of the attention at the
+/// `1e-3` level, and no clip of the dumps sits on a tie that it moves.
+fn run_real_clips_with_and_without_the_decode_attention(
+    pack: Pack,
+    switch: DecodeSwitch,
+    ask_for_it: bool,
+) {
     let Some(fx) = fixtures() else {
         return;
     };
@@ -680,13 +687,36 @@ fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: Deco
         return;
     }
     let _serial = serial();
-    let dev = load_device(fx, pack, &device);
+    // the cached device of the pack runs the policy of the table; a device that is asked to take
+    // the attention is the pack's own load (the cached one is shared with the other tests)
+    let shared = load_device(fx, pack, &device);
+    let own;
+    let dev = if ask_for_it {
+        let dir = fx.pack_dir(pack);
+        let cfg = voice_config(&dir);
+        let table = one_row::policy(&cfg);
+        let ops = OneRowOps {
+            attention: true,
+            ..table.one_row
+        };
+        own = CandleAsrDevice::load_on_with(&dir, &cfg, &device, table.with_one_row_ops(ops))
+            .unwrap()
+            .0;
+        &own
+    } else {
+        &*shared
+    };
     let dec = dev.decoder();
     let asr = asr_json(fx, pack);
-    let tag = format!("{} {} {switch:?}", pack.tag(), device_name(&device));
+    let tag = format!(
+        "{} {} {switch:?}{}",
+        pack.tag(),
+        device_name(&device),
+        if ask_for_it { " (asked for)" } else { "" }
+    );
     let asks = takes_the_kernel(dec.fusion().one_row, switch, &device);
     for clip in speech_clips(asr) {
-        let (x, golden) = clip_prompt(fx, pack, &clip, &dev);
+        let (x, golden) = clip_prompt(fx, pack, &clip, dev);
         for pipelined in [true, false] {
             dec.set_pipelined(pipelined);
             let mut answers = Vec::new();
@@ -716,27 +746,26 @@ fn run_real_clips_with_and_without_the_decode_attention(pack: Pack, switch: Deco
 
 #[test]
 fn real_clips_with_and_without_the_decode_attention_0_6b() {
-    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::Auto);
+    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::Auto, false);
 }
 
+/// What the table says for the Pro decoder (no kernel runs when it leaves the attention out, the
+/// golden ids either way), and the ids with the one dispatch asked for by name and forced on every
+/// GPU, with or without the accelerators, are the same bit for bit: the rounding of the one
+/// dispatch moves no clip of the dumps.
 #[test]
 fn real_clips_with_and_without_the_decode_attention_pro() {
-    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::Auto);
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::Auto, false);
+    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::On, true);
 }
 
-/// The same with the kernel forced on every GPU (the default leaves it off on the GPUs without
-/// the accelerators: the product replay of the 0.6B pack moves one transcript there, see
-/// `DecodeSwitch::Auto`); a diagnostic of what asking for it by name does.
+/// The same for the 0.6B pack with the kernel forced on every GPU (the default leaves it off on
+/// the GPUs without the accelerators: the product replay of the 0.6B pack moves one transcript
+/// there, see `DecodeSwitch::Auto`); a diagnostic of what asking for it by name does.
 #[test]
 #[ignore = "diagnostic: the kernel forced on every GPU"]
 fn real_clips_with_the_decode_attention_forced_on_0_6b() {
-    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::On);
-}
-
-#[test]
-#[ignore = "diagnostic: the kernel forced on every GPU"]
-fn real_clips_with_the_decode_attention_forced_on_pro() {
-    run_real_clips_with_and_without_the_decode_attention(Pack::Pro, DecodeSwitch::On);
+    run_real_clips_with_and_without_the_decode_attention(Pack::Base, DecodeSwitch::On, true);
 }
 
 /// How far the one-dispatch decode attention moves a step of the whole decoder (28 layers), from
@@ -915,9 +944,9 @@ fn encoders(device: &Device) -> u64 {
 }
 
 /// The product loads each shipped pack with the products of one row that the table of `one_row.rs`
-/// names for its decoder: those of `SMALL_DECODER` for the 0.6B pack, none for the Pro pack (with
-/// or without the acoustic adapter, which touches the encoder only), and `CHIME_CANDLE_ONE_ROW`
-/// replaces the table as a whole.
+/// names for its decoder: those of `SMALL_DECODER` (the products and the attention of the step)
+/// for the 0.6B pack, none for the Pro pack (with or without the acoustic adapter, which touches
+/// the encoder only), and `CHIME_CANDLE_ONE_ROW` replaces the table as a whole.
 #[test]
 fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
     use chime_candle::ops::one_row_override;
@@ -930,7 +959,7 @@ fn each_shipped_pack_loads_with_the_products_of_one_row_of_its_table() {
         let cfg = voice_config(&dir);
         let table = match pack {
             Pack::Base => one_row::SMALL_DECODER,
-            Pack::Pro | Pack::ProLora => one_row::PRO_DECODER,
+            Pack::Pro | Pack::ProLora => OneRowOps::NONE,
         };
         let device = Device::Cpu;
         let dev = load_device(fx, pack, &device);

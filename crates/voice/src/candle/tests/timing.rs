@@ -473,13 +473,14 @@ fn count_step_dispatches() {
                 .lease(Decoder::arena_positions(prompt_len, 512))
                 .unwrap();
             let _ = dec.prefill(&x, &mut arena).unwrap();
-            // the attention of the step in one dispatch, then in the two of the earlier versions
-            for (on, &t) in [true, false].into_iter().zip(ids.iter().skip(3)) {
-                let _scoped = scoped_decode_switch(if on {
-                    DecodeSwitch::On
-                } else {
-                    DecodeSwitch::Off
-                });
+            // the attention of the step in one dispatch (forced), in the two of the earlier
+            // versions (off), and what the pack does by default (the one dispatch for the 0.6B
+            // decoder on a GPU with the accelerators, the two for the Pro decoder)
+            for (switch, &t) in [DecodeSwitch::On, DecodeSwitch::Off, DecodeSwitch::Auto]
+                .into_iter()
+                .zip(ids.iter().skip(3))
+            {
+                let _scoped = scoped_decode_switch(switch);
                 // a few steps first: the kernels of the step exist from here on
                 for &t in ids.iter().take(3) {
                     let _ = dec.step_token(t, &mut arena).unwrap();
@@ -493,7 +494,7 @@ fn count_step_dispatches() {
                 let e3 = encoders(&device);
                 let layers = dec.layer_count();
                 eprintln!(
-                    "DISPATCHES {} {} (decode attention in one dispatch: {on}): embedding {}, \
+                    "DISPATCHES {} {} (decode attention switch {switch:?}): embedding {}, \
                      {layers} layers {} ({:.2} per layer), head + argmax {}, whole step {}",
                     pack.tag(),
                     device_name(&device),

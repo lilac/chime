@@ -22,7 +22,12 @@
 //!   attention splits the keys over 64 blocks ([`DecodeExclusion::LongCache`]). Its predicate is
 //!   [`decode_exclusion`]; its switch `CHIME_CANDLE_FUSED_DECODE_ATTN` ([`DecodeSwitch`]) is `auto`
 //!   by default: the rewrite decoder (`f32`) takes it on every GPU, the voice decoder (`f16`) on
-//!   the GPUs with the neural accelerators only.
+//!   the GPUs with the neural accelerators only, and only for the models whose entry in the table
+//!   of the engine names the attention ([`crate::ops::OneRowOps::attention`]; the voice decoders'
+//!   table is `crates/voice/src/candle/one_row.rs`): the saving is the same 2 to 3 us a layer
+//!   whatever the model, 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder and 1.7 to 3.0 % of
+//!   the 3.1 to 3.3 ms step of the Pro decoder, which is what makes a default or not (3 % per token
+//!   in the A/B of the whole decoder).
 //!
 //! # The decode row and the pipelined loops
 //!
@@ -111,7 +116,10 @@ pub fn set_enabled(on: bool) {
 pub enum DecodeSwitch {
     /// The default: for `f16` activations (the voice decoder) the GPUs with the neural accelerators
     /// (the M5 family) take it and the others do not; for `f32` activations (the rewrite decoder)
-    /// every GPU does. The product replay of the voice engine
+    /// every GPU does. An engine whose policy leaves the attention out of the products of one row
+    /// ([`crate::ops::OneRowOps::attention`] off) does not ask for it, whatever the switch says:
+    /// the switch lifts the conditions of the GPU and of the dtype, the policy names the models.
+    /// The product replay of the voice engine
     /// (`golden/voice/real_engine/product_*.json`, the worker over the candle engine) is the same
     /// with and without the kernel on the first, and moves one transcript of the 0.6B pack on the
     /// others (`mixed_codeswitch_02`, a near tie that the rounding of the attention in `f16`
@@ -147,7 +155,9 @@ fn parse_switch(value: Option<&str>) -> DecodeSwitch {
 /// The path is only offered to a block whose policy fuses the products of one row
 /// ([`crate::ops::FusionPolicy::one_row`]: the voice decoder; the rewrite decoder, which has no
 /// block, asks for it whenever it decodes one token), so that `CHIME_CANDLE_ONE_ROW=0` is the
-/// composed step of the earlier versions, attention included, and the Pinyin engine never takes it.
+/// composed step of the earlier versions, attention included, and the Pinyin engine never takes
+/// it; and only to a block whose policy names the attention ([`crate::ops::OneRowOps::attention`]:
+/// the engine's table says for which model).
 #[must_use]
 pub fn decode_switch() -> DecodeSwitch {
     if let Some(scoped) = DECODE_SCOPED.get() {

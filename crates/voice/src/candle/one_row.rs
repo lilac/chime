@@ -5,8 +5,9 @@
 //!
 //! The parity gates decide. The fused products of one row (the input norm inside the QKV product,
 //! the post-attention norm with the gate/up product and `silu(gate) * up`, the residual adds inside
-//! `o_proj` and `down_proj`, the final norm inside the head) save dispatches (twelve per layer
-//! composed, six fused) and round once where the composed code rounds twice, and they sum over `K`
+//! `o_proj` and `down_proj`, the final norm inside the head, and the whole attention of the step
+//! in one dispatch) save dispatches (twelve per layer composed, six with the four products, five
+//! with the attention) and round once where the composed code rounds twice, and they sum over `K`
 //! in the order of the matrix-vector kernel, not the order of the composed products. That is
 //! enough to move a near tie of a greedy decode, and which clip moves depends on the exact set of
 //! the fused products (see below). So the products that a model fuses by default are the set that
@@ -38,13 +39,14 @@
 //!
 //! | decoder | fused by default | why |
 //! |---|---|---|
-//! | hidden 1024 (voice 0.6B) | norm + QKV, gate/up, residual adds | the three gain 4 to 14 % each in the set (together 16 to 18 % per token); the head did not (one dispatch of 172); the replay is 42 of 42 with them and without the accelerators |
-//! | any other (voice Pro) | none | no product gains 3 % on Pro (all of them together -2.2 % at p50, +1.0 % at p10: bandwidth bound); and the norm + QKV and the residual products move `zh_tech_01` of the Pro pack with the adapter (39 of 42) where the composed code keeps 42 |
+//! | hidden 1024 (voice 0.6B) | norm + QKV, gate/up, residual adds, the attention of the step | the three products gain 4 to 14 % each in the set (together 16 to 18 % per token); the attention saves 2 to 3 us a layer, 3.4 to 5.8 % of the 1.6 ms step (the kernel, locked) and 5 to 7 % per token in the A/B of the whole decoder (WS-O7C, two loaded sessions); the head did not gain (one dispatch of 172); the replay is 42 of 42 with them and without the accelerators (where the attention is not asked: `DecodeSwitch::Auto`) |
+//! | any other (voice Pro) | none | no product gains 3 % on Pro (all of the four together -2.2 % at p50, +1.0 % at p10: bandwidth bound); the attention saves the same 2 to 3 us a layer, 1.7 to 3.0 % of its 3.1 to 3.3 ms step, and 0 to 5 % per token in the A/B of the whole decoder (two loaded sessions): not shown to cross the line; and the norm + QKV and the residual products move `zh_tech_01` of the Pro pack with the adapter (39 of 42) where the composed code keeps 42 |
 //!
 //! The environment variable `CHIME_CANDLE_ONE_ROW` replaces the table as a whole (a list of
-//! `norm_linear`, `gate_up`, `residual`, `head`, or `all` / `none`: [`OneRowOps::parse`]), for the
-//! measurements that compare the products and for a field report that needs the other behaviour.
-//! The measurements, with their conditions, are in the docs of `decoder.rs` (Numerics).
+//! `norm_linear`, `gate_up`, `residual`, `head`, `attention`, or `all` / `none`:
+//! [`OneRowOps::parse`]), for the measurements that compare the products and for a field report
+//! that needs the other behaviour. The measurements, with their conditions, are in the docs of
+//! `decoder.rs` (Numerics).
 
 use chime_candle::ops::{FusionPolicy, OneRowOps};
 
@@ -53,14 +55,12 @@ use crate::model_config::VoiceModelConfig;
 /// The hidden size of the text decoder of the 0.6B pack.
 const SMALL_DECODER_HIDDEN: usize = 1024;
 
-/// The hidden size of the text decoder of the Pro pack.
-const PRO_DECODER_HIDDEN: usize = 2048;
-
 /// What the table fuses for the decoder of the 0.6B pack: the input norm with the QKV product, the
-/// post-attention norm with the gate/up product and `silu(gate) * up`, and the residual adds of
+/// post-attention norm with the gate/up product and `silu(gate) * up`, the residual adds of
 /// `o_proj` and `down_proj` (each of them on every GPU: the matrix-vector kernel of one row is the
-/// same on all of them). **Not the head** (the final norm with the head product): it is one
-/// dispatch of 172 per step and did not gain 3 % there.
+/// same on all of them), and the attention of the step in one dispatch (where the switch of the
+/// kit lets the GPU have it: with the neural accelerators). **Not the head** (the final norm with
+/// the head product): it is one dispatch of 172 per step and did not gain 3 % there.
 pub(super) const SMALL_DECODER: OneRowOps = OneRowOps {
     norm_linear: true,
     gate_up: true,
@@ -70,13 +70,6 @@ pub(super) const SMALL_DECODER: OneRowOps = OneRowOps {
     residual_everywhere: true,
 };
 
-/// What the table fuses for the decoder of the Pro pack: the attention of the step in one dispatch,
-/// none of the products.
-pub(super) const PRO_DECODER: OneRowOps = OneRowOps {
-    attention: true,
-    ..OneRowOps::NONE
-};
-
 /// The products of one row that the decoder of the model `cfg` describes fuses unless
 /// `CHIME_CANDLE_ONE_ROW` says otherwise: [`SMALL_DECODER`] for the decoder of the 0.6B pack
 /// (hidden size 1024), none for the others (the Pro decoder, hidden size 2048, and any size that
@@ -84,7 +77,6 @@ pub(super) const PRO_DECODER: OneRowOps = OneRowOps {
 pub(super) fn default_for(cfg: &VoiceModelConfig) -> OneRowOps {
     match cfg.text.hidden_size {
         SMALL_DECODER_HIDDEN => SMALL_DECODER,
-        PRO_DECODER_HIDDEN => PRO_DECODER,
         _ => OneRowOps::NONE,
     }
 }
@@ -101,7 +93,7 @@ pub(super) fn policy(cfg: &VoiceModelConfig) -> FusionPolicy {
 mod tests {
     use chime_candle::ops::one_row_override;
 
-    use super::{OneRowOps, PRO_DECODER, SMALL_DECODER, VoiceModelConfig, default_for, policy};
+    use super::{OneRowOps, SMALL_DECODER, VoiceModelConfig, default_for, policy};
 
     /// The configuration of a text decoder of `hidden` units (the other fields are those of the
     /// shipped packs).
@@ -124,8 +116,8 @@ mod tests {
     }
 
     /// The table: the decoder of the 0.6B pack (1024) fuses the norm + QKV, the gate/up and the
-    /// residual products of one row and not the head, the Pro decoder (2048) and a size that was
-    /// never measured fuse none.
+    /// residual products of one row and the attention of the step, and not the head; the Pro
+    /// decoder (2048) and a size that was never measured fuse none.
     #[test]
     fn the_table_fuses_the_small_decoder_and_nothing_else() {
         // the products that the measurements name (the head is not one of them)
@@ -141,8 +133,8 @@ mod tests {
             }
         );
         assert_eq!(SMALL_DECODER, default_for(&config(1024)));
-        assert_eq!(default_for(&config(2048)), PRO_DECODER);
-        for hidden in [512, 768, 1536, 2560, 4096] {
+        // the Pro decoder (2048) among the sizes that fuse none
+        for hidden in [512, 768, 1536, 2048, 2560, 4096] {
             assert_eq!(default_for(&config(hidden)), OneRowOps::NONE, "{hidden}");
         }
     }

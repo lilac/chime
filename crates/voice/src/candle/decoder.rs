@@ -54,15 +54,18 @@
 //! which model): the input norm inside the QKV product, the residual add inside the `o_proj` and
 //! `down_proj` products, the post-attention norm, the gate/up product and `silu(gate) * up` in one
 //! kernel, and the final norm inside the head product: six dispatches per layer (twelve composed),
-//! `f32` inside, one rounding. The 0.6B decoder fuses all but the head by default and the Pro
-//! decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. On a GPU with the neural accelerators
-//! the attention of the step (the q / k norm, the rotation, the cache write and the attention) is
-//! ONE dispatch as well (WS-O7C, `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`, the
-//! `attention` of the table): **five dispatches per layer**, 144 for a step of 28 layers with the
-//! embedding and the head; the other GPUs keep the two dispatches (the kernel moves one
-//! transcript of the product replay of the 0.6B pack there, see `DecodeSwitch::Auto`), and so does
-//! a cache of 1,024 keys or more. A verification pass of 8 rows and a prefill keep the kernels
-//! they had.
+//! `f32` inside, one rounding. The 0.6B decoder fuses the three products of the layers by default
+//! (not the head) and the Pro decoder none; `CHIME_CANDLE_ONE_ROW` chooses otherwise. The
+//! attention of the step (the q / k norm, the rotation, the cache write and the attention) is ONE
+//! dispatch as well (WS-O7C, `ops::fused_attention`, `CHIME_CANDLE_FUSED_DECODE_ATTN`, the
+//! `attention` of the table) in the 0.6B decoder on a GPU with the neural accelerators: **five
+//! dispatches per layer**, 144 for a step of 28 layers with the embedding and the head. The Pro
+//! decoder keeps the two dispatches of the attention (the one dispatch saves 2 to 3 us a layer,
+//! 1.7 to 3.0 % of its 3.1 to 3.3 ms step: not shown to be above the 3 % line; asked for with
+//! `CHIME_CANDLE_ONE_ROW=attention`), the other GPUs keep them for every model (the kernel moves
+//! one transcript of the product replay of the 0.6B pack there, see `DecodeSwitch::Auto`), and so
+//! does a cache of 1,024 keys or more. A verification pass of 8 rows and a prefill keep the
+//! kernels they had.
 //!
 //! # Speculative verification
 //!
@@ -112,6 +115,13 @@
 //! moves it as well, measured on the replay): another kernel divides the sum over `K` differently
 //! (the lanes of a simdgroup take consecutive chunks of 32 values) than the one of the composed
 //! code, and a different order of the `f32` sum is presumably enough to move a near tie.
+//!
+//! The attention of the step in one dispatch (`attention`: WS-O7C) moves none of the transcripts of
+//! the three packs on the accelerators, alone (42, 42 and 42 of 42, the Pro pack with the adapter
+//! included, its products composed) or with the products of the table of the 0.6B pack (42 of 42).
+//! Without the accelerators the kernel moves `mixed_codeswitch_02` of the 0.6B pack (a near tie
+//! that the rounding of the attention in `f16` decides), which is why `DecodeSwitch::Auto` leaves
+//! it to the GPUs that have them.
 
 use std::{
     ops::{Deref, DerefMut},

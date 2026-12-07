@@ -49,12 +49,14 @@
 //! product, adapters, kernels that do not cover the shape).
 //!
 //! The decode step of a single sequence has the attention of a layer in one dispatch as well
-//! (`fused_attention::apply_decode`, asked for by a block with [`FusionPolicy::one_row`] and by
-//! the rewrite decoder): 5 dispatches per layer with the products above. The attention ops are not
-//! part of the policy otherwise: each has a process wide switch of its own
-//! (an environment variable read once, or a setter) so that a benchmark can alternate the composed
-//! and the fused code in one process. Kernels that need `unsafe` would live here, with a `SAFETY`
-//! comment and a test.
+//! (`fused_attention::apply_decode`, asked for by a block whose [`FusionPolicy::one_row`] names the
+//! attention ([`OneRowOps::attention`]: the engine's choice per model, the table of
+//! `crates/voice/src/candle/one_row.rs` for the voice decoders) and by the rewrite decoder): 5
+//! dispatches per layer with the products above.
+//! The attention ops are not part of the policy otherwise: each has a process wide switch of its
+//! own (an environment variable read once, or a setter) so that a benchmark can alternate the
+//! composed and the fused code in one process. Kernels that need `unsafe` would live here, with a
+//! `SAFETY` comment and a test.
 //!
 //! Every fused op falls back to the composed code, so a result that is right says nothing about
 //! which of the two ran: a hook that stops reaching an op, an op whose condition stopped holding or
@@ -1127,7 +1129,10 @@ mod tests {
         assert!(
             !attention.norm_linear && !attention.gate_up && !attention.residual && !attention.head
         );
-        assert!(OneRowOps::ALL.attention && !OneRowOps::NONE.attention);
+        assert_eq!(
+            (OneRowOps::ALL.attention, OneRowOps::NONE.attention),
+            (true, false)
+        );
         assert!(!OneRowOps::parse("gate_up,head").attention);
         let some = OneRowOps::parse("gate_up, head");
         assert!(!some.norm_linear && some.gate_up && !some.residual && some.head);

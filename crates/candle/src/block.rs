@@ -2390,6 +2390,94 @@ mod tests {
         }
     }
 
+    /// An engine whose policy leaves the attention out of the products of one row
+    /// (`OneRowOps::attention` off: the table of an engine says so for a model whose step is too
+    /// long for the saved dispatch to be worth the 3 % line) takes the two dispatches whatever the
+    /// switch says, forced included (`CHIME_CANDLE_FUSED_DECODE_ATTN=1` lifts the conditions of the
+    /// kernel, the GPU and the dtype, and does not make an engine ask: the policy names the
+    /// engines); the policy that names it takes the one dispatch where the switch lets the step
+    /// have it, and the policy of the Pinyin engine never asks. The answers agree with the
+    /// composed code in every case.
+    #[test]
+    fn a_policy_without_the_attention_takes_the_two_dispatches_whatever_the_switch_says() {
+        use crate::ops::{
+            fused_attention::{self, DecodeSwitch, scoped_decode_switch},
+            qk_rope_append,
+        };
+        let without_attention = OneRowOps {
+            attention: false,
+            ..OneRowOps::ALL
+        };
+        let attention_only = OneRowOps {
+            attention: true,
+            ..OneRowOps::NONE
+        };
+        for device in devices() {
+            let mut raw = layer_raw("l", true, &device);
+            let mut block =
+                Qwen3Block::load(&mut raw, "l", CFG, Some(QuantSpec::new(4, 64))).unwrap();
+            let rope = RopeTables::new(CFG.head_dim, THETA, 64, &device).unwrap();
+            let (x_all, _) = inputs(5, 5, &device);
+            let shape = KvShape {
+                layers: 1,
+                n_kv: CFG.n_kv_heads,
+                head_dim: CFG.head_dim,
+                dtype: DType::F16,
+            };
+            let on_gpu = device.is_metal() && qk_rope_append::enabled();
+            let mut reference: Option<Vec<Vec<f32>>> = None;
+            for (ops, switch, takes) in [
+                (OneRowOps::ALL, DecodeSwitch::On, true),
+                (attention_only, DecodeSwitch::On, true),
+                (OneRowOps::ALL, DecodeSwitch::Off, false),
+                (attention_only, DecodeSwitch::Off, false),
+                // the policy that leaves the attention out: the two dispatches, forced or not
+                (without_attention, DecodeSwitch::On, false),
+                (without_attention, DecodeSwitch::Auto, false),
+                // the policy of the Pinyin engine asks for nothing, forced or not
+                (OneRowOps::NONE, DecodeSwitch::On, false),
+                (OneRowOps::NONE, DecodeSwitch::Auto, false),
+            ] {
+                let _scoped = scoped_decode_switch(switch);
+                block.set_fusion(FusionPolicy::all().with_one_row_ops(ops));
+                assert_eq!(block.effective_fusion().one_row.attention, ops.attention);
+                let mut arena = KvArena::new(shape, 16, &device).unwrap();
+                let (mut ran, mut ys) = (0, Vec::new());
+                // a prefill of 3 tokens, then two decode tokens
+                for (from, to) in [(0usize, 3usize), (3, 4), (4, 5)] {
+                    let x = x_all.narrow(1, from, to - from).unwrap();
+                    let pos = rope.offset(from, 1).unwrap();
+                    let ctx = StepCtx {
+                        rope: &rope,
+                        positions: &pos,
+                        lora_scales: &[],
+                    };
+                    let step = arena.begin(to - from).unwrap();
+                    let before = fused_attention::decode_calls();
+                    let y = block
+                        .forward_layer(&x, &ctx, step.layer(0, CFG.attn_scale()))
+                        .unwrap();
+                    ran += fused_attention::decode_calls() - before;
+                    arena.commit(step).unwrap();
+                    ys.push(to_f32(&y).unwrap());
+                }
+                let name = format!(
+                    "{}: one row {ops:?}, switch {switch:?}",
+                    crate::device::name(&device)
+                );
+                assert_eq!(ran, 2 * usize::from(takes && on_gpu), "{name}: kernels run");
+                match &reference {
+                    None => reference = Some(ys),
+                    Some(first) => {
+                        for (t, (a, b)) in first.iter().zip(&ys).enumerate() {
+                            assert_close(&format!("{name}, chunk {t}"), a, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Adapters on q, k and v (the block then splits the projections itself and the kernel gets the
     /// views of the sums): the decode attention takes the step all the same.
     #[test]
