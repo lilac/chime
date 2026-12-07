@@ -1,0 +1,34 @@
+[package]
+name = "chime-metal"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-MLX native Apple Metal 3.1 AOT inference runtime for Chime Qwen3 BI-12L (clade:RFC-66)"
+
+[dependencies]
+dispatch2 = { workspace = true }
+half = { workspace = true }
+memmap2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-metal = { workspace = true }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+# Isolated unsafe FFI boundary over objc2-metal (clade:RFC-66). Higher-level crates keep
+# `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

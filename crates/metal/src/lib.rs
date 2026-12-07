@@ -1,0 +1,20 @@
+//! Zero-MLX native Apple Metal 3.1 AOT inference runtime for Chime (`clade:RFC-66`).
+//!
+//! Isolates the minimal `objc2-metal` `unsafe` FFI boundary in one crate so all higher-level
+//! Chime crates remain `#![forbid(unsafe_code)]`.
+
+pub mod buffer;
+pub mod context;
+pub mod error;
+pub mod loader;
+pub mod model;
+
+pub use crate::{
+    buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
+    context::{CommandBatch, ComputePipeline, MetalContext},
+    error::{MetalError, Result},
+    loader::{
+        LoadedBi12lWeights, MetalModelConfig, MetalQuantConfig, MetalQwen3Layer, QuantLinear,
+    },
+    model::{MetalBeamKv, MetalBi12lModel},
+};

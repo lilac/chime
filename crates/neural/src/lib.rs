@@ -10,12 +10,14 @@ pub mod tier2;
 pub mod transformer;
 pub mod worker;
 
-use std::{collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
+use chime_metal::MetalBi12lModel;
 use chime_phonetics::{FuzzyConfig, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::beam_decoder::{BeamLmBackend, decode_constrained_beam_with_backend};
 pub use crate::{
     beam_decoder::{
         BeamCancelToken, BeamSearchConfig, DynamicEntity, NeuralBeamCandidate, RouteABeamCache,
@@ -69,6 +71,70 @@ pub enum NeuralError {
 impl From<chime_mlx::MlxError> for NeuralError {
     fn from(err: chime_mlx::MlxError) -> Self {
         Self::Safetensors(err.to_string())
+    }
+}
+
+impl From<chime_metal::MetalError> for NeuralError {
+    fn from(err: chime_metal::MetalError) -> Self {
+        Self::Safetensors(err.to_string())
+    }
+}
+
+#[derive(Debug)]
+enum TransformerEngine {
+    Mlx(Box<MlxTransformer>),
+    Metal(Box<RefCell<MetalBi12lModel>>),
+}
+
+impl TransformerEngine {
+    fn beam_backend(&self) -> BeamLmBackend<'_> {
+        match self {
+            Self::Mlx(m) => BeamLmBackend::Mlx(m.as_ref()),
+            Self::Metal(m) => BeamLmBackend::Metal(m.as_ref()),
+        }
+    }
+
+    fn lora_count(&self) -> usize {
+        match self {
+            Self::Mlx(m) => m.lora_count(),
+            Self::Metal(_) => 0,
+        }
+    }
+
+    fn ensure_prefix_cached_with_scales(
+        &self,
+        prefix_ids: &[u32],
+        lora_scales: &[f32],
+        kv_cache: &mut MlxPrefixCache,
+    ) -> Result<(), NeuralError> {
+        match self {
+            Self::Mlx(m) => m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales, kv_cache),
+            Self::Metal(m) => Ok(m.borrow_mut().ensure_prefix_cached(prefix_ids)?),
+        }
+    }
+
+    fn score_candidates_with_closure(
+        &self,
+        kv_cache: &MlxPrefixCache,
+        cands: &[Vec<u32>],
+        lora_scales: &[f32],
+        closure_token_ids: &[u32],
+        closure_weight: f32,
+    ) -> Result<Vec<f32>, NeuralError> {
+        match self {
+            Self::Mlx(m) => m.score_candidates_with_closure(
+                kv_cache,
+                cands,
+                lora_scales,
+                closure_token_ids,
+                closure_weight,
+            ),
+            Self::Metal(m) => Ok(m.borrow_mut().score_candidates_with_closure(
+                cands,
+                closure_token_ids,
+                closure_weight,
+            )?),
+        }
     }
 }
 
@@ -172,7 +238,8 @@ impl CompactVocab {
 /// actor.
 #[derive(Debug)]
 pub struct SafetensorsReranker {
-    mlx_model: MlxTransformer,
+    config: ModelConfig,
+    engine: TransformerEngine,
     vocab: CompactVocab,
     vocab_tokens: Vec<String>,
     kv_cache: MlxPrefixCache,
@@ -284,6 +351,52 @@ impl SafetensorsReranker {
         Self::load_dir_with_loras(model_dir, &[])
     }
 
+    /// Loads a BI-12L reranker bundle onto the zero-MLX native Apple Metal 3.1 engine
+    /// (`clade:RFC-66` Stage 1 POC) without initializing MLX or mapping `mlx.metallib`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NeuralError`] if config/vocab/weights or native Metal initialization fails.
+    pub fn load_dir_native_metal(model_dir: &Path) -> Result<Self, NeuralError> {
+        let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;
+        let config: ModelConfig = serde_json::from_slice(&cfg_bytes)?;
+
+        let vocab_bytes = std::fs::read(model_dir.join("vocab.json"))?;
+        let tokens: Vec<String> = serde_json::from_slice(&vocab_bytes)?;
+        let vocab = CompactVocab::from_tokens(&tokens);
+        let vocab_tokens = tokens.clone();
+        let pinyin_index = if model_dir.join("token_pinyin.json").is_file() {
+            TokenPinyinIndex::load_from_dir(model_dir, tokens).ok()
+        } else {
+            None
+        };
+        let closure_token_ids: Vec<u32> = ["。", "，", "？", "！"]
+            .into_iter()
+            .filter_map(|p| vocab.token_id(p))
+            .collect();
+        let closure_weight = 1.05_f32;
+
+        let metal_model = MetalBi12lModel::load_dir(model_dir)?;
+        Ok(Self {
+            config,
+            engine: TransformerEngine::Metal(Box::new(RefCell::new(metal_model))),
+            vocab,
+            vocab_tokens,
+            kv_cache: MlxPrefixCache::new(),
+            beam_cache: RouteABeamCache::default(),
+            pinyin_index,
+            tier2: None,
+            smart_punct: None,
+            lora_router: None,
+            eagle_ghost: None,
+            closure_token_ids,
+            closure_weight,
+            weight_scale: 1.02,
+            beam_cfg: BeamSearchConfig::default(),
+            channel_cfg: ChannelConfig::default(),
+        })
+    }
+
     /// Loads the frozen base neural reranker directory and mounts zero or more `Multi-LoRA` sidecar
     /// adapters (`lora.safetensors`) onto Apple Silicon Metal unified memory!
     ///
@@ -377,7 +490,8 @@ impl SafetensorsReranker {
         }
 
         Ok(Self {
-            mlx_model,
+            config,
+            engine: TransformerEngine::Mlx(Box::new(mlx_model)),
             vocab,
             vocab_tokens,
             kv_cache,
@@ -420,7 +534,10 @@ impl SafetensorsReranker {
         }
         // Cap to the most recent 48 tokens so long left context stays O(1).
         let start = ids.len().saturating_sub(48);
-        self.mlx_model
+        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
+            return None;
+        };
+        mlx_model
             .predict_lora_domain_probs(router, &ids[start..])
             .ok()
     }
@@ -431,9 +548,12 @@ impl SafetensorsReranker {
         left_context: &str,
         candidate_texts: &[String],
     ) -> Vec<f32> {
-        if self.mlx_model.lora_count() == 0 {
+        if self.engine.lora_count() == 0 {
             return Vec::new();
         }
+        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
+            return Vec::new();
+        };
         let domain_probs = self.lora_router.as_ref().and_then(|_| {
             let mut probe = String::new();
             let tail_start = left_context
@@ -451,7 +571,7 @@ impl SafetensorsReranker {
                 self.predict_domain_probs(&probe)
             }
         });
-        self.mlx_model.compute_lora_scales_with_probs(
+        mlx_model.compute_lora_scales_with_probs(
             app_bundle_id,
             left_context,
             candidate_texts,
@@ -508,7 +628,10 @@ impl SafetensorsReranker {
         if prompt_ids.len() < 2 {
             return None;
         }
-        let h_seq = self.mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
+        let TransformerEngine::Mlx(mlx_model) = &self.engine else {
+            return None;
+        };
+        let h_seq = mlx_model.forward_hidden_sequence(&prompt_ids).ok()?;
         let seq_len = h_seq.shape()[1];
         let h_last =
             mlx_rs::ops::indexing::TryIndexOp::try_index(&h_seq, (.., (seq_len - 1)..seq_len, ..))
@@ -539,7 +662,7 @@ impl SafetensorsReranker {
         if want_eagle
             && let Some(eagle) = &self.eagle_ghost
             && let Ok(Some(phrase)) =
-                eagle.draft_phrase(&self.mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
+                eagle.draft_phrase(mlx_model, &prompt_ids, &h_seq, &self.vocab_tokens)
         {
             return Some(phrase);
         }
@@ -599,7 +722,7 @@ impl SafetensorsReranker {
     /// (`pinyin_char_v1`).
     #[must_use]
     pub fn is_pinyin_conditioned(&self) -> bool {
-        self.mlx_model.config().is_pinyin_conditioned()
+        self.config.is_pinyin_conditioned()
     }
 
     fn build_route_a_prefix_ids(
@@ -771,8 +894,8 @@ impl SafetensorsReranker {
             Some(&mut self.beam_cache)
         };
 
-        decode_constrained_beam_with_config(
-            &self.mlx_model,
+        decode_constrained_beam_with_backend(
+            self.engine.beam_backend(),
             &mut self.kv_cache,
             pinyin_index,
             left_context,
@@ -1148,7 +1271,7 @@ impl SafetensorsReranker {
             self.compute_active_lora_scales(app_bundle_id, left_context, candidate_texts);
 
         if self
-            .mlx_model
+            .engine
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
@@ -1174,7 +1297,7 @@ impl SafetensorsReranker {
             };
             (&self.closure_token_ids, w)
         };
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.engine.score_candidates_with_closure(
             &self.kv_cache,
             &encoded,
             &lora_scales,
@@ -1194,7 +1317,7 @@ impl SafetensorsReranker {
     /// Number of mounted `Multi-LoRA` sidecar adapters.
     #[must_use]
     pub fn lora_count(&self) -> usize {
-        self.mlx_model.lora_count()
+        self.engine.lora_count()
     }
 
     /// Computes zero-meaned conditional log-likelihood bonuses `log P(cand | left_context)` on
@@ -1366,7 +1489,7 @@ impl SafetensorsReranker {
         };
 
         if self
-            .mlx_model
+            .engine
             .ensure_prefix_cached_with_scales(&effective_prefix, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
@@ -1377,7 +1500,7 @@ impl SafetensorsReranker {
             ScoringMode::ClosedSentence => self.closure_weight,
             ScoringMode::OpenContextual | ScoringMode::BeamPrefixGuidance => 0.0,
         };
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.engine.score_candidates_with_closure(
             &self.kv_cache,
             &scoring_encoded,
             &lora_scales,
@@ -1390,7 +1513,7 @@ impl SafetensorsReranker {
         // Lossless-CJK vocabularies (`>= 32K`, retaining 100% of all Qwen3 CJK BPE tokens) have
         // no pruned-word subword-split inflation, so `split_pen = 0.0`; compact pruned `< 32K`
         // vocabularies retain the `1.85` subword-compression compensation.
-        let split_pen = if self.mlx_model.config().vocab_size >= 32_768 {
+        let split_pen = if self.config.vocab_size >= 32_768 {
             0.0
         } else {
             1.85
@@ -1479,14 +1602,14 @@ impl SafetensorsReranker {
 
         let lora_scales = self.compute_active_lora_scales("", left_context, candidate_texts);
         if self
-            .mlx_model
+            .engine
             .ensure_prefix_cached_with_scales(&prefix_ids, &lora_scales, &mut self.kv_cache)
             .is_err()
         {
             return vec![None; candidate_texts.len()];
         }
 
-        let Ok(joint_lps) = self.mlx_model.score_candidates_with_closure(
+        let Ok(joint_lps) = self.engine.score_candidates_with_closure(
             &self.kv_cache,
             &encoded,
             &lora_scales,
@@ -1564,7 +1687,7 @@ impl SafetensorsReranker {
     /// Returns the loaded model configuration.
     #[must_use]
     pub const fn config(&self) -> &ModelConfig {
-        self.mlx_model.config()
+        &self.config
     }
 }
 
@@ -1681,19 +1804,19 @@ mod tests {
         let reranker =
             SafetensorsReranker::load_dir(dir.path()).unwrap_or_else(|_| std::process::abort());
         let mut cache = MlxPrefixCache::new();
-        reranker
-            .mlx_model
+        let TransformerEngine::Mlx(mlx_model) = &reranker.engine else {
+            std::process::abort();
+        };
+        mlx_model
             .ensure_prefix_cached(&[0, 2, 3], &mut cache)
             .unwrap_or_else(|_| std::process::abort());
 
         let batch = vec![vec![2_u32], vec![2, 3], vec![3, 2, 3, 2]];
-        let batched_lps = reranker
-            .mlx_model
+        let batched_lps = mlx_model
             .score_candidates_joint_lps(&cache, &batch)
             .unwrap_or_else(|_| std::process::abort());
         for (idx, single) in batch.iter().enumerate() {
-            let solo = reranker
-                .mlx_model
+            let solo = mlx_model
                 .score_candidates_joint_lps(&cache, std::slice::from_ref(single))
                 .unwrap_or_else(|_| std::process::abort());
             assert!(

@@ -25,10 +25,15 @@ panic = "warn"
 anyhow = "1.0"
 cedarwood = "0.6"
 clap = { version = "4.6", features = ["derive"] }
+dispatch2 = "0.3.1"
 encoding_rs = "0.8"
 flume = "0.12"
+half = "2.7.1"
 memmap2 = "0.9"
 mlx-rs = { version = "0.34", features = ["metal", "metal-jit", "safetensors"] }
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
+objc2-metal = "0.3.2"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 safetensors = "0.8"
@@ -43,6 +48,7 @@ rstest = "0.29"
 tempfile = "3.27"
 
 # Workspace crates
+chime-metal = { version = "0.35.0", path = "crates/metal" }
 chime-mlx = { version = "0.35.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.35.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.35.0", path = "crates/lexicon" }
