@@ -271,13 +271,28 @@ impl Qwen3Block {
 
     /// [`Self::load_options`] without the bounds: for the layers that do not check the fused norm
     /// products (the rewrite engine's own layer).
+    ///
+    /// `layers` is the layer count of a configuration file, which a hostile pack can set to
+    /// anything: the planner walks the layer indices that the FILE has under `layer_prefix` (below
+    /// `layers`), not the numbers up to the count, so that a count of 10^9 costs what the file
+    /// costs (a file that holds only some of the layers, one shard of a model split by layer, plans
+    /// the layers it has).
     #[must_use]
     pub fn fusion_options(layer_prefix: &str, layers: usize) -> LoadOptions {
         let layer_prefix = layer_prefix.to_string();
         LoadOptions::new().fuse_planned(move |tensors| {
             let names: HashSet<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+            let under = format!("{layer_prefix}.");
+            let mut present: Vec<usize> = names
+                .iter()
+                .filter_map(|name| name.strip_prefix(under.as_str())?.split('.').next())
+                .filter_map(|index| index.parse::<usize>().ok())
+                .filter(|&layer| layer < layers)
+                .collect();
+            present.sort_unstable();
+            present.dedup();
             let mut groups = Vec::new();
-            for layer in 0..layers {
+            for layer in present {
                 let prefix = format!("{layer_prefix}.{layer}");
                 let part = |name: &str| format!("{prefix}.{name}");
                 for (fused, parts) in [

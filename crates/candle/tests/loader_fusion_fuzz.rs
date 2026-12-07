@@ -65,8 +65,13 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("chime-candle-fusion-fuzz-{}", std::process::id()));
+        // (one directory per test: the tests of this file run at the same time)
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chime-candle-fusion-fuzz-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -559,4 +564,53 @@ fn odd_layer_files_load_like_the_concatenation_of_their_parts() {
         devices.len()
     );
     assert!(fused_cases > 100 && refused_cases > 0 && collisions > 0);
+}
+
+/// The layer count of a configuration file is what a hostile pack says it is: with 50 million
+/// layers the planner of the options plans the layers that the file HAS, and the load of the same
+/// file is the one of the true count, bit for bit, in no time (the planner used to walk the
+/// numbers up to the count, minutes for 10^9, before the first error of a load that was bound to
+/// fail at the first layer that the file lacks). With fewer layers than the file has it plans the
+/// first ones only, as the independent planner does.
+#[test]
+fn a_layer_count_far_beyond_the_file_is_planned_from_the_file() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("m.safetensors");
+    let mut rng = Rng(0x0DD_5EED);
+    let (file, layers) = loop {
+        let (file, layers) = random_file(&mut rng);
+        if layers >= 2 && plan(&file, layers).is_some_and(|(_, fused)| fused.len() >= 2) {
+            break (file, layers);
+        }
+    };
+    write(&path, &file);
+    for count in [0, 1, layers, 50_000_000] {
+        let started = std::time::Instant::now();
+        let raw = load_raw_tensors_with(
+            &path,
+            &Device::Cpu,
+            &Qwen3Block::load_options("model.layers", count),
+        )
+        .unwrap();
+        let took = started.elapsed();
+        let tensors: HashMap<String, Tensor> = raw
+            .into_iter()
+            .filter(|(n, _)| !n.ends_with(BOUND_SUFFIX))
+            .collect();
+        let got = seen_from_loaded(&tensors);
+        let (expected, _) = plan(&file, count.min(layers)).unwrap();
+        let want: Vec<Seen> = expected
+            .into_iter()
+            .map(|(n, t)| (n, t.dtype, t.shape, t.data))
+            .collect();
+        assert!(
+            got == want,
+            "a count of {count} layers (the file has {layers}): the tensors of the load are not \
+             the planned ones"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "a count of {count} layers: the load took {took:?}"
+        );
+    }
 }
