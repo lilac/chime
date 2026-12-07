@@ -60,10 +60,9 @@
 //! **five dispatches per layer**, 144 for a step of 28 layers with the embedding and the head. The
 //! Pro decoder keeps the two dispatches by default (the one dispatch saves 2 to 3 us a layer, 1.7
 //! to 3.0 % of its 3.1 ms step, not shown to be above the 3 % line: `DECODE_ATTENTION_MAX_HIDDEN`;
-//! `1` forces it), the
-//! other GPUs keep them for every model (the kernel moves one transcript of the product replay of
-//! the 0.6B pack there, see `DecodeSwitch::Auto`), and so does a cache of 1,024 keys or more. A
-//! verification pass of 8 rows and a prefill keep the kernels they had.
+//! `1` forces it), the other GPUs keep them for every model (the kernel moves one transcript of
+//! the product replay of the 0.6B pack there, see `DecodeSwitch::Auto`), and so does a cache of
+//! 1,024 keys or more. A verification pass of 8 rows and a prefill keep the kernels they had.
 //!
 //! # Speculative verification
 //!
