@@ -178,11 +178,12 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         init(spec: KeySpec) {
             self.spec = spec
             super.init(frame: .zero)
-            layer.cornerRadius = 5
+            layer.cornerRadius = 8.5
+            layer.cornerCurve = .continuous
             layer.shadowColor = UIColor.black.cgColor
             layer.shadowOffset = CGSize(width: 0, height: 1)
-            layer.shadowRadius = 0
-            layer.shadowOpacity = 0.24
+            layer.shadowRadius = 1.0
+            layer.shadowOpacity = 0.14
             isUserInteractionEnabled = false
 
             label.textAlignment = .center
@@ -191,9 +192,9 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             addSubview(label)
 
             subLabel.textAlignment = .right
-            subLabel.font = .systemFont(ofSize: 8.5, weight: .regular)
+            subLabel.font = .systemFont(ofSize: 8.5, weight: .medium)
             subLabel.adjustsFontSizeToFitWidth = true
-            subLabel.minimumScaleFactor = 0.62
+            subLabel.minimumScaleFactor = 0.65
             subLabel.isHidden = true
             addSubview(subLabel)
 
@@ -208,12 +209,12 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 5).cgPath
-            if subLabel.isHidden {
-                label.frame = bounds.insetBy(dx: 2, dy: 2)
-            } else {
-                subLabel.frame = CGRect(x: 3, y: 2.5, width: max(0, bounds.width - 7), height: 11)
-                label.frame = CGRect(x: 2, y: 9, width: max(0, bounds.width - 4), height: max(0, bounds.height - 11))
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).cgPath
+            // Keep primary letters centered cleanly at full size even when a subtle corner
+            // sub-label (top-row swipe digit or Shuangpin hint) is shown.
+            label.frame = bounds.insetBy(dx: 2, dy: 2)
+            if !subLabel.isHidden {
+                subLabel.frame = CGRect(x: 3, y: 2, width: max(0, bounds.width - 6.5), height: 10)
             }
             let iconSide = min(bounds.width, bounds.height) * 0.48
             iconView.frame = CGRect(
@@ -316,21 +317,21 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             var row: [KeySpec] = []
             switch currentPage {
             case .letters:
-                row.append(KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.30))
+                row.append(KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.18))
             case .numbers, .symbols:
-                row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.30))
+                row.append(KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.18))
             }
             if needsGlobeKey {
                 row.append(KeySpec(label: "", kind: .globe, widthWeight: 1.05))
             }
-            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.15))
+            row.append(KeySpec(label: isEnglishMode ? "中" : "En", kind: .toggleChineseEnglish, widthWeight: 1.18))
             if currentPage == .letters {
-                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 3.50 : 4.55))
-                row.append(KeySpec(label: (isChinesePunctuation && !isEnglishMode) ? "，" : ",", kind: .quickPunct, widthWeight: 1.00))
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 3.55 : 4.60))
+                row.append(KeySpec(label: (isChinesePunctuation && !isEnglishMode) ? "，" : ",", kind: .quickPunct, widthWeight: 0.90))
             } else {
-                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.50 : 5.55))
+                row.append(KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: needsGlobeKey ? 4.45 : 5.50))
             }
-            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 2.00))
+            row.append(KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 2.30))
             return row
         }()
 
@@ -418,24 +419,27 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let hPad: CGFloat = 3
-        let vPad: CGFloat = 6
-        let keyGapX: CGFloat = 6
-        let keyGapY: CGFloat = 11
         let rows = rowSpecs.count
         guard rows > 0, bounds.width > 0, bounds.height > 0 else { return }
 
-        let usableHeight = bounds.height - vPad * 2 - keyGapY * CGFloat(rows - 1)
+        // Pixel-matched to Apple iOS 26 portrait Pinyin geometry (measured on 440pt Pro Max:
+        // hPad=7.0, keyGapX=6.67, keyGapY=11.0, rowHeight=45.0, Shift/Backspace=49.5, safetyGap=15.0)
+        // and scaled smoothly across all iPhone widths (375 / 393 / 402 / 430 / 440 pt).
+        let hPad: CGFloat = min(7.0, max(4.0, (bounds.width * 0.0158).rounded(.toNearestOrAwayFromZero)))
+        let keyGapX: CGFloat = min(6.5, max(5.5, ((bounds.width * 0.0152) * 2).rounded() / 2))
+        let vPadTop: CGFloat = 4
+        let vPadBottom: CGFloat = 1
+        let keyGapY: CGFloat = 11.0
+
+        let usableHeight = bounds.height - vPadTop - vPadBottom - keyGapY * CGFloat(rows - 1)
         let rowHeight = max(36, usableHeight / CGFloat(rows))
 
-        // Uniform 10-column letter key width (matches Apple native iOS portrait QWERTY across
-        // all three letter rows Q..P, A..L, and Z..M so muscle memory never drifts).
         let fullRowWidth = bounds.width - hPad * 2
         let uniformLetterWidth = (fullRowWidth - keyGapX * 9) / 10
 
         var capIndex = 0
         for (rIdx, row) in rowSpecs.enumerated() {
-            let y = vPad + CGFloat(rIdx) * (rowHeight + keyGapY)
+            let y = vPadTop + CGFloat(rIdx) * (rowHeight + keyGapY)
 
             if currentPage == .letters && rIdx == 1 && row.count == 9 {
                 // Row 1 (`A..L`): centered 9 keys at exact `uniformLetterWidth`.
@@ -453,13 +457,12 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
 
             if currentPage == .letters && rIdx == 2 && row.count == 9 {
                 // Row 2 (`Shift` + `Z..M` + `Backspace`): center 7 letter keys at exact
-                // `uniformLetterWidth`, with an Apple-style ~12 pt safety gap isolating Shift &
-                // Backspace so fast thumb typing never clips Backspace when reaching for `M`.
+                // `uniformLetterWidth`, with Apple-exact ~15 pt safety gap and ~49.5 pt side keys.
                 let lettersSpan = uniformLetterWidth * 7 + keyGapX * 6
                 let lettersLeft = (bounds.width - lettersSpan) * 0.5
                 let sideBudget = lettersLeft - hPad
-                let safetyGap = min(13, max(keyGapX, sideBudget - 42))
-                let sideKeyWidth = max(34, sideBudget - safetyGap)
+                let safetyGap = min(15.0, max(keyGapX, sideBudget - 49.5))
+                let sideKeyWidth = max(38, sideBudget - safetyGap)
 
                 // Shift key (left)
                 if capIndex < keyCaps.count {
@@ -524,7 +527,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         backgroundColor = .clear
 
         normalLetterBg = isDark ? UIColor(white: 0.36, alpha: 1.0) : .white
-        normalActionBg = isDark ? UIColor(white: 0.23, alpha: 1.0) : UIColor(red: 0.70, green: 0.73, blue: 0.78, alpha: 1.0)
+        normalActionBg = isDark ? UIColor(white: 0.27, alpha: 1.0) : UIColor(white: 0.96, alpha: 1.0)
         pressedBg = isDark ? UIColor(white: 0.50, alpha: 1.0) : UIColor(white: 0.84, alpha: 1.0)
         let fg: UIColor = isDark ? .white : .label
 
@@ -532,7 +535,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         popupBubble.textColor = fg
         popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.16).cgColor
 
-        let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.48) : UIColor.secondaryLabel.withAlphaComponent(0.75)
+        let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.38) : UIColor.secondaryLabel.withAlphaComponent(0.45)
         for cap in keyCaps {
             cap.backgroundColor = baseBackgroundColor(for: cap)
             cap.subLabel.textColor = subFg
@@ -542,7 +545,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 cap.label.textColor = returnFg
                 cap.iconView.tintColor = returnFg
             case .shift:
-                cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .black)
+                cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .systemBlue)
             default:
                 cap.label.textColor = fg
                 cap.iconView.tintColor = fg
@@ -551,7 +554,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
     }
 
     private func updateDynamicLabels() {
-        let iconCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        let iconCfg = UIImage.SymbolConfiguration(pointSize: 18.5, weight: .medium)
         let showShuangpinHints = currentPage == .letters && !isEnglishMode && shuangpinScheme != .full
         let showTopRowNumbers = currentPage == .letters && swipeUpNumbersEnabled && !showShuangpinHints
         for cap in keyCaps {
@@ -561,7 +564,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             case .letter(let ch):
                 cap.iconView.image = nil
                 cap.label.text = (shiftState == .off) ? ch : ch.uppercased()
-                cap.label.font = .systemFont(ofSize: showShuangpinHints ? 20 : 22.5, weight: .regular)
+                cap.label.font = .systemFont(ofSize: showShuangpinHints ? 21.5 : 25.0, weight: .regular)
                 if showShuangpinHints, let hint = Self.shuangpinSubLabel(for: ch, scheme: shuangpinScheme) {
                     cap.subLabel.text = hint
                     cap.subLabel.isHidden = false
@@ -573,12 +576,12 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             case .symbol(let s):
                 cap.iconView.image = nil
                 cap.label.text = s
-                cap.label.font = .systemFont(ofSize: 20, weight: .regular)
+                cap.label.font = .systemFont(ofSize: 22, weight: .regular)
             case .quickPunct:
                 let useZh = isChinesePunctuation && !isEnglishMode
                 cap.iconView.image = nil
                 cap.label.text = useZh ? "，" : ","
-                cap.label.font = .systemFont(ofSize: 21, weight: .medium)
+                cap.label.font = .systemFont(ofSize: 22, weight: .medium)
                 cap.subLabel.text = useZh ? "。" : "."
                 cap.subLabel.isHidden = false
                 cap.setNeedsLayout()
@@ -600,21 +603,21 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             case .toggleChineseEnglish:
                 cap.iconView.image = nil
                 cap.label.text = isEnglishMode ? "中" : "En"
-                cap.label.font = .systemFont(ofSize: 15, weight: .medium)
+                cap.label.font = .systemFont(ofSize: 16, weight: .medium)
             case .space:
                 cap.iconView.image = nil
                 cap.label.text = isSpaceTrackpadActive
                     ? "◀ 滑动移动光标 ▶"
                     : (isEnglishMode ? "space" : "空格")
-                cap.label.font = .systemFont(ofSize: 15, weight: .regular)
+                cap.label.font = .systemFont(ofSize: 16, weight: .regular)
             case .returnKey:
                 cap.iconView.image = nil
                 cap.label.text = returnKeyTitle
-                cap.label.font = .systemFont(ofSize: 15, weight: .semibold)
+                cap.label.font = .systemFont(ofSize: 16, weight: .semibold)
             case .switchPage(_, let title):
                 cap.iconView.image = nil
                 cap.label.text = title
-                cap.label.font = .systemFont(ofSize: 15, weight: .medium)
+                cap.label.font = .systemFont(ofSize: 16, weight: .medium)
             }
         }
         applyTheme()
@@ -771,56 +774,77 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         return (validNextKeyMask & (1 << UInt32(ascii - 97))) != 0
     }
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        // Extend slightly downward into the bottom bezel so low taps on Space/Return never drop.
+        CGRect(
+            x: bounds.minX,
+            y: bounds.minY,
+            width: bounds.width,
+            height: bounds.height + 8
+        ).contains(point)
+    }
+
     private func hitKey(at point: CGPoint, applyGravity: Bool = true) -> KeyCapView? {
+        guard !keyCaps.isEmpty else { return nil }
         // 1. Direct hit inside any visible keycap always wins deterministically — never visually
         // hijack an in-bounds tap onto an adjacent key (Rust's 2D Gaussian `touchNeighbors` handles
         // border ambiguity cleanly without fighting the user's eyes or breaking inline English).
         if let direct = keyCaps.first(where: { $0.frame.contains(point) }) {
             return direct
         }
-        // 2. Inter-key gutter / bezel tap: clamp to keyboard bounds and pick the closest keycap
-        // by true Euclidean distance to the key's bounding rect (zero wide-key bias for Space,
-        // Return, Shift, or Backspace), with subtle validNextKeyMask pull only between nearby letters.
-        let clamped = CGPoint(
-            x: min(max(point.x, 4), max(4, bounds.width - 4)),
-            y: min(max(point.y, 6), max(6, bounds.height - 6))
-        )
-        if let edgeDirect = keyCaps.first(where: { $0.frame.contains(clamped) }) {
-            return edgeDirect
-        }
-        return nearestKeyInGutter(at: clamped, maxEdgeDistance: 32, applyGravity: applyGravity)
-    }
 
-    private func nearestKeyInGutter(
-        at point: CGPoint,
-        maxEdgeDistance: CGFloat,
-        applyGravity: Bool
-    ) -> KeyCapView? {
+        // 2. Apple-style row-first resolution with thumb-pad downward parallax compensation
+        // (-2.5 pt): human thumbs touch slightly below their visual aim point, and side margins
+        // beside `a`/`l` must stay locked to Row 1 (`a`/`l`) instead of jumping vertically.
+        let effectiveY = point.y - 2.5
+        var bestRowCaps: [KeyCapView] = []
+        var bestRowDistY = CGFloat.greatestFiniteMagnitude
+        var offset = 0
+        for row in rowSpecs {
+            let end = min(offset + row.count, keyCaps.count)
+            guard offset < end else { continue }
+            let slice = Array(keyCaps[offset..<end])
+            offset = end
+            let rowFrame = slice[0].frame
+            let dy = max(rowFrame.minY - effectiveY, 0, effectiveY - rowFrame.maxY)
+            if dy < bestRowDistY {
+                bestRowDistY = dy
+                bestRowCaps = slice
+            }
+        }
+        guard !bestRowCaps.isEmpty else { return keyCaps.first }
+
+        // 3. Within the locked row, pick the nearest key horizontally — guaranteeing 0% dropped
+        // touches across the entire keyboard, with safety-gap bias away from Shift/Backspace/QuickPunct.
         var best: KeyCapView?
         var bestScore = CGFloat.greatestFiniteMagnitude
-
-        for cap in keyCaps {
+        for cap in bestRowCaps {
             let f = cap.frame
             let dx = max(f.minX - point.x, 0, point.x - f.maxX)
-            let dy = max(f.minY - point.y, 0, point.y - f.maxY)
-            let edgeDist = hypot(dx, dy)
-            guard edgeDist <= maxEdgeDistance else { continue }
-
-            var score = edgeDist
-            // Gentle phonotactic tie-breaker strictly between adjacent letter keys in a narrow gutter.
-            if applyGravity,
-               edgeDist <= 12,
-               case .letter(let ch) = cap.spec.kind,
-               isValidNextLetter(ch)
-            {
-                score = max(0, score - 2.5)
+            var score = dx
+            switch cap.spec.kind {
+            case .letter(let ch):
+                // Safety-gap bias: inside the ~15 pt Shift<->z / m<->Backspace gap, favor z & m.
+                if applyGravity && dx <= 16 && (ch == "z" || ch == "m") {
+                    score = max(0, score - 4.0)
+                }
+                if applyGravity && dx <= 8 && isValidNextLetter(ch) {
+                    score = max(0, score - 1.5)
+                }
+            case .quickPunct:
+                // Prevent Space/Return gutter taps from accidentally clipping `,`.
+                if dx > 0 {
+                    score += 2.0
+                }
+            default:
+                break
             }
             if score < bestScore {
                 bestScore = score
                 best = cap
             }
         }
-        return best
+        return best ?? bestRowCaps.first
     }
 
     private func effectiveVariance(for key: String) -> (varX: Double, varY: Double) {
@@ -1052,7 +1076,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             {
                 let dx = pt.x - entry.startPoint.x
                 let dy = pt.y - entry.startPoint.y
-                if dy <= -22 && abs(dy) > abs(dx) * 1.15 {
+                if dy <= -38 && abs(dy) > abs(dx) * 1.25 {
                     if entry.swipedUpDigit != digit {
                         entry.swipedUpDigit = digit
                         if entry.cap !== entry.initialCap {

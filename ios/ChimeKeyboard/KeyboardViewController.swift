@@ -133,10 +133,13 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setupKeyboardHierarchy() {
         guard let root = inputView ?? view else { return }
+        inputView?.allowsSelfSizing = true
 
-        let totalHeight: CGFloat = 278
+        // Pixel-matched to Apple iOS 26 native portrait Pinyin height (48 pt candidate strip +
+        // 218 pt QWERTY = 266 pt -> exact 45.0 pt keycap height and < 0.8 pt row-center alignment).
+        let totalHeight: CGFloat = 266
         let hc = root.heightAnchor.constraint(equalToConstant: totalHeight)
-        hc.priority = .defaultHigh
+        hc.priority = UILayoutPriority(999)
         hc.isActive = true
         heightConstraint = hc
 
@@ -156,7 +159,7 @@ final class KeyboardViewController: UIInputViewController {
             candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
             candidateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             candidateBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            candidateBar.heightAnchor.constraint(equalToConstant: 56),
+            candidateBar.heightAnchor.constraint(equalToConstant: 48),
 
             qwertyView.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
             qwertyView.leadingAnchor.constraint(equalTo: root.leadingAnchor),

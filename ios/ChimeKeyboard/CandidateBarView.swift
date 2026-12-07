@@ -87,12 +87,12 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
 
         override var intrinsicContentSize: CGSize {
             let base = super.intrinsicContentSize
-            return CGSize(width: max(50, ceil(base.width) + 26), height: max(36, ceil(base.height) + 8))
+            return CGSize(width: max(50, ceil(base.width) + 26), height: max(32, ceil(base.height) + 4))
         }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
             // Eliminate inter-candidate dead gaps and extend vertically across the full strip.
-            bounds.insetBy(dx: -2, dy: -10).contains(point)
+            bounds.insetBy(dx: -2, dy: -12).contains(point)
         }
     }
 
@@ -349,7 +349,7 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
             btn.setContentHuggingPriority(.required, for: .horizontal)
             btn.setContentCompressionResistancePriority(.required, for: .horizontal)
             btn.widthAnchor.constraint(greaterThanOrEqualToConstant: idx == 0 ? 46 : 44).isActive = true
-            btn.heightAnchor.constraint(equalToConstant: 42).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 38).isActive = true
             btn.addTarget(self, action: #selector(handleQuickPunctTap(_:)), for: .touchUpInside)
             postCommitPunctButtons.append(btn)
             postCommitStack.addArrangedSubview(btn)
@@ -411,10 +411,10 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
             separatorLine.trailingAnchor.constraint(equalTo: trailingAnchor),
             separatorLine.heightAnchor.constraint(equalToConstant: 0.5),
 
-            preeditLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            preeditLabel.topAnchor.constraint(equalTo: topAnchor, constant: 1),
             preeditLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             preeditLabel.trailingAnchor.constraint(equalTo: rightAccessoryStack.leadingAnchor, constant: -6),
-            preeditLabel.heightAnchor.constraint(equalToConstant: 13),
+            preeditLabel.heightAnchor.constraint(equalToConstant: 12),
 
             scrollView.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 0),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
