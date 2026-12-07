@@ -79,6 +79,19 @@ the audio tower (`crates/voice/src/candle/audio_tower.rs`, one encoder layer wit
 the golden tests with them). The attention ops count process wide with their own `calls()`.
 `examples/kit_bench.rs ab` prints the count of every policy it compares.
 
+What the loader does for an engine is bit for bit invisible in its results (reads on several threads,
+the QKV and gate/up projections fused while they are read, the bounds of the norm check computed from
+the bytes), so the tests pin it by what the load leaves behind: `chime_candle::ops::norm_readbacks()`
+counts the tensors that the norm check read back from the device (a load that uses its bounds reads none),
+and the load profile (`CHIME_CANDLE_LOAD_PROFILE=1`, read back with `chime_candle::profile::parse_tables`
+from the stderr of a child process) has a `read` phase on the `chime-candle-load-*` threads, a `bounds`
+phase and no `fuse` phase (the rewrite engine's has no `bounds` phase: its layer has no fused norm
+product to guard). A hostile file is an `Err`, never a hang and never unbounded memory (a layer count of
+10^9 or `usize::MAX` in a configuration file, for instance): the tests of that contract run the load in a
+child process that `chime_candle::hostile` kills past a memory cap or a time limit, so that they cannot
+take the machine down when the code they test is wrong. Both modules are hidden from the documentation:
+they are test support that the engine crates, which forbid unsafe code and are another crate, share.
+
 The tests that need the model packs and goldens read `CHIME_MODELS`, `CHIME_GOLDEN_DIR` (and
 `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` for the voice crate) and skip without them, unless
 `CHIME_REQUIRE_FIXTURES=1`. On macOS the Metal kernels are compiled when the build runs, with
