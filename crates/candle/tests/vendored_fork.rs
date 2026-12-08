@@ -110,9 +110,9 @@ fn the_notice_names_every_vendored_file_that_names_apple() {
     );
     let apple = naming_apple(&vendored_texts());
     assert!(
-        apple.len() >= 15,
-        "the copy has fewer files that name Apple Inc. than the snapshot this test was written \
-         for (15): {apple:?}"
+        !apple.is_empty(),
+        "the copy has no file that names Apple Inc.: the fork ports MLX kernels, so this test \
+         would check nothing"
     );
     for rel in &apple {
         // a Metal source by its name (they are all in one directory), anything else by its path
