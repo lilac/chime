@@ -4,19 +4,16 @@ name: Portable backends (manual)
 # started by hand (Actions > "Portable backends (manual)" > Run workflow, choose the jobs). To run it on
 # every pull request that can change the dependency graph, uncomment the `pull_request` trigger below.
 #
-# Prerequisite of every job but graph-guard: the candle fork. `chime-candle` needs `candle_nn::affine`, the
-# q_seq == 1 attention-mask fix, `rope_rows`, `kv_append_rows` and the ragged attention, which are not in the
-# crates.io release (0.11.1), so a candle job needs the fork consumed (`tools/ci/fork-config.sh`). A clean
-# checkout without it still resolves (no manifest names a feature that only the fork has: the ahead-of-time
-# Metal libraries are asked for by `CANDLE_METAL_AOT` in the `[env]` of `.cargo/config.toml`, which crates
-# without a build script for it ignore), the default (MLX) build compiles, and graph-guard passes 20 of 20,
-# because `chime-candle` is an empty crate there (crates/candle/README.md). Until the fork is vendored under
-# `vendor/candle` with a root `[patch.crates-io]` (or referenced as a git dependency and allowed in
-# deny.toml), the other jobs cannot succeed on a clean checkout. How the fork is consumed is the
-# maintainer's decision.
+# The candle fork: `chime-candle` needs `candle_nn::affine`, the q_seq == 1 attention-mask fix, `rope_rows`,
+# `kv_append_rows` and the ragged attention, which are not in the crates.io release (0.11.1). The repository
+# VENDORS the fork under `vendor/candle` (tools/ci/vendor-fork.sh, vendor/candle/PROVENANCE.md) with a tracked
+# `[patch.crates-io]` of relative paths in the root Cargo.toml, so every job runs on a clean checkout with no
+# local setup: `cargo test --workspace --all-features`, `make lint` and `make test` included. Nothing here has
+# run on a hosted runner (see below what that leaves open).
 #
 # Runner requirements
-#   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation); the fork is not needed.
+#   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), bash, git, python3 >= 3.11
+#                   and jq (the tests of the CI scripts, which need no fork, no registry and no cargo run).
 #   * linux:        ubuntu-latest (x86_64) and ubuntu-24.04-arm (arm64), `libsqlite3-dev` (rusqlite has no
 #                   `bundled` feature) and a C toolchain (preinstalled on the hosted images). No GPU, no
 #                   Apple SDK: candle runs on its CPU kernels there.
@@ -29,15 +26,22 @@ name: Portable backends (manual)
 #                   runner exposes a Metal GPU was not verified: candle falls back to its CPU device when
 #                   there is none, while the MLX tests that run Metal kernels need one (release.yml
 #                   already runs `cargo test --workspace --all-features` on macos-15).
+#   Not verified without a hosted runner: that macos-15 exposes a Metal GPU that the kit's tests can use (a
+#   paravirtualized GPU may lack what a kernel needs: `CHIME_TEST_DEVICES=cpu` restricts the kit's tests to
+#   the CPU), how long the build and the kit's 200-odd tests take there with the candle crates and the kit in
+#   the workspace (3 cores; the dependencies are not optimized in the dev profile, which makes candle's CPU
+#   kernels slow), and that `xcodebuild -downloadComponent MetalToolchain` works on the image of the day.
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
-# the pinned toolchain, no registry credentials). The repository is mounted read-only and copied to a
-# writable volume because cargo rewrites Cargo.lock; while the candle fork is consumed through the
-# untracked `.cargo/config.local.toml` patch, mount the fork at the path that file names, read-only:
+# the pinned toolchain, no registry credentials, no fork to mount: it is in the repository). The repository
+# is mounted read-only and copied to a writable volume because cargo may rewrite Cargo.lock. On an arm64
+# host (the Linux of Apple Silicon's podman machine, an arm64 runner) the dependencies must be optimized in
+# the dev profile (`tools/ci/fork-config.sh --optimize-dependencies`: gemm-common does not assemble without):
 #   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
-#     -v /path/to/candle-fork:/path/to/candle-fork:ro docker.io/library/rust:1.100.0-bookworm bash -c '
+#     docker.io/library/rust:1.100.0-bookworm bash -c '
 #       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
 #       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
+#       tools/ci/fork-config.sh --optimize-dependencies
 #       cargo test --workspace --lib --no-fail-fast'
 # (about 4 minutes on 6 virtual CPUs of an Apple Silicon machine; the image already has libsqlite3-dev;
 # the build volume grows to about 16 GB: remove it afterwards with `podman volume rm chime-linux-work`.)
@@ -97,6 +101,13 @@ jobs:
       - name: Dependency-graph guard (20 rows)
         run: make graph-guard
 
+      # The scripts that vendor the fork and point a checkout at a clone of it: hermetic tests (a scratch
+      # repository, a stand-in fork, a stand-in for cargo).
+      - name: Tests of the CI scripts (vendor-fork.sh, fork-config.sh)
+        run: |
+          tools/ci/vendor-fork-test.sh
+          tools/ci/fork-config-test.sh
+
   linux:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.linux }}
     strategy:
@@ -126,6 +137,14 @@ jobs:
             target
           key: portable-linux-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: portable-linux-${{ matrix.runner }}-
+
+      # candle-core's gemm-common has inline assembly that only assembles where it is inlined into its fp16
+      # functions: on aarch64 Linux a debug build fails with "instruction requires: fullfp16" unless the
+      # dependencies are optimized (and candle's CPU kernels are far too slow unoptimized for the tests).
+      # The untracked .cargo/config.local.toml that this writes is included by the tracked .cargo/config.toml.
+      - name: Optimize the dependencies of the dev profile (arm64)
+        if: ${{ matrix.runner == 'ubuntu-24.04-arm' }}
+        run: tools/ci/fork-config.sh --optimize-dependencies
 
       # A plain flag-less build off Apple is a candle build: MLX is structurally absent there.
       - name: Type-check the whole workspace
