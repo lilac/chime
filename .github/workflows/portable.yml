@@ -51,8 +51,10 @@ name: Portable backends (manual)
 #       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
 #       tools/ci/fork-config.sh --optimize-dependencies
 #       cargo test --workspace --lib --no-fail-fast'
-# (about 4 minutes on 6 virtual CPUs of an Apple Silicon machine; the image already has libsqlite3-dev;
-# the build volume grows to about 16 GB: remove it afterwards with `podman volume rm chime-linux-work`.)
+# (measured with the previous form of this recipe, which mounted the fork: about 4 minutes on 6 virtual CPUs of an
+# Apple Silicon machine; the image already has libsqlite3-dev; the build volume grew to about 16 GB: remove it
+# afterwards with `podman volume rm chime-linux-work`. The form above, with the vendored fork and the
+# `--optimize-dependencies` step, has not been run.)
 
 on:
   workflow_dispatch:

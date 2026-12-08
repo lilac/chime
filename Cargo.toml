@@ -73,7 +73,8 @@ mlx-sys = { path = "ios/vendor/mlx-sys" }
 # kernels, ...), vendored: vendor/candle/PROVENANCE.md names the commit, tools/ci/vendor-fork.sh replaces the copy.
 # A checkout that works on the fork itself points at its clone instead, in the untracked
 # .cargo/config.local.toml (tools/ci/fork-config.sh): a `[patch.crates-io]` in a cargo config takes precedence
-# over the one here, crate by crate.
+# over the one here, crate by crate, but it has to name all three (they depend on each other by path, and cargo
+# refuses a mixture of two copies: crates/candle/tests/build_gate.rs).
 candle-core = { path = "vendor/candle/candle-core" }
 candle-nn = { path = "vendor/candle/candle-nn" }
 candle-metal-kernels = { path = "vendor/candle/candle-metal-kernels" }

@@ -202,7 +202,8 @@ kernel library from source.
 
 `CANDLE_METAL_RECORD_PIPELINES=<file>` appends a line for every pipeline a process creates;
 `tools/candle_warmup_manifest.py` turns the recordings of the two kinds of GPU into one manifest with
-its parts (and `pipeline_manifest check`, an example of the candle fork, creates all the pipelines of
+its parts (and `pipeline_manifest check`, an example of the candle fork (run it in a checkout of the fork at the
+commit that `vendor/candle/PROVENANCE.md` names: the vendored copy leaves the examples out), creates all the pipelines of
 a manifest on the GPU; `cargo test -p chime-candle --test warmup --test warmup_parts` does the same
 through `prewarm`, for both kinds of GPU on an M5). Every workload is recorded **twice**, on an M5
 with macOS 26.2 or later: as it is (`rec-on`) and with `CANDLE_METAL_DISABLE_NAX=1` (`rec-off`, what
