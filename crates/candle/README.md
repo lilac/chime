@@ -220,8 +220,10 @@ tokenizer on a scoped thread while the backend loads its weights (a load ends wh
 the rewrite tokenizer takes the 26 `added_tokens` of `tokenizer.json` from a struct with that one field instead of a
 `serde_json::Value` of the whole 11 MB file (the same entries as the value gives, on the `tokenizer.json` of the
 rewrite packs here, which are three copies of one file, and on the test of odd documents). `crates/mlx`, `apps`,
-`crates/core`, `crates/ffi`, the Makefile and the manifests are as they were, and the output of the MLX engines is
-what it was: the gates of `design/FINAL.md` 6.2 on this tree have the Route-A candidates byte-identical to
+`crates/core` and `crates/ffi` are as they were (the change touches none of them; the Makefile and the manifests of
+the three engine crates differ from the earlier tree for the vendored fork, which is another change, and `make -n` of
+every target is still `main`'s text for the MLX backend), and the output of the MLX engines is what it was: the gates
+of `design/FINAL.md` 6.2 on this tree have the Route-A candidates byte-identical to
 `golden/product` (3,194 queries), `ab_voice` (0.6B, Pro, Pro with the acoustic LoRA), `ab_tagger` and `ab_rewrite`
 (with and without the LoRA) identical to the output of the shipped engine, the replays of the real-engine dumps (asr,
 deliver, streaming, tagger, rewrite, sampler) without a mismatch, `cargo test --release --workspace --all-features`
