@@ -13,37 +13,56 @@ testing, the policies, the results and the open decisions) is `docs/candle-backe
 The kit uses APIs that the crates.io release of candle (0.11.1) does not have: `candle_nn::affine`
 (matrices in the MLX affine quantization), the ragged attention, `rope_rows`, `kv_append_rows`, the
 neural-accelerator kernels of the M5, the ahead-of-time Metal libraries. They are in a fork of
-candle that is consumed through `[patch.crates-io]`. Until the fork is vendored or released, every
-checkout that builds the candle backend points at a local checkout of it:
+candle that this repository **vendors**: `vendor/candle` holds the three crates that the kit consumes
+(`candle-core`, `candle-nn`, `candle-metal-kernels`, 4.6 MB; `vendor/candle/PROVENANCE.md` names the
+commit of the fork and lists the files that were ported from MLX), the root `Cargo.toml` patches
+crates.io with relative paths into it (`[patch.crates-io]`) and excludes the directory from the Chime
+workspace (the vendored crates inherit their manifests from the workspace of
+`vendor/candle/Cargo.toml`), and the tracked `Cargo.lock` resolves the three crates as path packages
+(no registry source, no path of a machine). A clean checkout therefore builds the candle backend with
+no local setup, and so do the commands that turn every feature on or compile every target
+(`--all-features` enables the `candle` features of the engine crates, `--all-targets` compiles the
+integration tests and examples of this crate): `make lint` and `make test` of the MLX backend, the
+`cargo test --workspace --all-features` of `release.yml`.
 
-```sh
-tools/ci/fork-config.sh /path/to/candle-fork     # writes .cargo/config.local.toml
-tools/ci/fork-config.sh --check                  # is it consumed? (make BACKEND=candle runs this first)
-```
+* The directory is third-party code (`.gitattributes` marks it as vendored and generated): it is
+  generated, not edited. `tools/ci/vendor-fork.sh /path/to/candle-fork` replaces it with a copy of a
+  clean checkout of the commit to vendor (the script refuses local changes, only reads the fork, and
+  gives the same bytes for the same commit; `tools/ci/vendor-fork-test.sh` and
+  `tools/ci/fork-config-test.sh` test the two scripts). Fork work is done in the fork, then the copy
+  is replaced and `cargo update --workspace` refreshes `Cargo.lock` for what its manifests ask, in the
+  same commit (`tests/build_gate.rs` runs `cargo update --workspace --offline --locked`, which reads
+  the registry index of the cargo home and downloads nothing, and fails with cargo's own words when
+  the lock is stale). A snapshot with other kernels also needs the warm-up manifests recorded again
+  (`warmup/README.md`), and `NOTICE` has to name every file that names Apple Inc. (what the fork
+  ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does not, and it pins
+  the licence files, the list in `PROVENANCE.md` and the copyright line of each licence block of
+  `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and ggml code that candle
+  ports).
+* A checkout that works on the fork itself points at its clone instead of the vendored copy; the
+  `[patch.crates-io]` of the untracked `.cargo/config.local.toml` takes precedence over the one of
+  the root manifest (`tests/build_gate.rs` proves it with the same table given on the command line).
+  It names all three crates: they depend on each other by path, so they come from one checkout, and
+  cargo refuses a mixture:
 
-* `.cargo/config.local.toml` is **not tracked** (`.gitignore`): it names a path of the machine, and
-  `.cargo/config.toml`, which is tracked and has the settings of every build (`[env]`), includes it
-  when it exists. Never write the patch into `.cargo/config.toml`: a tracked file is replaced by
-  `git merge` and checked in by `git commit -a`.
-* While the patch is active cargo rewrites `Cargo.lock` (the three candle crates lose their registry
-  source). Never commit that lock: `git checkout Cargo.lock` before a commit.
-* Without the fork the commands of the default (MLX) build still work. The default build resolves
-  and compiles from a clean checkout, `cargo clippy --workspace --lib --bins`, `cargo test
-  --workspace --lib` and `cargo build -p chime-cli` included, because this crate is **empty** there:
-  the build script sets `cfg(chime_fork)` when `Cargo.lock` resolves `candle-nn` from somewhere other
-  than the registry (`CHIME_CANDLE_FORK=on` / `off` overrides it), and the modules are compiled only
-  with it (and a release build of the empty crate asks for no Metal compiler). **Whatever turns the
-  candle backend on needs the fork**: the `candle` features of the engine crates enable this crate's
-  `engine` feature, which is a `compile_error!` without the fork that names
-  `tools/ci/fork-config.sh` (`cargo build -p chime-cli --no-default-features --features candle`
-  says so instead of failing at the engines' imports; `tests/build_gate.rs` runs the builds). So do
-  the commands that turn every feature on or compile every target: `--all-features` enables those
-  `candle` features, and `--all-targets` compiles the integration tests and examples of this crate,
-  which use the fork's APIs and are not gated. `make lint` and `make test` of the MLX backend and
-  the `cargo test --workspace --all-features` of `release.yml` therefore fail on a clean checkout
-  (a clean CI runner) and pass on one that consumes the fork. Vendoring the fork into the
-  repository, a git dependency on a published fork or a sibling path is the maintainer's decision
-  (the integration report compares them).
+  ```sh
+  tools/ci/fork-config.sh /path/to/candle-fork     # writes .cargo/config.local.toml
+  tools/ci/fork-config.sh --check                  # which fork does cargo consume? (vendored / external)
+  rm .cargo/config.local.toml                      # back to the vendored copy
+  ```
+
+  That file names a path of the machine and is **not tracked** (`.gitignore`); `.cargo/config.toml`,
+  which is tracked and has the settings of every build (`[env]`), includes it when it exists. The
+  lock names no path (path packages carry none), so it stays as committed while the clone has the
+  dependencies of the vendored copy; a clone that has others makes cargo rewrite it, and that
+  rewritten lock is not to be committed (`git checkout Cargo.lock`).
+* The default (MLX) build does not need the kit: `cargo build -p chime-cli` and `-p chime-ffi` do not
+  have it in their graph (`tools/ci/graph-guard.sh`), the commands that cover the whole workspace
+  (`cargo clippy --workspace --lib --bins`, `cargo test --workspace --lib`) compile it as one more
+  member crate. One difference to know: a **release** build of the whole workspace (`cargo build
+  --release --workspace`) now compiles the kit in the release profile, whose build script wants the
+  Metal compiler (below, `CHIME_CANDLE_AOT`): on a Mac without Xcode's Metal toolchain it stops with the
+  steps to take, and `CHIME_CANDLE_AOT=off` builds it anyway.
 
 The CPU kernels have a timing gate for the large sizes (a model step is small; a prefill, a tagger on a
 long text and an audio encoder are not, and a kernel that is fast on the first can be slow on the
@@ -64,11 +83,14 @@ CHIME_TEST_DEVICES=cpu cargo test -p chime-candle  # CPU only
 
 On aarch64 Linux a debug build fails in `gemm-common` (a dependency of candle-core) with `error:
 instruction requires: fullfp16` unless the dependencies are optimized: its inline assembly only
-assembles where it is inlined into its `fp16` functions. `tools/ci/fork-config.sh` writes
-`[profile.dev.package."*"] opt-level = 3` into `.cargo/config.local.toml` for that reason (and
-because the CPU kernels of candle are far too slow unoptimized for the kit's tests); a build with
-another configuration, a CI job on an arm64 Linux runner for instance, needs the same setting
-(or `--release`).
+assembles where it is inlined into its `fp16` functions. A clean checkout has no such setting (it is
+not in the tracked configuration: it would make every debug build of every developer optimize the
+dependencies of the candle backend), so a build on arm64 Linux needs it, or `--release`:
+`tools/ci/fork-config.sh` writes `[profile.dev.package."*"] opt-level = 3` into
+`.cargo/config.local.toml` when it points a checkout at a clone of the fork (and because the CPU
+kernels of candle are far too slow unoptimized for the kit's tests), and `tools/ci/fork-config.sh
+--optimize-dependencies` writes that file with the setting alone and no patch, which is what the
+arm64 Linux job of `.github/workflows/portable.yml` runs.
 
 The fused ops of `src/ops/` fall back to the composed code and give the same numbers up to rounding,
 so a test of the results cannot tell that a block, a hook or an op has stopped reaching its kernel
@@ -283,7 +305,6 @@ under `with-bench-lock`), or that the pack has to get a hidden size that the tab
 
 | variable | meaning |
 |---|---|
-| `CHIME_CANDLE_FORK` | `on` / `off`: force `cfg(chime_fork)` (build time; the default reads `Cargo.lock`) |
 | `CHIME_CANDLE_AOT` | `require` / `off`: the build check for the Metal compiler (release builds check by default) |
 | `CHIME_CANDLE_PREWARM` | `0`: no warm-up of the Metal pipelines when an engine loads |
 | `CHIME_CANDLE_LOAD_PROFILE` | set, and not empty, `0`, `off`, `false` or `no` (case and surrounding spaces ignored; read once; `src/profile.rs`, `enabled`): every engine prints the table of the phases of its load to stderr when it is loaded |

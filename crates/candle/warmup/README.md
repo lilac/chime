@@ -126,7 +126,7 @@ environment. Where each one is set:
 | `CANDLE_METAL_AOT=require` | **release builds**: this crate's `build.rs` stops a release build (and any build with `CHIME_CANDLE_AOT=require`) when the Metal compiler is not found, with the steps to take; `CHIME_CANDLE_AOT=off` (or `CANDLE_METAL_AOT=off`) skips the check for a release build that is only used to measure something. Development builds are not checked and still build on machines without Xcode's Metal toolchain | a missing compiler is a build error instead of a warning and a cold start that costs 6 to 12 s. The check only sees that the compiler exists: a compile that fails after that, in the build of any crate that uses candle, is an error only with `CANDLE_METAL_AOT=require` in the environment, which the `Makefile` and workflows should set for their release cargo calls |
 | Xcode and its Metal toolchain | the build machine: `xcodebuild -downloadComponent MetalToolchain` once, and Xcode selected with `xcode-select -s` or, per shell, `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (the machines of this port keep the global selection on the Command Line Tools on purpose) | the compiler (`xcrun metal`, `xcrun metallib`). Cargo does not rerun a build script when a toolchain is installed or selected: `cargo clean -p candle-metal-kernels` after that |
 | `CHIME_REQUIRE_AOT=1` | CI and release test runs | `tests/aot_coverage.rs` fails instead of printing SKIP when the build has no precompiled kernels |
-| `.cargo/config.local.toml` | each checkout, **untracked** (`.gitignore`) | settings of a checkout, `[patch.crates-io]` to a local candle fork for example; `.cargo/config.toml` includes it when it exists |
+| `.cargo/config.local.toml` | each checkout, **untracked** (`.gitignore`) | settings of a checkout, `[patch.crates-io]` to a clone of the candle fork instead of the vendored copy (`vendor/candle`) for example; `.cargo/config.toml` includes it when it exists |
 
 (`make BACKEND=candle <target>` sets them on macOS: every cargo call of a candle recipe says
 `CANDLE_METAL_AOT=require`, the test call also `CHIME_REQUIRE_AOT=1`, and `DEVELOPER_DIR` is exported
@@ -202,7 +202,8 @@ kernel library from source.
 
 `CANDLE_METAL_RECORD_PIPELINES=<file>` appends a line for every pipeline a process creates;
 `tools/candle_warmup_manifest.py` turns the recordings of the two kinds of GPU into one manifest with
-its parts (and `pipeline_manifest check`, an example of the candle fork, creates all the pipelines of
+its parts (and `pipeline_manifest check`, an example of the candle fork (run it in a checkout of the fork at the
+commit that `vendor/candle/PROVENANCE.md` names: the vendored copy leaves the examples out), creates all the pipelines of
 a manifest on the GPU; `cargo test -p chime-candle --test warmup --test warmup_parts` does the same
 through `prewarm`, for both kinds of GPU on an M5). Every workload is recorded **twice**, on an M5
 with macOS 26.2 or later: as it is (`rec-on`) and with `CANDLE_METAL_DISABLE_NAX=1` (`rec-off`, what

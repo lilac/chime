@@ -1,7 +1,13 @@
-Chime Third-Party Open Data Attributions
-========================================
+Chime Third-Party Attributions
+==============================
 
 Chime's engine code is dual-licensed under MIT OR Apache-2.0.
+This file lists the third-party data and source code that Chime carries; the application bundle ships it as
+Contents/Resources/NOTICE.
+
+Open data
+---------
+
 Compiled base dictionary builds (`core.imedict`) incorporate open, permissively licensed lexical data from:
 
 1. mozillazg/pinyin-data, phrase-pinyin-data & rust-pinyin (MIT License)
@@ -20,3 +26,66 @@ Compiled base dictionary builds (`core.imedict`) incorporate open, permissively 
 4. Qwen/Qwen3-0.6B-Base language model weights & vocabulary (Apache License 2.0)
    https://huggingface.co/Qwen/Qwen3-0.6B-Base
    Copyright (c) Alibaba Cloud Qwen Team
+
+Source code
+-----------
+
+The candle backend of Chime (`make BACKEND=candle`, the `candle` features of the engine crates) is built from a
+copy of three crates (candle-core, candle-nn, candle-metal-kernels) of a fork of candle that the source repository
+vendors in vendor/candle. vendor/candle/PROVENANCE.md names the commit of the fork and lists the files that name
+Apple Inc. (item 6); vendor/candle/LICENSE-MIT and vendor/candle/LICENSE-APACHE are the licence files of candle.
+
+5. huggingface/candle (MIT License OR Apache License 2.0, at your option)
+   https://github.com/huggingface/candle
+   By Hugging Face and the candle contributors. Its licence files carry no copyright line. The MIT terms:
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
+   and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all copies or substantial portions
+   of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+   TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+   CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+   The Apache License 2.0 is the other option (vendor/candle/LICENSE-APACHE).
+
+6. ml-explore/mlx Metal kernels and quantization code, as ported into candle (MIT License)
+   https://github.com/ml-explore/mlx
+   Copyright © 2023-2026 Apple Inc.
+   The fork of candle that Chime vendors ports MLX code and keeps Apple's notice in the header of each file
+   concerned (the years in those headers are 2023-2024, 2023-2025, 2024 or 2023-2026): the kernels for MLX-affine
+   quantized matrices (affine_quantized.metal, affine_quantized_nax.metal), the dense products of the neural
+   accelerators of Apple GPUs (gemm_nax.metal), the attention kernels (scaled_dot_product_attention.metal,
+   sdpa_ragged.metal, qk_rope_sdpa_ragged.metal), the matrix-vector, matrix-matrix and sort kernels (gemv.metal,
+   mlx_gemm.metal, mlx_sort.metal) and the Rust code for the same quantization format and its dispatch rules
+   (candle-nn/src/affine/dequant.rs, candle-nn/src/affine/format.rs, candle-nn/src/affine/mod.rs,
+   candle-nn/src/affine/qmm.rs, candle-nn/src/affine/quantize.rs and
+   candle-metal-kernels/src/kernels/affine_quantized.rs). MLX is distributed under the MIT license:
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
+   and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all copies or substantial portions
+   of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+   TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+   CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+7. Code that candle itself ports from other projects (MIT License), as named in candle's own sources
+   * ggml-org/llama.cpp, https://github.com/ggml-org/llama.cpp, Copyright (c) the ggml authors: the quantization
+     formats of GGML and GGUF and their kernels (candle-core/src/quantized, candle-metal-kernels quantized.metal
+     and sort.metal)
+   * YaRN rotary-embedding scaling, Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng (the notice stands in
+     candle-metal-kernels/src/metal_src/quantized.metal)
+   The permission notice of item 5 applies to both, with these copyright lines.

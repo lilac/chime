@@ -19,3 +19,7 @@ personal-*
 /.cargo/config.local.toml
 # the backup that `tools/ci/fork-config.sh --force` writes of the previous one (it names a local path)
 /.cargo/config.local.toml.bak
+# a cargo run inside the vendored fork (vendor/candle is a workspace of its own; its tests stay in the fork)
+# leaves these: never part of the copy that tools/ci/vendor-fork.sh makes
+/vendor/candle/target
+/vendor/candle/Cargo.lock
