@@ -635,8 +635,19 @@ mod tagger {
         inputs.sort_by_key(|i| i.1.len());
         let longest = inputs.last().unwrap().clone();
         // (512 tokens is the longest text the large-M gate times: the attention is a quarter of
-        // the call there, and a kernel that is slow for long queries shows)
-        for target in [128usize, 256, 512] {
+        // the call there, and a kernel that is slow for long queries shows). `CHIME_TIMING_LENS`
+        // (comma separated token counts, at least 16) replaces the three lengths: the recording
+        // of the warm-up manifests sweeps the row counts of the shape classes of the kernels with
+        // it (`crates/candle/warmup/README.md`).
+        let lens: Vec<usize> = std::env::var("CHIME_TIMING_LENS").map_or_else(
+            |_| vec![128, 256, 512],
+            |v| {
+                v.split(',')
+                    .map(|l| l.trim().parse().expect("CHIME_TIMING_LENS"))
+                    .collect()
+            },
+        );
+        for target in lens {
             let mut ids = Vec::new();
             while ids.len() < target {
                 ids.extend(&longest.1);
