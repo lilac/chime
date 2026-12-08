@@ -1221,3 +1221,31 @@ fn candidates_slice_and_global_select_cover_all_homophones_without_paging() {
     assert_eq!(commit.committed_text, target_text);
     assert!(commit.preedit_text.is_empty());
 }
+
+#[test]
+fn candidate_tones_demote_and_edit_preedit_raw_work_cleanly() {
+    let mut engine = ChimeEngine::new(ChimeConfig::default());
+    let sid = engine.create_session("ios.keyboard");
+    let mut resp = EngineResponse::default();
+    for b in *b"shi" {
+        resp = engine.process_key(sid, key(b, 0), 200);
+    }
+    assert_eq!(resp.candidate_tones.len(), resp.candidates.len());
+    assert!(
+        resp.candidate_tones.iter().any(|&m| m != 0),
+        "CJK candidates should report non-zero Mandarin tone masks"
+    );
+
+    let slice = engine.candidates_slice(sid, 0, 30);
+    assert_eq!(slice.candidate_tones.len(), slice.candidates.len());
+
+    // Edit raw preedit buffer with syllable split (`xi'an`)
+    let split_resp = engine.edit_preedit_raw(sid, "xi'an", 201);
+    assert!(split_resp.preedit_text.contains('\'') || split_resp.preedit_text.contains("xi"));
+    assert!(!split_resp.candidates.is_empty());
+
+    // Long-press demote must keep session valid and report toast
+    let demoted = engine.demote_candidate_global(sid, 0, 202);
+    assert!(!demoted.toast_override.is_empty());
+    assert!(!demoted.candidates.is_empty());
+}

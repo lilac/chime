@@ -54,21 +54,32 @@ final class CloudSyncManager {
     private(set) var syncCompletedGeneration: Int = 0
 
     private var activeSyncTask: Task<Void, Never>?
+    private var habitsDirtyObserver: ChimeDarwinNotifier?
+    private var hasPendingLocalChanges: Bool = false
 
     private init() {
         let defaults = ChimeAppGroup.sharedDefaults
         self.isEnabled = defaults.bool(forKey: Self.enabledDefaultsKey)
         let savedTs = defaults.double(forKey: Self.lastSyncDateDefaultsKey)
         self.lastSyncDate = savedTs > 0 ? Date(timeIntervalSince1970: savedTs) : nil
+        self.habitsDirtyObserver = ChimeDarwinNotifier(name: ChimeAppGroup.habitsDirtyNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.hasPendingLocalChanges = true
+            }
+        }
     }
 
     /// Triggers an opt-in sync when the host app returns to foreground (throttled to avoid
-    /// redundant bursts within 30 seconds).
+    /// redundant bursts within 30 seconds unless the keyboard recorded fresh local habits).
     func syncIfEnabled() {
         guard isEnabled else { return }
-        if let last = lastSyncDate, Date().timeIntervalSince(last) < Self.minForegroundAutoSyncInterval {
+        if !hasPendingLocalChanges,
+           let last = lastSyncDate,
+           Date().timeIntervalSince(last) < Self.minForegroundAutoSyncInterval
+        {
             return
         }
+        hasPendingLocalChanges = false
         syncNow()
     }
 

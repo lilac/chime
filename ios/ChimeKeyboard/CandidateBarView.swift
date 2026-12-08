@@ -12,9 +12,15 @@ final class CandidateBarView: UIView,
     var hapticsEnabled: Bool = true
 
     var onSelectCandidate: ((Int) -> Void)?
+    var onLongPressCandidate: ((_ engineIndex: Int, _ text: String) -> Void)?
+    var onConfirmDemoteCandidate: ((Int) -> Void)?
     var onRequestMoreCandidates: (() -> Void)?
     var onAcceptGhost: (() -> Void)?
     var onInsertQuickPunctuation: ((String) -> Void)?
+    var onUndoDelete: (() -> Void)?
+    var onPasteClipboard: (() -> Void)?
+    var onToggleEmojiPicker: (() -> Void)?
+    var onEditPreeditRaw: ((String) -> Void)?
     var onToggleExpandGrid: (() -> Void)?
     var onToggleEnglish: (() -> Void)?
     var onTogglePunctuation: (() -> Void)?
@@ -297,7 +303,11 @@ final class CandidateBarView: UIView,
 
     private let separatorLine = UIView()
     private let preeditLabel = UILabel()
-    private let expandedPreeditLabel = UILabel()
+    // Interactive syllable strip shown in the top bar while the candidate grid is expanded
+    // (tap any syllable to truncate/re-edit; tap `'` to insert a syllable split like `xi'an`).
+    private let expandedPreeditScrollView = UIScrollView()
+    private let expandedSyllableStack = UIStackView()
+    private var expandedSyllableTokens: [String] = []
     private let stripLayout = HorizontalCandidateStripLayout()
     private lazy var candidateCollectionView = UICollectionView(frame: .zero, collectionViewLayout: stripLayout)
     private let composingGhostChip = UIButton(type: .system)
@@ -305,6 +315,13 @@ final class CandidateBarView: UIView,
     private let expandDivider = UIView()
     private let expandButton = ExpandToggleButton(type: .custom)
     private var expandWidthConstraint: NSLayoutConstraint?
+
+    // Inline long-press candidate action overlay (`「词」 [降低/删词] [取消]`)
+    private let demoteConfirmBar = UIView()
+    private let demoteTitleLabel = UILabel()
+    private let demoteActionButton = UIButton(type: .system)
+    private let demoteCancelButton = UIButton(type: .system)
+    private var pendingDemoteEngineIndex: Int?
 
     // Post-commit zero-switch smart punctuation + mobile Tab continuation bar (Wave 12b)
     private let postCommitStack = UIStackView()
@@ -319,10 +336,16 @@ final class CandidateBarView: UIView,
     private let modeButton = UIButton(type: .system)
     private let punctButton = UIButton(type: .system)
     private let schemeBadge = UILabel()
+    private let undoButton = UIButton(type: .system)
+    private let clipboardButton = UIButton(type: .system)
     private let ghostButton = UIButton(type: .system)
     private let hintLabel = UILabel()
+    private let emojiButton = UIButton(type: .system)
     private let micButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
+    private var isEmojiPickerVisible: Bool = false
+    private var undoAvailable: Bool = false
+    private var clipboardHintTitle: String?
 
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
 
@@ -373,6 +396,10 @@ final class CandidateBarView: UIView,
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, isUserInteractionEnabled, alpha > 0.01, bounds.contains(point) else {
             return nil
+        }
+        if !demoteConfirmBar.isHidden {
+            let mapped = convert(point, to: demoteConfirmBar)
+            return demoteConfirmBar.hitTest(mapped, with: event) ?? demoteConfirmBar
         }
         // Full-bleed corner forgiveness: whenever the expand/collapse chevron is visible, any touch
         // anywhere in the rightmost corner strip (including divider & screen bezel) routes straight
@@ -432,6 +459,9 @@ final class CandidateBarView: UIView,
             HorizontalCandidateCell.self,
             forCellWithReuseIdentifier: HorizontalCandidateCell.reuseID
         )
+        let stripLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleStripLongPress(_:)))
+        stripLongPress.minimumPressDuration = 0.45
+        candidateCollectionView.addGestureRecognizer(stripLongPress)
         candidateCollectionView.isHidden = true
         addSubview(candidateCollectionView)
 
@@ -446,14 +476,20 @@ final class CandidateBarView: UIView,
         preeditLabel.isHidden = true
         addSubview(preeditLabel)
 
-        // Clean full-height pinyin header displayed while the vertical candidate grid is expanded
-        // (mirrors Apple iOS Pinyin so tapping `⌃` never mis-taps a top-bar candidate).
-        expandedPreeditLabel.translatesAutoresizingMaskIntoConstraints = false
-        expandedPreeditLabel.font = .systemFont(ofSize: 16, weight: .medium)
-        expandedPreeditLabel.lineBreakMode = .byTruncatingHead
-        expandedPreeditLabel.isUserInteractionEnabled = false
-        expandedPreeditLabel.isHidden = true
-        addSubview(expandedPreeditLabel)
+        // Interactive syllable pills shown while the vertical candidate grid is expanded
+        // (tap any syllable to truncate/re-edit; tap `'` to insert a syllable separator).
+        expandedPreeditScrollView.translatesAutoresizingMaskIntoConstraints = false
+        expandedPreeditScrollView.showsHorizontalScrollIndicator = false
+        expandedPreeditScrollView.showsVerticalScrollIndicator = false
+        expandedPreeditScrollView.alwaysBounceHorizontal = false
+        expandedPreeditScrollView.isHidden = true
+        addSubview(expandedPreeditScrollView)
+
+        expandedSyllableStack.translatesAutoresizingMaskIntoConstraints = false
+        expandedSyllableStack.axis = .horizontal
+        expandedSyllableStack.alignment = .center
+        expandedSyllableStack.spacing = 4
+        expandedPreeditScrollView.addSubview(expandedSyllableStack)
 
         var composingGhostCfg = UIButton.Configuration.plain()
         composingGhostCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
@@ -495,6 +531,37 @@ final class CandidateBarView: UIView,
         schemeBadge.font = .systemFont(ofSize: 11, weight: .medium)
         schemeBadge.text = "全拼"
 
+        var undoCfg = UIButton.Configuration.plain()
+        undoCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        undoCfg.title = "↩ 撤销删除"
+        undoCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .semibold)
+            return out
+        }
+        undoButton.configuration = undoCfg
+        undoButton.layer.cornerRadius = 12
+        undoButton.isHidden = true
+        undoButton.addTarget(self, action: #selector(handleUndoTap), for: .touchUpInside)
+
+        var clipCfg = UIButton.Configuration.plain()
+        clipCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        clipCfg.image = UIImage(
+            systemName: "doc.on.clipboard",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        )
+        clipCfg.imagePadding = 4
+        clipCfg.titleLineBreakMode = .byTruncatingTail
+        clipCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .medium)
+            return out
+        }
+        clipboardButton.configuration = clipCfg
+        clipboardButton.layer.cornerRadius = 12
+        clipboardButton.isHidden = true
+        clipboardButton.addTarget(self, action: #selector(handleClipboardTap), for: .touchUpInside)
+
         var ghostCfg = UIButton.Configuration.plain()
         ghostCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
         ghostCfg.titleLineBreakMode = .byTruncatingTail
@@ -510,6 +577,12 @@ final class CandidateBarView: UIView,
 
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let emojiCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        emojiButton.setImage(UIImage(systemName: "face.smiling", withConfiguration: emojiCfg), for: .normal)
+        emojiButton.layer.cornerRadius = 14
+        emojiButton.accessibilityLabel = "Emoji 表情面板"
+        emojiButton.addTarget(self, action: #selector(handleEmojiTap), for: .touchUpInside)
 
         let micConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         var micCfg = UIButton.Configuration.plain()
@@ -527,11 +600,52 @@ final class CandidateBarView: UIView,
         micButton.accessibilityLabel = "Chime 离线语音听写"
         micButton.addTarget(self, action: #selector(handleMicTap), for: .touchUpInside)
 
-        // Minimalist native idle strip: no duplicate `[中]` / `[全拼]` / `[。，]` clutter.
+        // Minimalist native idle strip: contextual undo / clipboard / hint / ghost + Emoji + Voice.
+        toolbarStack.addArrangedSubview(undoButton)
+        toolbarStack.addArrangedSubview(clipboardButton)
         toolbarStack.addArrangedSubview(hintLabel)
         toolbarStack.addArrangedSubview(ghostButton)
         toolbarStack.addArrangedSubview(spacer)
+        toolbarStack.addArrangedSubview(emojiButton)
         toolbarStack.addArrangedSubview(micButton)
+
+        // Inline candidate long-press confirmation bar (pure UIKit, zero UIAlertController).
+        demoteConfirmBar.translatesAutoresizingMaskIntoConstraints = false
+        demoteConfirmBar.isHidden = true
+        addSubview(demoteConfirmBar)
+
+        demoteTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        demoteTitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        demoteTitleLabel.lineBreakMode = .byTruncatingTail
+        demoteConfirmBar.addSubview(demoteTitleLabel)
+
+        var demoteBtnCfg = UIButton.Configuration.plain()
+        demoteBtnCfg.title = "降低 / 删词"
+        demoteBtnCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
+        demoteBtnCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13.5, weight: .semibold)
+            return out
+        }
+        demoteActionButton.translatesAutoresizingMaskIntoConstraints = false
+        demoteActionButton.configuration = demoteBtnCfg
+        demoteActionButton.layer.cornerRadius = 10
+        demoteActionButton.addTarget(self, action: #selector(handleConfirmDemoteTap), for: .touchUpInside)
+        demoteConfirmBar.addSubview(demoteActionButton)
+
+        var cancelBtnCfg = UIButton.Configuration.plain()
+        cancelBtnCfg.title = "取消"
+        cancelBtnCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        cancelBtnCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13.5, weight: .medium)
+            return out
+        }
+        demoteCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        demoteCancelButton.configuration = cancelBtnCfg
+        demoteCancelButton.layer.cornerRadius = 10
+        demoteCancelButton.addTarget(self, action: #selector(handleCancelDemoteTap), for: .touchUpInside)
+        demoteConfirmBar.addSubview(demoteCancelButton)
 
         // Post-commit smart punctuation + mobile Tab continuation bar (generous 44 pt HIG targets).
         postCommitStack.translatesAutoresizingMaskIntoConstraints = false
@@ -618,9 +732,30 @@ final class CandidateBarView: UIView,
             preeditLabel.trailingAnchor.constraint(equalTo: composingGhostChip.leadingAnchor, constant: -6),
             preeditLabel.heightAnchor.constraint(equalToConstant: 12),
 
-            expandedPreeditLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            expandedPreeditLabel.trailingAnchor.constraint(equalTo: expandDivider.leadingAnchor, constant: -8),
-            expandedPreeditLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            expandedPreeditScrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            expandedPreeditScrollView.trailingAnchor.constraint(equalTo: expandDivider.leadingAnchor, constant: -6),
+            expandedPreeditScrollView.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            expandedPreeditScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+
+            expandedSyllableStack.topAnchor.constraint(equalTo: expandedPreeditScrollView.contentLayoutGuide.topAnchor),
+            expandedSyllableStack.bottomAnchor.constraint(equalTo: expandedPreeditScrollView.contentLayoutGuide.bottomAnchor),
+            expandedSyllableStack.leadingAnchor.constraint(equalTo: expandedPreeditScrollView.contentLayoutGuide.leadingAnchor),
+            expandedSyllableStack.trailingAnchor.constraint(equalTo: expandedPreeditScrollView.contentLayoutGuide.trailingAnchor),
+            expandedSyllableStack.heightAnchor.constraint(equalTo: expandedPreeditScrollView.frameLayoutGuide.heightAnchor),
+
+            demoteConfirmBar.topAnchor.constraint(equalTo: topAnchor),
+            demoteConfirmBar.bottomAnchor.constraint(equalTo: bottomAnchor),
+            demoteConfirmBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            demoteConfirmBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            demoteTitleLabel.leadingAnchor.constraint(equalTo: demoteConfirmBar.leadingAnchor, constant: 12),
+            demoteTitleLabel.centerYAnchor.constraint(equalTo: demoteConfirmBar.centerYAnchor),
+            demoteTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: demoteActionButton.leadingAnchor, constant: -8),
+
+            demoteCancelButton.trailingAnchor.constraint(equalTo: demoteConfirmBar.trailingAnchor, constant: -8),
+            demoteCancelButton.centerYAnchor.constraint(equalTo: demoteConfirmBar.centerYAnchor),
+            demoteActionButton.trailingAnchor.constraint(equalTo: demoteCancelButton.leadingAnchor, constant: -6),
+            demoteActionButton.centerYAnchor.constraint(equalTo: demoteConfirmBar.centerYAnchor),
 
             toolbarStack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             toolbarStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
@@ -632,8 +767,11 @@ final class CandidateBarView: UIView,
             postCommitStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             postCommitStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
 
-            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 196),
+            clipboardButton.widthAnchor.constraint(lessThanOrEqualToConstant: 168),
+            ghostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 180),
             postCommitGhostButton.widthAnchor.constraint(lessThanOrEqualToConstant: 112),
+            emojiButton.widthAnchor.constraint(equalToConstant: 36),
+            emojiButton.heightAnchor.constraint(equalToConstant: 32),
             micButton.heightAnchor.constraint(equalToConstant: 32),
             postCommitMicButton.heightAnchor.constraint(equalToConstant: 32),
         ])
@@ -660,11 +798,17 @@ final class CandidateBarView: UIView,
         isSecureEntry: Bool,
         isGridExpanded: Bool,
         hasFullAccess: Bool = true,
-        postCommitPunctuations: [String] = []
+        postCommitPunctuations: [String] = [],
+        isEmojiPickerVisible: Bool = false,
+        undoAvailable: Bool = false,
+        clipboardHintTitle: String? = nil
     ) {
         self.isSecureEntry = isSecureEntry
         self.voiceEnabled = settings.voiceEnabled
         self.isGridExpanded = isGridExpanded
+        self.isEmojiPickerVisible = isEmojiPickerVisible
+        self.undoAvailable = undoAvailable
+        self.clipboardHintTitle = clipboardHintTitle
         self.isRequestingMoreCandidates = false
 
         let sourceCandidates = allLoadedCandidates ?? response.candidates
@@ -692,7 +836,16 @@ final class CandidateBarView: UIView,
         let effectiveGhost = (!rawGhost.isEmpty && !isSecureEntry) ? rawGhost : ""
 
         let isComposing = !response.preeditText.isEmpty || !primaryCandidates.isEmpty
-        let showPostCommit = !isComposing && !isSecureEntry && !postCommitPunctuations.isEmpty && hintLabel.isHidden
+        if !isComposing && !demoteConfirmBar.isHidden {
+            dismissDemoteConfirmation()
+        }
+        let showUndoOrClip = undoAvailable || (clipboardHintTitle != nil && !isSecureEntry)
+        let showPostCommit = !isComposing
+            && !isSecureEntry
+            && !isEmojiPickerVisible
+            && !showUndoOrClip
+            && !postCommitPunctuations.isEmpty
+            && hintLabel.isHidden
 
         if lastIsComposing != isComposing || lastShowingPostCommit != showPostCommit {
             lastIsComposing = isComposing
@@ -728,8 +881,8 @@ final class CandidateBarView: UIView,
         if preeditLabel.isHidden != !showStrip {
             preeditLabel.isHidden = !showStrip
         }
-        if expandedPreeditLabel.isHidden != !showExpandedHeader {
-            expandedPreeditLabel.isHidden = !showExpandedHeader
+        if expandedPreeditScrollView.isHidden != !showExpandedHeader {
+            expandedPreeditScrollView.isHidden = !showExpandedHeader
         }
 
         if !isComposing {
@@ -760,6 +913,9 @@ final class CandidateBarView: UIView,
             if postCommitMicButton.isHidden != hideMic {
                 postCommitMicButton.isHidden = hideMic
             }
+            if emojiButton.isHidden != isSecureEntry {
+                emojiButton.isHidden = isSecureEntry
+            }
             let voiceReady = hasFullAccess && settings.voiceEnabled
             let isDark = traitCollection.userInterfaceStyle == .dark
             let readyBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.12)
@@ -768,9 +924,28 @@ final class CandidateBarView: UIView,
                 btn.tintColor = voiceReady ? .systemBlue : .secondaryLabel
                 btn.backgroundColor = voiceReady ? readyBg : mutedBg
             }
-            if lastGhostText != effectiveGhost {
+            emojiButton.tintColor = isEmojiPickerVisible ? .systemBlue : (isDark ? .white : .label)
+            emojiButton.backgroundColor = isEmojiPickerVisible ? readyBg : mutedBg
+
+            // Priority left-side idle pills: Undo > Clipboard > Hint > Ghost
+            let showUndo = undoAvailable && !isSecureEntry
+            if undoButton.isHidden != !showUndo {
+                undoButton.isHidden = !showUndo
+            }
+            let showClip = !showUndo && !isSecureEntry && (clipboardHintTitle != nil)
+            if clipboardButton.isHidden != !showClip {
+                clipboardButton.isHidden = !showClip
+            }
+            if let title = clipboardHintTitle, showClip {
+                var cfg = clipboardButton.configuration ?? UIButton.Configuration.plain()
+                if cfg.title != title {
+                    cfg.title = title
+                    clipboardButton.configuration = cfg
+                }
+            }
+            if lastGhostText != effectiveGhost || showUndo || showClip {
                 lastGhostText = effectiveGhost
-                if !effectiveGhost.isEmpty {
+                if !effectiveGhost.isEmpty && !showUndo && !showClip {
                     let chipTitle = "⇥ \(effectiveGhost)"
                     ghostButton.setTitle(chipTitle, for: .normal)
                     ghostButton.isHidden = false
@@ -778,7 +953,7 @@ final class CandidateBarView: UIView,
                     postCommitGhostButton.isHidden = false
                 } else {
                     ghostButton.isHidden = true
-                    postCommitGhostButton.isHidden = true
+                    postCommitGhostButton.isHidden = effectiveGhost.isEmpty
                 }
             }
             if showPostCommit {
@@ -830,7 +1005,9 @@ final class CandidateBarView: UIView,
         if preeditChanged {
             lastPreeditText = response.preeditText
             preeditLabel.text = response.preeditText
-            expandedPreeditLabel.text = response.preeditText
+        }
+        if showExpandedHeader {
+            rebuildExpandedSyllableChips(preedit: response.preeditText)
         }
 
         let candidatesChanged = currentCandidates != primaryCandidates || lastHighlightedIndex != response.highlightedIndex
@@ -981,9 +1158,20 @@ final class CandidateBarView: UIView,
         }
 
         preeditLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
-        expandedPreeditLabel.textColor = fg
         schemeBadge.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         hintLabel.textColor = .systemOrange
+        undoButton.backgroundColor = UIColor.systemOrange.withAlphaComponent(isDark ? 0.30 : 0.16)
+        undoButton.tintColor = .systemOrange
+        clipboardButton.backgroundColor = ghostBg
+        clipboardButton.tintColor = .systemBlue
+        demoteConfirmBar.backgroundColor = isDark
+            ? UIColor(white: 0.16, alpha: 0.98)
+            : UIColor(red: 0.92, green: 0.93, blue: 0.96, alpha: 0.98)
+        demoteTitleLabel.textColor = fg
+        demoteActionButton.backgroundColor = UIColor.systemRed.withAlphaComponent(isDark ? 0.32 : 0.14)
+        demoteActionButton.tintColor = .systemRed
+        demoteCancelButton.backgroundColor = secondaryPunctBg
+        demoteCancelButton.tintColor = fg
         expandDivider.backgroundColor = isDark
             ? UIColor.white.withAlphaComponent(0.16)
             : UIColor.black.withAlphaComponent(0.14)
@@ -995,6 +1183,142 @@ final class CandidateBarView: UIView,
         if !currentCandidates.isEmpty {
             candidateCollectionView.reloadData()
         }
+        if isGridExpanded && !lastPreeditText.isEmpty {
+            expandedSyllableTokens = []
+            rebuildExpandedSyllableChips(preedit: lastPreeditText)
+        }
+    }
+
+    func showDemoteConfirmation(engineIndex: Int, text: String) {
+        pendingDemoteEngineIndex = engineIndex
+        demoteTitleLabel.text = "「\(text)」"
+        demoteConfirmBar.isHidden = false
+        bringSubviewToFront(demoteConfirmBar)
+    }
+
+    func dismissDemoteConfirmation() {
+        pendingDemoteEngineIndex = nil
+        demoteConfirmBar.isHidden = true
+    }
+
+    private func rebuildExpandedSyllableChips(preedit: String) {
+        let tokens = preedit
+            .split(whereSeparator: { $0 == " " || $0 == "'" })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard tokens != expandedSyllableTokens else { return }
+        expandedSyllableTokens = tokens
+        for view in expandedSyllableStack.arrangedSubviews {
+            expandedSyllableStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let chipBg = isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.white.withAlphaComponent(0.85)
+        let fg: UIColor = isDark ? .white : .label
+        for (idx, token) in tokens.enumerated() {
+            let btn = UIButton(type: .system)
+            btn.tag = idx
+            var cfg = UIButton.Configuration.plain()
+            cfg.title = token
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .systemFont(ofSize: 14.5, weight: .medium)
+                return out
+            }
+            btn.configuration = cfg
+            btn.tintColor = fg
+            btn.backgroundColor = chipBg
+            btn.layer.cornerRadius = 8
+            btn.addTarget(self, action: #selector(handleSyllableChipTap(_:)), for: .touchUpInside)
+            expandedSyllableStack.addArrangedSubview(btn)
+        }
+        // Quick `'` syllable separator chip when composing ASCII pinyin (e.g. `xian` -> `xi'an`).
+        let asciiTokens = tokens.filter { tok in tok.allSatisfy { $0.isASCII } }
+        if !asciiTokens.isEmpty {
+            let splitBtn = UIButton(type: .system)
+            var cfg = UIButton.Configuration.plain()
+            cfg.title = "分词 '"
+            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .systemFont(ofSize: 13, weight: .semibold)
+                return out
+            }
+            splitBtn.configuration = cfg
+            splitBtn.tintColor = .systemBlue
+            splitBtn.backgroundColor = UIColor.systemBlue.withAlphaComponent(isDark ? 0.28 : 0.14)
+            splitBtn.layer.cornerRadius = 8
+            splitBtn.addTarget(self, action: #selector(handleInsertApostropheTap), for: .touchUpInside)
+            expandedSyllableStack.addArrangedSubview(splitBtn)
+        }
+    }
+
+    @objc private func handleStripLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began else { return }
+        let pt = recognizer.location(in: candidateCollectionView)
+        guard let indexPath = candidateCollectionView.indexPathForItem(at: pt),
+              indexPath.item >= 0,
+              indexPath.item < currentCandidates.count
+        else { return }
+        let item = currentCandidates[indexPath.item]
+        fireTapFeedback()
+        showDemoteConfirmation(engineIndex: item.engineIndex, text: item.candidate.text)
+        onLongPressCandidate?(item.engineIndex, item.candidate.text)
+    }
+
+    @objc private func handleSyllableChipTap(_ sender: UIButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < expandedSyllableTokens.count else { return }
+        let asciiPrefix = expandedSyllableTokens.prefix(idx + 1).filter { tok in tok.allSatisfy { $0.isASCII } }
+        guard !asciiPrefix.isEmpty else { return }
+        fireTapFeedback()
+        onEditPreeditRaw?(asciiPrefix.joined(separator: "'"))
+    }
+
+    @objc private func handleInsertApostropheTap() {
+        let asciiTokens = expandedSyllableTokens.filter { tok in tok.allSatisfy { $0.isASCII } }
+        guard !asciiTokens.isEmpty else { return }
+        fireTapFeedback()
+        let raw = asciiTokens.joined()
+        if raw.count >= 2 && !raw.contains("'") {
+            // Split before the trailing vowel cluster (e.g. `xian` -> `xi'an`, `fangan` -> `fang'an`).
+            let splitPos = max(1, raw.count - 2)
+            let idx = raw.index(raw.startIndex, offsetBy: splitPos)
+            onEditPreeditRaw?("\(raw[..<idx])'\(raw[idx...])")
+        } else {
+            onEditPreeditRaw?(asciiTokens.joined(separator: "'") + "'")
+        }
+    }
+
+    @objc private func handleConfirmDemoteTap() {
+        guard let idx = pendingDemoteEngineIndex else {
+            dismissDemoteConfirmation()
+            return
+        }
+        fireTapFeedback()
+        dismissDemoteConfirmation()
+        onConfirmDemoteCandidate?(idx)
+    }
+
+    @objc private func handleCancelDemoteTap() {
+        fireTapFeedback()
+        dismissDemoteConfirmation()
+    }
+
+    @objc private func handleUndoTap() {
+        fireTapFeedback()
+        onUndoDelete?()
+    }
+
+    @objc private func handleClipboardTap() {
+        fireTapFeedback()
+        onPasteClipboard?()
+    }
+
+    @objc private func handleEmojiTap() {
+        fireTapFeedback()
+        onToggleEmojiPicker?()
     }
 
     private func fireTapFeedback() {
@@ -1054,11 +1378,13 @@ final class CandidateGridOverlayView: UIView,
     var hapticsEnabled: Bool = true
 
     var onSelectCandidate: ((Int) -> Void)?
+    var onLongPressCandidate: ((_ engineIndex: Int, _ text: String) -> Void)?
     var onRequestMoreCandidates: (() -> Void)?
 
     private struct GridEntry: Equatable {
         let engineIndex: Int
         let text: String
+        let toneMask: UInt8
     }
 
     /// Adaptive row-packed layout matching Apple's native iOS Pinyin expanded candidate sheet:
@@ -1237,9 +1563,16 @@ final class CandidateGridOverlayView: UIView,
     private let layout = AdaptiveCandidateGridLayout()
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
     private let topDivider = UIView()
+    private let toneBar = UIStackView()
+    private var toneButtons: [UIButton] = []
+    private let toneDivider = UIView()
+    private var toneBarHeightConstraint: NSLayoutConstraint?
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
 
+    private var allEntries: [GridEntry] = []
     private var entries: [GridEntry] = []
+    /// Active Mandarin tone filter (`0` = all, `1..4` = tones 1..4).
+    private var activeToneFilter: UInt8 = 0
     private var highlightedEngineIndex: Int = 0
     private var loadedRawCount: Int = 0
     private var totalCandidateCount: Int = 0
@@ -1266,6 +1599,30 @@ final class CandidateGridOverlayView: UIView,
         topDivider.translatesAutoresizingMaskIntoConstraints = false
         addSubview(topDivider)
 
+        toneBar.translatesAutoresizingMaskIntoConstraints = false
+        toneBar.axis = .horizontal
+        toneBar.alignment = .center
+        toneBar.distribution = .fillEqually
+        toneBar.spacing = 6
+        toneBar.isLayoutMarginsRelativeArrangement = true
+        toneBar.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        addSubview(toneBar)
+
+        let toneTitles = ["全部", "一声", "二声", "三声", "四声"]
+        for (idx, title) in toneTitles.enumerated() {
+            let btn = UIButton(type: .system)
+            btn.tag = idx
+            btn.setTitle(title, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: idx == 0 ? .semibold : .medium)
+            btn.layer.cornerRadius = 8
+            btn.addTarget(self, action: #selector(handleToneFilterTap(_:)), for: .touchUpInside)
+            toneButtons.append(btn)
+            toneBar.addArrangedSubview(btn)
+        }
+
+        toneDivider.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(toneDivider)
+
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
@@ -1287,7 +1644,13 @@ final class CandidateGridOverlayView: UIView,
             CandidateGridCell.self,
             forCellWithReuseIdentifier: CandidateGridCell.reuseID
         )
+        let gridLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleGridLongPress(_:)))
+        gridLongPress.minimumPressDuration = 0.45
+        collectionView.addGestureRecognizer(gridLongPress)
         addSubview(collectionView)
+
+        let toneHeight = toneBar.heightAnchor.constraint(equalToConstant: 34)
+        toneBarHeightConstraint = toneHeight
 
         NSLayoutConstraint.activate([
             topDivider.topAnchor.constraint(equalTo: topAnchor),
@@ -1295,7 +1658,17 @@ final class CandidateGridOverlayView: UIView,
             topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 0.5),
 
-            collectionView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            toneBar.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            toneBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toneBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            toneHeight,
+
+            toneDivider.topAnchor.constraint(equalTo: toneBar.bottomAnchor),
+            toneDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toneDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            toneDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            collectionView.topAnchor.constraint(equalTo: toneDivider.bottomAnchor),
             collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -1304,6 +1677,7 @@ final class CandidateGridOverlayView: UIView,
 
     func update(
         candidates: [ChimeCandidate],
+        tones: [UInt8] = [],
         totalCandidates: Int,
         highlightedIndex: Int = 0,
         resetScroll: Bool
@@ -1312,15 +1686,42 @@ final class CandidateGridOverlayView: UIView,
         highlightedEngineIndex = highlightedIndex
         loadedRawCount = candidates.count
         totalCandidateCount = max(totalCandidates, candidates.count)
+        if resetScroll {
+            activeToneFilter = 0
+        }
 
         // PM-24 Bar Exactness: exclude any `Completion` items while keeping exact global indices.
-        var filtered: [GridEntry] = []
-        filtered.reserveCapacity(candidates.count)
+        var parsed: [GridEntry] = []
+        parsed.reserveCapacity(candidates.count)
+        var anyTonePresent = false
         for (idx, candidate) in candidates.enumerated() {
             if candidate.kind.caseInsensitiveCompare("Completion") == .orderedSame {
                 continue
             }
-            filtered.append(GridEntry(engineIndex: idx, text: candidate.text))
+            let mask: UInt8 = idx < tones.count ? tones[idx] : 0
+            if mask != 0 { anyTonePresent = true }
+            parsed.append(GridEntry(engineIndex: idx, text: candidate.text, toneMask: mask))
+        }
+
+        allEntries = parsed
+        let showToneBar = anyTonePresent && parsed.count >= 6
+        toneBar.isHidden = !showToneBar
+        toneDivider.isHidden = !showToneBar
+        toneBarHeightConstraint?.constant = showToneBar ? 34 : 0
+        if !showToneBar {
+            activeToneFilter = 0
+        }
+        updateToneButtonStyles()
+        applyActiveToneFilter(resetScroll: resetScroll)
+    }
+
+    private func applyActiveToneFilter(resetScroll: Bool) {
+        let filtered: [GridEntry]
+        if activeToneFilter == 0 {
+            filtered = allEntries
+        } else {
+            let bit: UInt8 = 1 << (activeToneFilter - 1)
+            filtered = allEntries.filter { ($0.toneMask & bit) != 0 }
         }
 
         let isPureAppend = !resetScroll
@@ -1345,14 +1746,62 @@ final class CandidateGridOverlayView: UIView,
         }
     }
 
+    private func updateToneButtonStyles() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let activeBg = UIColor.systemBlue.withAlphaComponent(isDark ? 0.34 : 0.16)
+        let normalBg = isDark ? UIColor.white.withAlphaComponent(0.08) : UIColor.black.withAlphaComponent(0.05)
+        let fg: UIColor = isDark ? .white : .label
+        for btn in toneButtons {
+            let selected = UInt8(btn.tag) == activeToneFilter
+            btn.backgroundColor = selected ? activeBg : normalBg
+            btn.tintColor = selected ? .systemBlue : fg
+            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: selected ? .semibold : .medium)
+        }
+    }
+
+    @objc private func handleToneFilterTap(_ sender: UIButton) {
+        let chosen = UInt8(max(0, min(4, sender.tag)))
+        UIDevice.current.playInputClick()
+        if hapticsEnabled {
+            impactGenerator.impactOccurred(intensity: 0.30)
+            impactGenerator.prepare()
+        }
+        activeToneFilter = chosen
+        updateToneButtonStyles()
+        applyActiveToneFilter(resetScroll: true)
+        if chosen != 0 && loadedRawCount < totalCandidateCount && !isRequestingMore {
+            isRequestingMore = true
+            onRequestMoreCandidates?()
+        }
+    }
+
+    @objc private func handleGridLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began else { return }
+        let pt = recognizer.location(in: collectionView)
+        guard let indexPath = collectionView.indexPathForItem(at: pt),
+              indexPath.item >= 0,
+              indexPath.item < entries.count
+        else { return }
+        let entry = entries[indexPath.item]
+        UIDevice.current.playInputClick()
+        if hapticsEnabled {
+            impactGenerator.impactOccurred(intensity: 0.44)
+            impactGenerator.prepare()
+        }
+        onLongPressCandidate?(entry.engineIndex, entry.text)
+    }
+
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         backgroundColor = isDark
             ? UIColor(white: 0.14, alpha: 0.96)
             : UIColor(red: 0.87, green: 0.89, blue: 0.92, alpha: 0.96)
-        topDivider.backgroundColor = isDark
+        let divColor = isDark
             ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.black.withAlphaComponent(0.12)
+        topDivider.backgroundColor = divColor
+        toneDivider.backgroundColor = divColor
+        updateToneButtonStyles()
         collectionView.reloadData()
     }
 

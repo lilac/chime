@@ -7,6 +7,7 @@ public enum ChimeAppGroup {
     public static let voiceReadyNotificationName = "group.app.tyrchen.chime.voiceReady"
     public static let settingsChangedNotificationName = "group.app.tyrchen.chime.settingsChanged"
     public static let habitsSyncedNotificationName = "group.app.tyrchen.chime.habitsSynced"
+    public static let habitsDirtyNotificationName = "group.app.tyrchen.chime.habitsDirty"
     public static let voiceBgStartNotificationName = "group.app.tyrchen.chime.voiceBgStart"
     public static let voiceBgStopNotificationName = "group.app.tyrchen.chime.voiceBgStop"
     public static let voiceBgCancelNotificationName = "group.app.tyrchen.chime.voiceBgCancel"
@@ -124,6 +125,23 @@ public enum ChimeVoiceEngineMode: String, CaseIterable, Codable, Sendable, Ident
     }
 }
 
+/// One-handed portrait keyboard dock alignment for large iPhones.
+public enum ChimeOneHandedMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case off
+    case left
+    case right
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "关闭（全宽）"
+        case .left: return "靠左单手"
+        case .right: return "靠右单手"
+        }
+    }
+}
+
 /// Shared keyboard & voice preferences synchronized via App Group `UserDefaults`.
 public struct ChimeSharedSettings: Codable, Equatable, Sendable {
     public var schemaVersion: Int = 2
@@ -147,6 +165,10 @@ public struct ChimeSharedSettings: Codable, Equatable, Sendable {
     public var kaomojiSuggestions: Bool = false
     public var hapticsEnabled: Bool = true
     public var swipeUpNumbers: Bool = true
+    public var swipeUpSymbols: Bool = true
+    public var autoPairBrackets: Bool = true
+    public var oneHandedMode: ChimeOneHandedMode = .off
+    public var clipboardQuickPaste: Bool = true
     public var voiceEnabled: Bool = true
     public var voiceEngineMode: ChimeVoiceEngineMode = .appleOnDevice
     public var voiceOutputStyle: String = "light_clean"
@@ -160,7 +182,8 @@ public struct ChimeSharedSettings: Codable, Equatable, Sendable {
         case fuzzyZzh, fuzzyCch, fuzzySsh, fuzzyNl, fuzzyFh, fuzzyRl
         case fuzzyAnAng, fuzzyEnEng, fuzzyInIng, fuzzyIanIang, fuzzyUanUang
         case panguSpacing, chinesePunctuation, emojiSuggestions, kaomojiSuggestions
-        case hapticsEnabled, swipeUpNumbers, voiceEnabled, voiceEngineMode, voiceOutputStyle
+        case hapticsEnabled, swipeUpNumbers, swipeUpSymbols, autoPairBrackets, oneHandedMode, clipboardQuickPaste
+        case voiceEnabled, voiceEngineMode, voiceOutputStyle
     }
 
     public init(from decoder: Decoder) throws {
@@ -173,6 +196,10 @@ public struct ChimeSharedSettings: Codable, Equatable, Sendable {
         self.kaomojiSuggestions = (try? c.decode(Bool.self, forKey: .kaomojiSuggestions)) ?? false
         self.hapticsEnabled = (try? c.decode(Bool.self, forKey: .hapticsEnabled)) ?? true
         self.swipeUpNumbers = (try? c.decode(Bool.self, forKey: .swipeUpNumbers)) ?? true
+        self.swipeUpSymbols = (try? c.decode(Bool.self, forKey: .swipeUpSymbols)) ?? true
+        self.autoPairBrackets = (try? c.decode(Bool.self, forKey: .autoPairBrackets)) ?? true
+        self.oneHandedMode = (try? c.decode(ChimeOneHandedMode.self, forKey: .oneHandedMode)) ?? .off
+        self.clipboardQuickPaste = (try? c.decode(Bool.self, forKey: .clipboardQuickPaste)) ?? true
         self.voiceOutputStyle = (try? c.decode(String.self, forKey: .voiceOutputStyle)) ?? "light_clean"
         self.voiceEngineMode = (try? c.decode(ChimeVoiceEngineMode.self, forKey: .voiceEngineMode)) ?? .appleOnDevice
 

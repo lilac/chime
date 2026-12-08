@@ -41,6 +41,14 @@ struct SettingsView: View {
                     }
 
                     Toggle("顶排上滑输入数字（q–p → 1–0）", isOn: $settings.swipeUpNumbers)
+                    Toggle("中下排上滑输入高频符号（含分词符 '）", isOn: $settings.swipeUpSymbols)
+                    Toggle("括号与引号成对补全并光标居中", isOn: $settings.autoPairBrackets)
+                    Picker("单手键盘模式", selection: $settings.oneHandedMode) {
+                        ForEach(ChimeOneHandedMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    Toggle("空闲栏剪贴板快捷粘贴", isOn: $settings.clipboardQuickPaste)
                     Toggle("中英自动空格", isOn: $settings.panguSpacing)
                     Toggle("中文智能标点（，。）", isOn: $settings.chinesePunctuation)
                     Toggle("按键轻度触感", isOn: $settings.hapticsEnabled)

@@ -615,6 +615,56 @@ pub unsafe extern "C" fn chime_candidates_slice(
     }
 }
 
+/// Demotes or removes a learned candidate at `global_index` and returns a refreshed JSON
+/// `EngineResponse` snapshot.
+///
+/// # Safety
+///
+/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_demote_candidate_global(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    global_index: usize,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.demote_candidate_global(
+                session_id,
+                global_index,
+                current_epoch_secs(),
+            ))
+        })
+    }
+}
+
+/// Replaces the session's raw composing buffer (e.g. inserting `'` syllable splits or truncating
+/// back to an earlier syllable) and returns a refreshed JSON `EngineResponse` snapshot.
+///
+/// # Safety
+///
+/// `engine` must be valid and `raw_utf8` must be null or a valid NUL-terminated UTF-8 string.
+/// Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_edit_preedit_raw(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    raw_utf8: *const c_char,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            let raw = if raw_utf8.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(raw_utf8).to_string_lossy()
+            };
+            encode_json(&eng.edit_preedit_raw(session_id, &raw, current_epoch_secs()))
+        })
+    }
+}
+
 /// Polls completed asynchronous Stage-2 neural reranks. Returns null if no update is ready,
 /// or a JSON `EngineResponse` string if `session_id`'s candidates were updated.
 ///

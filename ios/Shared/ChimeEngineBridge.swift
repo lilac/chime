@@ -30,6 +30,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
     public let pageIndex: Int
     public let totalPages: Int
     public let totalCandidates: Int
+    public let candidateTones: [UInt8]
     public let inlineEnglishMode: Bool
     public let chinesePunctuation: Bool
     public let gridExpanded: Bool
@@ -47,6 +48,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         case pageIndex = "page_index"
         case totalPages = "total_pages"
         case totalCandidates = "total_candidates"
+        case candidateTones = "candidate_tones"
         case inlineEnglishMode = "inline_english_mode"
         case chinesePunctuation = "chinese_punctuation"
         case gridExpanded = "grid_expanded"
@@ -65,6 +67,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         pageIndex: Int,
         totalPages: Int,
         totalCandidates: Int? = nil,
+        candidateTones: [UInt8] = [],
         inlineEnglishMode: Bool,
         chinesePunctuation: Bool,
         gridExpanded: Bool,
@@ -81,6 +84,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         self.pageIndex = pageIndex
         self.totalPages = totalPages
         self.totalCandidates = totalCandidates ?? candidates.count
+        self.candidateTones = candidateTones
         self.inlineEnglishMode = inlineEnglishMode
         self.chinesePunctuation = chinesePunctuation
         self.gridExpanded = gridExpanded
@@ -100,6 +104,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         pageIndex = try c.decode(Int.self, forKey: .pageIndex)
         totalPages = try c.decode(Int.self, forKey: .totalPages)
         totalCandidates = try c.decodeIfPresent(Int.self, forKey: .totalCandidates) ?? candidates.count
+        candidateTones = try c.decodeIfPresent([UInt8].self, forKey: .candidateTones) ?? []
         inlineEnglishMode = try c.decode(Bool.self, forKey: .inlineEnglishMode)
         chinesePunctuation = try c.decode(Bool.self, forKey: .chinesePunctuation)
         gridExpanded = try c.decode(Bool.self, forKey: .gridExpanded)
@@ -134,14 +139,36 @@ public struct ChimeCandidateSlice: Codable, Equatable, Sendable {
     public let offset: Int
     public let totalCandidates: Int
     public let candidates: [ChimeCandidate]
+    public let candidateTones: [UInt8]
 
     enum CodingKeys: String, CodingKey {
         case offset
         case totalCandidates = "total_candidates"
         case candidates
+        case candidateTones = "candidate_tones"
     }
 
-    public static let empty = ChimeCandidateSlice(offset: 0, totalCandidates: 0, candidates: [])
+    public init(
+        offset: Int,
+        totalCandidates: Int,
+        candidates: [ChimeCandidate],
+        candidateTones: [UInt8] = []
+    ) {
+        self.offset = offset
+        self.totalCandidates = totalCandidates
+        self.candidates = candidates
+        self.candidateTones = candidateTones
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        offset = try c.decode(Int.self, forKey: .offset)
+        totalCandidates = try c.decode(Int.self, forKey: .totalCandidates)
+        candidates = try c.decode([ChimeCandidate].self, forKey: .candidates)
+        candidateTones = try c.decodeIfPresent([UInt8].self, forKey: .candidateTones) ?? []
+    }
+
+    public static let empty = ChimeCandidateSlice(offset: 0, totalCandidates: 0, candidates: [], candidateTones: [])
 }
 
 /// Single 2D touchscreen neighbor key alternative passed to `chime_engine_key_with_neighbors_json`.
@@ -363,6 +390,21 @@ public final class ChimeEngineBridge {
     public func selectCandidateGlobal(at globalIndex: Int) -> ChimeEngineResponse {
         guard let engine, sessionID != 0, globalIndex >= 0 else { return .empty }
         return decodeResponse(chime_select_candidate_global(engine, sessionID, globalIndex))
+    }
+
+    /// Demotes or removes a learned candidate at `globalIndex` (long-press delete/demote on mobile).
+    public func demoteCandidateGlobal(at globalIndex: Int) -> ChimeEngineResponse {
+        guard let engine, sessionID != 0, globalIndex >= 0 else { return .empty }
+        return decodeResponse(chime_demote_candidate_global(engine, sessionID, globalIndex))
+    }
+
+    /// Replaces the session's raw composing buffer (e.g., inserting `'` syllable splits or truncating
+    /// back to an earlier syllable) and returns the freshly decoded candidates.
+    public func editPreeditRaw(_ raw: String) -> ChimeEngineResponse {
+        guard let engine, sessionID != 0 else { return .empty }
+        return raw.withCString { ptr in
+            decodeResponse(chime_edit_preedit_raw(engine, sessionID, ptr))
+        }
     }
 
     /// Lazily fetches `offset..<offset+limit` from the active session's ranked candidates without

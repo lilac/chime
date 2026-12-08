@@ -19,14 +19,18 @@ final class KeyboardViewController: UIInputViewController {
     /// Continuous lazily-loaded candidate list for the active composition (backing both horizontal
     /// strip scrolling and the expanded vertical `UICollectionView` grid).
     private var loadedCandidates: [ChimeCandidate] = []
+    private var loadedCandidateTones: [UInt8] = []
     private var totalCandidateCount: Int = 0
     private var isGridExpanded: Bool = false
+    private var isEmojiPickerVisible: Bool = false
 
     private let candidateBar = CandidateBarView()
     private let qwertyView = QwertyKeyboardView()
     private let gridOverlay = CandidateGridOverlayView()
+    private let emojiOverlay = EmojiPickerOverlayView()
     private let inlineVoiceOverlay = InlineVoiceOverlayView()
     private var heightConstraint: NSLayoutConstraint?
+    private var candidateBarHeightConstraint: NSLayoutConstraint?
 
     private var voiceReadyObserver: ChimeDarwinNotifier?
     private var voiceBgStateObserver: ChimeDarwinNotifier?
@@ -34,6 +38,12 @@ final class KeyboardViewController: UIInputViewController {
     private var habitsSyncedObserver: ChimeDarwinNotifier?
     private var lastSyncedContext: String = ""
     private var lastReturnKeyType: UIReturnKeyType?
+    private var lastKeyboardType: UIKeyboardType?
+    private var undoDeletedText: String?
+    private var undoExpiryWork: DispatchWorkItem?
+    private var clipboardHintTitle: String?
+    private var lastObservedPasteboardChangeCount: Int = -1
+    private var habitsDirtyThisSession: Bool = false
     private var microRerankGen: UInt64 = 0
     private var microRerankWork: DispatchWorkItem?
     private var microRerankedEngineIndices: [Int]?
@@ -71,7 +81,24 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.needsGlobeKey = needsInputModeSwitchKey
         syncSurroundingContext()
         updateReturnKeyAppearance()
+        adaptToKeyboardTypeIfNeeded()
+        updateAutoCapitalizationIfNeeded()
+        refreshClipboardHintIfNeeded()
         refreshUI()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Adapt total keyboard height dynamically for landscape vs portrait iPhone.
+        let isLandscape = view.bounds.width > 500
+        let targetTotal: CGFloat = isLandscape ? 210 : 266
+        let targetBar: CGFloat = isLandscape ? 44 : 48
+        if heightConstraint?.constant != targetTotal {
+            heightConstraint?.constant = targetTotal
+        }
+        if candidateBarHeightConstraint?.constant != targetBar {
+            candidateBarHeightConstraint?.constant = targetBar
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -92,28 +119,42 @@ final class KeyboardViewController: UIInputViewController {
         voiceDecodingWatchdog = nil
         qwertyView.flushTouchCalibrationIfNeeded()
         flushMarkedPreeditIfNeeded()
+        if habitsDirtyThisSession {
+            habitsDirtyThisSession = false
+            ChimeDarwinNotifier.post(ChimeAppGroup.habitsDirtyNotificationName)
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         updateReturnKeyAppearance()
+        adaptToKeyboardTypeIfNeeded()
         if isSecureTextField {
             cancelPendingMicroRerank()
             engineBridge?.resetSession()
             lastResponse = .empty
+            loadedCandidates = []
+            loadedCandidateTones = []
+            totalCandidateCount = 0
             lastSyncedContext = ""
             postCommitPunctuations = []
+            clearUndoBanner()
+            clipboardHintTitle = nil
             lastIdleSpaceEligibleForDoubleTap = false
             hadBackspaceDuringComposition = false
             qwertyView.discardPendingTouchSamples()
             qwertyView.validNextKeyMask = 0
             isGridExpanded = false
             gridOverlay.isHidden = true
+            isEmojiPickerVisible = false
+            emojiOverlay.isHidden = true
             refreshUI()
         } else if lastResponse.preeditText.isEmpty {
             // Only query host app surrounding context over XPC when idle, avoiding per-keystroke
             // cross-process round-trips during active Pinyin composition.
             syncSurroundingContext()
+            updateAutoCapitalizationIfNeeded()
+            refreshClipboardHintIfNeeded()
             refreshUI()
         }
     }
@@ -151,19 +192,25 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.translatesAutoresizingMaskIntoConstraints = false
         gridOverlay.translatesAutoresizingMaskIntoConstraints = false
         gridOverlay.isHidden = true
+        emojiOverlay.translatesAutoresizingMaskIntoConstraints = false
+        emojiOverlay.isHidden = true
         inlineVoiceOverlay.translatesAutoresizingMaskIntoConstraints = false
         inlineVoiceOverlay.isHidden = true
 
         root.addSubview(candidateBar)
         root.addSubview(qwertyView)
         root.addSubview(gridOverlay)
+        root.addSubview(emojiOverlay)
         root.addSubview(inlineVoiceOverlay)
+
+        let barHeight = candidateBar.heightAnchor.constraint(equalToConstant: 48)
+        candidateBarHeightConstraint = barHeight
 
         NSLayoutConstraint.activate([
             candidateBar.topAnchor.constraint(equalTo: root.topAnchor),
             candidateBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             candidateBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            candidateBar.heightAnchor.constraint(equalToConstant: 48),
+            barHeight,
 
             qwertyView.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
             qwertyView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -174,6 +221,11 @@ final class KeyboardViewController: UIInputViewController {
             gridOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             gridOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             gridOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            emojiOverlay.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
+            emojiOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            emojiOverlay.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            emojiOverlay.bottomAnchor.constraint(equalTo: root.bottomAnchor),
 
             inlineVoiceOverlay.topAnchor.constraint(equalTo: candidateBar.bottomAnchor),
             inlineVoiceOverlay.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -186,6 +238,9 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
         }
+        candidateBar.onConfirmDemoteCandidate = { [weak self] idx in
+            self?.demoteCandidate(at: idx)
+        }
         candidateBar.onRequestMoreCandidates = { [weak self] in
             self?.loadMoreCandidates(batchSize: 120, updateUI: true, lockBar: true)
         }
@@ -194,6 +249,18 @@ final class KeyboardViewController: UIInputViewController {
         }
         candidateBar.onInsertQuickPunctuation = { [weak self] mark in
             self?.handleQuickPunctuationTap(mark)
+        }
+        candidateBar.onUndoDelete = { [weak self] in
+            self?.handleUndoDelete()
+        }
+        candidateBar.onPasteClipboard = { [weak self] in
+            self?.handlePasteClipboard()
+        }
+        candidateBar.onToggleEmojiPicker = { [weak self] in
+            self?.setEmojiPickerVisible(!(self?.isEmojiPickerVisible ?? false))
+        }
+        candidateBar.onEditPreeditRaw = { [weak self] newRaw in
+            self?.handleEditPreeditRaw(newRaw)
         }
         candidateBar.onToggleExpandGrid = { [weak self] in
             self?.toggleCandidateGrid()
@@ -214,8 +281,21 @@ final class KeyboardViewController: UIInputViewController {
         gridOverlay.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
         }
+        gridOverlay.onLongPressCandidate = { [weak self] idx, text in
+            self?.candidateBar.showDemoteConfirmation(engineIndex: idx, text: text)
+        }
         gridOverlay.onRequestMoreCandidates = { [weak self] in
             self?.loadMoreCandidates(batchSize: 120, updateUI: true, lockBar: true)
+        }
+
+        emojiOverlay.onSelectEmoji = { [weak self] emoji in
+            self?.handleEmojiInsert(emoji)
+        }
+        emojiOverlay.onBackspaceTap = { [weak self] in
+            self?.handleBackspaceTap(deleteWord: false)
+        }
+        emojiOverlay.onClose = { [weak self] in
+            self?.setEmojiPickerVisible(false)
         }
 
         inlineVoiceOverlay.onStopAndTranscribe = { [weak self] in
@@ -254,6 +334,9 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.onBackspaceTap = { [weak self] deleteWord in
             self?.handleBackspaceTap(deleteWord: deleteWord)
         }
+        qwertyView.onBackspaceSwipeLeftClear = { [weak self] in
+            self?.handleBackspaceSwipeLeftClear()
+        }
         qwertyView.onGlobeTap = { [weak self] in
             self?.advanceToNextInputMode()
         }
@@ -264,6 +347,11 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.flushMarkedPreeditIfNeeded()
             self.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        }
+        qwertyView.onOneHandedModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.settings.oneHandedMode = mode
+            self.settings.save()
         }
     }
 
@@ -299,11 +387,17 @@ final class KeyboardViewController: UIInputViewController {
 
     private func applyCurrentSettings() {
         candidateBar.hapticsEnabled = settings.hapticsEnabled
+        emojiOverlay.hapticsEnabled = settings.hapticsEnabled
         qwertyView.hapticsEnabled = settings.hapticsEnabled
         qwertyView.isChinesePunctuation = settings.chinesePunctuation
         qwertyView.shuangpinScheme = settings.scheme
         qwertyView.swipeUpNumbersEnabled = settings.swipeUpNumbers
+        qwertyView.swipeUpSymbolsEnabled = settings.swipeUpSymbols
+        qwertyView.oneHandedMode = settings.oneHandedMode
         qwertyView.reloadTouchCalibration()
+        if !settings.clipboardQuickPaste {
+            clipboardHintTitle = nil
+        }
         if lastAppliedSettings != settings {
             lastAppliedSettings = settings
             engineBridge?.applySharedSettings(settings)
@@ -350,7 +444,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleLetterTap(ascii: UInt8, shifted: Bool, neighbors: [ChimeTouchNeighbor]) {
         postCommitPunctuations = []
+        clearUndoBanner()
         lastIdleSpaceEligibleForDoubleTap = false
+        if isEmojiPickerVisible {
+            setEmojiPickerVisible(false)
+        }
         if isSecureTextField {
             let scalar = UnicodeScalar(ascii)
             textDocumentProxy.insertText(String(scalar))
@@ -369,6 +467,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handleQuickPunctuationTap(_ mark: String) {
         postCommitPunctuations = []
+        clearUndoBanner()
         lastIdleSpaceEligibleForDoubleTap = false
         if isSecureTextField {
             textDocumentProxy.insertText(mark)
@@ -378,21 +477,50 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(mark)
         lastSyncedContext = String((lastSyncedContext + mark).suffix(64))
         engineBridge?.syncContext(lastSyncedContext)
+        updateAutoCapitalizationIfNeeded()
         refreshUI()
     }
 
+    private static let autoPairClosingMap: [String: String] = [
+        "（": "）",
+        "「": "」",
+        "《": "》",
+        "【": "】",
+        "“": "”",
+        "(": ")",
+        "[": "]",
+        "{": "}",
+    ]
+
     private func handleSymbolTap(_ text: String) {
         postCommitPunctuations = []
+        clearUndoBanner()
         lastIdleSpaceEligibleForDoubleTap = false
+        if isEmojiPickerVisible {
+            setEmojiPickerVisible(false)
+        }
         if isSecureTextField {
             textDocumentProxy.insertText(text)
             return
         }
-        // Single ASCII punctuation routes through engine for smart punctuation & preedit auto-commit.
+        // Auto-pair opening brackets & quotes and place cursor cleanly inside the pair.
+        if settings.autoPairBrackets, let closing = Self.autoPairClosingMap[text] {
+            flushMarkedPreeditIfNeeded()
+            let paired = text + closing
+            textDocumentProxy.insertText(paired)
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -closing.count)
+            lastSyncedContext = String((lastSyncedContext + text).suffix(64))
+            engineBridge?.syncContext(lastSyncedContext)
+            refreshUI()
+            return
+        }
+        // Single ASCII punctuation routes through engine for smart punctuation & preedit auto-commit
+        // (including `'` for syllable splitting like `xi'an`).
         if text.utf8.count == 1, let byte = text.utf8.first, let bridge = engineBridge {
             // If CoreML reranked the visible #1 candidate, commit THAT exact displayed candidate
-            // first so Rust never falls back to its pre-rerank #0!
-            if !lastResponse.preeditText.isEmpty,
+            // first so Rust never falls back to its pre-rerank #0 (except `'` which splits preedit!).
+            if byte != 0x27,
+               !lastResponse.preeditText.isEmpty,
                let map = microRerankedEngineIndices,
                let displayedTopEngineIdx = map.first
             {
@@ -407,6 +535,7 @@ final class KeyboardViewController: UIInputViewController {
         flushMarkedPreeditIfNeeded()
         textDocumentProxy.insertText(text)
         syncSurroundingContext()
+        updateAutoCapitalizationIfNeeded()
         refreshUI()
     }
 
@@ -546,6 +675,226 @@ final class KeyboardViewController: UIInputViewController {
         let resp = bridge.toggleEnglishMode()
         setGridExpanded(false)
         applyEngineResponse(resp, fallbackInsert: nil)
+        updateAutoCapitalizationIfNeeded()
+    }
+
+    private func demoteCandidate(at index: Int) {
+        guard let bridge = engineBridge else { return }
+        let engineIndex: Int
+        if let map = microRerankedEngineIndices, index >= 0, index < map.count {
+            engineIndex = map[index]
+        } else {
+            engineIndex = index
+        }
+        cancelPendingMicroRerank()
+        userLockedCandidateBar = true
+        habitsDirtyThisSession = true
+        let resp = bridge.demoteCandidateGlobal(at: engineIndex)
+        applyEngineResponse(resp, fallbackInsert: nil)
+        if !resp.toastOverride.isEmpty {
+            candidateBar.showTransientHint(resp.toastOverride)
+        }
+    }
+
+    private func handleEditPreeditRaw(_ newRaw: String) {
+        guard let bridge = engineBridge else { return }
+        cancelPendingMicroRerank()
+        userLockedCandidateBar = true
+        let resp = bridge.editPreeditRaw(newRaw)
+        applyEngineResponse(resp, fallbackInsert: nil)
+    }
+
+    private func handleBackspaceSwipeLeftClear() {
+        postCommitPunctuations = []
+        lastIdleSpaceEligibleForDoubleTap = false
+        // If actively composing Pinyin, clear the whole preedit buffer cleanly without touching
+        // already-committed document text.
+        if !lastResponse.preeditText.isEmpty, let bridge = engineBridge {
+            cancelPendingMicroRerank()
+            bridge.resetSession()
+            lastResponse = .empty
+            loadedCandidates = []
+            loadedCandidateTones = []
+            totalCandidateCount = 0
+            setGridExpanded(false)
+            qwertyView.validNextKeyMask = 0
+            refreshUI()
+            return
+        }
+        guard !isSecureTextField else { return }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        guard !before.isEmpty else { return }
+        let clauseDelimiters: Set<Character> = ["。", "？", "！", "，", "；", "\n", ".", "?", "!"]
+        var charsToDelete: [Character] = []
+        for ch in before.reversed() {
+            if !charsToDelete.isEmpty && clauseDelimiters.contains(ch) {
+                break
+            }
+            charsToDelete.append(ch)
+            if charsToDelete.count >= 24 {
+                break
+            }
+        }
+        guard !charsToDelete.isEmpty else { return }
+        let deleted = String(charsToDelete.reversed())
+        for _ in 0..<charsToDelete.count {
+            textDocumentProxy.deleteBackward()
+        }
+        engineBridge?.resetSession()
+        undoDeletedText = deleted
+        undoExpiryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.clearUndoBanner()
+        }
+        undoExpiryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
+        syncSurroundingContext()
+        refreshUI()
+    }
+
+    private func handleUndoDelete() {
+        guard let text = undoDeletedText, !text.isEmpty else {
+            clearUndoBanner()
+            return
+        }
+        clearUndoBanner()
+        textDocumentProxy.insertText(text)
+        lastSyncedContext = String((lastSyncedContext + text).suffix(64))
+        engineBridge?.syncContext(lastSyncedContext)
+        refreshUI()
+    }
+
+    private func clearUndoBanner() {
+        undoExpiryWork?.cancel()
+        undoExpiryWork = nil
+        if undoDeletedText != nil {
+            undoDeletedText = nil
+            refreshUI()
+        }
+    }
+
+    private func setEmojiPickerVisible(_ visible: Bool) {
+        let target = visible && !isSecureTextField
+        guard isEmojiPickerVisible != target else { return }
+        if target {
+            flushMarkedPreeditIfNeeded()
+            setGridExpanded(false)
+        }
+        isEmojiPickerVisible = target
+        emojiOverlay.isHidden = !target
+        refreshUI()
+    }
+
+    private func handleEmojiInsert(_ emoji: String) {
+        clearUndoBanner()
+        textDocumentProxy.insertText(emoji)
+        lastSyncedContext = String((lastSyncedContext + emoji).suffix(64))
+        engineBridge?.syncContext(lastSyncedContext)
+    }
+
+    /// Adapts keyboard mode & quick-punct key to the host field's `keyboardType` (`.URL`,
+    /// `.emailAddress`, `.numberPad`, `.decimalPad`, `.phonePad`, `.asciiCapable`).
+    private func adaptToKeyboardTypeIfNeeded() {
+        let kt = textDocumentProxy.keyboardType ?? .default
+        guard kt != lastKeyboardType else { return }
+        lastKeyboardType = kt
+        qwertyView.activeKeyboardType = kt
+        switch kt {
+        case .numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad:
+            qwertyView.switchToPage(.numbers)
+        case .URL, .emailAddress, .asciiCapable:
+            qwertyView.switchToPage(.letters)
+            if !lastResponse.inlineEnglishMode, let bridge = engineBridge {
+                let resp = bridge.toggleEnglishMode()
+                applyEngineResponse(resp, fallbackInsert: nil)
+            }
+        default:
+            qwertyView.switchToPage(.letters)
+        }
+    }
+
+    /// Follows `autocapitalizationType` in English mode so sentence starts auto-capitalize like
+    /// Apple's native iOS keyboard.
+    private func updateAutoCapitalizationIfNeeded() {
+        guard lastResponse.inlineEnglishMode, !isSecureTextField else {
+            return
+        }
+        let mode = textDocumentProxy.autocapitalizationType ?? .sentences
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        switch mode {
+        case .none:
+            qwertyView.applyAutoShift(false)
+        case .allCharacters:
+            qwertyView.applyAutoShift(true)
+        case .words:
+            let should = before.isEmpty || before.last?.isWhitespace == true || before.last?.isNewline == true
+            qwertyView.applyAutoShift(should)
+        case .sentences:
+            let trimmedRight = before.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            let hasTrailingSpace = before.hasSuffix(" ")
+            let endsSentence = trimmedRight.isEmpty
+                || before.hasSuffix("\n")
+                || (hasTrailingSpace && (trimmedRight.hasSuffix(".") || trimmedRight.hasSuffix("?") || trimmedRight.hasSuffix("!")))
+            qwertyView.applyAutoShift(endsSentence)
+        @unknown default:
+            qwertyView.applyAutoShift(false)
+        }
+    }
+
+    /// Uses Apple's zero-banner iOS 16+ `UIPasteboard.detectPatterns` to offer a 1-tap quick-paste
+    /// pill in the idle bar WITHOUT triggering the system paste-permission toast until tapped.
+    private func refreshClipboardHintIfNeeded() {
+        guard hasFullAccess, settings.clipboardQuickPaste, !isSecureTextField else {
+            if clipboardHintTitle != nil {
+                clipboardHintTitle = nil
+            }
+            return
+        }
+        let pasteboard = UIPasteboard.general
+        let currentCount = pasteboard.changeCount
+        guard currentCount != lastObservedPasteboardChangeCount else { return }
+        lastObservedPasteboardChangeCount = currentCount
+        guard pasteboard.hasStrings else {
+            clipboardHintTitle = nil
+            return
+        }
+        let patterns: Set<UIPasteboard.DetectionPattern> = [
+            .probableWebURL,
+            .number,
+            .probableWebSearch,
+        ]
+        pasteboard.detectPatterns(for: patterns) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.settings.clipboardQuickPaste, !self.isSecureTextField else { return }
+                switch result {
+                case .success(let matched):
+                    if matched.contains(.probableWebURL) {
+                        self.clipboardHintTitle = "粘贴链接"
+                    } else if matched.contains(.number) {
+                        self.clipboardHintTitle = "粘贴数字"
+                    } else if !matched.isEmpty {
+                        self.clipboardHintTitle = "粘贴剪贴板"
+                    } else {
+                        self.clipboardHintTitle = nil
+                    }
+                    self.refreshUI()
+                case .failure:
+                    break
+                }
+            }
+        }
+    }
+
+    private func handlePasteClipboard() {
+        guard hasFullAccess, !isSecureTextField else { return }
+        clipboardHintTitle = nil
+        if let str = UIPasteboard.general.string, !str.isEmpty {
+            flushMarkedPreeditIfNeeded()
+            textDocumentProxy.insertText(str)
+            lastSyncedContext = String((lastSyncedContext + str).suffix(64))
+            engineBridge?.syncContext(lastSyncedContext)
+        }
+        refreshUI()
     }
 
     private func togglePunctuation() {
@@ -572,6 +921,7 @@ final class KeyboardViewController: UIInputViewController {
             gridOverlay.hapticsEnabled = settings.hapticsEnabled
             gridOverlay.update(
                 candidates: loadedCandidates,
+                tones: loadedCandidateTones,
                 totalCandidates: totalCandidateCount,
                 highlightedIndex: lastResponse.highlightedIndex,
                 resetScroll: true
@@ -601,11 +951,17 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         loadedCandidates.append(contentsOf: slice.candidates)
+        if slice.candidateTones.count == slice.candidates.count {
+            loadedCandidateTones.append(contentsOf: slice.candidateTones)
+        } else {
+            loadedCandidateTones.append(contentsOf: repeatElement(0, count: slice.candidates.count))
+        }
         totalCandidateCount = max(slice.totalCandidates, loadedCandidates.count)
         guard updateUI else { return }
         if isGridExpanded {
             gridOverlay.update(
                 candidates: loadedCandidates,
+                tones: loadedCandidateTones,
                 totalCandidates: totalCandidateCount,
                 highlightedIndex: lastResponse.highlightedIndex,
                 resetScroll: false
@@ -622,6 +978,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if !resp.committedText.isEmpty {
             textDocumentProxy.insertText(resp.committedText)
+            habitsDirtyThisSession = true
             if !hadBackspaceDuringComposition && resp.replacePrevChars == 0 && !isSecureTextField {
                 qwertyView.recordCleanCommitTouchSamples()
             } else {
@@ -651,6 +1008,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         lastResponse = resp
         loadedCandidates = resp.candidates
+        loadedCandidateTones = resp.candidateTones.count == resp.candidates.count
+            ? resp.candidateTones
+            : Array(repeating: 0, count: resp.candidates.count)
         totalCandidateCount = max(resp.totalCandidates, resp.candidates.count)
         if !loadedCandidates.isEmpty {
             // Preload 36 candidates (~5 iPhone screen widths) up-front so immediate fast flicks
@@ -667,10 +1027,14 @@ final class KeyboardViewController: UIInputViewController {
             ensureLoadedCandidates(atLeast: 120, lockBar: true)
             gridOverlay.update(
                 candidates: loadedCandidates,
+                tones: loadedCandidateTones,
                 totalCandidates: totalCandidateCount,
                 highlightedIndex: resp.highlightedIndex,
                 resetScroll: true
             )
+        }
+        if resp.preeditText.isEmpty {
+            updateAutoCapitalizationIfNeeded()
         }
         refreshUI()
         scheduleMicroRerankIfEligible(for: resp)
@@ -752,6 +1116,9 @@ final class KeyboardViewController: UIInputViewController {
 
                 self.lastResponse = guided
                 self.loadedCandidates = guided.candidates
+                self.loadedCandidateTones = guided.candidateTones.count == guided.candidates.count
+                    ? guided.candidateTones
+                    : Array(repeating: 0, count: guided.candidates.count)
                 self.totalCandidateCount = max(guided.totalCandidates, guided.candidates.count)
                 if !self.loadedCandidates.isEmpty {
                     self.ensureLoadedCandidates(atLeast: 36, lockBar: false)
@@ -801,12 +1168,17 @@ final class KeyboardViewController: UIInputViewController {
                 var indexMap: [Int] = []
                 indexMap.reserveCapacity(snapshotCandidates.count)
 
+                var newTones: [UInt8] = []
+                newTones.reserveCapacity(snapshotCandidates.count)
+                let srcTones = resp.candidateTones
                 for origIdx in finalPrefix {
                     newCandidates.append(snapshotCandidates[origIdx])
+                    newTones.append(origIdx < srcTones.count ? srcTones[origIdx] : 0)
                     indexMap.append(origIdx)
                 }
                 for tailIdx in topK..<snapshotCandidates.count {
                     newCandidates.append(snapshotCandidates[tailIdx])
+                    newTones.append(tailIdx < srcTones.count ? srcTones[tailIdx] : 0)
                     indexMap.append(tailIdx)
                 }
 
@@ -819,6 +1191,7 @@ final class KeyboardViewController: UIInputViewController {
                     pageIndex: resp.pageIndex,
                     totalPages: resp.totalPages,
                     totalCandidates: resp.totalCandidates,
+                    candidateTones: newTones,
                     inlineEnglishMode: resp.inlineEnglishMode,
                     chinesePunctuation: resp.chinesePunctuation,
                     gridExpanded: resp.gridExpanded,
@@ -831,6 +1204,11 @@ final class KeyboardViewController: UIInputViewController {
                     self.loadedCandidates.replaceSubrange(0..<newCandidates.count, with: newCandidates)
                 } else {
                     self.loadedCandidates = newCandidates
+                }
+                if self.loadedCandidateTones.count >= newTones.count {
+                    self.loadedCandidateTones.replaceSubrange(0..<newTones.count, with: newTones)
+                } else {
+                    self.loadedCandidateTones = newTones
                 }
                 self.totalCandidateCount = max(resp.totalCandidates, self.loadedCandidates.count)
                 self.microRerankedEngineIndices = indexMap
@@ -868,12 +1246,14 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.validNextKeyMask = 0
         lastResponse = .empty
         loadedCandidates = []
+        loadedCandidateTones = []
         totalCandidateCount = 0
         setGridExpanded(false)
     }
 
     private func refreshUI() {
         qwertyView.isEnglishMode = lastResponse.inlineEnglishMode
+        qwertyView.isComposingPreedit = !lastResponse.preeditText.isEmpty
         let hasGhost = !lastResponse.ghostText.isEmpty
             && lastResponse.preeditText.isEmpty
             && !isSecureTextField
@@ -886,7 +1266,10 @@ final class KeyboardViewController: UIInputViewController {
             isSecureEntry: isSecureTextField,
             isGridExpanded: isGridExpanded,
             hasFullAccess: hasFullAccess,
-            postCommitPunctuations: postCommitPunctuations
+            postCommitPunctuations: postCommitPunctuations,
+            isEmojiPickerVisible: isEmojiPickerVisible,
+            undoAvailable: undoDeletedText != nil,
+            clipboardHintTitle: clipboardHintTitle
         )
     }
 

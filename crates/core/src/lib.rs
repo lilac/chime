@@ -38,7 +38,7 @@ pub use chime_lexicon::{UserSyncImportReport, UserSyncSnapshot};
 pub use chime_neural::AsyncWakeCallback;
 #[cfg(feature = "neural-mlx")]
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
-use chime_phonetics::{ShuangpinScheme, format_segmented_preedit};
+use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -110,6 +110,11 @@ pub struct EngineResponse {
     /// Total number of ranked candidates available across all pages (`0` when not composing).
     #[serde(default)]
     pub total_candidates: usize,
+    /// Per-candidate 4-bit Mandarin tone mask for the candidate's leading CJK character
+    /// (`bit 0` = tone 1 .. `bit 3` = tone 4; `0` for non-CJK/neutral), aligned 1:1 with
+    /// `candidates`.
+    #[serde(default)]
+    pub candidate_tones: Vec<u8>,
     /// True when inline English pass-through mode is toggled on.
     pub inline_english_mode: bool,
     /// True when Chinese full-width smart punctuation (`。，`) is active (`false` = ASCII `.,`).
@@ -145,6 +150,10 @@ pub struct CandidateSliceResponse {
     pub total_candidates: usize,
     /// Ranked candidate slice covering `offset..offset + candidates.len()`.
     pub candidates: Vec<Candidate>,
+    /// Per-candidate 4-bit Mandarin tone mask (`bit 0` = tone 1 .. `bit 3` = tone 4; `0` for
+    /// non-CJK/neutral), aligned 1:1 with `candidates`.
+    #[serde(default)]
+    pub candidate_tones: Vec<u8>,
 }
 
 /// Summary of a single mounted `.imepack` cartridge reported to the `macOS` Preferences window.
@@ -2130,14 +2139,114 @@ impl ChimeEngine {
                 offset: offset.min(total),
                 total_candidates: total,
                 candidates: Vec::new(),
+                candidate_tones: Vec::new(),
             };
         }
         let end = offset.saturating_add(limit).min(total);
+        let slice = sess.all_candidates[offset..end].to_vec();
+        let first_syl = Self::first_syllable_hint(&sess.raw_buffer, self.config.scheme);
+        let tones = Self::compute_candidate_tones(&slice, &first_syl);
         CandidateSliceResponse {
             offset,
             total_candidates: total,
-            candidates: sess.all_candidates[offset..end].to_vec(),
+            candidates: slice,
+            candidate_tones: tones,
         }
+    }
+
+    /// Demotes or purges the learned personal-dictionary entry corresponding to `global_index` in
+    /// the active composing session (long-press delete/demote on mobile) and recomputes candidates.
+    pub fn demote_candidate_global(
+        &mut self,
+        session_id: u64,
+        global_index: usize,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
+        let Some(idx) = self.touch_session(session_id) else {
+            return EngineResponse::default();
+        };
+        let Some(chosen) = self.sessions[idx].all_candidates.get(global_index).cloned() else {
+            return self.build_snapshot(idx, false, String::new());
+        };
+        let raw_buf = self.sessions[idx].raw_buffer.clone();
+        let consumed = chosen.consumed_bytes.min(raw_buf.len());
+        let reading_slice = if consumed > 0 && raw_buf.is_char_boundary(consumed) {
+            &raw_buf[..consumed]
+        } else {
+            raw_buf.as_str()
+        };
+        let normalized_reading: String = reading_slice
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let replacement_hint = self.sessions[idx]
+            .all_candidates
+            .iter()
+            .enumerate()
+            .find(|(i, c)| {
+                *i != global_index
+                    && c.text != chosen.text
+                    && !matches!(c.kind, MatchKind::Completion | MatchKind::Emoji)
+            })
+            .map(|(_, c)| c.text.clone());
+
+        if !normalized_reading.is_empty() && !chosen.text.is_empty() {
+            self.user_store
+                .demote_or_purge_misrecognition(&normalized_reading, &chosen.text);
+            if let Some(alt) = replacement_hint {
+                self.user_store
+                    .record_negative_feedback(&normalized_reading, &chosen.text, &alt);
+            }
+            self.sessions[idx].decode_cache.clear();
+        }
+        let mut resp = self.recompute_session(idx, now_epoch_secs);
+        resp.toast_override = format!("已降低「{}」权重", chosen.text);
+        resp
+    }
+
+    /// Replaces the active session's raw composing buffer (used for interactive syllable splitting
+    /// with `'` or truncating back to an earlier syllable on mobile) and recomputes candidates.
+    pub fn edit_preedit_raw(
+        &mut self,
+        session_id: u64,
+        new_raw: &str,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
+        let Some(idx) = self.touch_session(session_id) else {
+            return EngineResponse::default();
+        };
+        let cleaned: String = new_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '\'')
+            .collect();
+        self.sessions[idx].raw_buffer = cleaned;
+        self.sessions[idx].touch_hints.clear();
+        self.sessions[idx].decode_cache.clear();
+        self.recompute_session(idx, now_epoch_secs)
+    }
+
+    fn first_syllable_hint(raw_buffer: &str, scheme: ShuangpinScheme) -> String {
+        if raw_buffer.is_empty() {
+            return String::new();
+        }
+        let seg = format_segmented_preedit(raw_buffer, scheme);
+        seg.split([' ', '\''])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn compute_candidate_tones(candidates: &[Candidate], first_syllable: &str) -> Vec<u8> {
+        candidates
+            .iter()
+            .map(|c| {
+                c.text
+                    .chars()
+                    .next()
+                    .map_or(0, |ch| char_tone_mask_for_syllable(ch, first_syllable))
+            })
+            .collect()
     }
 
     /// One-shot stateless decode helper used by CLI and offline benchmark harnesses.
@@ -3295,6 +3404,9 @@ impl ChimeEngine {
             format!("{} {}", sess.partial_prefix, segmented_raw)
         };
 
+        let first_syl = Self::first_syllable_hint(&sess.raw_buffer, self.config.scheme);
+        let candidate_tones = Self::compute_candidate_tones(&page_slice, &first_syl);
+
         EngineResponse {
             handled,
             committed_text,
@@ -3304,6 +3416,7 @@ impl ChimeEngine {
             page_index,
             total_pages,
             total_candidates: total,
+            candidate_tones,
             inline_english_mode: sess.inline_english_mode,
             chinese_punctuation: self.config.chinese_punctuation,
             grid_expanded: sess.grid_expanded,

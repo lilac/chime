@@ -45,11 +45,34 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
     var onSpaceSwipeRight: (() -> Void)?
     var onReturnTap: (() -> Void)?
     var onBackspaceTap: ((_ deleteWord: Bool) -> Void)?
+    var onBackspaceSwipeLeftClear: (() -> Void)?
     var onGlobeTap: (() -> Void)?
     var onToggleChineseEnglish: (() -> Void)?
     var onCursorSlide: ((_ characterOffset: Int) -> Void)?
+    var onOneHandedModeChanged: ((ChimeOneHandedMode) -> Void)?
 
     var hasPendingGhostContinuation: Bool = false
+    var isComposingPreedit: Bool = false {
+        didSet {
+            if oldValue != isComposingPreedit {
+                updateDynamicLabels()
+            }
+        }
+    }
+    var activeKeyboardType: UIKeyboardType = .default {
+        didSet {
+            if oldValue != activeKeyboardType {
+                updateDynamicLabels()
+            }
+        }
+    }
+    var oneHandedMode: ChimeOneHandedMode = .off {
+        didSet {
+            if oldValue != oneHandedMode {
+                setNeedsLayout()
+            }
+        }
+    }
     var hapticsEnabled: Bool = true
     var needsGlobeKey: Bool = true {
         didSet {
@@ -93,6 +116,13 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
     var swipeUpNumbersEnabled: Bool = true {
         didSet {
             if oldValue != swipeUpNumbersEnabled {
+                updateDynamicLabels()
+            }
+        }
+    }
+    var swipeUpSymbolsEnabled: Bool = true {
+        didSet {
+            if oldValue != swipeUpSymbolsEnabled {
                 updateDynamicLabels()
             }
         }
@@ -250,12 +280,29 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         "q": "1", "w": "2", "e": "3", "r": "4", "t": "5",
         "y": "6", "u": "7", "i": "8", "o": "9", "p": "0",
     ]
+    private static let midRowSwipeSymbolsZh: [String: String] = [
+        "a": "@", "s": "#", "d": "¥", "f": "%", "g": "&",
+        "h": "*", "j": "（", "k": "）", "l": "/",
+    ]
+    private static let midRowSwipeSymbolsEn: [String: String] = [
+        "a": "@", "s": "#", "d": "$", "f": "%", "g": "&",
+        "h": "*", "j": "(", "k": ")", "l": "/",
+    ]
+    private static let botRowSwipeSymbolsZh: [String: String] = [
+        "z": "-", "x": "_", "c": "：", "v": "；", "b": "'", "n": "“", "m": "？",
+    ]
+    private static let botRowSwipeSymbolsEn: [String: String] = [
+        "z": "-", "x": "_", "c": ":", "v": ";", "b": "'", "n": "\"", "m": "?",
+    ]
     /// Deliberate slide distance required before a held letter key switches to a hovered neighbor.
     /// Prevents fast thumb roll-off during lift from accidentally triggering an adjacent key.
     private static let letterSlideUnlockDistance: CGFloat = 26
     private var trackedTouches: [UITouch: TrackedTouch] = [:]
     private weak var spaceTrackpadTouch: UITouch?
     private weak var backspaceTouch: UITouch?
+    private var backspaceStartedWithPreedit: Bool = false
+    private var backspaceSwipedLeftClear: Bool = false
+    private var backspacePreeditBrakeUntil: CFTimeInterval = 0
     /// Tracks a `123` one-stroke press-drag-release gesture so releasing on any symbol/digit
     /// inserts it and immediately snaps back to `.letters` (`RES-150 Wave 12b`).
     private weak var oneStrokeNumbersTouch: UITouch?
@@ -263,6 +310,10 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
     /// Tracks a `Shift` one-stroke press-drag-release gesture (Apple native Shift-to-letter).
     private weak var oneStrokeShiftTouch: UITouch?
     private var oneStrokeShiftDraggedOntoLetter: Bool = false
+
+    // One-handed portrait dock side controls (`flip` + `expand to full width`)
+    private let oneHandedFlipButton = UIButton(type: .system)
+    private let oneHandedExpandButton = UIButton(type: .system)
 
     // Backspace repeat timer
     private var backspaceTimer: Timer?
@@ -283,6 +334,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         reloadTouchCalibration()
         impactGenerator.prepare()
         setupPopupBubble()
+        setupOneHandedControls()
         rebuildKeys()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
             self.applyTheme()
@@ -310,6 +362,53 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         popupBubble.layer.borderWidth = 0.5
         popupBubble.isUserInteractionEnabled = false
         popupContainer.addSubview(popupBubble)
+    }
+
+    private func setupOneHandedControls() {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        oneHandedFlipButton.setImage(UIImage(systemName: "arrow.left.arrow.right", withConfiguration: cfg), for: .normal)
+        oneHandedFlipButton.layer.cornerRadius = 10
+        oneHandedFlipButton.accessibilityLabel = "切换左右单手方向"
+        oneHandedFlipButton.isHidden = true
+        oneHandedFlipButton.addTarget(self, action: #selector(handleOneHandedFlipTap), for: .touchUpInside)
+        addSubview(oneHandedFlipButton)
+
+        oneHandedExpandButton.setImage(UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: cfg), for: .normal)
+        oneHandedExpandButton.layer.cornerRadius = 10
+        oneHandedExpandButton.accessibilityLabel = "恢复全宽键盘"
+        oneHandedExpandButton.isHidden = true
+        oneHandedExpandButton.addTarget(self, action: #selector(handleOneHandedExpandTap), for: .touchUpInside)
+        addSubview(oneHandedExpandButton)
+    }
+
+    @objc private func handleOneHandedFlipTap() {
+        fireKeyFeedback(isAction: true)
+        let next: ChimeOneHandedMode = (oneHandedMode == .left) ? .right : .left
+        oneHandedMode = next
+        onOneHandedModeChanged?(next)
+    }
+
+    @objc private func handleOneHandedExpandTap() {
+        fireKeyFeedback(isAction: true)
+        oneHandedMode = .off
+        onOneHandedModeChanged?(.off)
+    }
+
+    /// Switches keyboard page cleanly (e.g. auto-entering `.numbers` T9 numpad for `.numberPad`).
+    func switchToPage(_ page: Page) {
+        guard currentPage != page else { return }
+        currentPage = page
+        rebuildKeys()
+    }
+
+    /// Applies automatic Shift capitalization state in English mode without overwriting CapsLock.
+    func applyAutoShift(_ shouldShift: Bool) {
+        guard currentPage == .letters, shiftState != .capsLock else { return }
+        let target: ShiftState = shouldShift ? .shifted : .off
+        if shiftState != target {
+            shiftState = target
+            updateDynamicLabels()
+        }
     }
 
     private func buildRowSpecs() -> [[KeySpec]] {
@@ -351,29 +450,52 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             return [r0, r1, r2, bottomRow]
 
         case .numbers:
-            let r0 = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].map {
-                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
-            }
-            let r1Chars = isChinesePunctuation
-                ? ["-", "/", "：", "；", "（", "）", "¥", "@", "“", "”"]
-                : ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""]
-            let r1 = r1Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0) }
-            let r2Chars = isChinesePunctuation
-                ? ["。", "，", "、", "？", "！", "…"]
-                : [".", ",", "?", "!", "'", "\""]
-            var r2: [KeySpec] = [KeySpec(label: "#+=", kind: .switchPage(.symbols, "#+="), widthWeight: 1.5)]
-            r2.append(contentsOf: r2Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.15) })
-            r2.append(KeySpec(label: "", kind: .backspace, widthWeight: 1.5))
-            return [r0, r1, r2, bottomRow]
+            // Large thumb-friendly 3x4 T9 Numpad with left punctuation column and right action
+            // column (mirrors WeType/Sogou/iOS native numpad ergonomics).
+            let useZh = isChinesePunctuation && !isEnglishMode
+            let r0: [KeySpec] = [
+                KeySpec(label: useZh ? "，" : ",", kind: .symbol(useZh ? "，" : ","), widthWeight: 0.95),
+                KeySpec(label: "1", kind: .symbol("1"), widthWeight: 1.30),
+                KeySpec(label: "2", kind: .symbol("2"), widthWeight: 1.30),
+                KeySpec(label: "3", kind: .symbol("3"), widthWeight: 1.30),
+                KeySpec(label: "", kind: .backspace, widthWeight: 1.15),
+            ]
+            let r1: [KeySpec] = [
+                KeySpec(label: useZh ? "。" : ".", kind: .symbol(useZh ? "。" : "."), widthWeight: 0.95),
+                KeySpec(label: "4", kind: .symbol("4"), widthWeight: 1.30),
+                KeySpec(label: "5", kind: .symbol("5"), widthWeight: 1.30),
+                KeySpec(label: "6", kind: .symbol("6"), widthWeight: 1.30),
+                KeySpec(label: isEnglishMode ? "space" : "空格", kind: .space, widthWeight: 1.15),
+            ]
+            let r2: [KeySpec] = [
+                KeySpec(label: useZh ? "？" : "?", kind: .symbol(useZh ? "？" : "?"), widthWeight: 0.95),
+                KeySpec(label: "7", kind: .symbol("7"), widthWeight: 1.30),
+                KeySpec(label: "8", kind: .symbol("8"), widthWeight: 1.30),
+                KeySpec(label: "9", kind: .symbol("9"), widthWeight: 1.30),
+                KeySpec(label: useZh ? "：" : "@", kind: .symbol(useZh ? "：" : "@"), widthWeight: 1.15),
+            ]
+            let r3: [KeySpec] = [
+                KeySpec(label: "ABC", kind: .switchPage(.letters, "ABC"), widthWeight: 1.15),
+                KeySpec(label: "#+=", kind: .switchPage(.symbols, "#+="), widthWeight: 1.15),
+                KeySpec(label: "0", kind: .symbol("0"), widthWeight: 1.30),
+                KeySpec(label: ".", kind: .symbol("."), widthWeight: 1.10),
+                KeySpec(label: returnKeyTitle, kind: .returnKey, widthWeight: 1.30),
+            ]
+            return [r0, r1, r2, r3]
 
         case .symbols:
-            let r0 = ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="].map {
-                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
-            }
-            let r1 = ["_", "\\", "|", "~", "<", ">", "€", "£", "•", "·"].map {
-                KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0)
-            }
-            let r2Chars = ["「", "」", "《", "》", "【", "】"]
+            let useZh = isChinesePunctuation && !isEnglishMode
+            let r0Chars = useZh
+                ? ["（", "）", "「", "」", "《", "》", "【", "】", "“", "”"]
+                : ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="]
+            let r1Chars = useZh
+                ? ["-", "/", "：", "；", "、", "！", "¥", "@", "…", "—"]
+                : ["_", "\\", "|", "~", "<", ">", "$", "&", "@", "\""]
+            let r2Chars = useZh
+                ? ["(", ")", "#", "%", "+", "="]
+                : ["'", "`", ":", ";", "!", "?"]
+            let r0 = r0Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0) }
+            let r1 = r1Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.0) }
             var r2: [KeySpec] = [KeySpec(label: "123", kind: .switchPage(.numbers, "123"), widthWeight: 1.5)]
             r2.append(contentsOf: r2Chars.map { KeySpec(label: $0, kind: .symbol($0), widthWeight: 1.15) })
             r2.append(KeySpec(label: "", kind: .backspace, widthWeight: 1.5))
@@ -408,6 +530,8 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 keyCaps.append(cap)
             }
         }
+        bringSubviewToFront(oneHandedFlipButton)
+        bringSubviewToFront(oneHandedExpandButton)
         bringSubviewToFront(popupContainer)
         applyTheme()
         updateDynamicLabels()
@@ -422,19 +546,43 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         let rows = rowSpecs.count
         guard rows > 0, bounds.width > 0, bounds.height > 0 else { return }
 
+        // Support portrait one-handed dock mode on iPhone (width < 520 pt).
+        let isPortraitOneHanded = oneHandedMode != .off && bounds.width < 520 && bounds.width > 320
+        let dockWidth: CGFloat = isPortraitOneHanded ? max(306, floor(bounds.width * 0.82)) : bounds.width
+        let dockOriginX: CGFloat = {
+            guard isPortraitOneHanded else { return 0 }
+            return (oneHandedMode == .right) ? (bounds.width - dockWidth) : 0
+        }()
+
+        if isPortraitOneHanded {
+            let gutterWidth = bounds.width - dockWidth
+            let gutterX: CGFloat = (oneHandedMode == .right) ? 0 : dockWidth
+            let btnSize = min(44, max(34, gutterWidth - 12))
+            let btnX = gutterX + (gutterWidth - btnSize) * 0.5
+            let midY = bounds.height * 0.5
+            oneHandedExpandButton.frame = CGRect(x: btnX, y: midY - btnSize - 8, width: btnSize, height: btnSize)
+            oneHandedFlipButton.frame = CGRect(x: btnX, y: midY + 8, width: btnSize, height: btnSize)
+            oneHandedExpandButton.isHidden = false
+            oneHandedFlipButton.isHidden = false
+        } else {
+            oneHandedExpandButton.isHidden = true
+            oneHandedFlipButton.isHidden = true
+        }
+
         // Pixel-matched to Apple iOS 26 portrait Pinyin geometry (measured on 440pt Pro Max:
         // hPad=7.0, keyGapX=6.67, keyGapY=11.0, rowHeight=45.0, Shift/Backspace=49.5, safetyGap=15.0)
         // and scaled smoothly across all iPhone widths (375 / 393 / 402 / 430 / 440 pt).
-        let hPad: CGFloat = min(7.0, max(4.0, (bounds.width * 0.0158).rounded(.toNearestOrAwayFromZero)))
-        let keyGapX: CGFloat = min(6.5, max(5.5, ((bounds.width * 0.0152) * 2).rounded() / 2))
-        let vPadTop: CGFloat = 4
+        let hPad: CGFloat = min(7.0, max(4.0, (dockWidth * 0.0158).rounded(.toNearestOrAwayFromZero)))
+        let keyGapX: CGFloat = min(6.5, max(4.5, ((dockWidth * 0.0152) * 2).rounded() / 2))
+        let isLandscape = bounds.height < 185
+        let vPadTop: CGFloat = isLandscape ? 3 : 4
         let vPadBottom: CGFloat = 1
-        let keyGapY: CGFloat = 11.0
+        let keyGapY: CGFloat = isLandscape ? 7.0 : 11.0
 
         let usableHeight = bounds.height - vPadTop - vPadBottom - keyGapY * CGFloat(rows - 1)
-        let rowHeight = max(36, usableHeight / CGFloat(rows))
+        let rowHeight = max(32, usableHeight / CGFloat(rows))
 
-        let fullRowWidth = bounds.width - hPad * 2
+        let fullRowWidth = dockWidth - hPad * 2
         let uniformLetterWidth = (fullRowWidth - keyGapX * 9) / 10
 
         var capIndex = 0
@@ -444,7 +592,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             if currentPage == .letters && rIdx == 1 && row.count == 9 {
                 // Row 1 (`A..L`): centered 9 keys at exact `uniformLetterWidth`.
                 let lettersSpan = uniformLetterWidth * 9 + keyGapX * 8
-                var x = (bounds.width - lettersSpan) * 0.5
+                var x = dockOriginX + (dockWidth - lettersSpan) * 0.5
                 for _ in row {
                     if capIndex < keyCaps.count {
                         keyCaps[capIndex].frame = CGRect(x: x, y: y, width: uniformLetterWidth, height: rowHeight)
@@ -459,19 +607,19 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 // Row 2 (`Shift` + `Z..M` + `Backspace`): center 7 letter keys at exact
                 // `uniformLetterWidth`, with Apple-exact ~15 pt safety gap and ~49.5 pt side keys.
                 let lettersSpan = uniformLetterWidth * 7 + keyGapX * 6
-                let lettersLeft = (bounds.width - lettersSpan) * 0.5
+                let lettersLeft = (dockWidth - lettersSpan) * 0.5
                 let sideBudget = lettersLeft - hPad
                 let safetyGap = min(15.0, max(keyGapX, sideBudget - 49.5))
-                let sideKeyWidth = max(38, sideBudget - safetyGap)
+                let sideKeyWidth = max(34, sideBudget - safetyGap)
 
                 // Shift key (left)
                 if capIndex < keyCaps.count {
-                    keyCaps[capIndex].frame = CGRect(x: hPad, y: y, width: sideKeyWidth, height: rowHeight)
+                    keyCaps[capIndex].frame = CGRect(x: dockOriginX + hPad, y: y, width: sideKeyWidth, height: rowHeight)
                 }
                 capIndex += 1
 
                 // Z..M centered
-                var x = lettersLeft
+                var x = dockOriginX + lettersLeft
                 for _ in 0..<7 {
                     if capIndex < keyCaps.count {
                         keyCaps[capIndex].frame = CGRect(x: x, y: y, width: uniformLetterWidth, height: rowHeight)
@@ -483,7 +631,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 // Backspace key (right)
                 if capIndex < keyCaps.count {
                     keyCaps[capIndex].frame = CGRect(
-                        x: bounds.width - hPad - sideKeyWidth,
+                        x: dockOriginX + dockWidth - hPad - sideKeyWidth,
                         y: y,
                         width: sideKeyWidth,
                         height: rowHeight
@@ -497,7 +645,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             let totalGaps = keyGapX * CGFloat(max(0, row.count - 1))
             let unitWidth = (fullRowWidth - totalGaps) / max(1, totalWeight)
 
-            var x = hPad
+            var x = dockOriginX + hPad
             for spec in row {
                 let w = unitWidth * spec.widthWeight
                 if capIndex < keyCaps.count {
@@ -536,14 +684,25 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         popupBubble.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(0.16).cgColor
 
         let subFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.38) : UIColor.secondaryLabel.withAlphaComponent(0.45)
+        let oneHandedBg = isDark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.07)
+        for btn in [oneHandedFlipButton, oneHandedExpandButton] {
+            btn.backgroundColor = oneHandedBg
+            btn.tintColor = fg
+        }
         for cap in keyCaps {
             cap.backgroundColor = baseBackgroundColor(for: cap)
             cap.subLabel.textColor = subFg
+            let trackpadDimAlpha: CGFloat = (isSpaceTrackpadActive && cap.spec.kind != .space) ? 0.08 : 1.0
+            cap.label.alpha = trackpadDimAlpha
+            cap.subLabel.alpha = trackpadDimAlpha
+            cap.iconView.alpha = trackpadDimAlpha
             switch cap.spec.kind {
             case .returnKey:
-                let returnFg: UIColor = isPrimaryReturnAction ? .white : fg
+                let activePrimary = isPrimaryReturnAction && !isComposingPreedit
+                let returnFg: UIColor = activePrimary ? .white : fg
                 cap.label.textColor = returnFg
                 cap.iconView.tintColor = returnFg
+                cap.backgroundColor = activePrimary ? .systemBlue : normalActionBg
             case .shift:
                 cap.iconView.tintColor = (shiftState == .off) ? fg : (isDark ? .white : .systemBlue)
             default:
@@ -553,10 +712,21 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    private func swipeUpSymbol(for letter: String) -> String? {
+        if swipeUpNumbersEnabled, let digit = Self.topRowSwipeDigits[letter] {
+            return digit
+        }
+        guard swipeUpSymbolsEnabled else { return nil }
+        let useZh = isChinesePunctuation && !isEnglishMode
+        if let mid = (useZh ? Self.midRowSwipeSymbolsZh : Self.midRowSwipeSymbolsEn)[letter] {
+            return mid
+        }
+        return (useZh ? Self.botRowSwipeSymbolsZh : Self.botRowSwipeSymbolsEn)[letter]
+    }
+
     private func updateDynamicLabels() {
         let iconCfg = UIImage.SymbolConfiguration(pointSize: 18.5, weight: .medium)
         let showShuangpinHints = currentPage == .letters && !isEnglishMode && shuangpinScheme != .full
-        let showTopRowNumbers = currentPage == .letters && swipeUpNumbersEnabled && !showShuangpinHints
         for cap in keyCaps {
             cap.subLabel.text = nil
             cap.subLabel.isHidden = true
@@ -568,21 +738,31 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 if showShuangpinHints, let hint = Self.shuangpinSubLabel(for: ch, scheme: shuangpinScheme) {
                     cap.subLabel.text = hint
                     cap.subLabel.isHidden = false
-                } else if showTopRowNumbers, let digit = Self.topRowSwipeDigits[ch] {
-                    cap.subLabel.text = digit
+                } else if currentPage == .letters, let sym = swipeUpSymbol(for: ch) {
+                    cap.subLabel.text = sym
                     cap.subLabel.isHidden = false
                 }
                 cap.setNeedsLayout()
             case .symbol(let s):
                 cap.iconView.image = nil
                 cap.label.text = s
-                cap.label.font = .systemFont(ofSize: 22, weight: .regular)
+                let isBigDigit = currentPage == .numbers && s.count == 1 && (s.first?.isNumber == true)
+                cap.label.font = .systemFont(ofSize: isBigDigit ? 25 : 22, weight: .regular)
             case .quickPunct:
                 let useZh = isChinesePunctuation && !isEnglishMode
                 cap.iconView.image = nil
-                cap.label.text = useZh ? "，" : ","
-                cap.label.font = .systemFont(ofSize: 22, weight: .medium)
-                cap.subLabel.text = useZh ? "。" : "."
+                switch activeKeyboardType {
+                case .URL:
+                    cap.label.text = "."
+                    cap.subLabel.text = "/"
+                case .emailAddress:
+                    cap.label.text = "@"
+                    cap.subLabel.text = "."
+                default:
+                    cap.label.text = useZh ? "，" : ","
+                    cap.subLabel.text = useZh ? "。" : "."
+                }
+                cap.label.font = .systemFont(ofSize: 21, weight: .medium)
                 cap.subLabel.isHidden = false
                 cap.setNeedsLayout()
             case .shift:
@@ -612,7 +792,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 cap.label.font = .systemFont(ofSize: 16, weight: .regular)
             case .returnKey:
                 cap.iconView.image = nil
-                cap.label.text = returnKeyTitle
+                cap.label.text = isComposingPreedit ? "确认" : returnKeyTitle
                 cap.label.font = .systemFont(ofSize: 16, weight: .semibold)
             case .switchPage(_, let title):
                 cap.iconView.image = nil
@@ -937,20 +1117,35 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
     private func quickPunctSymbol(from start: CGPoint, to end: CGPoint) -> String {
         let dx = end.x - start.x
         let dy = end.y - start.y
-        let useZh = isChinesePunctuation && !isEnglishMode
-        if dy <= -20 && abs(dy) >= abs(dx) {
-            return useZh ? "。" : "."
+        switch activeKeyboardType {
+        case .URL:
+            if dy <= -20 && abs(dy) >= abs(dx) { return "/" }
+            if dx <= -22 && abs(dx) > abs(dy) { return ".com" }
+            if dx >= 22 && abs(dx) > abs(dy) { return ".cn" }
+            if dy >= 20 && abs(dy) >= abs(dx) { return ":" }
+            return "."
+        case .emailAddress:
+            if dy <= -20 && abs(dy) >= abs(dx) { return "." }
+            if dx <= -22 && abs(dx) > abs(dy) { return ".com" }
+            if dx >= 22 && abs(dx) > abs(dy) { return "_" }
+            if dy >= 20 && abs(dy) >= abs(dx) { return "-" }
+            return "@"
+        default:
+            let useZh = isChinesePunctuation && !isEnglishMode
+            if dy <= -20 && abs(dy) >= abs(dx) {
+                return useZh ? "。" : "."
+            }
+            if dx <= -22 && abs(dx) > abs(dy) {
+                return useZh ? "？" : "?"
+            }
+            if dx >= 22 && abs(dx) > abs(dy) {
+                return useZh ? "！" : "!"
+            }
+            if dy >= 20 && abs(dy) >= abs(dx) {
+                return useZh ? "、" : ":"
+            }
+            return useZh ? "，" : ","
         }
-        if dx <= -22 && abs(dx) > abs(dy) {
-            return useZh ? "？" : "?"
-        }
-        if dx >= 22 && abs(dx) > abs(dy) {
-            return useZh ? "！" : "!"
-        }
-        if dy >= 20 && abs(dy) >= abs(dx) {
-            return useZh ? "、" : ":"
-        }
-        return useZh ? "，" : ","
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1015,6 +1210,9 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             case .backspace:
                 fireKeyFeedback(isAction: true)
                 backspaceTouch = touch
+                backspaceStartedWithPreedit = isComposingPreedit
+                backspaceSwipedLeftClear = false
+                backspacePreeditBrakeUntil = 0
                 markBackspaceInCurrentSequence()
                 onBackspaceTap?(false)
                 startBackspaceRepeat()
@@ -1034,7 +1232,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
 
             if touch === spaceTrackpadTouch && isSpaceTrackpadActive {
                 let deltaX = pt.x - spaceTrackpadAnchorX
-                let stepWidth: CGFloat = 10
+                let stepWidth: CGFloat = 9
                 let steps = Int(deltaX / stepWidth)
                 if steps != 0 {
                     spaceTrackpadAnchorX += CGFloat(steps) * stepWidth
@@ -1047,7 +1245,16 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             entry.lastPoint = pt
 
             if case .space = entry.cap.spec.kind {
-                if abs(pt.x - entry.startPoint.x) > 12 {
+                let dx = pt.x - entry.startPoint.x
+                let dy = pt.y - entry.startPoint.y
+                // Instant horizontal swipe on Spacebar activates cursor trackpad immediately
+                // (no 0.30 s wait!), except a crisp right-flick when a ghost continuation awaits.
+                let reserveRightGhost = hasPendingGhostContinuation && dx > 0
+                if !reserveRightGhost && abs(dx) >= 16 && abs(dx) > abs(dy) * 1.15 {
+                    activateSpaceTrackpad(anchorX: pt.x)
+                    let steps = dx > 0 ? 1 : -1
+                    onCursorSlide?(steps)
+                } else if abs(dx) > 12 {
                     cancelSpaceTrackpadTimer()
                 }
                 trackedTouches[touch] = entry
@@ -1062,29 +1269,38 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
             }
 
             if case .backspace = entry.cap.spec.kind {
+                let dx = pt.x - entry.startPoint.x
+                let dy = pt.y - entry.startPoint.y
+                // Backspace left-swipe fast clear (clears full preedit or last clause with Undo).
+                if !backspaceSwipedLeftClear && dx <= -32 && abs(dy) < 38 {
+                    backspaceSwipedLeftClear = true
+                    stopBackspaceRepeat()
+                    fireKeyFeedback(isAction: true)
+                    onBackspaceSwipeLeftClear?()
+                }
                 trackedTouches[touch] = entry
                 continue
             }
 
-            // Top-row swipe-up numbers (`q..p` -> `1..0`) with zero `123` page switching!
+            // All-row swipe-up digits & symbols (`q..p -> 1..0`, `a..l`/`z..m` -> high-freq symbols)
+            // with zero `123` page switching!
             if touch !== oneStrokeNumbersTouch,
                touch !== oneStrokeShiftTouch,
-               swipeUpNumbersEnabled,
                currentPage == .letters,
                case .letter(let ch) = entry.initialCap.spec.kind,
-               let digit = Self.topRowSwipeDigits[ch]
+               let sym = swipeUpSymbol(for: ch)
             {
                 let dx = pt.x - entry.startPoint.x
                 let dy = pt.y - entry.startPoint.y
-                if dy <= -38 && abs(dy) > abs(dx) * 1.25 {
-                    if entry.swipedUpDigit != digit {
-                        entry.swipedUpDigit = digit
+                if dy <= -34 && abs(dy) > abs(dx) * 1.2 {
+                    if entry.swipedUpDigit != sym {
+                        entry.swipedUpDigit = sym
                         if entry.cap !== entry.initialCap {
                             highlight(cap: entry.cap, pressed: false)
                             entry.cap = entry.initialCap
                             highlight(cap: entry.initialCap, pressed: true)
                         }
-                        showPopup(for: entry.initialCap, overrideText: digit)
+                        showPopup(for: entry.initialCap, overrideText: sym)
                     }
                     trackedTouches[touch] = entry
                     continue
@@ -1341,7 +1557,7 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
 
     private func highlight(cap: KeyCapView, pressed: Bool) {
         if case .returnKey = cap.spec.kind {
-            if isPrimaryReturnAction {
+            if isPrimaryReturnAction && !isComposingPreedit {
                 cap.backgroundColor = pressed ? UIColor.systemBlue.withAlphaComponent(0.72) : .systemBlue
             } else {
                 cap.backgroundColor = pressed ? pressedBg : normalActionBg
@@ -1399,8 +1615,23 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
                 self.backspaceTimer = Timer.scheduledTimer(withTimeInterval: 0.075, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        // Preedit-empty brake (280 ms): once held Backspace finishes clearing the
+                        // active Pinyin buffer, pause briefly so committed Chinese characters right
+                        // before it are never accidentally swallowed.
+                        if self.backspaceStartedWithPreedit && !self.isComposingPreedit {
+                            let now = CACurrentMediaTime()
+                            if self.backspacePreeditBrakeUntil == 0 {
+                                self.backspacePreeditBrakeUntil = now + 0.28
+                                return
+                            }
+                            if now < self.backspacePreeditBrakeUntil {
+                                return
+                            }
+                            self.backspaceStartedWithPreedit = false
+                            self.backspaceTickCount = 0
+                        }
                         self.backspaceTickCount += 1
-                        let wordDelete = self.backspaceTickCount > 10
+                        let wordDelete = !self.isComposingPreedit && self.backspaceTickCount > 10
                         self.fireKeyFeedback(isAction: false)
                         self.onBackspaceTap?(wordDelete)
                     }
@@ -1415,15 +1646,22 @@ final class QwertyKeyboardView: UIView, UIInputViewAudioFeedback {
         backspaceTickCount = 0
     }
 
+    private func activateSpaceTrackpad(anchorX: CGFloat) {
+        cancelSpaceTrackpadTimer()
+        guard !isSpaceTrackpadActive else { return }
+        spaceTrackpadAnchorX = anchorX
+        isSpaceTrackpadActive = true
+        fireKeyFeedback(isAction: true)
+        updateDynamicLabels()
+    }
+
     private func startSpaceTrackpadTimer(anchorX: CGFloat) {
         cancelSpaceTrackpadTimer()
         spaceTrackpadAnchorX = anchorX
-        spaceTrackpadTimer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: false) { [weak self] _ in
+        spaceTrackpadTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isSpaceTrackpadActive = true
-                self.fireKeyFeedback(isAction: true)
-                self.updateDynamicLabels()
+                self.activateSpaceTrackpad(anchorX: anchorX)
             }
         }
     }

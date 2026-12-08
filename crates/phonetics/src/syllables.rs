@@ -192,6 +192,52 @@ pub fn unicode_chars_for_syllable(id: SyllableId) -> &'static [char] {
     table.get(usize::from(id.0)).map_or(&[], Vec::as_slice)
 }
 
+/// Extracts the 4-bit Mandarin tone mask for `ch` (`bit 0` = tone 1, `bit 1` = tone 2,
+/// `bit 2` = tone 3, `bit 3` = tone 4; `0` for non-CJK or neutral-only characters).
+/// When `syllable_hint` is non-empty, only readings matching that normalized toneless syllable are
+/// counted first (with automatic fallback to all readings if no exact reading matches, e.g. fuzzy
+/// or Shuangpin input).
+#[must_use]
+pub fn char_tone_mask_for_syllable(ch: char, syllable_hint: &str) -> u8 {
+    let Some(multi) = ch.to_pinyin_multi() else {
+        return 0;
+    };
+    let norm_hint = if syllable_hint.is_empty() {
+        String::new()
+    } else {
+        normalize_pinyin_syllable(syllable_hint)
+    };
+    let mut matched_mask: u8 = 0;
+    let mut all_mask: u8 = 0;
+    for py in multi {
+        let bit = match py.with_tone_num_end().as_bytes().last().copied() {
+            Some(b'1') => 1_u8 << 0,
+            Some(b'2') => 1_u8 << 1,
+            Some(b'3') => 1_u8 << 2,
+            Some(b'4') => 1_u8 << 3,
+            _ => 0,
+        };
+        if bit == 0 {
+            continue;
+        }
+        all_mask |= bit;
+        if !norm_hint.is_empty() && normalize_pinyin_syllable(py.plain()) == norm_hint {
+            matched_mask |= bit;
+        }
+    }
+    if matched_mask != 0 {
+        matched_mask
+    } else {
+        all_mask
+    }
+}
+
+/// Extracts the 4-bit Mandarin tone mask across all standard readings of `ch`.
+#[must_use]
+pub fn char_tone_mask(ch: char) -> u8 {
+    char_tone_mask_for_syllable(ch, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +259,20 @@ mod tests {
         assert_eq!(normalize_pinyin_syllable("lü4"), "lv");
         assert_eq!(normalize_pinyin_syllable("u:e"), "ve");
         assert_eq!(normalize_pinyin_syllable("shuang1"), "shuang");
+    }
+
+    #[test]
+    fn test_should_extract_mandarin_tone_masks() {
+        // 一 (yī) -> tone 1 (bit 0)
+        assert_ne!(char_tone_mask_for_syllable('一', "yi") & (1 << 0), 0);
+        // 是 (shì) -> tone 4 (bit 3)
+        assert_eq!(char_tone_mask_for_syllable('是', "shi"), 1 << 3);
+        // 好 (hǎo / hào) -> tones 3 & 4
+        assert_eq!(
+            char_tone_mask_for_syllable('好', "hao"),
+            (1 << 2) | (1 << 3)
+        );
+        // Non-CJK returns 0
+        assert_eq!(char_tone_mask('a'), 0);
     }
 }

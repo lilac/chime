@@ -33,7 +33,7 @@ memmap2 = "0.9"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = "0.3.2"
-pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym", "with_tone_num_end"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 safetensors = "0.8"
 serde = { version = "1.0", features = ["derive"] }
