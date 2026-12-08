@@ -16,6 +16,21 @@
 //! mounted, so `f32` is the regime of the shipped variant and, for the bare base, removes the
 //! `bf16` rounding noise of the reference instead of copying it.
 //!
+//! # TF32 on the neural accelerators
+//!
+//! An `f32` product of four or more rows (the prefill) only reaches the neural accelerators of the
+//! M5 at the precision of TF32, so the model asks for it when it loads, on a GPU that has them
+//! (`chime_candle::tf32::allow_for`, the policy of the kit and its one switch: a decision of the
+//! maintainer of 2026-12-08, and an explicit `CANDLE_METAL_ALLOW_TF32` in the environment wins).
+//! Every other GPU and the CPU compute at the precision of `f32`, exactly as before. The products
+//! of one row of the decode step never take the accelerators, so TF32 is a matter of the prefill:
+//! on the real packs (`tf32_against_f32_on_the_real_packs`, two processes with
+//! `CANDLE_METAL_ALLOW_TF32=0` and `=1`) the logits of the prefill of the dumped prompts differ
+//! from those of `f32` by 4.6e-4 to 2.8e-3 of their rms (at most 0.046 on a logit, slope of the
+//! TF32 values on the `f32` ones 0.9997 to 1.0007) and the greedy decode of every dumped prompt of
+//! both variants has the same tokens as with `f32` (the closest step of those decodes has a margin
+//! of 0.11 between its two largest logits). The gates R.1 and R.2 pass with it.
+//!
 //! # No synchronization inside a token
 //!
 //! `forward_tokens` encodes the whole step (embedding, every layer, final norm, `lm_head` of the
@@ -44,6 +59,7 @@ use chime_candle::{
     profile,
     quant::{Linear, QuantSpec},
     rope::RopeTables,
+    tf32,
 };
 use chime_nn::QuantConfig;
 use serde::Deserialize;
@@ -57,8 +73,9 @@ use super::{
 };
 use crate::{ChatLm, Qwen3Config, RewriteError, SamplingConfig};
 
-/// Dtype of every activation of the network (see the module docs).
-const ACTIVATIONS: DType = DType::F32;
+/// Dtype of every activation of the network (see the module docs). `pub(super)`: the tests pin it
+/// to the table of the TF32 policy (`chime_candle::tf32::Engine::gpu_activations`).
+pub(super) const ACTIVATIONS: DType = DType::F32;
 
 /// Positions the `RoPE` tables cover when the model is loaded; they double when a request needs
 /// more (a table row is 512 bytes).
@@ -152,6 +169,10 @@ impl CandleChatLm {
         device: &Device,
     ) -> Result<Self, RewriteError> {
         let _profile = profile::scope("rewrite load");
+        // This model computes in `f32`: on a GPU with the neural accelerators its products of
+        // several rows run there at the precision of TF32 (the policy of the kit decides, see
+        // the module docs; the decision of a load is of no use to the caller).
+        let _ = tf32::allow_for(tf32::Engine::Rewrite, device, ACTIVATIONS);
         // The pipelines of the decoder are created on background threads while the weights load
         // (best effort: the handle is dropped, a failed warm-up never fails the load).
         let spawn = profile::span("prewarm.spawn");

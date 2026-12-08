@@ -15,10 +15,10 @@ re-record them when a kernel is renamed, added to a hot path or removed.
 | manifest | engine | common | `[nax]` | `[legacy]` |
 |---|---|---:|---:|---:|
 | `pinyin_lm.txt` | Pinyin reranker: beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads | 79 | 21 | 18 |
-| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device) | 64 | 7 | 5 |
+| `edit_tagger.txt` | edit tagger, F32 backbone (the dtype of the engine on every device; its products of several rows run on the accelerators at the precision of TF32, so `[nax]` has their kernels and `[legacy]` those of the other GPUs) | 55 | 15 | 14 |
 | `audio_tower.txt` | audio tower of the ASR engine | 37 | 38 | 20 |
 | `asr_decoder.txt` | text decoder of the ASR engine, 0.6B and Pro packs, through the fused q/k norm + RoPE + KV append, the matrix-vector kernel of the decode step with its norm, activation and residual fused (`affine_qmv_few`, every bit width of the packs), the whole attention of a decode token in one dispatch on a GPU with the accelerators (`qk_rope_sdpa_ragged_float16_128_g1`) and the device argmax (`argmax_row`), with the LoRA matrix products of the Pro+LoRA configuration: what the engine creates besides the audio tower's pipelines | 45 | 44 | 41 |
-| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`) | 44 | 0 | 0 |
+| `rewrite_lm.txt` | Qwen3 rewrite decoder (its greedy token comes from the device argmax, `argmax_row`; the whole attention of a decode token in one dispatch on every GPU, `qk_rope_sdpa_ragged_float32_128_g1`; its prefill, `f32`, runs on the accelerators at the precision of TF32, so `[nax]` has their kernels and `[legacy]` those of the other GPUs) | 66 | 12 | 10 |
 
 ## The parts of a manifest: GPUs with and without the neural accelerators
 
@@ -41,13 +41,24 @@ serves them):
 select the other part): an M5 does not create the 41 legacy pipelines of the ASR decoder, an M4 does
 not count the `_nax` ones as failed or skipped, and a manifest recorded on an M5 serves every Mac.
 `PrewarmSummary.nax` says which part ran, and `tests/warmup_parts.rs` runs both kinds of GPU on an
-M5 (the accelerators switched off with the process-wide override). The rewrite model computes in
-`f32`, which reaches the accelerators only with TF32 (`CANDLE_METAL_ALLOW_TF32`, off in every
-engine): its manifest has one part. The tagger (`f32` too) has two small ones for another reason:
-the residual add is fused into the product kernel only on a GPU with the accelerators
-(`ops::residual_fusion_allowed`: the beam search of the Pinyin model took another path at a near tie
-with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
-`[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
+M5 (the accelerators switched off with the process-wide override). The rewrite model and the edit
+tagger compute in `f32`, which reaches the accelerators only at the precision of TF32: they ask for it
+when they load on a GPU that has them (`chime_candle::tf32`, a decision of the maintainer of
+2026-12-08, `CANDLE_METAL_ALLOW_TF32` in the environment wins), so since that decision the `[nax]`
+part of each holds the kernels of the accelerators for their `f32` products (the matrix-vector
+kernels `affine_qmv_nax_wk{4,8}_bn{16,32}`, the tile kernels `affine_qmm_t_nax_{32x64,64x64}` with
+every combination of their alignment constants, and for the tagger the fused variants of the
+residual add and of the norm) and the `[legacy]` part the kernels of the other GPUs that the same
+products take there (`affine_qmv_wide_*`, `affine_qmv_mma_*`, the split-K kernels): the `[nax]` and
+`[legacy]` parts of the rewrite model have 12 and 10 pipelines, those of the tagger 15 and 14 (the
+rewrite manifest had one part before: an `f32` product never reached the accelerators with TF32 off,
+and the tagger had 7 and 5 because the residual add is fused into the product kernel only on a GPU
+with the accelerators, `ops::residual_fusion_allowed`, which is still true: the beam search of the
+Pinyin model took another path at a near tie with it fused on the simdgroup-matrix kernels). A
+process that sets `CANDLE_METAL_ALLOW_TF32=0` on a GPU with the accelerators does not find the
+kernels that its `f32` engines run in the part that it warms up: the warm-up follows `nax_supported`, not the switch of TF32, so such a
+process still creates the `[nax]` part, and its `f32` engines run the kernels of the `[legacy]` part,
+which it creates when it first uses them (from the precompiled libraries: a few milliseconds each).
 
 All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the binaries of
 commit `4c89771` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and `candle/o7c`, the revert
@@ -80,8 +91,48 @@ recording changed against the manifests that were committed before it:
   of the decoder (the rewrite decoder takes the whole attention of a decode token in one dispatch up to a
   cache of 1,024 keys, below), `const_set_f32`, and `affine_qmv_few_m3_r1_s2` of the Pinyin engine and of
   the decoder's draft verification (the fork now runs three rows with a residual in another kernel,
-  `affine_qmv_mma_wk8_tm1` / `wk16_tm1`). `rewrite_lm.txt` has 44 pipelines (47 before), `edit_tagger.txt`
-  64 + 7 + 5 (66 + 7 + 5), `asr_decoder.txt` 45 + 44 + 41 (51 + 41 + 41).
+  `affine_qmv_mma_wk8_tm1` / `wk16_tm1`). `asr_decoder.txt` 45 + 44 + 41 (51 + 41 + 41 before); the
+  rewrite and tagger manifests of that recording (44 + 0 + 0 and 64 + 7 + 5) are history, see the recording
+  for TF32 below.
+
+## Recorded again for TF32 (WS-TF32)
+
+The rewrite model and the edit tagger ask for TF32 when they load on a GPU with the accelerators, which moves
+the kernels of their products of four or more rows from the common part (the kernels of the other generations,
+which every GPU creates) into `[legacy]`, and adds the kernels of the accelerators for `f32` products to
+`[nax]`. Both manifests were recorded again in both modes (`on`: the accelerators and the default of the
+policy, `off`: `CANDLE_METAL_DISABLE_NAX=1`) from the binaries of the commit that wires the policy, with the
+recipe below, the warm-up off, the generator of `tools/candle_warmup_manifest.py` and two workloads more than
+the earlier recordings had:
+
+* the **row counts of the shape classes of the kernels**: the products of a prompt take other kernels at 4 to 16
+  rows (the matrix-vector kernel with 16 columns per threadgroup), at 17 to 256 (32 columns), from 32 (the tile
+  kernel, when it is ahead) and from 800 (tiles of 64 rows), and the matrices of the layer have 1,024 to 12,288
+  rows, so the prefill of the rewrite model is recorded at 31 lengths from 4 to 1,000 tokens
+  (`candle_prefill_by_length` with `CHIME_BENCH_PROMPT_LENS`) and the tagger at 18 lengths from 10 to 384
+  (`tagger_latency_per_tag_call` with `CHIME_TIMING_LENS`); the earlier recordings had the lengths of the
+  dumped prompts only;
+* the **worker replay of the three voice packs** recorded for the tagger with the new default (42 transcripts
+  per pack in both modes: 42, 42 and 42 of 42 with the accelerators, 42, 42 and 39 of 42 without, the known
+  near tie of the Pro pack with the acoustic adapter).
+
+What changed in the files: `rewrite_lm.txt` 66 + 12 + 10 (44 + 0 + 0 before): 12 pipelines for the accelerators
+(`affine_qmv_nax_wk4_bn16`, `wk8_bn16`, `wk4_bn32`, `wk8_bn32`; `affine_qmm_t_nax_32x64` and `64x64` with the
+four combinations of their alignment constants), 10 of the other GPUs (`affine_qmm_t_aligned`,
+`affine_qmm_t_splitk_aligned` with `affine_splitk_reduce`, `affine_qmv_wide_4` to `6`, `affine_qmv_mma_wk8_tm1`
+to `tm3` and `wk16_tm1`), and 22 pipelines more in the common part, which are not about TF32: the dense `f32`
+products of the adapter at the row counts of the sweep (`gemm_nn_f32_f32_32_32_16_2_2` and `64_64_16_2_2` with
+every alignment, which a prompt of another length than the dumped ones creates at its first product) and
+`sdpa_vector_float_128`; `edit_tagger.txt` 55 + 15 + 14 (64 + 7 + 5 before): 15 for the accelerators (7
+matrix-vector kernels: the plain product and the fused ones, the norm + QKV, the norm + gated gate/up and the
+residual add; and the tile kernel `affine_qmm_t_nax_32x64` with its four alignments, plain and with the residual
+fused), 14 of the other GPUs (the `affine_qmv_mma_*`, split-K and `affine_qmm_t_aligned` kernels that those
+products take there, the residual-fused ones among them: the old `[nax]` part, which the accelerators now
+replace, moved into `[legacy]`), `gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn1_nc0_axpby0` in the common part, and
+`cast_f16_f32` is gone (no recorded workload of the tagger creates it any more). The other three manifests
+are those of the earlier recording (an `f16` engine is not changed by the request, which
+`tests/tf32_policy.rs` shows bit for bit). `rewrite_lm.txt` 66 + 12 + 10 (44 + 0 + 0 before),
+`edit_tagger.txt` 55 + 15 + 14 (64 + 7 + 5 before).
 
 The attention of the decode step of a single sequence (WS-O7C: the q / k norm, the rotation, the cache
 write and the attention over the cache of a layer in ONE dispatch, `candle_nn::attention::qk_norm_rope_sdpa_ragged`

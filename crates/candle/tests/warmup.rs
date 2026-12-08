@@ -144,18 +144,20 @@ fn the_readme_quotes_the_counts_of_the_manifests() {
     // the sentences that repeat a count (line breaks of the file do not matter)
     let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
     let (_, _, asr_legacy) = of("asr_decoder");
-    let (_, tagger_nax, tagger_legacy) = of("edit_tagger");
-    let (rewrite_common, _, _) = of("rewrite_lm");
-    let (tagger_common, _, _) = of("edit_tagger");
+    let (tagger_common, tagger_nax, tagger_legacy) = of("edit_tagger");
+    let (rewrite_common, rewrite_nax, rewrite_legacy) = of("rewrite_lm");
     let (asr_common, asr_nax, _) = of("asr_decoder");
     let (_, audio_nax, _) = of("audio_tower");
     let (_, pinyin_nax, _) = of("pinyin_lm");
     for want in [
         format!("does not create the {asr_legacy} legacy pipelines of the ASR decoder"),
-        format!("are in `[legacy]` ({tagger_nax} and {tagger_legacy} pipelines)"),
+        format!(
+            "parts of the rewrite model have {rewrite_nax} and {rewrite_legacy} pipelines, those \
+             of the tagger {tagger_nax} and {tagger_legacy}"
+        ),
         format!("`[nax]` part of `audio_tower.txt` went from 14 to {audio_nax} pipelines"),
         format!("`pinyin_lm.txt` from 18 to {pinyin_nax}"),
-        format!("`rewrite_lm.txt` has {rewrite_common} pipelines"),
+        format!("`rewrite_lm.txt` {rewrite_common} + {rewrite_nax} + {rewrite_legacy} ("),
         format!("`edit_tagger.txt` {tagger_common} + {tagger_nax} + {tagger_legacy} ("),
         format!("`asr_decoder.txt` {asr_common} + {asr_nax} + {asr_legacy} ("),
     ] {

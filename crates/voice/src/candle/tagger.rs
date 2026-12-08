@@ -22,8 +22,9 @@
 //! [`default_dtype`]). An `F32` backbone also dequantizes the embedding rows exactly (the table's
 //! scales and biases follow the backbone dtype), so the whole forward equals an independent `f32`
 //! evaluation of the pack (the numpy truth of the oracle) to a few `1e-5` relative on the CPU and
-//! on Metal, while the reference engine's own `bf16` rounding differs from that truth by up to
-//! `0.18` on the logits and `0.77` on the hidden states. `BF16` is available and reproduces the
+//! on Metal (on a GPU with the neural accelerators: with TF32 off, see the last section), while the
+//! reference engine's own `bf16` rounding differs from that truth by up to `0.18` on the logits and
+//! `0.77` on the hidden states. `BF16` is available and reproduces the
 //! reference's kind of noise (about 1.5 times its size, since the rounding points differ). Heads
 //! are `F32` either way. The gates are the dumps of the real engine: decisions equal and every
 //! tensor within `golden/voice/tolerances.json` `edit_tagger.candle_tol` (tests in `tests.rs`).
@@ -31,6 +32,25 @@
 //! The legacy `v0.25.0` pack bakes `-ln(w)` into `action_head.2.bias` (flagged by
 //! `bayes_action_prior_weights`) but not into `punct_head.2.bias`; the missing shift is applied
 //! at load, exactly as `edit_tagger_mlx.rs` does it.
+//!
+//! # TF32 on the neural accelerators
+//!
+//! The backbone's `F32` products of several rows reach the neural accelerators of the M5 only at
+//! the precision of TF32 (10 bits of mantissa for both operands, `f32` accumulation: about 4e-4 of
+//! the largest value away from the exact product and 0.9996 of it on average in the kit's test of a
+//! 4-bit matrix, where `f32` is 2e-7 away). A load with an `F32` backbone asks for it on a GPU that
+//! has the accelerators (`chime_candle::tf32::allow_for`, the policy of the kit and its one switch:
+//! a decision of the maintainer of 2026-12-08, and an explicit `CANDLE_METAL_ALLOW_TF32` in the
+//! environment wins); a `BF16` or `F16` backbone, the CPU and every other GPU compute as before.
+//!
+//! On the real pack (`tf32_against_f32_on_the_real_pack`, two processes with
+//! `CANDLE_METAL_ALLOW_TF32=0` and `=1`) the hidden states of the 12 dumped drafts differ from
+//! those of `f32` by 2.6e-4 of their rms, the tensors of the heads by 0.7e-4 to 2.8e-4 (slope of
+//! the TF32 values on the `f32` ones: 1.0000), no per-atom argmax of the heads changes, and the
+//! decisions of the 12 dumped drafts, of the 17 `ab_tagger` cases and of 600 synthetic drafts are
+//! the same as with `f32`. The tensors of an `F32` backbone on such a GPU are TF32 numbers, so the
+//! tests that compare them with a reference on a GPU that may have TF32 in force use a tolerance
+//! that is right for it (`tf32::may_apply`).
 
 use std::path::{Path, PathBuf};
 
@@ -42,6 +62,7 @@ use chime_candle::{
     loader::{RawTensors, load_raw_tensors_with, take},
     profile,
     quant::{Linear, QuantSpec},
+    tf32,
 };
 
 use crate::{
@@ -167,6 +188,10 @@ impl CandleTaggerNet {
         dtype: DType,
     ) -> Result<Self, VoiceError> {
         let _profile = profile::scope("tagger load");
+        // An `F32` backbone on a GPU with the neural accelerators runs its products of several
+        // rows there at the precision of TF32 (the policy of the kit decides, see the module
+        // docs; the decision of a load is of no use to the caller).
+        let _ = tf32::allow_for(tf32::Engine::Tagger, device, dtype);
         // The pipelines of the encoder are created on background threads while the weights load
         // (best effort: the handle is dropped, a failed warm-up never fails the load).
         let spawn = profile::span("prewarm.spawn");
@@ -955,9 +980,12 @@ mod tests {
                 .collect();
             let first = nets[0].taps(&IDS, &ATOMS, &ENTS).unwrap();
             let first_heads = nets[0].tag(&IDS, &ATOMS, &ENTS).unwrap();
-            for net in &nets[1..] {
+            for (net, device) in nets[1..].iter().zip(&devs[1..]) {
                 let other = net.taps(&IDS, &ATOMS, &ENTS).unwrap();
-                // F32: the two devices differ by accumulation order only (relative to the rms);
+                // F32: the two devices differ by accumulation order only (relative to the rms),
+                // or, where the products of several rows may take the neural accelerators at the
+                // precision of TF32 (the load of an `F32` backbone asks for it, see the module
+                // docs: 3.7e-3 of the rms measured on the 2-layer pack, 1.2e-2 allowed);
                 // BF16: by rounding noise of 2^-8 per operation, a few ulps of the peak after
                 // two layers (the real pack is judged against the reference engine in tests.rs)
                 let rms =
@@ -975,7 +1003,12 @@ mod tests {
                         .map(|(x, y)| (x - y).abs())
                         .fold(0f32, f32::max);
                     let allowed = if dtype == DType::F32 {
-                        2e-4 * rms(a).max(1.0)
+                        let relative = if tf32::may_apply(device) {
+                            1.2e-2
+                        } else {
+                            2e-4
+                        };
+                        relative * rms(a).max(1.0)
                     } else {
                         4e-2 * peak(a).max(1.0)
                     };
@@ -1133,5 +1166,242 @@ mod tests {
             eprintln!("tagger, {count} layers: {run}");
             assert!(run.passed(), "{count} layers: {run}");
         }
+    }
+
+    /// The dtype of the tagger is the one of the table of the TF32 policy, which is what keeps the
+    /// list of the f32 engines honest: a tagger that moved to `bf16` never reaches the
+    /// accelerators, one that moved to `f16` no longer needs the switch.
+    #[test]
+    fn the_tagger_computes_in_the_dtype_of_the_tf32_table() {
+        for device in devices() {
+            assert_eq!(
+                default_dtype(&device),
+                tf32::Engine::Tagger.gpu_activations(),
+                "{}: the activations of the tagger changed: update \
+                 `tf32::Engine::gpu_activations` and `tf32::F32_ENGINES`",
+                device::name(&device)
+            );
+        }
+        assert_eq!(tf32::Engine::Tagger.gpu_activations(), DType::F32);
+        assert!(tf32::F32_ENGINES.contains(&tf32::Engine::Tagger));
+    }
+
+    /// The load of an `F32` backbone asks for TF32 where the policy says (a GPU with the
+    /// accelerators, the environment silent); a `BF16` or `F16` backbone, the CPU and a variable in
+    /// the environment ask nothing. (A mutant that drops the request fails here on a GPU with the
+    /// accelerators.)
+    #[test]
+    fn a_load_asks_for_tf32_where_the_policy_says() {
+        let (dir, _) = build(Options::default());
+        let cfg = config(false, (true, false));
+        // (where the accelerators fail to build, the first product of any test of this process
+        // may take them out between the question and the load: the count is then 0 or 1)
+        let failing = std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1");
+        for device in devices() {
+            for dtype in [DType::F32, DType::BF16, DType::F16] {
+                let want = usize::from(
+                    dtype == DType::F32
+                        && chime_candle::ops::has_accelerators(&device)
+                        && std::env::var_os(tf32::ENV).is_none(),
+                );
+                let before = tf32::requested_here(tf32::Engine::Tagger);
+                CandleTaggerNet::load_on(dir.path(), &cfg, &device, dtype).unwrap();
+                let asked = tf32::requested_here(tf32::Engine::Tagger) - before;
+                let label = format!("{dtype:?} on {}", device::name(&device));
+                if failing {
+                    assert!(asked <= want, "{label}: {asked} requests");
+                } else {
+                    assert_eq!(asked, want, "{label}: the load asked {asked} times");
+                    if want == 1 {
+                        assert!(tf32::in_force(&device), "{label}");
+                    }
+                }
+            }
+        }
+        assert_eq!(tf32::requested_here(tf32::Engine::Rewrite), 0);
+        assert_eq!(tf32::requested_here(tf32::Engine::Pinyin), 0);
+    }
+
+    /// What the child of the tests below is told (nothing in the normal run of the binary).
+    const TF32_CHILD: &str = "CHIME_TAGGER_TF32_CHILD";
+
+    /// The child: loads the tiny pack with an `F32` backbone on the default device, runs the
+    /// forward pass, and prints whether TF32 is in force before and after the load and the tensors
+    /// of the pass.
+    #[test]
+    fn child_loads_the_tagger_and_prints_what_the_process_did() {
+        if chime_candle::hostile::child_value(TF32_CHILD).is_none() {
+            return;
+        }
+        let (dir, _) = build(Options {
+            null_slot: true,
+            ..Options::default()
+        });
+        let cfg = config(false, (true, false));
+        let device = device::default_device();
+        let accelerators = chime_candle::ops::has_accelerators(&device);
+        let before = tf32::in_force(&device);
+        let net = CandleTaggerNet::load_on(dir.path(), &cfg, &device, DType::F32).unwrap();
+        let after = tf32::in_force(&device);
+        let taps = net.taps(&IDS, &ATOMS, &ENTS).unwrap();
+        let words: Vec<String> = taps
+            .h_all
+            .iter()
+            .map(|v| format!("{:08x}", v.to_bits()))
+            .collect();
+        eprintln!(
+            "TF32TAGGER device={} accelerators={accelerators} in_force_before={before} \
+             in_force_after={after} in_force_end={} h_all={}",
+            device::name(&device),
+            tf32::in_force(&device),
+            words.join(",")
+        );
+    }
+
+    /// What a child printed: the facts and the bits of `h_all`.
+    #[allow(clippy::struct_excessive_bools)]
+    struct Child {
+        accelerators: bool,
+        in_force_before: bool,
+        in_force_after: bool,
+        in_force_end: bool,
+        h_all: Vec<u32>,
+    }
+
+    impl std::fmt::Debug for Child {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Child")
+                .field("accelerators", &self.accelerators)
+                .field("in_force_before", &self.in_force_before)
+                .field("in_force_after", &self.in_force_after)
+                .field("in_force_end", &self.in_force_end)
+                .field("h_all", &format_args!("{} values", self.h_all.len()))
+                .finish()
+        }
+    }
+
+    impl Child {
+        /// The largest difference of `h_all` from `other`'s, and the rms of `h_all`.
+        fn difference(&self, other: &Self) -> (f64, f64) {
+            assert_eq!(self.h_all.len(), other.h_all.len());
+            let value = |w: u32| f64::from(f32::from_bits(w));
+            let diff = self
+                .h_all
+                .iter()
+                .zip(&other.h_all)
+                .fold(0.0_f64, |m, (a, b)| m.max((value(*a) - value(*b)).abs()));
+            let rms = (self.h_all.iter().map(|w| value(*w).powi(2)).sum::<f64>()
+                / self.h_all.len() as f64)
+                .sqrt();
+            (diff, rms)
+        }
+    }
+
+    fn run_child(tf32_value: Option<&str>, no_accelerators: bool, fail_build: bool) -> Child {
+        let run = chime_candle::hostile::run_test_env(
+            "candle::tagger::tests::child_loads_the_tagger_and_prints_what_the_process_did",
+            &[
+                (TF32_CHILD, Some("1")),
+                (tf32::ENV, tf32_value),
+                ("CANDLE_METAL_DISABLE_NAX", no_accelerators.then_some("1")),
+                ("CANDLE_METAL_NAX_FAIL_BUILD", fail_build.then_some("1")),
+            ],
+            chime_candle::hostile::Limits {
+                rss_mib: 2048,
+                time: std::time::Duration::from_secs(120),
+            },
+        );
+        assert!(run.passed(), "{run}");
+        let line = run
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("TF32TAGGER "))
+            .unwrap_or_else(|| panic!("the child printed no report: {run}"));
+        let field = |key: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("no {key} in {line}"))
+                .to_string()
+        };
+        Child {
+            accelerators: field("accelerators") == "true",
+            in_force_before: field("in_force_before") == "true",
+            in_force_after: field("in_force_after") == "true",
+            in_force_end: field("in_force_end") == "true",
+            h_all: field("h_all")
+                .split(',')
+                .map(|w| u32::from_str_radix(w, 16).unwrap())
+                .collect(),
+        }
+    }
+
+    /// In a process that loads nothing else, the load of an `F32` backbone turns TF32 on where the
+    /// policy says (a GPU with the accelerators, the environment silent) and the pass is then
+    /// computed at TF32 precision: its tensors are not those of `CANDLE_METAL_ALLOW_TF32=0`, and
+    /// they differ by the error of TF32 and no more. An explicit `1` has it on from the start.
+    #[test]
+    fn the_load_turns_the_switch_on_in_a_process_of_its_own() {
+        let default = run_child(None, false, false);
+        assert!(!default.in_force_before, "{default:?}");
+        assert_eq!(default.in_force_after, default.accelerators, "{default:?}");
+        let off = run_child(Some("0"), false, false);
+        assert!(!off.in_force_before && !off.in_force_after, "{off:?}");
+        assert_eq!(
+            default.h_all != off.h_all,
+            default.accelerators,
+            "default {default:?}, TF32 off {off:?}"
+        );
+        let (diff, rms) = default.difference(&off);
+        assert!(
+            diff <= 1.2e-2 * rms.max(1.0),
+            "TF32 moved h_all by {diff} (rms {rms})"
+        );
+        let on = run_child(Some("1"), false, false);
+        assert_eq!(on.in_force_before, on.accelerators, "{on:?}");
+        assert_eq!(on.h_all, default.h_all, "{on:?} {default:?}");
+    }
+
+    /// On a GPU without the accelerators (their kernels switched off: what an M1 to M4 does) the
+    /// tagger computes exactly as it did before the request existed: bit for bit the tensors of a
+    /// process where TF32 is forbidden.
+    #[test]
+    fn without_the_accelerators_the_tagger_computes_exactly_as_before() {
+        let default = run_child(None, true, false);
+        let off = run_child(Some("0"), true, false);
+        assert!(
+            !default.accelerators && !default.in_force_end,
+            "{default:?}"
+        );
+        assert_eq!(
+            default.h_all, off.h_all,
+            "the request changed the numbers of a GPU without the accelerators"
+        );
+    }
+
+    /// Where the kernels of the accelerators fail to build (`CANDLE_METAL_NAX_FAIL_BUILD=1`) the
+    /// tagger asks (nothing says it cannot), the first product that the accelerators would take
+    /// falls back to the kernels of the other GPUs, from then on the process has none, and the
+    /// tensors are those of `f32` (the fallback runs the composed code: a rounding of `f32` away
+    /// from the fused products of a process that never asked, nowhere near the error of TF32).
+    #[test]
+    fn where_the_accelerators_fail_to_build_the_tagger_falls_back_to_the_precision_of_f32() {
+        let default = run_child(None, false, true);
+        let off = run_child(Some("0"), false, true);
+        if !default.accelerators {
+            return; // no accelerators on this machine: nothing fails to build
+        }
+        assert!(
+            default.in_force_after,
+            "the tagger did not ask: {default:?}"
+        );
+        assert!(
+            !default.in_force_end,
+            "the accelerators did not fall out: {default:?}"
+        );
+        let (diff, rms) = default.difference(&off);
+        assert!(
+            diff <= 2e-5 * rms.max(1.0),
+            "the fallback is not the precision of f32: moved by {diff} (rms {rms})"
+        );
     }
 }

@@ -48,7 +48,8 @@
 /// `2 x tol_lp` rule of the LM goldens). The whole-decision comparisons have no such escape.
 ///
 /// The ignored tests are measurements: `tagger_latency_per_tag_call` (candle against MLX, under
-/// `with-bench-lock`) and `candle_and_mlx_taggers_decide_alike_on_synthetic_drafts` (A/B).
+/// `with-bench-lock`), `candle_and_mlx_taggers_decide_alike_on_synthetic_drafts` (A/B) and
+/// `tf32_against_f32_on_the_real_pack` (the numerics of TF32 against `f32`, two child processes).
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -635,8 +636,19 @@ mod tagger {
         inputs.sort_by_key(|i| i.1.len());
         let longest = inputs.last().unwrap().clone();
         // (512 tokens is the longest text the large-M gate times: the attention is a quarter of
-        // the call there, and a kernel that is slow for long queries shows)
-        for target in [128usize, 256, 512] {
+        // the call there, and a kernel that is slow for long queries shows). `CHIME_TIMING_LENS`
+        // (comma separated token counts, at least 10) replaces the three lengths: the recording
+        // of the warm-up manifests sweeps the row counts of the shape classes of the kernels with
+        // it (`crates/candle/warmup/README.md`).
+        let lens: Vec<usize> = std::env::var("CHIME_TIMING_LENS").map_or_else(
+            |_| vec![128, 256, 512],
+            |v| {
+                v.split(',')
+                    .map(|l| l.trim().parse().expect("CHIME_TIMING_LENS"))
+                    .collect()
+            },
+        );
+        for target in lens {
             let mut ids = Vec::new();
             while ids.len() < target {
                 ids.extend(&longest.1);
@@ -753,7 +765,6 @@ mod tagger {
     /// A deterministic corpus of spoken-style drafts: the benchmark sentences with fillers
     /// (`呃，`, `嗯，`, `就是`, ...), repeated words, stray commas and a few entity lists drawn
     /// from a fixed pool plus the ASCII words of the sentence itself.
-    #[cfg(chime_mlx)]
     fn synthetic_drafts(n: usize) -> Vec<(String, Vec<String>, bool)> {
         const FILLERS: [&str; 7] = ["呃，", "嗯，", "，呃，", "那个", "就是", "然后", "啊，"];
         const POOL: [&str; 9] = [
@@ -961,6 +972,220 @@ mod tagger {
             );
         }
     }
+
+    /// Set for the child of `tf32_against_f32_on_the_real_pack`: the directory it writes to.
+    const TF32_DUMP: &str = "CHIME_TAGGER_TF32_DUMP";
+
+    /// The child of the report: runs the tagger with an `F32` backbone on the default device over
+    /// the 12 dumped drafts (the tensors of the heads and the argmax decisions of the heads) and
+    /// the product decisions (`EditTagger`) of the 12 dumped drafts, the 17 `ab_tagger` cases and
+    /// `CHIME_DIFF_DRAFTS` (default 600) synthetic drafts, and writes them to the directory. The
+    /// environment of the process (`CANDLE_METAL_ALLOW_TF32`) says which precision it ran at.
+    #[test]
+    fn child_dumps_the_tensors_and_the_decisions() {
+        let Some(dir) = chime_candle::hostile::child_value(TF32_DUMP) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let (voice, pack) = (voice_golden_dir().unwrap(), pack_dir().unwrap());
+        let dump = read_json(&voice.join("real_engine/tagger.json"));
+        let cfg = tagger_config(&pack);
+        let net =
+            CandleTaggerNet::load_on(&pack, &cfg, &device::default_device(), DType::F32).unwrap();
+        let write_f32 = |name: &str, v: &[f32]| {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            fs::write(dir.join(name), bytes).unwrap();
+        };
+        for (name, case) in dump["cases"].as_object().unwrap() {
+            let pre = &case["pre"];
+            let ids: Vec<u32> = ints(&pre["ids"]);
+            let atoms: Vec<usize> = ints(&pre["atom_pos"]);
+            let ents: Vec<usize> = ints(&pre["ent_pos"]);
+            let taps = net.taps(&ids, &atoms, &ents).unwrap();
+            write_f32(&format!("{name}.h_all"), &taps.h_all);
+            write_f32(&format!("{name}.act"), &taps.act);
+            write_f32(&format!("{name}.pnc"), &taps.pnc);
+            write_f32(&format!("{name}.utt"), &taps.utt);
+            if let Some(ptr) = &taps.ptr {
+                write_f32(&format!("{name}.ptr"), ptr);
+            }
+        }
+        let tagger = EditTagger::<CandleBackend>::load_from_dir(&pack).unwrap();
+        let mut lines = Vec::new();
+        for (name, case) in dump["cases"].as_object().unwrap() {
+            let entities = strings(&case["entities"]);
+            let got = render(&tagger.edit_draft_with_prev(
+                case["draft"].as_str().unwrap(),
+                &entities,
+                case["prev_text"].as_str(),
+                case["has_prev"].as_bool().unwrap(),
+            ));
+            lines.push(format!("dump:{name}\t{got}"));
+        }
+        for (name, draft, entities, has_prev, _) in AB_TAGGER {
+            let entities: Vec<String> = entities.iter().map(ToString::to_string).collect();
+            lines.push(format!(
+                "ab:{name}\t{}",
+                render(&tagger.edit_draft(draft, &entities, has_prev))
+            ));
+        }
+        let n: usize = std::env::var("CHIME_DIFF_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        for (i, (draft, entities, has_prev)) in synthetic_drafts(n).iter().enumerate() {
+            lines.push(format!(
+                "synthetic:{i}\t{draft}\t{}",
+                render(&tagger.edit_draft(draft, entities, *has_prev))
+            ));
+        }
+        fs::write(dir.join("decisions.tsv"), lines.join("\n")).unwrap();
+    }
+
+    /// The numerics of TF32 against `f32` for the edit tagger on the real pack (the report of the
+    /// decision to turn TF32 on for it): the tensors of the heads of the 12 dumped drafts and every
+    /// decision (12 dumped drafts, 17 `ab_tagger` cases, `CHIME_DIFF_DRAFTS` synthetic drafts, 600
+    /// by default) of two child processes, `CANDLE_METAL_ALLOW_TF32=0` and `=1`, are compared: the
+    /// rms and the largest difference as a fraction of the rms and of the largest value of the
+    /// `f32` tensor, the slope of the TF32 values on the `f32` ones (1 is no bias), the per-atom
+    /// argmax flips of the heads with their margins, and the decisions that differ. Needs the
+    /// fixtures and a GPU with the neural accelerators (without them the two runs are the same
+    /// bits); the children run with the accelerators on whatever `CANDLE_METAL_DISABLE_NAX` and
+    /// `CANDLE_METAL_NAX_FAIL_BUILD` say here (the other environment, `CANDLE_METAL_POISON`
+    /// included, is inherited). Prints; it asserts only that the children ran and that the
+    /// decisions of the 12 dumped drafts and of the 17 cases are the same:
+    ///
+    /// ```text
+    /// CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-voice --no-default-features --features candle \
+    ///   --lib candle::tests::tagger::tf32_against_f32_on_the_real_pack -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measurement: prints the numerics of TF32 against f32 on the real pack"]
+    #[allow(clippy::many_single_char_names)]
+    fn tf32_against_f32_on_the_real_pack() {
+        let (Some(voice), Some(_)) = (voice_golden_dir(), pack_dir()) else {
+            return;
+        };
+        let dump = read_json(&voice.join("real_engine/tagger.json"));
+        let run = |tf32: &str| -> PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("chime-tagger-tf32-{}-{tf32}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let run = chime_candle::hostile::run_test_env(
+                "candle::tests::tagger::child_dumps_the_tensors_and_the_decisions",
+                &[
+                    (TF32_DUMP, Some(dir.to_str().unwrap())),
+                    (chime_candle::tf32::ENV, Some(tf32)),
+                    ("CANDLE_METAL_DISABLE_NAX", None),
+                    ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+                ],
+                chime_candle::hostile::Limits {
+                    rss_mib: 4096,
+                    time: std::time::Duration::from_secs(600),
+                },
+            );
+            assert!(run.passed(), "{run}");
+            dir
+        };
+        let (exact_dir, tf32_dir) = (run("0"), run("1"));
+        let read = |dir: &Path, name: &str| -> Vec<f32> {
+            let bytes = fs::read(dir.join(name)).unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        eprintln!(
+            "{:<20}{:>9}{:>14}{:>10}{:>10}{:>10}",
+            "tensor (12 drafts)", "values", "rms diff/rms", "max/rms", "max/max", "slope"
+        );
+        let mut flips = Vec::new();
+        for kind in ["h_all", "act", "pnc", "utt", "ptr"] {
+            let (mut sq_diff, mut sq, mut max_diff, mut max, mut dot, mut n) =
+                (0f64, 0f64, 0f64, 0f64, 0f64, 0usize);
+            for name in dump["cases"].as_object().unwrap().keys() {
+                if !exact_dir.join(format!("{name}.{kind}")).exists() {
+                    continue;
+                }
+                let a = read(&exact_dir, &format!("{name}.{kind}"));
+                let b = read(&tf32_dir, &format!("{name}.{kind}"));
+                for (x, y) in a.iter().zip(&b) {
+                    let (x, y) = (f64::from(*x), f64::from(*y));
+                    sq_diff += (x - y).powi(2);
+                    sq += x * x;
+                    dot += x * y;
+                    max_diff = max_diff.max((x - y).abs());
+                    max = max.max(x.abs());
+                    n += 1;
+                }
+                if kind == "act" || kind == "pnc" {
+                    // the per-atom argmax of the two runs, with the margin of the f32 run
+                    let width = if kind == "act" { 4 } else { 7 };
+                    let top =
+                        |r: &[f32]| (0..width).fold(0, |m, j| if r[j] > r[m] { j } else { m });
+                    for (i, (ra, rb)) in a.chunks(width).zip(b.chunks(width)).enumerate() {
+                        let (ta, tb) = (top(ra), top(rb));
+                        if ta != tb {
+                            flips.push(format!(
+                                "{name} {kind} atom {i}: f32 picks {ta}, TF32 picks {tb}; the f32 \
+                                 margin between them is {:.4}",
+                                ra[ta] - ra[tb]
+                            ));
+                        }
+                    }
+                }
+            }
+            if n > 0 {
+                let rms = (sq / n as f64).sqrt();
+                eprintln!(
+                    "{kind:<20}{n:>9}{:>14.2e}{:>10.2e}{:>10.2e}{:>10.5}",
+                    (sq_diff / n as f64).sqrt() / rms,
+                    max_diff / rms,
+                    max_diff / max,
+                    dot / sq
+                );
+            }
+        }
+        eprintln!(
+            "{} per-atom argmax flips of the heads on the 12 dumped drafts",
+            flips.len()
+        );
+        for f in &flips {
+            eprintln!("  {f}");
+        }
+        let decisions = |dir: &Path| -> Vec<String> {
+            fs::read_to_string(dir.join("decisions.tsv"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let (a, b) = (decisions(&exact_dir), decisions(&tf32_dir));
+        assert_eq!(a.len(), b.len());
+        let differ: Vec<(&String, &String)> = a.iter().zip(&b).filter(|(x, y)| x != y).collect();
+        eprintln!(
+            "decisions: {} drafts ({} dumped, {} ab_tagger, {} synthetic), {} differ between f32 \
+             and TF32",
+            a.len(),
+            a.iter().filter(|l| l.starts_with("dump:")).count(),
+            a.iter().filter(|l| l.starts_with("ab:")).count(),
+            a.iter().filter(|l| l.starts_with("synthetic:")).count(),
+            differ.len()
+        );
+        for (x, y) in &differ {
+            eprintln!("  f32  {x}\n  TF32 {y}");
+        }
+        for dir in [&exact_dir, &tf32_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert!(
+            differ.iter().all(|(x, _)| x.starts_with("synthetic:")),
+            "a decision of the 12 dumped drafts or of the 17 ab_tagger cases differs"
+        );
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -975,5 +1200,6 @@ mod invariants;
 mod memory;
 mod pipeline;
 mod synthetic;
+mod tf32_policy;
 mod timing;
 mod wiring;

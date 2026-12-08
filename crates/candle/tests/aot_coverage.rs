@@ -8,10 +8,11 @@
 //! for every build of this repository in `.cargo/config.toml`. These tests fail when the list is
 //! missing a format that a pack needs:
 //!
-//! * `FORMATS` is the table of what each pack needs: bits, group size, the data type of the scales
-//!   in the file, and the activation types the engines compute with on a GPU (the engine code and
-//!   the pipelines recorded in `warmup/*.txt` say which: f16 for the Pinyin and voice engines, f32
-//!   or bf16 for the tagger and the rewrite engine);
+//! * `PACKS` is the table of what each pack needs: bits, group size, the data type of the scales in
+//!   the file, and the activation types the engines compute with on a GPU (the engine code and the
+//!   pipelines recorded in `warmup/*.txt` say which: f16 for the Pinyin and voice engines, f32 or
+//!   bf16 for the tagger and the rewrite engine; `chime_candle::tf32` has the same table, and a
+//!   test below keeps the two in step);
 //! * with the packs at hand (`CHIME_MODELS`), the table is checked against their headers and
 //!   configs, so that a new pack, or a new quantization of an old one, makes it fail until it is
 //!   updated;
@@ -23,7 +24,9 @@
 //!   only when the build had Xcode 26 or later (`CANDLE_METAL_AOT_NAX=off` leaves it out): every
 //!   pipeline of the manifests, the NAX ones included, must have its library in a table, every
 //!   source of the fork must have one, and on a machine with the accelerators the products that
-//!   reach them compile nothing from source either.
+//!   reach them compile nothing from source either: the `f16` ones of every pack, and the `f32`
+//!   ones of the two engines that run them at the precision of TF32 (the rewrite model and the edit
+//!   tagger ask for it when they load, `chime_candle::tf32`).
 //!
 //! A build without precompiled kernels (no Xcode or no Metal toolchain at build time: the build
 //! only warns) has nothing to check: the tests print `SKIP` and pass, unless `CHIME_REQUIRE_AOT=1`
@@ -60,6 +63,7 @@ use chime_candle::device::{Device, Tensor};
 use chime_candle::{
     device::{DType, manifests::ALL as MANIFESTS},
     loader::read_header,
+    tf32::{self, Engine},
 };
 use common::model_path;
 
@@ -69,6 +73,8 @@ type Format = (usize, usize, DType, DType);
 /// What a pack of the product needs.
 struct Pack {
     name: &'static str,
+    /// The engine that runs the pack (its row of the table of the TF32 policy).
+    engine: Engine,
     /// The weights and the config with `quantization.group_size`, relative to `CHIME_MODELS`.
     weights: &'static str,
     config: &'static str,
@@ -87,6 +93,7 @@ const GROUP: usize = 64;
 const PACKS: &[Pack] = &[
     Pack {
         name: "Pinyin reranker (4 bit layers, 8 bit embedding)",
+        engine: Engine::Pinyin,
         weights: "base/neural/model.safetensors",
         config: "base/neural/config.json",
         bits: &[4, 8],
@@ -95,6 +102,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "Pinyin draft head (EAGLE ghost)",
+        engine: Engine::Pinyin,
         weights: "base/neural/eagle_ghost.safetensors",
         config: "base/neural/eagle_config.json",
         bits: &[4],
@@ -103,6 +111,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "voice 0.6B (4 bit decoder, 8 bit audio tower and embedding)",
+        engine: Engine::Voice,
         weights: "voice-0.6b/qwen3-asr-0.6b-a4e8d4-g64/model.safetensors",
         config: "voice-0.6b/qwen3-asr-0.6b-a4e8d4-g64/voice_config.json",
         bits: &[4, 8],
@@ -111,6 +120,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "voice Pro 1.7B (3 bit decoder, 4 bit audio tower, 6 bit embedding)",
+        engine: Engine::Voice,
         weights: "voice-pro-1.7b/pro-1.7b-a4e8d4-g64/model.safetensors",
         config: "voice-pro-1.7b/pro-1.7b-a4e8d4-g64/voice_config.json",
         bits: &[3, 4, 6],
@@ -119,6 +129,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "voice draft head (EAGLE)",
+        engine: Engine::Voice,
         weights: "voice-0.6b+eagle-mechanics/eagle_draft.safetensors",
         config: "voice-0.6b+eagle-mechanics/eagle_config.json",
         bits: &[4],
@@ -127,6 +138,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "edit tagger (4 bit, bf16 scales; f32 or bf16 backbone)",
+        engine: Engine::Tagger,
         weights: "edit-tagger/edit_tagger/model.safetensors",
         config: "edit-tagger/edit_tagger/config.json",
         bits: &[4],
@@ -135,6 +147,7 @@ const PACKS: &[Pack] = &[
     },
     Pack {
         name: "rewrite Qwen3-1.7B (4 bit, bf16 scales; f32 or bf16 compute)",
+        engine: Engine::Rewrite,
         weights: "rewrite-base/Qwen3-1.7B-4bit/model.safetensors",
         config: "rewrite-base/Qwen3-1.7B-4bit/config.json",
         bits: &[4],
@@ -503,9 +516,47 @@ fn every_kernel_source_has_a_precompiled_library() {
     }
 }
 
-/// The formats of the accelerator kernels that the packs reach (the activations are `f16`: `bf16`
-/// never reaches them and `f32` only with TF32, which the engines leave off) are in the second
-/// table; the table that the build derives from `CANDLE_METAL_AOT_AFFINE` has them.
+/// The table of this file and the table of the policy of TF32 (`chime_candle::tf32`) say the same
+/// about the activations of each engine on a GPU: the pack of an engine has the dtype of its row
+/// among its activations, only the packs of the f32 engines have `f32` among them, and the packs of
+/// an f16 engine have nothing else (the accelerator formats that the test below needs, and the
+/// engines that ask for TF32, follow from it).
+#[test]
+fn the_activations_of_the_packs_are_those_of_the_table_of_the_tf32_policy() {
+    for pack in PACKS {
+        let row = pack.engine.gpu_activations();
+        assert!(
+            pack.activations.contains(&row),
+            "{}: the table of the policy says {} computes in {row:?}, this table says {:?}",
+            pack.name,
+            pack.engine.name(),
+            pack.activations
+        );
+        assert_eq!(
+            pack.activations.contains(&DType::F32),
+            tf32::F32_ENGINES.contains(&pack.engine),
+            "{}: only the packs of the engines that ask for TF32 compute in f32 on a GPU",
+            pack.name
+        );
+        if row == DType::F16 {
+            assert_eq!(pack.activations, [DType::F16], "{}", pack.name);
+        }
+    }
+    // every engine of the table has a pack here
+    for engine in Engine::ALL {
+        assert!(
+            PACKS.iter().any(|p| p.engine == engine),
+            "{} has no pack in the table",
+            engine.name()
+        );
+    }
+}
+
+/// The formats of the accelerator kernels that the packs reach are in the second table; the table
+/// that the build derives from `CANDLE_METAL_AOT_AFFINE` has them. The activations are `f16`, and
+/// `f32` for the two engines that ask for TF32 when they load (`chime_candle::tf32::F32_ENGINES`:
+/// an `f32` product reaches the accelerators only at the precision of TF32); `bf16` never reaches
+/// them.
 #[test]
 fn the_formats_the_accelerators_serve_are_compiled_for_them() {
     #[cfg(target_vendor = "apple")]
@@ -521,8 +572,10 @@ fn the_formats_the_accelerators_serve_are_compiled_for_them() {
     let mut needed: HashSet<Format> = HashSet::new();
     for pack in PACKS {
         for &bits in pack.bits {
-            if pack.activations.contains(&DType::F16) {
-                needed.insert((bits, GROUP, DType::F16, pack.scales));
+            for activation in [DType::F16, DType::F32] {
+                if pack.activations.contains(&activation) {
+                    needed.insert((bits, GROUP, activation, pack.scales));
+                }
             }
         }
     }
@@ -551,7 +604,11 @@ fn the_formats_the_accelerators_serve_are_compiled_for_them() {
 
 /// On a machine with the accelerators the products that reach them compile no library from source
 /// either: every format of the second table, a few rows (the matrix-vector kernel), many rows (the
-/// tile kernel), and the dense product of the convolutions of the audio tower (`gemm_nax`).
+/// tile kernel), and the dense product of the convolutions of the audio tower (`gemm_nax`). The
+/// `f32` formats are run after the request that the rewrite model and the edit tagger make when
+/// they load (`chime_candle::tf32::allow_for`: an `f32` product reaches the accelerators only at
+/// the precision of TF32); the switch stays on for the rest of this process, whose other tests run
+/// no product of four rows or more.
 #[cfg(target_vendor = "apple")]
 #[test]
 fn a_product_on_the_accelerators_compiles_no_kernel_library() {
@@ -568,8 +625,13 @@ fn a_product_on_the_accelerators_compiles_no_kernel_library() {
         return;
     }
     let mut formats = precompiled_metal_nax_formats();
-    formats.retain(|&(_, _, dtype, _)| dtype == DType::F16);
-    assert!(!formats.is_empty(), "no f16 format in the second table");
+    formats.retain(|&(_, _, dtype, _)| matches!(dtype, DType::F16 | DType::F32));
+    for dtype in [DType::F16, DType::F32] {
+        assert!(
+            formats.iter().any(|f| f.2 == dtype),
+            "no {dtype:?} format in the second table"
+        );
+    }
     formats.sort_by_key(|f| describe(*f));
     for format in formats {
         for rows in [8usize, 96] {
@@ -581,6 +643,23 @@ fn a_product_on_the_accelerators_compiles_no_kernel_library() {
             if !nax_supported(metal.device()) {
                 eprintln!("SKIP: this GPU or system has no neural accelerators");
                 return;
+            }
+            if format.2 == DType::F32 {
+                // what the f32 engines do when they load: ask for TF32 (the variable of the
+                // environment, when it is set, decides instead)
+                let decision = tf32::allow_for(Engine::Rewrite, &device, DType::F32);
+                if decision == tf32::Decision::Environment && !tf32::in_force(&device) {
+                    eprintln!(
+                        "SKIP {}: CANDLE_METAL_ALLOW_TF32 forbids TF32 in the environment",
+                        describe(format)
+                    );
+                    continue;
+                }
+                assert!(
+                    tf32::in_force(&device),
+                    "{}: the request of an f32 engine did not turn TF32 on ({decision:?})",
+                    describe(format)
+                );
             }
             product_of(&device, format, rows, (256, 256));
             assert!(

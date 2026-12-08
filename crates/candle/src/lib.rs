@@ -6,7 +6,9 @@
 //! `chime-mlx` counterparts so engine files read the same on both backends. It knows no domain
 //! types and none of the seam traits (`NeuralBackend`, `VoiceBackend`, `RewriteBackend`): the
 //! engines live in the domain crates under `src/candle/` and use this crate for tensors. The only
-//! seam-facing item is the `CandleBackend` marker.
+//! seam-facing item is the `CandleBackend` marker, and the one policy of the product that is
+//! written down here because it must be in one place: `tf32`, which of the engines ask for TF32
+//! on the neural accelerators (the two that compute in `f32`).
 //!
 //! This is the landing skeleton: `CandleBackend` and one empty, documented module per kit area,
 //! so that each workstream adds file contents without editing `lib.rs` or any file it does not own.
@@ -37,5 +39,6 @@ pub mod ops;
 pub mod profile;
 pub mod quant;
 pub mod rope;
+pub mod tf32;
 
 pub use backend::CandleBackend;
