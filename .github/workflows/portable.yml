@@ -7,9 +7,14 @@ name: Portable backends (manual)
 # The candle fork: `chime-candle` needs `candle_nn::affine`, the q_seq == 1 attention-mask fix, `rope_rows`,
 # `kv_append_rows` and the ragged attention, which are not in the crates.io release (0.11.1). The repository
 # VENDORS the fork under `vendor/candle` (tools/ci/vendor-fork.sh, vendor/candle/PROVENANCE.md) with a tracked
-# `[patch.crates-io]` of relative paths in the root Cargo.toml, so every job runs on a clean checkout with no
-# local setup: `cargo test --workspace --all-features`, `make lint` and `make test` included. Nothing here has
-# run on a hosted runner (see below what that leaves open).
+# `[patch.crates-io]` of relative paths in the root Cargo.toml, so no job needs a local setup: `cargo test
+# --workspace --all-features`, `make lint` and `make test` build the candle crates from the checkout. The tests
+# that look at that resolution (crates/candle/tests/build_gate.rs) ask `cargo pkgid`, which needs no package
+# that the job's own build did not download: `cargo metadata` wants the packages of every platform and the MLX
+# crates that a candle job leaves out, and stops offline on a runner whose cargo home starts empty. Checked on a
+# Mac, in a `git archive` export with an empty cargo home and an empty target directory: `cargo test --workspace
+# --all-features` (MLX environment) and `make BACKEND=candle test`. Nothing here has run on a hosted runner (see
+# below what that leaves open).
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), bash, git, python3 >= 3.11
@@ -31,6 +36,9 @@ name: Portable backends (manual)
 #   the CPU), how long the build and the kit's 200-odd tests take there with the candle crates and the kit in
 #   the workspace (3 cores; the dependencies are not optimized in the dev profile, which makes candle's CPU
 #   kernels slow), and that `xcodebuild -downloadComponent MetalToolchain` works on the image of the day.
+#   The Linux jobs were not run either: what was done for them is `make linux-check` (a type-check) with an
+#   empty cargo home and then `cargo pkgid --offline --locked` for the three candle crates, which answers there
+#   (`cargo metadata --offline` does not), so build_gate.rs should pass in them; no Linux test ran.
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials, no fork to mount: it is in the repository). The repository
