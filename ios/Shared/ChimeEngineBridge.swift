@@ -29,6 +29,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
     public let highlightedIndex: Int
     public let pageIndex: Int
     public let totalPages: Int
+    public let totalCandidates: Int
     public let inlineEnglishMode: Bool
     public let chinesePunctuation: Bool
     public let gridExpanded: Bool
@@ -45,6 +46,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         case highlightedIndex = "highlighted_index"
         case pageIndex = "page_index"
         case totalPages = "total_pages"
+        case totalCandidates = "total_candidates"
         case inlineEnglishMode = "inline_english_mode"
         case chinesePunctuation = "chinese_punctuation"
         case gridExpanded = "grid_expanded"
@@ -52,6 +54,59 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         case replacePrevChars = "replace_prev_chars"
         case toastOverride = "toast_override"
         case generationID = "generation_id"
+    }
+
+    public init(
+        handled: Bool,
+        committedText: String,
+        preeditText: String,
+        candidates: [ChimeCandidate],
+        highlightedIndex: Int,
+        pageIndex: Int,
+        totalPages: Int,
+        totalCandidates: Int? = nil,
+        inlineEnglishMode: Bool,
+        chinesePunctuation: Bool,
+        gridExpanded: Bool,
+        ghostText: String,
+        replacePrevChars: Int,
+        toastOverride: String,
+        generationID: UInt64
+    ) {
+        self.handled = handled
+        self.committedText = committedText
+        self.preeditText = preeditText
+        self.candidates = candidates
+        self.highlightedIndex = highlightedIndex
+        self.pageIndex = pageIndex
+        self.totalPages = totalPages
+        self.totalCandidates = totalCandidates ?? candidates.count
+        self.inlineEnglishMode = inlineEnglishMode
+        self.chinesePunctuation = chinesePunctuation
+        self.gridExpanded = gridExpanded
+        self.ghostText = ghostText
+        self.replacePrevChars = replacePrevChars
+        self.toastOverride = toastOverride
+        self.generationID = generationID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        handled = try c.decode(Bool.self, forKey: .handled)
+        committedText = try c.decode(String.self, forKey: .committedText)
+        preeditText = try c.decode(String.self, forKey: .preeditText)
+        candidates = try c.decode([ChimeCandidate].self, forKey: .candidates)
+        highlightedIndex = try c.decode(Int.self, forKey: .highlightedIndex)
+        pageIndex = try c.decode(Int.self, forKey: .pageIndex)
+        totalPages = try c.decode(Int.self, forKey: .totalPages)
+        totalCandidates = try c.decodeIfPresent(Int.self, forKey: .totalCandidates) ?? candidates.count
+        inlineEnglishMode = try c.decode(Bool.self, forKey: .inlineEnglishMode)
+        chinesePunctuation = try c.decode(Bool.self, forKey: .chinesePunctuation)
+        gridExpanded = try c.decode(Bool.self, forKey: .gridExpanded)
+        ghostText = try c.decode(String.self, forKey: .ghostText)
+        replacePrevChars = try c.decodeIfPresent(Int.self, forKey: .replacePrevChars) ?? 0
+        toastOverride = try c.decodeIfPresent(String.self, forKey: .toastOverride) ?? ""
+        generationID = try c.decode(UInt64.self, forKey: .generationID)
     }
 
     public static let empty = ChimeEngineResponse(
@@ -62,6 +117,7 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         highlightedIndex: 0,
         pageIndex: 0,
         totalPages: 0,
+        totalCandidates: 0,
         inlineEnglishMode: false,
         chinesePunctuation: true,
         gridExpanded: false,
@@ -70,6 +126,22 @@ public struct ChimeEngineResponse: Codable, Equatable, Sendable {
         toastOverride: "",
         generationID: 0
     )
+}
+
+/// Lazy slice of ranked candidates returned by `chime_candidates_slice` for native iOS continuous
+/// horizontal and vertical candidate scrolling.
+public struct ChimeCandidateSlice: Codable, Equatable, Sendable {
+    public let offset: Int
+    public let totalCandidates: Int
+    public let candidates: [ChimeCandidate]
+
+    enum CodingKeys: String, CodingKey {
+        case offset
+        case totalCandidates = "total_candidates"
+        case candidates
+    }
+
+    public static let empty = ChimeCandidateSlice(offset: 0, totalCandidates: 0, candidates: [])
 }
 
 /// Single 2D touchscreen neighbor key alternative passed to `chime_engine_key_with_neighbors_json`.
@@ -284,6 +356,29 @@ public final class ChimeEngineBridge {
     public func selectCandidate(at index: Int) -> ChimeEngineResponse {
         guard let engine, sessionID != 0, index >= 0 else { return .empty }
         return decodeResponse(chime_select_candidate(engine, sessionID, index))
+    }
+
+    /// Selects a candidate directly by its 0-based global index across all ranked candidates
+    /// (independent of desktop page offsets, for native iOS continuous scrolling).
+    public func selectCandidateGlobal(at globalIndex: Int) -> ChimeEngineResponse {
+        guard let engine, sessionID != 0, globalIndex >= 0 else { return .empty }
+        return decodeResponse(chime_select_candidate_global(engine, sessionID, globalIndex))
+    }
+
+    /// Lazily fetches `offset..<offset+limit` from the active session's ranked candidates without
+    /// mutating engine pagination state.
+    public func candidatesSlice(offset: Int, limit: Int) -> ChimeCandidateSlice {
+        guard let engine, sessionID != 0, offset >= 0, limit > 0 else { return .empty }
+        guard let rawPtr = chime_candidates_slice(engine, sessionID, offset, limit) else {
+            return .empty
+        }
+        defer { chime_string_free(rawPtr) }
+        guard let data = String(cString: rawPtr).data(using: .utf8),
+              let parsed = try? decoder.decode(ChimeCandidateSlice.self, from: data)
+        else {
+            return .empty
+        }
+        return parsed
     }
 
     public func toggleEnglishMode() -> ChimeEngineResponse {

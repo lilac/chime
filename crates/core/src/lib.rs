@@ -107,6 +107,9 @@ pub struct EngineResponse {
     pub page_index: usize,
     /// Total number of candidate pages available.
     pub total_pages: usize,
+    /// Total number of ranked candidates available across all pages (`0` when not composing).
+    #[serde(default)]
+    pub total_candidates: usize,
     /// True when inline English pass-through mode is toggled on.
     pub inline_english_mode: bool,
     /// True when Chinese full-width smart punctuation (`。，`) is active (`false` = ASCII `.,`).
@@ -130,6 +133,18 @@ pub struct EngineResponse {
     pub toast_override: String,
     /// Monotonic keystroke generation ID for anti-jitter async rerank validation.
     pub generation_id: u64,
+}
+
+/// Lazy slice of ranked candidates returned for continuous mobile scrolling without serializing
+/// hundreds of rare characters on every keystroke.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateSliceResponse {
+    /// Starting 0-based global candidate index of `candidates`.
+    pub offset: usize,
+    /// Total number of ranked candidates currently available in the active session.
+    pub total_candidates: usize,
+    /// Ranked candidate slice covering `offset..offset + candidates.len()`.
+    pub candidates: Vec<Candidate>,
 }
 
 /// Summary of a single mounted `.imepack` cartridge reported to the `macOS` Preferences window.
@@ -2075,6 +2090,56 @@ impl ChimeEngine {
         self.commit_candidate_global(idx, global_idx, now_epoch_secs, false)
     }
 
+    /// Selects a candidate directly by its 0-based `global_index` across the entire candidate list
+    /// (independent of desktop page offsets, for continuous touch-scrolling UIs on iOS).
+    pub fn select_candidate_global(
+        &mut self,
+        session_id: u64,
+        global_index: usize,
+        now_epoch_secs: u64,
+    ) -> EngineResponse {
+        let Some(idx) = self.touch_session(session_id) else {
+            return EngineResponse::default();
+        };
+        if !self.sessions[idx].is_composing()
+            && let Some(ghost) = self.sessions[idx].ghost_suggestion.take()
+        {
+            self.sessions[idx].record_emitted_text(&ghost);
+            self.sessions[idx].ghost_suggestion = self.compute_ghost_for_session(idx);
+            self.maybe_dispatch_neural_ghost(idx);
+            return self.build_snapshot(idx, true, ghost);
+        }
+        self.commit_candidate_global(idx, global_index, now_epoch_secs, false)
+    }
+
+    /// Returns a lazy slice `offset..offset+limit` from the session's active ranked candidate list
+    /// without mutating pagination state (for iOS continuous horizontal/vertical scrolling).
+    #[must_use]
+    pub fn candidates_slice(
+        &self,
+        session_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> CandidateSliceResponse {
+        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return CandidateSliceResponse::default();
+        };
+        let total = sess.all_candidates.len();
+        if offset >= total || limit == 0 {
+            return CandidateSliceResponse {
+                offset: offset.min(total),
+                total_candidates: total,
+                candidates: Vec::new(),
+            };
+        }
+        let end = offset.saturating_add(limit).min(total);
+        CandidateSliceResponse {
+            offset,
+            total_candidates: total,
+            candidates: sess.all_candidates[offset..end].to_vec(),
+        }
+    }
+
     /// One-shot stateless decode helper used by CLI and offline benchmark harnesses.
     #[must_use]
     pub fn decode_stateless(
@@ -3238,6 +3303,7 @@ impl ChimeEngine {
             highlighted_index,
             page_index,
             total_pages,
+            total_candidates: total,
             inline_english_mode: sess.inline_english_mode,
             chinese_punctuation: self.config.chinese_punctuation,
             grid_expanded: sess.grid_expanded,

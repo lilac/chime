@@ -570,6 +570,51 @@ pub unsafe extern "C" fn chime_select_candidate(
     }
 }
 
+/// Selects candidate `global_index` (0-based across all ranked candidates) and returns a newly
+/// allocated JSON `EngineResponse` snapshot.
+///
+/// # Safety
+///
+/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_select_candidate_global(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    global_index: usize,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.select_candidate_global(
+                session_id,
+                global_index,
+                current_epoch_secs(),
+            ))
+        })
+    }
+}
+
+/// Returns a newly allocated JSON `CandidateSliceResponse` covering `offset..offset+limit` of the
+/// session's ranked candidate list without mutating page state.
+///
+/// # Safety
+///
+/// `engine` must be valid. Returned string must be freed via [`chime_string_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_candidates_slice(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    offset: usize,
+    limit: usize,
+) -> *mut c_char {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, std::ptr::null_mut(), |eng| {
+            encode_json(&eng.candidates_slice(session_id, offset, limit))
+        })
+    }
+}
+
 /// Polls completed asynchronous Stage-2 neural reranks. Returns null if no update is ready,
 /// or a JSON `EngineResponse` string if `session_id`'s candidates were updated.
 ///

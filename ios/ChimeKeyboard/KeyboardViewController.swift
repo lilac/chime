@@ -16,6 +16,10 @@ final class KeyboardViewController: UIInputViewController {
     private var settings: ChimeSharedSettings = ChimeSharedSettings.load()
     private var lastAppliedSettings: ChimeSharedSettings?
     private var lastResponse: ChimeEngineResponse = .empty
+    /// Continuous lazily-loaded candidate list for the active composition (backing both horizontal
+    /// strip scrolling and the expanded vertical `UICollectionView` grid).
+    private var loadedCandidates: [ChimeCandidate] = []
+    private var totalCandidateCount: Int = 0
     private var isGridExpanded: Bool = false
 
     private let candidateBar = CandidateBarView()
@@ -182,6 +186,9 @@ final class KeyboardViewController: UIInputViewController {
         candidateBar.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
         }
+        candidateBar.onRequestMoreCandidates = { [weak self] in
+            self?.loadMoreCandidates(batchSize: 36)
+        }
         candidateBar.onAcceptGhost = { [weak self] in
             self?.acceptGhostSuggestion()
         }
@@ -207,11 +214,8 @@ final class KeyboardViewController: UIInputViewController {
         gridOverlay.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
         }
-        gridOverlay.onLoadMore = { [weak self] in
-            self?.advanceCandidatePage()
-        }
-        gridOverlay.onCollapse = { [weak self] in
-            self?.setGridExpanded(false)
+        gridOverlay.onRequestMoreCandidates = { [weak self] in
+            self?.loadMoreCandidates(batchSize: 60)
         }
 
         inlineVoiceOverlay.onStopAndTranscribe = { [weak self] in
@@ -526,7 +530,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         cancelPendingMicroRerank()
         userLockedCandidateBar = true
-        let resp = bridge.selectCandidate(at: engineIndex)
+        let resp = bridge.selectCandidateGlobal(at: engineIndex)
         setGridExpanded(false)
         applyEngineResponse(resp, fallbackInsert: nil)
     }
@@ -556,30 +560,55 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func setGridExpanded(_ expanded: Bool) {
-        isGridExpanded = expanded && !lastResponse.candidates.isEmpty
+        isGridExpanded = expanded && !loadedCandidates.isEmpty
         if isGridExpanded {
             userLockedCandidateBar = true
+            // Pre-fill enough candidates so the expanded vertical sheet immediately spans > 2
+            // screens and scrolls continuously with zero manual paging.
+            ensureLoadedCandidates(atLeast: 60)
         }
         gridOverlay.isHidden = !isGridExpanded
         if isGridExpanded {
+            gridOverlay.hapticsEnabled = settings.hapticsEnabled
             gridOverlay.update(
-                candidates: lastResponse.candidates,
-                hasMorePages: lastResponse.totalPages > 1
+                candidates: loadedCandidates,
+                totalCandidates: totalCandidateCount,
+                highlightedIndex: lastResponse.highlightedIndex,
+                resetScroll: true
             )
         }
         refreshUI()
     }
 
-    private func advanceCandidatePage() {
-        guard let bridge = engineBridge else { return }
-        cancelPendingMicroRerank()
+    private func ensureLoadedCandidates(atLeast targetCount: Int) {
+        let missing = min(totalCandidateCount, targetCount) - loadedCandidates.count
+        if missing > 0 {
+            loadMoreCandidates(batchSize: missing, updateUI: false)
+        }
+    }
+
+    private func loadMoreCandidates(batchSize: Int, updateUI: Bool = true) {
+        guard let bridge = engineBridge,
+              loadedCandidates.count < totalCandidateCount,
+              batchSize > 0
+        else { return }
         userLockedCandidateBar = true
-        let resp = bridge.nextCandidatePage()
-        lastResponse = resp
-        gridOverlay.update(
-            candidates: resp.candidates,
-            hasMorePages: resp.totalPages > 1
-        )
+        let slice = bridge.candidatesSlice(offset: loadedCandidates.count, limit: batchSize)
+        guard !slice.candidates.isEmpty else {
+            totalCandidateCount = loadedCandidates.count
+            return
+        }
+        loadedCandidates.append(contentsOf: slice.candidates)
+        totalCandidateCount = max(slice.totalCandidates, loadedCandidates.count)
+        guard updateUI else { return }
+        if isGridExpanded {
+            gridOverlay.update(
+                candidates: loadedCandidates,
+                totalCandidates: totalCandidateCount,
+                highlightedIndex: lastResponse.highlightedIndex,
+                resetScroll: false
+            )
+        }
         refreshUI()
     }
 
@@ -619,12 +648,22 @@ final class KeyboardViewController: UIInputViewController {
             userLockedCandidateBar = false
         }
         lastResponse = resp
+        loadedCandidates = resp.candidates
+        totalCandidateCount = max(resp.totalCandidates, resp.candidates.count)
         microRerankedEngineIndices = nil
         candidatesPresentedAt = CACurrentMediaTime()
         updateValidNextKeyMask(for: resp)
         if resp.candidates.isEmpty && isGridExpanded {
             isGridExpanded = false
             gridOverlay.isHidden = true
+        } else if isGridExpanded {
+            ensureLoadedCandidates(atLeast: 60)
+            gridOverlay.update(
+                candidates: loadedCandidates,
+                totalCandidates: totalCandidateCount,
+                highlightedIndex: resp.highlightedIndex,
+                resetScroll: true
+            )
         }
         refreshUI()
         scheduleMicroRerankIfEligible(for: resp)
@@ -705,6 +744,8 @@ final class KeyboardViewController: UIInputViewController {
                 if sameOrder { return }
 
                 self.lastResponse = guided
+                self.loadedCandidates = guided.candidates
+                self.totalCandidateCount = max(guided.totalCandidates, guided.candidates.count)
                 self.microRerankedEngineIndices = nil
                 self.refreshUI()
             }
@@ -729,6 +770,7 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self = strongSelf,
                       self.microRerankGen == gen,
                       !self.isGridExpanded,
+                      !self.userLockedCandidateBar,
                       !self.isSecureTextField,
                       let reorderedPrefix,
                       reorderedPrefix.count == topK
@@ -766,6 +808,7 @@ final class KeyboardViewController: UIInputViewController {
                     highlightedIndex: 0,
                     pageIndex: resp.pageIndex,
                     totalPages: resp.totalPages,
+                    totalCandidates: resp.totalCandidates,
                     inlineEnglishMode: resp.inlineEnglishMode,
                     chinesePunctuation: resp.chinesePunctuation,
                     gridExpanded: resp.gridExpanded,
@@ -774,6 +817,12 @@ final class KeyboardViewController: UIInputViewController {
                     toastOverride: resp.toastOverride,
                     generationID: resp.generationID
                 )
+                if self.loadedCandidates.count >= newCandidates.count {
+                    self.loadedCandidates.replaceSubrange(0..<newCandidates.count, with: newCandidates)
+                } else {
+                    self.loadedCandidates = newCandidates
+                }
+                self.totalCandidateCount = max(resp.totalCandidates, self.loadedCandidates.count)
                 self.microRerankedEngineIndices = indexMap
                 self.refreshUI()
             }
@@ -808,6 +857,8 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.discardPendingTouchSamples()
         qwertyView.validNextKeyMask = 0
         lastResponse = .empty
+        loadedCandidates = []
+        totalCandidateCount = 0
         setGridExpanded(false)
     }
 
@@ -819,6 +870,8 @@ final class KeyboardViewController: UIInputViewController {
         qwertyView.hasPendingGhostContinuation = hasGhost
         candidateBar.update(
             response: lastResponse,
+            candidates: loadedCandidates,
+            totalCandidates: totalCandidateCount,
             settings: settings,
             isSecureEntry: isSecureTextField,
             isGridExpanded: isGridExpanded,

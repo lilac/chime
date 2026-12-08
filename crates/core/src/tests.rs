@@ -1196,3 +1196,28 @@ fn rfc64_p4_effective_left_supplements_short_ax_and_tracks_right_context() {
     );
     assert!(engine.sessions[idx].right_context.is_empty());
 }
+
+#[test]
+fn candidates_slice_and_global_select_cover_all_homophones_without_paging() {
+    let mut engine = ChimeEngine::new(ChimeConfig::default());
+    let sid = engine.create_session("com.apple.MobileSMS");
+    let mut resp = EngineResponse::default();
+    for b in *b"yi" {
+        resp = engine.process_key(sid, key(b, 0), 100);
+    }
+    assert!(
+        resp.total_candidates > resp.candidates.len(),
+        "single syllable `yi` should expose more candidates than first page"
+    );
+
+    let slice = engine.candidates_slice(sid, resp.candidates.len(), 20);
+    assert_eq!(slice.offset, resp.candidates.len());
+    assert_eq!(slice.total_candidates, resp.total_candidates);
+    assert!(!slice.candidates.is_empty());
+    let target_idx = slice.offset + slice.candidates.len() / 2;
+    let target_text = slice.candidates[slice.candidates.len() / 2].text.clone();
+
+    let commit = engine.select_candidate_global(sid, target_idx, 101);
+    assert_eq!(commit.committed_text, target_text);
+    assert!(commit.preedit_text.is_empty());
+}

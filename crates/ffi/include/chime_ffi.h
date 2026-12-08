@@ -68,6 +68,8 @@ char *chime_engine_key_with_neighbors_json(
 );
 void chime_engine_memory_warning(ChimeEngineHandle *engine);
 char *chime_select_candidate(ChimeEngineHandle *engine, uint64_t session_id, size_t index);
+char *chime_select_candidate_global(ChimeEngineHandle *engine, uint64_t session_id, size_t global_index);
+char *chime_candidates_slice(ChimeEngineHandle *engine, uint64_t session_id, size_t offset, size_t limit);
 char *chime_poll_async_rerank(ChimeEngineHandle *engine, uint64_t session_id);
 
 typedef bool (*ChimeExternalBatchScorerFn)(

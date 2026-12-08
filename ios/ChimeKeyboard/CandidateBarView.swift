@@ -3,11 +3,12 @@ import UIKit
 /// Pure UIKit candidate strip, inline preedit display, quick mode/mic toolbar, and expandable
 /// homophone grid overlay (`DES-359 §4.1` — strictly zero SwiftUI to stay under 28 MB Jetsam).
 @MainActor
-final class CandidateBarView: UIView, UIInputViewAudioFeedback {
+final class CandidateBarView: UIView, UIInputViewAudioFeedback, UIScrollViewDelegate {
     var enableInputClicksWhenVisible: Bool { true }
     var hapticsEnabled: Bool = true
 
     var onSelectCandidate: ((Int) -> Void)?
+    var onRequestMoreCandidates: (() -> Void)?
     var onAcceptGhost: (() -> Void)?
     var onInsertQuickPunctuation: ((String) -> Void)?
     var onToggleExpandGrid: (() -> Void)?
@@ -59,6 +60,7 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
     private let ghostButton = UIButton(type: .system)
     private let hintLabel = UILabel()
     private let micButton = UIButton(type: .system)
+    private let expandDivider = UIView()
     private let expandButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
@@ -161,6 +163,8 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
 
     private var candidateButtons: [CandidatePillButton] = []
     private var currentCandidates: [IndexedCandidate] = []
+    private var totalCandidateCount: Int = 0
+    private var isRequestingMoreCandidates = false
     private var lastHighlightedIndex: Int = -1
     private var isGridExpanded = false
     private var isSecureEntry = false
@@ -249,9 +253,10 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
         addSubview(preeditLabel)
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.delegate = self
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
-        scrollView.alwaysBounceHorizontal = false
+        scrollView.alwaysBounceHorizontal = true
         scrollView.alwaysBounceVertical = false
         scrollView.bounces = true
         scrollView.contentInsetAdjustmentBehavior = .never
@@ -388,6 +393,9 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
         rightAccessoryStack.isHidden = true
         addSubview(rightAccessoryStack)
 
+        expandDivider.translatesAutoresizingMaskIntoConstraints = false
+        expandDivider.isHidden = true
+
         expandButton.translatesAutoresizingMaskIntoConstraints = false
         let chevronCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
         expandButton.setImage(
@@ -399,6 +407,7 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
         expandButton.addTarget(self, action: #selector(handleExpandTap), for: .touchUpInside)
 
         rightAccessoryStack.addArrangedSubview(composingGhostChip)
+        rightAccessoryStack.addArrangedSubview(expandDivider)
         rightAccessoryStack.addArrangedSubview(expandButton)
 
         let emptyAccessoryWidth = rightAccessoryStack.widthAnchor.constraint(equalToConstant: 0)
@@ -430,6 +439,8 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
             rightAccessoryStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             rightAccessoryStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             composingGhostChip.widthAnchor.constraint(lessThanOrEqualToConstant: 148),
+            expandDivider.widthAnchor.constraint(equalToConstant: 0.5),
+            expandDivider.heightAnchor.constraint(equalToConstant: 22),
             expandButton.widthAnchor.constraint(equalToConstant: 40),
             expandButton.heightAnchor.constraint(equalToConstant: 40),
 
@@ -465,6 +476,8 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
 
     func update(
         response: ChimeEngineResponse,
+        candidates allLoadedCandidates: [ChimeCandidate]? = nil,
+        totalCandidates: Int? = nil,
         settings: ChimeSharedSettings,
         isSecureEntry: Bool,
         isGridExpanded: Bool,
@@ -474,14 +487,19 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
         self.isSecureEntry = isSecureEntry
         self.voiceEnabled = settings.voiceEnabled
         self.isGridExpanded = isGridExpanded
+        self.isRequestingMoreCandidates = false
+
+        let sourceCandidates = allLoadedCandidates ?? response.candidates
+        let effectiveTotal = max(totalCandidates ?? response.totalCandidates, sourceCandidates.count)
+        self.totalCandidateCount = effectiveTotal
 
         // PM-24 Bar Exactness: ghost/completion suggestions NEVER enter primary candidate cells;
         // filter any `Completion` items out of primary cells and isolate them strictly in the
         // dedicated right-side ghost chip.
         var primaryCandidates: [IndexedCandidate] = []
-        primaryCandidates.reserveCapacity(response.candidates.count)
+        primaryCandidates.reserveCapacity(sourceCandidates.count)
         var completionFallbackGhost = ""
-        for (idx, candidate) in response.candidates.enumerated() {
+        for (idx, candidate) in sourceCandidates.enumerated() {
             if Self.isCompletionCandidate(candidate) {
                 if completionFallbackGhost.isEmpty {
                     completionFallbackGhost = candidate.text
@@ -506,13 +524,17 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
             rightAccessoryStack.isHidden = !isComposing
         }
 
-        let shouldHideExpand = !isComposing || primaryCandidates.count <= 3
+        let shouldHideExpand = !isComposing || effectiveTotal <= 3
         if expandButton.isHidden != shouldHideExpand {
             expandButton.isHidden = shouldHideExpand
+        }
+        if expandDivider.isHidden != shouldHideExpand {
+            expandDivider.isHidden = shouldHideExpand
         }
         if lastExpandedIconState != isGridExpanded {
             lastExpandedIconState = isGridExpanded
             expandButton.setImage(isGridExpanded ? chevronUpImage : chevronDownImage, for: .normal)
+            expandButton.accessibilityLabel = isGridExpanded ? "收起候选网格" : "展开更多候选"
         }
 
         if !isComposing {
@@ -608,19 +630,43 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
             rightAccessoryEmptyWidthConstraint?.isActive = accessoryEmpty
         }
 
-        if lastPreeditText != response.preeditText {
+        let preeditChanged = lastPreeditText != response.preeditText
+        if preeditChanged {
             lastPreeditText = response.preeditText
             preeditLabel.text = response.preeditText
         }
 
         let candidatesChanged = currentCandidates != primaryCandidates || lastHighlightedIndex != response.highlightedIndex
         if candidatesChanged {
+            // Preserve the user's horizontal scroll offset when lazily appending more candidates
+            // for the same preedit; reset to `.zero` only on new keystrokes or prefix changes.
+            let isPureAppend = !preeditChanged
+                && !currentCandidates.isEmpty
+                && primaryCandidates.count > currentCandidates.count
+                && lastHighlightedIndex == response.highlightedIndex
+                && zip(currentCandidates, primaryCandidates).allSatisfy { $0 == $1 }
             currentCandidates = primaryCandidates
             lastHighlightedIndex = response.highlightedIndex
             rebuildCandidateButtons(candidates: primaryCandidates, highlighted: response.highlightedIndex)
-            if scrollView.contentOffset != .zero {
+            if !isPureAppend && scrollView.contentOffset != .zero {
                 scrollView.setContentOffset(.zero, animated: false)
             }
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView,
+              !scrollView.isHidden,
+              !isGridExpanded,
+              !isRequestingMoreCandidates,
+              currentCandidates.count < totalCandidateCount
+        else { return }
+        let contentWidth = scrollView.contentSize.width
+        let visibleWidth = scrollView.bounds.width
+        guard contentWidth > 0, visibleWidth > 0 else { return }
+        if scrollView.contentOffset.x + visibleWidth >= contentWidth - 140 {
+            isRequestingMoreCandidates = true
+            onRequestMoreCandidates?()
         }
     }
 
@@ -634,8 +680,8 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
     }
 
     func trimTransientCaches() {
-        // Release excess pooled buttons beyond 9 on memory warnings.
-        while candidateButtons.count > 9 {
+        // Release excess pooled buttons beyond 24 on memory warnings.
+        while candidateButtons.count > 24 {
             let btn = candidateButtons.removeLast()
             candidateStack.removeArrangedSubview(btn)
             btn.removeFromSuperview()
@@ -741,6 +787,9 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
         preeditLabel.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         schemeBadge.textColor = isDark ? UIColor.lightGray : UIColor.secondaryLabel
         hintLabel.textColor = .systemOrange
+        expandDivider.backgroundColor = isDark
+            ? UIColor.white.withAlphaComponent(0.16)
+            : UIColor.black.withAlphaComponent(0.14)
         expandButton.tintColor = fg
         dismissButton.tintColor = fg
         if !currentCandidates.isEmpty {
@@ -798,19 +847,171 @@ final class CandidateBarView: UIView, UIInputViewAudioFeedback {
     }
 }
 
-/// Pure UIKit expandable candidate grid overlay covering the keyboard rows when browsing many
-/// homophones (`DES-359 §4.2`).
+/// Native Apple iOS-style expandable candidate overlay (`UICollectionView` adaptive row-filled
+/// vertical scrolling grid — zero manual "Next Page" buttons, O(1) cell reuse under Jetsam).
 @MainActor
-final class CandidateGridOverlayView: UIView {
-    var onSelectCandidate: ((Int) -> Void)?
-    var onLoadMore: (() -> Void)?
-    var onCollapse: (() -> Void)?
+final class CandidateGridOverlayView: UIView,
+    UICollectionViewDataSource,
+    UICollectionViewDelegate,
+    UIInputViewAudioFeedback
+{
+    var enableInputClicksWhenVisible: Bool { true }
+    var hapticsEnabled: Bool = true
 
-    private final class GridScrollView: UIScrollView {
+    var onSelectCandidate: ((Int) -> Void)?
+    var onRequestMoreCandidates: (() -> Void)?
+
+    private struct GridEntry: Equatable {
+        let engineIndex: Int
+        let text: String
+    }
+
+    /// Adaptive row-packed layout matching Apple's native iOS Pinyin expanded candidate sheet:
+    /// single characters pack 6-per-row (full-width edge-to-edge), multi-character phrases span
+    /// the needed number of grid columns, and every completed row expands cleanly to fill 100% of
+    /// the keyboard width with hairline separators.
+    private final class AdaptiveCandidateGridLayout: UICollectionViewLayout {
+        var texts: [String] = [] {
+            didSet { invalidateLayout() }
+        }
+        var cellFont: UIFont = .systemFont(ofSize: 20, weight: .regular)
+
+        private var cachedAttributes: [UICollectionViewLayoutAttributes] = []
+        private var contentHeight: CGFloat = 0
+        private var lastLayoutWidth: CGFloat = 0
+
+        override func prepare() {
+            super.prepare()
+            guard let collectionView else { return }
+            let totalWidth = collectionView.bounds.width
+            guard totalWidth > 1 else { return }
+            lastLayoutWidth = totalWidth
+
+            cachedAttributes.removeAll(keepingCapacity: true)
+            let baseColumns = totalWidth >= 460 ? 8 : 6
+            let baseCellWidth = floor(totalWidth / CGFloat(baseColumns))
+            let rowHeight: CGFloat = 44
+            let fontAttrs: [NSAttributedString.Key: Any] = [.font: cellFont]
+
+            struct PendingItem {
+                let index: Int
+                let spanCols: Int
+            }
+
+            var currentRow: [PendingItem] = []
+            var currentCols = 0
+            var y: CGFloat = 0
+
+            func flushRow(fillFullWidth: Bool) {
+                guard !currentRow.isEmpty else { return }
+                let rowCols = max(1, currentCols)
+                var x: CGFloat = 0
+                for (pos, item) in currentRow.enumerated() {
+                    let isLast = pos == currentRow.count - 1
+                    let width: CGFloat
+                    if fillFullWidth {
+                        if isLast {
+                            width = max(baseCellWidth, totalWidth - x)
+                        } else {
+                            width = floor(totalWidth * CGFloat(item.spanCols) / CGFloat(rowCols))
+                        }
+                    } else {
+                        width = min(totalWidth - x, baseCellWidth * CGFloat(item.spanCols))
+                    }
+                    let indexPath = IndexPath(item: item.index, section: 0)
+                    let attr = UICollectionViewLayoutAttributes(forCellWith: indexPath)
+                    attr.frame = CGRect(x: x, y: y, width: width, height: rowHeight)
+                    cachedAttributes.append(attr)
+                    x += width
+                }
+                y += rowHeight
+                currentRow.removeAll(keepingCapacity: true)
+                currentCols = 0
+            }
+
+            for (idx, text) in texts.enumerated() {
+                let textWidth = ceil((text as NSString).size(withAttributes: fontAttrs).width) + 20
+                let neededCols = max(1, min(baseColumns, Int(ceil(textWidth / baseCellWidth))))
+                if currentCols + neededCols > baseColumns && !currentRow.isEmpty {
+                    flushRow(fillFullWidth: true)
+                }
+                currentRow.append(PendingItem(index: idx, spanCols: neededCols))
+                currentCols += neededCols
+                if currentCols >= baseColumns {
+                    flushRow(fillFullWidth: true)
+                }
+            }
+            if !currentRow.isEmpty {
+                flushRow(fillFullWidth: false)
+            }
+            contentHeight = y
+        }
+
+        override var collectionViewContentSize: CGSize {
+            CGSize(width: max(lastLayoutWidth, collectionView?.bounds.width ?? 0), height: contentHeight)
+        }
+
+        override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+            cachedAttributes.filter { $0.frame.intersects(rect) }
+        }
+
+        override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+            guard indexPath.item >= 0, indexPath.item < cachedAttributes.count else { return nil }
+            return cachedAttributes[indexPath.item]
+        }
+
+        override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
+            abs(newBounds.width - lastLayoutWidth) > 0.5
+        }
+    }
+
+    private final class CandidateGridCell: UICollectionViewCell {
+        static let reuseID = "ChimeCandidateGridCell"
+
+        private let titleLabel = UILabel()
+        private let rightHairline = UIView()
+        private let bottomHairline = UIView()
+
+        var normalBgColor: UIColor = .clear {
+            didSet { updateHighlight() }
+        }
+        var pressedBgColor: UIColor = UIColor.label.withAlphaComponent(0.12) {
+            didSet { updateHighlight() }
+        }
+
+        override var isHighlighted: Bool {
+            didSet { updateHighlight() }
+        }
+
         override init(frame: CGRect) {
             super.init(frame: frame)
-            delaysContentTouches = false
-            canCancelContentTouches = true
+            titleLabel.translatesAutoresizingMaskIntoConstraints = false
+            titleLabel.textAlignment = .center
+            titleLabel.font = .systemFont(ofSize: 20, weight: .regular)
+            titleLabel.adjustsFontSizeToFitWidth = true
+            titleLabel.minimumScaleFactor = 0.72
+            contentView.addSubview(titleLabel)
+
+            rightHairline.translatesAutoresizingMaskIntoConstraints = false
+            bottomHairline.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(rightHairline)
+            contentView.addSubview(bottomHairline)
+
+            NSLayoutConstraint.activate([
+                titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+                titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+                titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+
+                rightHairline.topAnchor.constraint(equalTo: contentView.topAnchor),
+                rightHairline.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+                rightHairline.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                rightHairline.widthAnchor.constraint(equalToConstant: 0.5),
+
+                bottomHairline.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                bottomHairline.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                bottomHairline.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+                bottomHairline.heightAnchor.constraint(equalToConstant: 0.5),
+            ])
         }
 
         @available(*, unavailable)
@@ -818,19 +1019,39 @@ final class CandidateGridOverlayView: UIView {
             fatalError("init(coder:) is not supported")
         }
 
-        override func touchesShouldCancel(in view: UIView) -> Bool {
-            true
+        func configure(text: String, isPrimary: Bool, isDark: Bool) {
+            titleLabel.text = text
+            titleLabel.font = .systemFont(ofSize: 20, weight: isPrimary ? .semibold : .regular)
+            titleLabel.textColor = isPrimary ? .systemBlue : (isDark ? .white : .label)
+            normalBgColor = .clear
+            pressedBgColor = isDark
+                ? UIColor.white.withAlphaComponent(0.16)
+                : UIColor.black.withAlphaComponent(0.10)
+            let hairlineColor = isDark
+                ? UIColor.white.withAlphaComponent(0.12)
+                : UIColor.black.withAlphaComponent(0.10)
+            rightHairline.backgroundColor = hairlineColor
+            bottomHairline.backgroundColor = hairlineColor
+        }
+
+        private func updateHighlight() {
+            contentView.backgroundColor = isHighlighted ? pressedBgColor : normalBgColor
         }
     }
 
-    private let scrollView = GridScrollView()
-    private let gridStack = UIStackView()
-    private let footerBar = UIStackView()
-    private let moreButton = UIButton(type: .system)
-    private let closeButton = UIButton(type: .system)
+    private let layout = AdaptiveCandidateGridLayout()
+    private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+    private let topDivider = UIView()
+    private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
+
+    private var entries: [GridEntry] = []
+    private var highlightedEngineIndex: Int = 0
+    private var totalCandidateCount: Int = 0
+    private var isRequestingMore = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        impactGenerator.prepare()
         setupViews()
         applyTheme()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
@@ -846,132 +1067,144 @@ final class CandidateGridOverlayView: UIView {
     private func setupViews() {
         translatesAutoresizingMaskIntoConstraints = false
 
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.contentInsetAdjustmentBehavior = .never
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(topDivider)
+
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
+        collectionView.backgroundColor = .clear
+        collectionView.alwaysBounceVertical = true
+        collectionView.showsVerticalScrollIndicator = true
+        collectionView.showsHorizontalScrollIndicator = false
+        collectionView.delaysContentTouches = false
+        collectionView.canCancelContentTouches = true
+        collectionView.contentInsetAdjustmentBehavior = .never
         if #available(iOS 26.0, *) {
-            scrollView.topEdgeEffect.isHidden = true
-            scrollView.bottomEdgeEffect.isHidden = true
-            scrollView.leftEdgeEffect.isHidden = true
-            scrollView.rightEdgeEffect.isHidden = true
+            collectionView.topEdgeEffect.isHidden = true
+            collectionView.bottomEdgeEffect.isHidden = true
+            collectionView.leftEdgeEffect.isHidden = true
+            collectionView.rightEdgeEffect.isHidden = true
         }
-        addSubview(scrollView)
-
-        gridStack.translatesAutoresizingMaskIntoConstraints = false
-        gridStack.axis = .vertical
-        gridStack.spacing = 6
-        scrollView.addSubview(gridStack)
-
-        footerBar.translatesAutoresizingMaskIntoConstraints = false
-        footerBar.axis = .horizontal
-        footerBar.distribution = .fillEqually
-        footerBar.spacing = 8
-        addSubview(footerBar)
-
-        moreButton.setTitle("下一页候选", for: .normal)
-        moreButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        moreButton.layer.cornerRadius = 8
-        moreButton.addTarget(self, action: #selector(handleMore), for: .touchUpInside)
-
-        closeButton.setTitle("返回键盘", for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        closeButton.layer.cornerRadius = 8
-        closeButton.addTarget(self, action: #selector(handleCollapse), for: .touchUpInside)
-
-        footerBar.addArrangedSubview(moreButton)
-        footerBar.addArrangedSubview(closeButton)
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.register(
+            CandidateGridCell.self,
+            forCellWithReuseIdentifier: CandidateGridCell.reuseID
+        )
+        addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            scrollView.bottomAnchor.constraint(equalTo: footerBar.topAnchor, constant: -6),
+            topDivider.topAnchor.constraint(equalTo: topAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topDivider.heightAnchor.constraint(equalToConstant: 0.5),
 
-            gridStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            gridStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
-            gridStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
-            gridStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
-            gridStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
-
-            footerBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            footerBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            footerBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            footerBar.heightAnchor.constraint(equalToConstant: 38),
+            collectionView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            collectionView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
     }
 
-    func update(candidates: [ChimeCandidate], hasMorePages: Bool) {
-        for sub in gridStack.arrangedSubviews {
-            gridStack.removeArrangedSubview(sub)
-            sub.removeFromSuperview()
-        }
-        moreButton.isEnabled = hasMorePages
-        moreButton.alpha = hasMorePages ? 1.0 : 0.45
+    func update(
+        candidates: [ChimeCandidate],
+        totalCandidates: Int,
+        highlightedIndex: Int = 0,
+        resetScroll: Bool
+    ) {
+        isRequestingMore = false
+        highlightedEngineIndex = highlightedIndex
+        totalCandidateCount = max(totalCandidates, candidates.count)
 
-        let isDark = traitCollection.userInterfaceStyle == .dark
-        let cellBg = isDark ? UIColor(white: 0.24, alpha: 1.0) : .white
-        let fg: UIColor = isDark ? .white : .label
-
-        // PM-24 Bar Exactness: exclude any `Completion` items from the candidate grid while
-        // preserving exact engine selection indices in `btn.tag`.
-        let filtered: [(engineIndex: Int, candidate: ChimeCandidate)] = candidates
-            .enumerated()
-            .filter { $0.element.kind.caseInsensitiveCompare("Completion") != .orderedSame }
-            .map { ($0.offset, $0.element) }
-
-        let columns = 4
-        var idx = 0
-        while idx < filtered.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.distribution = .fillEqually
-            row.spacing = 6
-            for col in 0..<columns {
-                let cIdx = idx + col
-                if cIdx < filtered.count {
-                    let entry = filtered[cIdx]
-                    let btn = UIButton(type: .system)
-                    btn.tag = entry.engineIndex
-                    btn.setTitle(entry.candidate.text, for: .normal)
-                    btn.setTitleColor(fg, for: .normal)
-                    btn.titleLabel?.font = .systemFont(ofSize: 18, weight: .regular)
-                    btn.titleLabel?.adjustsFontSizeToFitWidth = true
-                    btn.titleLabel?.minimumScaleFactor = 0.72
-                    btn.backgroundColor = cellBg
-                    btn.layer.cornerRadius = 8
-                    btn.heightAnchor.constraint(equalToConstant: 42).isActive = true
-                    btn.addTarget(self, action: #selector(handleCellTap(_:)), for: .touchUpInside)
-                    row.addArrangedSubview(btn)
-                } else {
-                    row.addArrangedSubview(UIView())
-                }
+        // PM-24 Bar Exactness: exclude any `Completion` items while keeping exact global indices.
+        var filtered: [GridEntry] = []
+        filtered.reserveCapacity(candidates.count)
+        for (idx, candidate) in candidates.enumerated() {
+            if candidate.kind.caseInsensitiveCompare("Completion") == .orderedSame {
+                continue
             }
-            gridStack.addArrangedSubview(row)
-            idx += columns
+            filtered.append(GridEntry(engineIndex: idx, text: candidate.text))
         }
-        scrollView.setContentOffset(.zero, animated: false)
+
+        let isPureAppend = !resetScroll
+            && !entries.isEmpty
+            && filtered.count > entries.count
+            && zip(entries, filtered).allSatisfy { $0 == $1 }
+
+        let prevCount = entries.count
+        entries = filtered
+        layout.texts = filtered.map(\.text)
+
+        if isPureAppend {
+            let newPaths = (prevCount..<filtered.count).map { IndexPath(item: $0, section: 0) }
+            UIView.performWithoutAnimation {
+                collectionView.insertItems(at: newPaths)
+            }
+        } else {
+            collectionView.reloadData()
+            if resetScroll {
+                collectionView.setContentOffset(.zero, animated: false)
+            }
+        }
     }
 
     private func applyTheme() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         backgroundColor = isDark
-            ? UIColor(white: 0.14, alpha: 1.0)
-            : UIColor(red: 0.82, green: 0.84, blue: 0.88, alpha: 1.0)
-        let btnBg = isDark ? UIColor(white: 0.26, alpha: 1.0) : .white
-        moreButton.backgroundColor = btnBg
-        moreButton.setTitleColor(isDark ? .white : .label, for: .normal)
-        closeButton.backgroundColor = .systemBlue
-        closeButton.setTitleColor(.white, for: .normal)
+            ? UIColor(white: 0.14, alpha: 0.96)
+            : UIColor(red: 0.87, green: 0.89, blue: 0.92, alpha: 0.96)
+        topDivider.backgroundColor = isDark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.black.withAlphaComponent(0.12)
+        collectionView.reloadData()
     }
 
-    @objc private func handleCellTap(_ sender: UIButton) {
-        onSelectCandidate?(sender.tag)
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        entries.count
     }
 
-    @objc private func handleMore() {
-        onLoadMore?()
+    func collectionView(
+        _ collectionView: UICollectionView,
+        cellForItemAt indexPath: IndexPath
+    ) -> UICollectionViewCell {
+        guard let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: CandidateGridCell.reuseID,
+            for: indexPath
+        ) as? CandidateGridCell else {
+            return UICollectionViewCell()
+        }
+        let entry = entries[indexPath.item]
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        cell.configure(
+            text: entry.text,
+            isPrimary: entry.engineIndex == highlightedEngineIndex,
+            isDark: isDark
+        )
+        return cell
     }
 
-    @objc private func handleCollapse() {
-        onCollapse?()
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: false)
+        guard indexPath.item >= 0, indexPath.item < entries.count else { return }
+        UIDevice.current.playInputClick()
+        if hapticsEnabled {
+            impactGenerator.impactOccurred(intensity: 0.34)
+            impactGenerator.prepare()
+        }
+        onSelectCandidate?(entries[indexPath.item].engineIndex)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === collectionView,
+              !isHidden,
+              !isRequestingMore,
+              entries.count < totalCandidateCount
+        else { return }
+        let contentHeight = scrollView.contentSize.height
+        let visibleHeight = scrollView.bounds.height
+        guard contentHeight > 0, visibleHeight > 0 else { return }
+        if scrollView.contentOffset.y + visibleHeight >= contentHeight - 200 {
+            isRequestingMore = true
+            onRequestMoreCandidates?()
+        }
     }
 }
