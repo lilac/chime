@@ -1789,6 +1789,7 @@ fn execute_deliver_pass2(
     // Stage 2B Unified Speculative `Qwen3-1.7B` Polish (`Rewrite-LoRA v12+`) is the primary Pass 2
     // neural authority whenever available — independent of whether the deprecated 6-layer
     // `BidirEditTagger` is installed.
+    let tried_unified_rpc = allow_semantic_gate && has_unified_polish_backend();
     if allow_semantic_gate
         && let Some(outcome) =
             try_unified_polish_pass2(eng, utt, draft, &rag_hits, allow_rewrite, pass1_conf)
@@ -1796,6 +1797,9 @@ fn execute_deliver_pass2(
         return outcome;
     }
 
+    // If `--rewrite-worker` already timed out or was unavailable during unified polish, never
+    // stall a second full RPC timeout on the exact same socket inside `try_edit_tagger_pass2`!
+    let fallback_semantic_gate = allow_semantic_gate && !tried_unified_rpc;
     if let Some(tagger) = edit_tagger
         && let Some(outcome) = try_edit_tagger_pass2(
             tagger,
@@ -1803,7 +1807,7 @@ fn execute_deliver_pass2(
             draft,
             &rag_hits,
             allow_rewrite,
-            allow_semantic_gate,
+            fallback_semantic_gate,
         )
     {
         return outcome;

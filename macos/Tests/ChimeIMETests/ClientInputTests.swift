@@ -379,6 +379,21 @@ final class ClientInputTests: XCTestCase {
             .allow
         )
 
+        // 4b. Frontmost terminal emulator with transient missing caret rect (e.g. tab/split redraw) -> allow
+        XCTAssertEqual(
+            ChimeEngineBridge.evaluateEditableVoiceTarget(.init(
+                clientBundleId: "com.mitchellh.ghostty",
+                frontmostBundleId: "com.mitchellh.ghostty",
+                ownBundleId: own,
+                windowLevel: 0,
+                normalWindowLevel: 0,
+                hasLiveCaret: false,
+                hasValidRange: false,
+                ownFirstResponderEditable: false
+            )),
+            .allow
+        )
+
         // 5. Stale background client when user switched to Finder -> block
         XCTAssertEqual(
             ChimeEngineBridge.evaluateEditableVoiceTarget(.init(

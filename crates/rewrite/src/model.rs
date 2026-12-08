@@ -881,7 +881,11 @@ impl Qwen3RewriteModel {
             .filter(|p| !p.is_empty())
             .map_or_else(|| draft.to_owned(), |p| format!("{draft}\n{p}"));
         let source_tokens = self.tokenizer.encode_chatml(&source_text);
-        let max_tokens = 240usize;
+        let max_tokens = source_tokens
+            .len()
+            .saturating_mul(2)
+            .saturating_add(36)
+            .clamp(48, 240);
         let generated = match self.decode_greedy_speculative(
             first_tok,
             &source_tokens,

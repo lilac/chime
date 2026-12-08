@@ -900,13 +900,37 @@ public final class ChimeVoiceController {
                 cancelSession()
                 return false
             }
-            // Typing takes priority: commit the freshest recognized text immediately.
             let latest = handle.flatMap { snapshot($0) }
             if let chunks = latest?.commit_chunks, !chunks.isEmpty {
                 commitRollingChunks(chunks)
             }
-            let tail = (latest?.state == "done" && !(latest?.text.isEmpty ?? true)) ? latest?.text : lastText
-            endSession(commit: tail, error: latest?.error, limitReached: latest?.limit_reached ?? false)
+            if latest?.state == "done" {
+                let isReplace = latest?.replace_prev ?? false
+                let isNoop = latest?.noop ?? false
+                let tail = (isReplace || isNoop || !(latest?.text.isEmpty ?? true)) ? (latest?.text ?? "") : lastText
+                endSession(
+                    commit: tail,
+                    replacePrev: isReplace,
+                    noop: isNoop,
+                    error: latest?.error,
+                    limitReached: latest?.limit_reached ?? false,
+                    debugTrace: latest?.debug
+                )
+                return false
+            }
+            // Protect in-flight final decoding (especially short <2s utterances with no live preview
+            // yet) from being silently destroyed by an accidental keypress during the first 1.8s;
+            // `Esc` above still cancels immediately.
+            let finishingElapsed = finishStartedAt.map { CFAbsoluteTimeGetCurrent() - $0 } ?? 0
+            if lastText.isEmpty && finishingElapsed < 1.8 {
+                return true
+            }
+            endSession(
+                commit: lastText,
+                error: latest?.error,
+                limitReached: latest?.limit_reached ?? false,
+                debugTrace: latest?.debug
+            )
             return false
         }
     }
@@ -1008,14 +1032,28 @@ public final class ChimeVoiceController {
             try? await Task.sleep(for: threshold)
             guard let self, !Task.isCancelled, self.phase == .arming else { return }
             self.armTask = nil
-            let cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
-            let held = NSEvent.ModifierFlags(rawValue: cgRaw)
-            let stillDown = spec.isDown(
+            var cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+            var held = NSEvent.ModifierFlags(rawValue: cgRaw)
+            var stillDown = spec.isDown(
                 keyCode: 0,
                 flags: held,
                 hardwareRawFlags: cgRaw,
                 previousDown: true
             )
+            // macOS `Fn`/Globe modifier flags can briefly flicker off for 1 frame right after press;
+            // re-check once 25 ms later when no key-up `.flagsChanged` arrived before aborting.
+            if !stillDown && self.hotkeyDown && spec.flag == .function {
+                try? await Task.sleep(for: .milliseconds(25))
+                guard !Task.isCancelled, self.phase == .arming else { return }
+                cgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+                held = NSEvent.ModifierFlags(rawValue: cgRaw)
+                stillDown = spec.isDown(
+                    keyCode: 0,
+                    flags: held,
+                    hardwareRawFlags: cgRaw,
+                    previousDown: true
+                )
+            }
             let clean = !spec.hasOtherChordModifiers(held)
             guard stillDown, clean, NSEvent.pressedMouseButtons == 0 else {
                 voiceLog.notice("arm aborted at threshold: cgRaw=\(cgRaw, privacy: .public) stillDown=\(stillDown, privacy: .public) clean=\(clean, privacy: .public)")
@@ -1496,6 +1534,15 @@ public final class ChimeVoiceController {
         activeExplicitRewrite = false
         activeNativeWritten = false
         phase = .idle
+        // Never let a missed macOS `.flagsChanged` key-up leave `holdDisarmed = true` and silently
+        // swallow the next `Fn` press once the physical hotkey is already released.
+        let activeHotkeySpec = VoiceHotkeySpec.spec(for: ChimeEngineBridge.shared.currentConfig.voice.hotkey)
+        let postCgRaw = UInt(CGEventSource.flagsState(.combinedSessionState).rawValue)
+        let postHeld = NSEvent.ModifierFlags(rawValue: postCgRaw)
+        if !activeHotkeySpec.isDown(keyCode: 0, flags: postHeld, hardwareRawFlags: postCgRaw, previousDown: false) {
+            hotkeyDown = false
+            holdDisarmed = false
+        }
         if let finishStart {
             let ms = Int(((CFAbsoluteTimeGetCurrent() - finishStart) * 1000.0).rounded())
             voiceLog.info("voice dictation finalized in \(ms, privacy: .public) ms (reason=\(stopReason, privacy: .public))")
@@ -1766,9 +1813,11 @@ public final class ChimeVoiceController {
             VoiceInputPanel.shared.flash(message: "未检测到清晰语音", anchor: nil, isError: false)
         } else {
             VoiceInputPanel.shared.dismiss()
-            if let pendingSpec {
-                resumePendingReArm(pendingSpec)
-            }
+        }
+        // Always honor a queued back-to-back `Fn` press even when the previous utterance flashed
+        // a brief status banner (e.g. "未检测到清晰语音").
+        if let pendingSpec {
+            resumePendingReArm(pendingSpec)
         }
     }
 

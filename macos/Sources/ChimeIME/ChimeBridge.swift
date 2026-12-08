@@ -869,7 +869,7 @@ public final class ChimeEngineBridge {
         if let role = snap.axBlockedRole {
             return .block(reason: "ax_non_editable:\(role)")
         }
-        guard snap.hasLiveCaret else {
+        if !snap.hasLiveCaret && !isKnownTerminalBundle(snap.clientBundleId) {
             return .block(reason: "no_live_caret")
         }
         if !snap.hasValidRange && !isKnownTerminalBundle(snap.clientBundleId) {
@@ -969,6 +969,11 @@ public final class ChimeEngineBridge {
         case .allow:
             if let caret = liveCaret {
                 return ((active.key, client, caret), nil)
+            }
+            if Self.isKnownTerminalBundle(clientBundle) {
+                let mouse = NSEvent.mouseLocation
+                let fallbackCaret = NSRect(x: mouse.x, y: mouse.y - 18, width: 1, height: 18)
+                return ((active.key, client, fallbackCaret), nil)
             }
             return (nil, "no_live_caret")
         case .block(let reason):

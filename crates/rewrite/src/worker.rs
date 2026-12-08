@@ -300,7 +300,7 @@ fn send_rpc_request(
     req: &VoiceRepairRpcRequest,
 ) -> Option<VoiceRepairRpcResponse> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
-    let timeout = Duration::from_millis(2500);
+    let timeout = Duration::from_millis(1200);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let mut line = serde_json::to_string(req).ok()?;
@@ -468,7 +468,7 @@ fn spawn_repair_socket_listener(
                     if tx_conn
                         .send(WorkerInput::SocketRepairGate { req, reply_tx })
                         .is_ok()
-                        && let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(2400))
+                        && let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(1150))
                         && let Ok(mut out) = serde_json::to_string(&resp)
                     {
                         out.push('\n');
