@@ -53,10 +53,15 @@ itself points at its clone instead (`tools/ci/fork-config.sh` writes an untracke
 
 ```sh
 tools/ci/vendor-fork.sh /path/to/candle-fork        # a clean checkout of the commit to vendor
-git add vendor/candle && git commit
+cargo update --workspace                            # online: the manifests of the copy may have other dependencies than Cargo.lock
+git add vendor/candle Cargo.lock && git commit      # the copy and the lock in one commit
 ```
 
 The script refuses a checkout with local changes and prints what it copied; the same commit always gives
-the same bytes. The tests of the fork stay in the fork (`cargo test` there, with the candle workspace).
-A snapshot with other kernels also needs the warm-up manifests of `crates/candle/warmup/` recorded
-again (`crates/candle/warmup/README.md`).
+the same bytes. The manifests of the copy are part of the dependency graph of the workspace, so the lock
+has to follow them: `cargo update --workspace` refreshes it for what the manifests ask and takes no newer
+version of anything else, and `cargo test -p chime-candle --test build_gate` (which asks cargo for `cargo
+update --workspace --offline --locked`) fails with cargo's own words when the lock was not refreshed. The
+tests of the fork stay in the fork (`cargo test` there, with the candle workspace). A snapshot with other
+kernels also needs the warm-up manifests of `crates/candle/warmup/` recorded again
+(`crates/candle/warmup/README.md`).

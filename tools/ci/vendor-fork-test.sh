@@ -96,6 +96,15 @@ export PATH="$PATH" HOME=$SCRATCH/home
   bad "the default destination was refused"
 }
 if [ -f "$REPO/vendor/candle/PROVENANCE.md" ] && [ -f "$REPO/vendor/candle/candle-nn/src/affine/mod.rs" ]; then ok "a fresh default destination is copied"; else bad "nothing was copied"; fi
+# the lock follows the copy (the manifests of the copy are part of the dependency graph): the closing message
+# and the Updating section of PROVENANCE.md say to refresh it and to commit it with the copy
+if grep -q 'cargo update --workspace' "$SCRATCH/first.out" &&
+  grep -q '^cargo update --workspace ' "$REPO/vendor/candle/PROVENANCE.md" &&
+  grep -q '^git add vendor/candle Cargo.lock' "$REPO/vendor/candle/PROVENANCE.md"; then
+  ok "the closing message and PROVENANCE.md say to refresh Cargo.lock and commit it with the copy"
+else
+  bad "the lock is not mentioned in the closing message or in the Updating section of PROVENANCE.md"
+fi
 cp -R "$REPO/vendor/candle" "$SCRATCH/first-copy"
 echo "stale" >"$REPO/vendor/candle/stale-file"
 "$REPO/tools/ci/vendor-fork.sh" "$FORK" >/dev/null 2>&1 || bad "a vendored copy was not replaced"

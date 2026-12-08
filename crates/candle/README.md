@@ -30,7 +30,10 @@ integration tests and examples of this crate): `make lint` and `make test` of th
   clean checkout of the commit to vendor (the script refuses local changes, only reads the fork, and
   gives the same bytes for the same commit; `tools/ci/vendor-fork-test.sh` and
   `tools/ci/fork-config-test.sh` test the two scripts). Fork work is done in the fork, then the copy
-  is replaced. A snapshot with other kernels also needs the warm-up manifests recorded again
+  is replaced and `cargo update --workspace` refreshes `Cargo.lock` for what its manifests ask, in the
+  same commit (`tests/build_gate.rs` runs `cargo update --workspace --offline --locked`, which reads
+  the registry index of the cargo home and downloads nothing, and fails with cargo's own words when
+  the lock is stale). A snapshot with other kernels also needs the warm-up manifests recorded again
   (`warmup/README.md`), and `NOTICE` has to name every file that names Apple Inc. (what the fork
   ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does not, and it pins
   the licence files and the list in `PROVENANCE.md`.
