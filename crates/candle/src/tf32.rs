@@ -20,6 +20,14 @@
 //! to the accelerators. Every other GPU, and the CPU, run them exactly as before. The data are the
 //! `candle-tf32` variant of the benchmark sessions of 2026-12-08 (`docs/candle-backend.md`, 6.5).
 //!
+//! What it does to the numbers, measured here (`tests/tf32_policy.rs` for the products, the
+//! `tf32_against_f32_on_the_real_pack(s)` tests of the engines for the real packs): a product of a
+//! 4-bit matrix with `f32` activations is 2e-7 of the largest value away from the exact one at the
+//! precision of `f32` and about 4e-4 away with TF32, and 0.9996 times the exact one on average
+//! (slope); the prefill logits of the rewrite model move by 4.6e-4 to 2.8e-3 of their rms, the
+//! hidden states of the tagger by 2.6e-4, and no greedy token of the dumped rewrite prompts and no
+//! decision of the tagger (629 drafts) changes.
+//!
 //! # The policy
 //!
 //! [`allow_for`] is the only place of the product that switches TF32 on, and the two f32 engines

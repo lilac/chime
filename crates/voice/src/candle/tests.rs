@@ -48,7 +48,8 @@
 /// `2 x tol_lp` rule of the LM goldens). The whole-decision comparisons have no such escape.
 ///
 /// The ignored tests are measurements: `tagger_latency_per_tag_call` (candle against MLX, under
-/// `with-bench-lock`) and `candle_and_mlx_taggers_decide_alike_on_synthetic_drafts` (A/B).
+/// `with-bench-lock`), `candle_and_mlx_taggers_decide_alike_on_synthetic_drafts` (A/B) and
+/// `tf32_against_f32_on_the_real_pack` (the numerics of TF32 against `f32`, two child processes).
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -636,7 +637,7 @@ mod tagger {
         let longest = inputs.last().unwrap().clone();
         // (512 tokens is the longest text the large-M gate times: the attention is a quarter of
         // the call there, and a kernel that is slow for long queries shows). `CHIME_TIMING_LENS`
-        // (comma separated token counts, at least 16) replaces the three lengths: the recording
+        // (comma separated token counts, at least 10) replaces the three lengths: the recording
         // of the warm-up manifests sweeps the row counts of the shape classes of the kernels with
         // it (`crates/candle/warmup/README.md`).
         let lens: Vec<usize> = std::env::var("CHIME_TIMING_LENS").map_or_else(

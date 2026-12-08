@@ -22,8 +22,9 @@
 //! [`default_dtype`]). An `F32` backbone also dequantizes the embedding rows exactly (the table's
 //! scales and biases follow the backbone dtype), so the whole forward equals an independent `f32`
 //! evaluation of the pack (the numpy truth of the oracle) to a few `1e-5` relative on the CPU and
-//! on Metal, while the reference engine's own `bf16` rounding differs from that truth by up to
-//! `0.18` on the logits and `0.77` on the hidden states. `BF16` is available and reproduces the
+//! on Metal (on a GPU with the neural accelerators: with TF32 off, see the last section), while the
+//! reference engine's own `bf16` rounding differs from that truth by up to `0.18` on the logits and
+//! `0.77` on the hidden states. `BF16` is available and reproduces the
 //! reference's kind of noise (about 1.5 times its size, since the rounding points differ). Heads
 //! are `F32` either way. The gates are the dumps of the real engine: decisions equal and every
 //! tensor within `golden/voice/tolerances.json` `edit_tagger.candle_tol` (tests in `tests.rs`).
@@ -35,15 +36,21 @@
 //! # TF32 on the neural accelerators
 //!
 //! The backbone's `F32` products of several rows reach the neural accelerators of the M5 only at
-//! the precision of TF32 (10 bits of mantissa for both operands, `f32` accumulation: results
-//! 0.9993 times the exact ones on average, 7.5e-4 of their size away). A load with an `F32`
-//! backbone asks for it on a GPU that has the accelerators (`chime_candle::tf32::allow_for`, the
-//! policy of the kit and its one switch: a decision of the maintainer of 2026-12-08, and an
-//! explicit `CANDLE_METAL_ALLOW_TF32` in the environment wins); a `BF16` or `F16` backbone, the
-//! CPU and every other GPU compute as before. The decisions of the gates (the 12 dumped drafts,
-//! the 17 `ab_tagger` cases) do not change; the tensors of an `F32` backbone on such a GPU are
-//! TF32 numbers, so the comparisons with an independent evaluation of the pack are as wide as
-//! the reference engine's own `bf16` noise allows (`tests.rs`), not the few `1e-5` of `f32`.
+//! the precision of TF32 (10 bits of mantissa for both operands, `f32` accumulation: about 4e-4 of
+//! the largest value away from the exact product and 0.9996 of it on average in the kit's test of a
+//! 4-bit matrix, where `f32` is 2e-7 away). A load with an `F32` backbone asks for it on a GPU that
+//! has the accelerators (`chime_candle::tf32::allow_for`, the policy of the kit and its one switch:
+//! a decision of the maintainer of 2026-12-08, and an explicit `CANDLE_METAL_ALLOW_TF32` in the
+//! environment wins); a `BF16` or `F16` backbone, the CPU and every other GPU compute as before.
+//!
+//! On the real pack (`tf32_against_f32_on_the_real_pack`, two processes with
+//! `CANDLE_METAL_ALLOW_TF32=0` and `=1`) the hidden states of the 12 dumped drafts differ from
+//! those of `f32` by 2.6e-4 of their rms, the tensors of the heads by 0.7e-4 to 2.8e-4 (slope of
+//! the TF32 values on the `f32` ones: 1.0000), no per-atom argmax of the heads changes, and the
+//! decisions of the 12 dumped drafts, of the 17 `ab_tagger` cases and of 600 synthetic drafts are
+//! the same as with `f32`. The tensors of an `F32` backbone on such a GPU are TF32 numbers, so the
+//! tests that compare them with a reference on a GPU that may have TF32 in force use a tolerance
+//! that is right for it (`tf32::may_apply`).
 
 use std::path::{Path, PathBuf};
 

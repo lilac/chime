@@ -14,7 +14,10 @@
 //!    dump bit for bit (in [`sampling`]), R.2 the three greedy rewrites of the A/B driver equal to
 //!    the MLX transcripts. Without the variables below every fixture test prints `SKIP` and passes;
 //!    `CHIME_REQUIRE_FIXTURES=1` turns the skip into a failure.
-//! 3. **R.3 latency** ([`latency`], `#[ignore]`, run by hand under `with-bench-lock`).
+//! 3. **R.3 latency** ([`latency`], `#[ignore]`, run by hand under `with-bench-lock`), and the
+//!    numerics of TF32 against `f32` on the real packs ([`tf32_policy`], `#[ignore]`: the policy of
+//!    the kit turns TF32 on when the model loads on a GPU with the neural accelerators, and the
+//!    tests of that module are about it).
 //!
 //! | variable | meaning |
 //! |---|---|

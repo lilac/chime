@@ -22,10 +22,14 @@
 //! M5 at the precision of TF32, so the model asks for it when it loads, on a GPU that has them
 //! (`chime_candle::tf32::allow_for`, the policy of the kit and its one switch: a decision of the
 //! maintainer of 2026-12-08, and an explicit `CANDLE_METAL_ALLOW_TF32` in the environment wins).
-//! Every other GPU and the CPU compute at the precision of `f32`, exactly as before. The greedy
-//! tokens of the gates (R.1, R.2, with and without the `LoRA`) are those of MLX with it: the
-//! products of one row of the decode step never take the accelerators, so TF32 is a matter of the
-//! prefill.
+//! Every other GPU and the CPU compute at the precision of `f32`, exactly as before. The products
+//! of one row of the decode step never take the accelerators, so TF32 is a matter of the prefill:
+//! on the real packs (`tf32_against_f32_on_the_real_packs`, two processes with
+//! `CANDLE_METAL_ALLOW_TF32=0` and `=1`) the logits of the prefill of the dumped prompts differ
+//! from those of `f32` by 4.6e-4 to 2.8e-3 of their rms (at most 0.046 on a logit, slope of the
+//! TF32 values on the `f32` ones 0.9997 to 1.0007) and the greedy decode of every dumped prompt of
+//! both variants has the same tokens as with `f32` (the closest step of those decodes has a margin
+//! of 0.11 between its two largest logits). The gates R.1 and R.2 pass with it.
 //!
 //! # No synchronization inside a token
 //!
