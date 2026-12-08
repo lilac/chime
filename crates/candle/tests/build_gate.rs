@@ -2,38 +2,55 @@
 //! candle does not have, see `README.md`), and the build checks that go with it:
 //!
 //! * **the vendored default**: a checkout whose `.cargo/config.local.toml` does not patch the
-//!   crates (it has none, or only the optimized dependencies) resolves `candle-core`, `candle-nn`
-//!   and `candle-metal-kernels` from `vendor/candle` through the `[patch.crates-io]` of the root
+//!   crates (it has none, or only the optimized dependencies) takes `candle-core`, `candle-nn` and
+//!   `candle-metal-kernels` from `vendor/candle` through the `[patch.crates-io]` of the root
 //!   manifest, never from the registry;
+//! * **the lock**: `Cargo.lock` is what cargo resolves from the manifests of the workspace and of
+//!   `vendor/candle`. A dependency or a version that a manifest has and the lock lacks (a new
+//!   snapshot of the fork brings such changes, a release bump too) fails the check with cargo's own
+//!   words;
 //! * **the external override**: a `[patch.crates-io]` of the cargo configuration (what
 //!   `tools/ci/fork-config.sh` writes into the untracked `.cargo/config.local.toml`; here the same
-//!   table comes from `--config`) takes the three crates from another checkout of the fork, crate
-//!   by crate, and the tracked lock accepts it;
+//!   table comes from `--config`) takes the three crates from another checkout of the fork, all
+//!   three (cargo refuses a mixture), and the lock still holds;
 //! * **the Metal compiler**: a release build of the kit on a machine whose selected developer
 //!   directory has no Metal compiler stops at the build script with the steps to take
 //!   (`CHIME_CANDLE_AOT=off` is the way out), instead of producing a binary that compiles its GPU
 //!   kernels in every process.
 //!
-//! The first two only resolve (`cargo pkgid --offline --locked`: seconds, nothing is downloaded or
-//! built). The third builds the candle dependencies in a scratch target directory (minutes), so it
-//! is ignored by default: `cargo test -p chime-candle --test build_gate -- --ignored
-//! --test-threads=1`. It needs the registry, not a Metal compiler.
+//! The first three only ask cargo (a few hundred milliseconds, nothing is downloaded or built). The
+//! fourth builds the candle dependencies in a scratch target directory (minutes), so it is ignored
+//! by default: `cargo test -p chime-candle --test build_gate -- --ignored --test-threads=1`. It
+//! needs the registry, not a Metal compiler.
 //!
-//! # Why `cargo pkgid` and not `cargo metadata`
+//! # What is asked of cargo, and why these two commands
 //!
-//! These tests run in `cargo test --workspace --all-features` (release.yml), in `make
-//! BACKEND=candle test` and in the Linux jobs of portable.yml, on runners that start with an empty
-//! cargo home: it holds only the packages that the build of that run downloaded, for its platform
-//! and with its features. `cargo metadata` lists every package of the whole workspace for every
-//! platform and downloads the ones it does not have: Windows-only crates of the dependencies, and
-//! the MLX crates that a candle recipe leaves out of its build. With `--offline` it fails on such a
-//! runner, also with `--filter-platform`: "failed to download `anstyle-wincon`" after `cargo test
-//! --workspace --all-features`, "failed to download `bindgen`" (a build dependency of `mlx-sys`)
-//! after `make BACKEND=candle test`. `cargo pkgid` asks the resolution only, which the lock and the
-//! registry index of the cargo home answer, downloads nothing, and says which source cargo takes
-//! each crate from. A machine whose registry holds every crate of every platform (a developer's)
-//! cannot see the difference: a change to these tests is checked by a test run in a checkout
-//! exported with `git archive` and a fresh `CARGO_HOME`.
+//! * `cargo update --workspace --offline --locked` makes cargo RESOLVE the whole workspace the way
+//!   a build does (every member, every platform and feature, the manifests of `vendor/candle`
+//!   included) with the lock frozen: it fails and says what would change when a manifest asks for
+//!   something that `Cargo.lock` lacks, and it fails ("package collision in the lockfile") for a
+//!   `[patch]` of some of the three crates only. It reads the index entries of the registry that
+//!   every cargo run that resolved this workspace online left in the cargo home, and no package: it
+//!   works in the cargo home that `cargo test -p chime-candle` leaves (the 148 crates of the kit),
+//!   in the one of `make BACKEND=candle test` (193 crates, none of the MLX ones) and in any bigger
+//!   one, and it downloads nothing. A cargo home that never resolved the workspace has no index:
+//!   the check then fails with "no matching package named" (the test says so); a test run is never
+//!   in that state, because the build that precedes it fills the index in. `cargo update --dry-run`
+//!   is no substitute: with it cargo does not enforce `--locked`.
+//! * `cargo pkgid` says which source and directory each of the three crates has. It DECODES
+//!   `Cargo.lock` against the `[patch]` tables (the root manifest's and the cargo configuration's)
+//!   and does not resolve anything, so it needs no registry data, and by itself it cannot see that
+//!   the lock is stale (a dependency added to a manifest without the lock passes it) or that a
+//!   patch of one crate is refused (it prints the vendored paths of all three then).
+//!
+//! `cargo metadata` is the wrong tool for the first question: it lists every package of every
+//! platform and downloads the ones that the cargo home lacks, and offline it stops on a runner
+//! whose cargo home holds only what its own build downloaded ("failed to download `anstream`" after
+//! `cargo test -p chime-candle`, "failed to download `anstyle-wincon`" after `make BACKEND=candle
+//! test`, and "failed to download `bindgen`", a build dependency of `mlx-sys` that the candle
+//! recipes never build, with `--filter-platform` too). A machine whose registry holds every crate
+//! of every platform (a developer's) cannot see the difference: a change to these tests is checked
+//! by a test run in a checkout exported with `git archive` and a fresh `CARGO_HOME`.
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::print_stdout)]
 
@@ -104,13 +121,14 @@ fn percent_decode(text: &str) -> String {
 /// Where cargo takes the three candle crates from, with the extra `--config` arguments given: for
 /// each the source (`""` for a path, else the registry or git URL) and, for a path, its directory
 /// as the file system has it (symbolic links resolved: `/var` of a macOS temporary directory is
-/// `/private/var`). The lock must accept what cargo resolves (`--locked`) and nothing is fetched
-/// (`--offline`): `cargo pkgid`, see the module documentation for why not `cargo metadata`.
+/// `/private/var`). `cargo pkgid` decodes the lock against the `[patch]` tables and resolves
+/// nothing (module documentation): whether the lock is current is `lock_problem`'s question.
 fn candle_crates(config: &[String]) -> Vec<(String, String, PathBuf)> {
     let mut found = Vec::new();
     for name in FORK_CRATES {
         let mut cmd = cargo();
-        cmd.args(["pkgid", "--offline", "--locked", "--package", name]);
+        // `--offline`: nothing here may go to the network, whatever a later cargo does with pkgid
+        cmd.args(["pkgid", "--offline", "--package", name]);
         for c in config {
             cmd.args(["--config", c]);
         }
@@ -118,7 +136,7 @@ fn candle_crates(config: &[String]) -> Vec<(String, String, PathBuf)> {
         assert!(
             out.status.success(),
             "cargo pkgid {name} failed. The root Cargo.toml patches {FORK_CRATES:?} with the copy \
-             in vendor/candle and Cargo.lock must agree with what cargo resolves (`git checkout \
+             in vendor/candle and Cargo.lock names them as path packages (`git checkout \
              Cargo.toml Cargo.lock` if either was edited); a `[patch]` of the cargo configuration \
              must name all three crates:\n{}",
             String::from_utf8_lossy(&out.stderr)
@@ -129,6 +147,37 @@ fn candle_crates(config: &[String]) -> Vec<(String, String, PathBuf)> {
     }
     found.sort();
     found
+}
+
+/// Why cargo cannot resolve the whole workspace and leave `Cargo.lock` as it is, with the extra
+/// `--config` arguments given (cargo's stderr), or `None` when it can: `cargo update --workspace
+/// --offline --locked`, see the module documentation. `--locked` makes cargo refuse to change the
+/// lock, so this never writes it; `--workspace` asks for no update of any dependency.
+fn lock_problem(config: &[String]) -> Option<String> {
+    let mut cmd = cargo();
+    cmd.args(["update", "--workspace", "--offline", "--locked"]);
+    for c in config {
+        cmd.args(["--config", c]);
+    }
+    let out = cmd.output().unwrap();
+    (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `lock_problem`, as a test asserts it: a failure says what to do.
+fn assert_lock_is_current(config: &[String]) {
+    let problem = lock_problem(config);
+    assert!(
+        problem.is_none(),
+        "Cargo.lock is not what cargo resolves from the manifests of this checkout (`cargo update \
+         --workspace --offline --locked`, which changes nothing, was refused). Either a manifest \
+         of the workspace or of vendor/candle changed a dependency or a version without the lock \
+         (a new snapshot of the fork usually does, a release bump does): run `cargo update \
+         --workspace` (online) and commit Cargo.lock with the change. Or this cargo home has no \
+         registry index entry for a crate that the manifests name (the check runs offline: any \
+         online cargo command that resolves the workspace, `cargo fetch` for one, fills the index \
+         in). Cargo said:\n{}",
+        problem.unwrap_or_default()
+    );
 }
 
 #[test]
@@ -174,8 +223,6 @@ fn local_config_patches_the_crates() -> bool {
     })
 }
 
-/// A copy of the vendored fork in a scratch directory: a stand-in for a checkout of the fork that a
-/// developer works on (it has the layout `fork-config.sh` wants: the three crates side by side).
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -186,6 +233,47 @@ fn copy_dir(from: &Path, to: &Path) {
         } else {
             fs::copy(entry.path(), target).unwrap();
         }
+    }
+}
+
+/// A copy of the vendored fork in a scratch directory (removed when it goes out of scope): a
+/// stand-in for a checkout of the fork that a developer works on (it has the layout
+/// `fork-config.sh` wants: the three crates side by side).
+struct ForkCopy {
+    dir: PathBuf,
+}
+
+impl ForkCopy {
+    fn new(purpose: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("chime-fork-{purpose}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        copy_dir(&root().join("vendor").join("candle"), &dir);
+        Self { dir }
+    }
+
+    /// The directory as the file system has it (symbolic links resolved).
+    fn real_dir(&self) -> PathBuf {
+        self.dir.canonicalize().unwrap()
+    }
+
+    /// The `--config` arguments that patch the given crates of the cargo configuration with this
+    /// copy (what `fork-config.sh` writes, for all three).
+    fn patch(&self, crates: &[&str]) -> Vec<String> {
+        crates
+            .iter()
+            .map(|name| {
+                format!(
+                    "patch.crates-io.{name}.path={:?}",
+                    self.dir.join(name).to_string_lossy()
+                )
+            })
+            .collect()
+    }
+}
+
+impl Drop for ForkCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -206,29 +294,107 @@ fn a_checkout_with_no_local_config_consumes_the_vendored_fork() {
 }
 
 #[test]
+fn the_lock_is_what_cargo_resolves_from_the_manifests() {
+    if local_config_patches_the_crates() {
+        // a fork of its own may have other dependencies than the vendored copy: cargo rewrites the
+        // lock of that checkout (`git checkout Cargo.lock` before a commit,
+        // crates/candle/README.md)
+        println!("SKIP: .cargo/config.local.toml points this checkout at a fork of its own");
+        return;
+    }
+    assert_lock_is_current(&[]);
+}
+
+#[test]
 fn a_patch_of_the_cargo_configuration_takes_the_crates_from_another_checkout_of_the_fork() {
-    let scratch = std::env::temp_dir().join(format!("chime-fork-override-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&scratch);
-    copy_dir(&root().join("vendor").join("candle"), &scratch);
-    let scratch_real = scratch.canonicalize().unwrap();
+    let fork = ForkCopy::new("override");
     // the three crates, as `fork-config.sh` writes them (all or none: the crates of the fork depend
     // on each other by path, and cargo refuses two copies of `candle-core`)
-    let patch = |name: &str| {
-        format!(
-            "patch.crates-io.{name}.path={:?}",
-            scratch.join(name).to_string_lossy()
-        )
-    };
-    let found = candle_crates(&FORK_CRATES.map(patch));
-    fs::remove_dir_all(&scratch).unwrap();
-    for (name, source, dir) in &found {
+    let config = fork.patch(&FORK_CRATES);
+    if !local_config_patches_the_crates() {
+        // the lock describes the graph with the other checkout in it as well (same dependencies)
+        assert_lock_is_current(&config);
+    }
+    let fork_dir = fork.real_dir();
+    for (name, source, dir) in &candle_crates(&config) {
         assert_eq!(source, "", "{name}: a path, not the registry");
         assert_eq!(
             dir,
-            &scratch_real.join(name),
+            &fork_dir.join(name),
             "{name} does not come from the checkout of the fork"
         );
     }
+}
+
+#[test]
+fn a_patch_of_some_of_the_three_crates_only_is_refused() {
+    if local_config_patches_the_crates() {
+        println!("SKIP: .cargo/config.local.toml points this checkout at a fork of its own");
+        return;
+    }
+    let fork = ForkCopy::new("partial");
+    // the control: all three resolve, so that the refusals below are the mixture's and not the
+    // lock's
+    assert_lock_is_current(&fork.patch(&FORK_CRATES));
+    // every proper non-empty subset of the three
+    for mask in 1..(1_u8 << FORK_CRATES.len()) - 1 {
+        let some: Vec<&str> = FORK_CRATES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (mask >> i) & 1 == 1)
+            .map(|(_, name)| *name)
+            .collect();
+        assert!(
+            lock_problem(&fork.patch(&some)).is_some(),
+            "cargo resolves a patch of {some:?} only: the crates of the fork depend on each other \
+             by path, so a mixture of two checkouts must be refused (crates/candle/README.md says \
+             it is)"
+        );
+    }
+}
+
+/// A crate that the lock names (so that the cargo home has its index entry, whatever it holds) and
+/// that candle-core does not depend on: the dependency that the test below adds to a manifest.
+const EXTRA: &str = "itoa";
+
+/// The check must be able to fail: a dependency that a manifest of the fork copy has and the lock
+/// does not is what a new snapshot of the fork brings (and what `cargo pkgid` cannot see).
+#[test]
+fn a_lock_that_a_manifest_outgrew_is_refused() {
+    if local_config_patches_the_crates() {
+        println!("SKIP: .cargo/config.local.toml points this checkout at a fork of its own");
+        return;
+    }
+    let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains(&format!("name = \"{EXTRA}\"")),
+        "pick another crate of Cargo.lock for this test: {EXTRA} is gone from it"
+    );
+    let fork = ForkCopy::new("outgrown");
+    let config = fork.patch(&FORK_CRATES);
+    // the control: the copy as vendored resolves, so that the refusal below is the dependency's
+    assert_lock_is_current(&config);
+    let manifest = fork.dir.join("candle-core").join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        !text.contains(&format!("\n{EXTRA} =")) && text.contains("\n[dependencies]\n"),
+        "pick another crate: candle-core has {EXTRA} already (or no [dependencies] table)"
+    );
+    fs::write(
+        &manifest,
+        text.replacen(
+            "\n[dependencies]\n",
+            &format!("\n[dependencies]\n{EXTRA} = \"1\"\n"),
+            1,
+        ),
+    )
+    .unwrap();
+    let problem = lock_problem(&config);
+    assert!(
+        problem.is_some(),
+        "a dependency of a manifest that Cargo.lock lacks was not noticed: the lock check checks \
+         nothing"
+    );
 }
 
 /// `cargo check` of the kit in the release profile with the Command Line Tools selected (they have
