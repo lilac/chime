@@ -637,14 +637,14 @@ Sides: `mlx` (the shipped product), `candle` (the product CLI as shipped: AOT li
 
 The shipped MLX engine is **CPU-bound** on the main thread (profile of the real engine: about 50 % of its CPU time is MLX graph building and `eval` traversal, 42 % Metal command encoding, under 1 % waiting for the GPU; GPU busy about 41 % of the wall time; about 340 command buffers per query), so a busy CPU slows it a lot: in one voice session the same machine made MLX 2.4 times slower than when quiet and candle 1.4 to 1.65 times (0.6B decoder, indicative),
 and in the decode-loop A/B of the O7B round "same-session MLX is 1.9 to 2.5 times slower than its quiet value on this machine, so no valid same-session A/B exists". A candle number taken on a loaded Mac therefore **flatters candle**. The earlier per-sentence Pinyin ratios of 0.53 to 0.60 times MLX's were taken under the lock at modest loads, which are not strictly quiet either: O2 (0.60; 5 rotated repetitions of 299 dev queries) with load averages of 4.7 to 8.3 (`wso2-report.json`); O4 (0.53; median of 6 runs in two sessions) with the lock printing 9.4 and the load falling to 3.9 in one session and 10.7 falling to 5.7 in the other, in a script that has no GPU gate (`wso4-report.json`); and the review of the neural engine (0.60, range 0.50 to 0.70; 5 interleaved pairs) at 3.9 to 6.2. They are indicative: the idle load average of this machine is 3.8 to 4.8, and how much the load above it flattered candle is not known. Conversely a quiet Mac can be worse for candle than a busy user machine is. This is why **only the final quiet session counts**.
-The machine of the port was never quiet in the strict sense. Its idle load average was 3.8 to 4.8, and what an idle GPU's round trip reads depends on the probe: 240 to 290 us in the integration round's, 170 to 207 us in the harness's calibration (limit of the spike's gate: 156 us, which an idle GPU does not meet, although the independent review of the integration round passed it at 147 to 156 us once the GPU was warm, `wsint5c-review.json`; of the harness's: 300 us). So every session of the final benchmark before the final one is a **calibration session** (relaxed foreign-noise thresholds, a banner on the report), and every earlier number in this document is *indicative*, including those that say "quiet gate passed": that is the gate of the session's own tool (the O2 and O8 sessions of 6.8), not the harness's.
+The machine of the port was never quiet in the strict sense. Its idle load average was 3.8 to 4.8, and what an idle GPU's round trip reads depends on the probe: 240 to 290 us in the integration round's, 170 to 207 us in the harness's calibration (limit of the spike's gate: 156 us, which an idle GPU does not meet, although the independent review of the integration round passed it at 147 to 156 us once the GPU was warm, `wsint5c-review.json`; of the harness's: 300 us). So every session of the final benchmark is a **calibration session** (relaxed foreign-noise thresholds, a banner on the report; 6.5), and every earlier number in this document is *indicative*, including those that say "quiet gate passed": that is the gate of the session's own tool (the O2 and O8 sessions of 6.8), not the harness's.
 
 ### 6.3 The cells
 
 | cell | what is measured | headline statistic (ratio < 1: candle faster) |
 |---|---|---|
 | `pinyin-sentence` | `chime bench --route-a --beam-width 8` on the 4 suites (60, 1258, 1010, 866 queries): latency p50/p95/p99, throughput, Acc@1 / Hit@3 / MRR, memory, from the same runs | per-sentence p50 per suite |
-| `pinyin-incremental` | the same with `--incremental` (a warm `RouteABeamCache` per keystroke) on the first 300 lines of dev_suite | per-keystroke p50 |
+| `pinyin-incremental` | the same with `--incremental` (a warm `RouteABeamCache` per keystroke) on the first 300 lines of dev_suite (the final session used 100) | per-keystroke p50 |
 | `pinyin-calls` | the model-API call grid of the real engine (`step_beams_gather_lps` per beam width x KV length) through the same API surface | geometric mean of the call p50 |
 | `rewrite` | five prompts, greedy, with and without LoRA: time to first token, decode tokens/s, load, peak memory | TTFT p50 and decode tokens/s |
 | `tagger` | per-call latency over 12 dumped drafts and 2 long inputs, both engines in one process | median of the per-input p50 |
@@ -661,19 +661,162 @@ Cautions when interpreting: p95/p99 of a 60-query suite are single-sample statis
 
 ### 6.5 The final session's results
 
-<!-- RESULTS-TABLE: the orchestrator pastes design/final-results.md here -->
+State of 2026-12-08. **Machine**: Apple M5 Max (18 CPU cores, 40-core GPU, 64 GB), macOS 26.7.1, Xcode 27.2, AC power, Low Power Mode off. **MLX side**: the shipped product `878a62e` (MLX 0.32.2, its JIT metallib byte-identical to the released app's, no neural-accelerator kernels, macOS 14 deployment target). **Candle side**: `candle/int4` @ `be47a42` built against the fork pin `2f96ba47`. **Sides**: `candle` (default: on this Mac the neural-accelerator kernels are used), `candle-nonax` (`CANDLE_METAL_DISABLE_NAX=1`: the kernel choice of a GPU without them; it simulates the choice, not the hardware), `candle-tf32` (rewrite and tagger only: `CANDLE_METAL_ALLOW_TF32=1`), `candle+pc-off` (cold start only: candle without its on-disk GPU-code file). **Harness**: `final-bench` 1.3 (the tools-only commits after it add `salvage.py`; HEAD `8ace0cf`). Ratios are candle / MLX of the same round, medians over the valid rounds with the bootstrap 95 % interval of the median; **ratio < 1: candle is faster**; for the memory rows "faster" means "lower".
 
-**What is NOT claimed**, whatever the table says: anything on M1 to M4 (`candle-nonax` simulates the kernel choice of such a GPU on an M5, not the hardware), other macOS versions, x86_64 or CUDA; anything on battery, in Low Power Mode or on a loaded machine; a comparison with an MLX newer than the shipped one (0.32.2, JIT metallib, macOS 14 deployment target, no NAX; the 0.32.5 wheel on an M5 uses NAX kernels at some shapes and would be faster than the product); energy and thermal behaviour; accuracy beyond the parity gates of 5.3;
-the tower's MLX arm as the Rust binary. All numbers are of one Mac (M5 Max, 18 cores, 64 GB, macOS 26.7.1) and one commit pair (`be47a42`, fork `2f96ba47`).
+**Every session below is a calibration session** (the harness says so in its banner and calls none of them a final result): the idle load average of this Mac is 3.8 to 4.8 (a resident EDR agent, an IDE's JVM, a browser, chat applications), and video calls running on the same machine kept the GPU 30 to 60 % busy for hours, so the default rules (load1 below 4, no foreign process above 0.8 cores) invalidated runs again and again. What was relaxed, and annotated in every report: a foreign process counts as heavy from 3 cores instead of 0.8; the Metal compile service of the measured process is not called heavy (`--ignore-name MTLCompilerService`); load1 limit 6 (sessions 2a, 3a, 3b) or 8 (4a to 4g) instead of 4 (1a and 1b kept 4). In the cold-start session the foreign-CPU limit is 12 cores instead of 6 and the still-spawning workers of the compile service (listed as `(MTLCompilerServi)`) are ignored, because in state C that service compiles the shaders of the measured fresh binary with 5.5 to 6.5 cores. Unchanged: the GPU round-trip gate (p50 at most 300 us), the CPU spin ratio, GPU utilisation before a run below 15 %, foreign GPU clients below 15 % of the run, AC power and the other rules. A noisy round is repeated (6, 12 or 40 times, by session) and never averaged in; a sub-cell with at least 5 valid rounds gets a verdict.
+
+| session | what the numbers below take from it | valid rounds | non-default settings |
+|---|---|---|---|
+| `final-1a` | voice dictation 0.6B (the rewrite cell of this session agrees with `final-3a`: first-token ratios 1.30 and 1.29, decode 0.65 and 0.79) | 7/7 | heavy from 3 cores, compile service ignored, 6 retries |
+| `final-1b` | ASR audio tower, 0.6B and Pro | 7/7 | as 1a |
+| `final-2a` | Pinyin per sentence: `contextual_open_suite`, `dev_suite` (the session was aborted by a video call in the third suite; the two finished sub-cells were recomputed from the raw records with `salvage.py`, the harness's own `finish_sub`) | 7/7 each | + load1 limit 6, 12 retries |
+| `final-3a` | rewrite, tagger, memory, with the extra `candle-tf32` side | 7/7 | + `--variant candle-tf32=CANDLE_METAL_ALLOW_TF32=1` |
+| `final-3b` | Pinyin per sentence: `test_holdout` (aborted in round 7 by a call, recomputed with `salvage.py`) | 6/7 | as 2a |
+| `final-4a` | Pinyin per keystroke (the first 100 lines of dev_suite, not the default 300: a round of 300 lines never found a quiet window) | 7/7 | load1 limit 8, 40 retries |
+| `final-4b` | Pinyin call grid; sizes (its cold-start cell was aborted: see 4g) | 7/7 | as 4a |
+| `final-4c` | Pinyin per sentence: `v27_stress_1000` | 7/7 | as 4a |
+| `final-4g` | cold start, four engines, states W and C | 5/5 each | as 4a + foreign-CPU limit 12, compile-service workers ignored |
+
+Sessions that produced no number used here: `final-2b` to `2d` were refused at the start (a video call); `final-3c` (v27), `final-4d` (a repeat of dev_suite) and `final-4f` (cold start) were interrupted by the orchestrator (foreign load, or a fix of the ignore list); the pre-flight refusals of the waiting chain are in `bench/results/final/_refused/`. Correctness evidence of the cells: the Pinyin cells are `output-checked` (every run's candidates judged by `chime-parity`: 35 of 35 runs per suite in 2a; the incremental cell against the pristine MLX run of round 0: 21 of 21), the rewrite, tagger, tower and voice cells are `gate-checked` / `output-checked` (the engines' own golden gates of the timed binary pass for every candle variant, including `candle-tf32`; the greedy tokens of the rewrite engine equal MLX's in 29 requests x 7 rounds); the call grid and the cold start are `timing only` (their correctness is the gates of section 5).
+
+The p95/p99 rows of `contextual_open_suite` (60 queries) are single samples and mostly the first queries of a process (MLX compiles its kernels at first use): do not read their ratios (0.07, 0.06) as steady-state tail latency. The `max resident set size` rows are higher for candle than for MLX (Pinyin 1.26 to 1.48 times, rewrite 1.9 to 2.0 times) while the peak physical footprint is lower (0.87 to 0.93); the cause of the RSS difference was not investigated.
+
+##### Pinyin engine, per sentence (`chime bench --route-a --beam-width 8`, four product suites)
+
+Candidates of every run are judged by `chime-parity` against the MLX product's own candidates (output-checked). The p95/p99 of the 60-query suite are single samples dominated by the first queries of each process (MLX compiles its kernels at first use).
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|
+| contextual_open_suite | per-sentence latency p50 | 3.0 ms | 1.6 ms | 0.584 [0.553, 0.698] | 0.572 [0.564, 0.719] | 7/7 | candle faster | final-2a |
+| contextual_open_suite | per-sentence latency p95 | 53.7 ms | 3.0 ms | 0.066 [0.054, 0.288] | 0.083 [0.075, 0.397] | 7/7 | candle faster | final-2a |
+| contextual_open_suite | per-sentence latency p99 | 73.4 ms | 4.4 ms | 0.058 [0.048, 0.379] | 0.066 [0.053, 0.421] | 7/7 | candle faster | final-2a |
+| contextual_open_suite | throughput | 147 sentences/s | 600 sentences/s | 0.264 [0.232, 0.462] | 0.309 [0.277, 0.525] | 7/7 | candle faster | final-2a |
+| contextual_open_suite | peak memory footprint | 464 MB | 432 MB | 0.934 [0.917, 0.936] | 0.943 [0.939, 0.946] | 7/7 | candle faster | final-2a |
+| contextual_open_suite | max resident set size | 194 MB | 285 MB | 1.475 [1.431, 1.504] | 1.473 [1.432, 1.510] | 7/7 | MLX faster | final-2a |
+| contextual_open_suite | process wall (load + run) | 0.58 s | 0.22 s | 0.380 [0.318, 0.564] | 0.411 [0.346, 0.583] | 7/7 | candle faster | final-2a |
+| dev_suite | per-sentence latency p50 | 48.7 ms | 19.7 ms | 0.405 [0.390, 0.419] | 0.486 [0.459, 0.509] | 7/7 | candle faster | final-2a |
+| dev_suite | per-sentence latency p95 | 189.0 ms | 72.4 ms | 0.377 [0.374, 0.396] | 0.447 [0.442, 0.478] | 7/7 | candle faster | final-2a |
+| dev_suite | per-sentence latency p99 | 325.1 ms | 110.1 ms | 0.336 [0.318, 0.349] | 0.423 [0.393, 0.442] | 7/7 | candle faster | final-2a |
+| dev_suite | throughput | 16.2 sentences/s | 41.1 sentences/s | 0.394 [0.383, 0.411] | 0.469 [0.458, 0.503] | 7/7 | candle faster | final-2a |
+| dev_suite | peak memory footprint | 647 MB | 572 MB | 0.881 [0.876, 0.885] | 0.904 [0.900, 0.906] | 7/7 | candle faster | final-2a |
+| dev_suite | max resident set size | 242 MB | 314 MB | 1.297 [1.278, 1.304] | 1.302 [1.298, 1.312] | 7/7 | MLX faster | final-2a |
+| dev_suite | process wall (load + run) | 77.95 s | 30.77 s | 0.393 [0.383, 0.411] | 0.469 [0.458, 0.502] | 7/7 | candle faster | final-2a |
+| test_holdout | per-sentence latency p50 | 82.0 ms | 34.3 ms | 0.419 [0.406, 0.431] | 0.523 [0.503, 0.546] | 6/7 | candle faster | final-3b |
+| test_holdout | per-sentence latency p95 | 294.7 ms | 116.6 ms | 0.405 [0.391, 0.410] | 0.485 [0.464, 0.509] | 6/7 | candle faster | final-3b |
+| test_holdout | per-sentence latency p99 | 367.9 ms | 151.2 ms | 0.414 [0.396, 0.431] | 0.502 [0.453, 0.537] | 6/7 | candle faster | final-3b |
+| test_holdout | throughput | 9.2 sentences/s | 22.2 sentences/s | 0.420 [0.410, 0.434] | 0.519 [0.491, 0.538] | 6/7 | candle faster | final-3b |
+| test_holdout | peak memory footprint | 666 MB | 592 MB | 0.881 [0.874, 0.891] | 0.892 [0.880, 0.931] | 6/7 | candle faster | final-3b |
+| test_holdout | max resident set size | 245 MB | 315 MB | 1.290 [1.261, 1.297] | 1.284 [1.278, 1.288] | 6/7 | MLX faster | final-3b |
+| test_holdout | process wall (load + run) | 109.56 s | 45.55 s | 0.420 [0.410, 0.434] | 0.520 [0.491, 0.539] | 6/7 | candle faster | final-3b |
+| v27_stress_1000 | per-sentence latency p50 | 95.8 ms | 44.4 ms | 0.462 [0.457, 0.464] | 0.548 [0.538, 0.580] | 7/7 | candle faster | final-4c |
+| v27_stress_1000 | per-sentence latency p95 | 279.8 ms | 117.4 ms | 0.418 [0.416, 0.420] | 0.472 [0.467, 0.529] | 7/7 | candle faster | final-4c |
+| v27_stress_1000 | per-sentence latency p99 | 343.8 ms | 155.6 ms | 0.446 [0.434, 0.475] | 0.515 [0.494, 0.557] | 7/7 | candle faster | final-4c |
+| v27_stress_1000 | throughput | 8.5 sentences/s | 19.2 sentences/s | 0.444 [0.439, 0.450] | 0.508 [0.506, 0.550] | 7/7 | candle faster | final-4c |
+| v27_stress_1000 | peak memory footprint | 707 MB | 612 MB | 0.866 [0.865, 0.875] | 0.870 [0.859, 0.872] | 7/7 | candle faster | final-4c |
+| v27_stress_1000 | max resident set size | 250 MB | 327 MB | 1.311 [1.302, 1.320] | 1.303 [1.300, 1.311] | 7/7 | MLX faster | final-4c |
+| v27_stress_1000 | process wall (load + run) | 101.62 s | 45.22 s | 0.444 [0.440, 0.450] | 0.509 [0.506, 0.550] | 7/7 | candle faster | final-4c |
+
+##### Pinyin engine, per keystroke (`chime bench --incremental`, first 100 lines of dev_suite)
+
+Judged against the pristine MLX run of round 0 of the same session (21 of 21 runs pass).
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|
+| dev_suite_incremental | per-keystroke latency p50 | 9.8 ms | 4.1 ms | 0.415 [0.406, 0.422] | 0.518 [0.508, 0.527] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | per-keystroke latency p95 | 112.7 ms | 44.7 ms | 0.395 [0.391, 0.402] | 0.491 [0.477, 0.497] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | per-keystroke latency p99 | 160.3 ms | 63.9 ms | 0.402 [0.388, 0.405] | 0.481 [0.464, 0.492] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | per-sentence latency p50 | 552.6 ms | 232.7 ms | 0.416 [0.399, 0.424] | 0.491 [0.485, 0.513] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | throughput | 1.5 sentences/s | 3.6 sentences/s | 0.405 [0.404, 0.418] | 0.499 [0.490, 0.516] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | peak memory footprint | 566 MB | 525 MB | 0.924 [0.923, 0.927] | 0.926 [0.925, 0.929] | 7/7 | candle faster | final-4a |
+| dev_suite_incremental | max resident set size | 244 MB | 307 MB | 1.259 [1.253, 1.265] | 1.254 [1.250, 1.263] | 7/7 | MLX faster | final-4a |
+
+##### Pinyin engine, model-API call grid (decode step per beam width x KV length: 96 cells)
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|
+| step-grid | geometric mean of the call p50 over the grid | 1.9 ms | 894 us | 0.460 [0.456, 0.464] | 0.582 [0.574, 0.588] | 7/7 | candle faster | final-4b |
+
+##### Rewrite engine (Qwen3-1.7B, f32 activations; `candle-tf32` = `CANDLE_METAL_ALLOW_TF32=1`, opt-in, off by default)
+
+R.1/R.2 gates pass for every variant; the greedy tokens equal MLX's in 29 requests x 7 rounds.
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | candle TF32 / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|---|
+| lora | time to first token p50 | 35.9 ms | 46.8 ms | 1.304 [1.296, 1.432] | 1.304 [1.294, 1.549] | 0.749 [0.747, 1.061] | 7/7 | MLX faster | final-3a |
+| lora | decode speed (tokens/s, p50 of requests) | 209 tok/s | 319 tok/s | 0.654 [0.645, 0.680] | 0.654 [0.640, 0.729] | 0.656 [0.653, 0.752] | 7/7 | candle faster | final-3a |
+| lora | per-token interval p50 | 4.7 ms | 3.1 ms | 0.656 [0.647, 0.699] | 0.655 [0.643, 0.735] | 0.658 [0.657, 0.794] | 7/7 | candle faster | final-3a |
+| lora | first request of the process (TTFT) | 61.0 ms | 55.0 ms | 0.903 [0.902, 0.918] | 0.918 [0.902, 0.932] | 0.590 [0.590, 0.600] | 7/7 | candle faster | final-3a |
+| lora | model load | 202 ms | 156 ms | 0.784 [0.761, 0.802] | 0.800 [0.772, 0.803] | 0.772 [0.761, 0.793] | 7/7 | candle faster | final-3a |
+| lora | peak memory footprint | 1676 MB | 1555 MB | 0.928 [0.927, 0.936] | 0.930 [0.926, 0.932] | 0.926 [0.925, 0.927] | 7/7 | candle faster | final-3a |
+| lora | max resident set size | 615 MB | 1209 MB | 1.967 [1.965, 1.969] | 1.969 [1.961, 1.973] | 1.967 [1.963, 1.967] | 7/7 | MLX faster | final-3a |
+| nolora | time to first token p50 | 31.8 ms | 44.9 ms | 1.413 [1.319, 1.459] | 1.416 [1.374, 1.459] | 0.728 [0.707, 0.788] | 7/7 | MLX faster | final-3a |
+| nolora | decode speed (tokens/s, p50 of requests) | 295 tok/s | 347 tok/s | 0.828 [0.806, 0.858] | 0.850 [0.816, 0.869] | 0.792 [0.779, 0.835] | 7/7 | candle faster | final-3a |
+| nolora | per-token interval p50 | 3.4 ms | 2.9 ms | 0.841 [0.809, 0.850] | 0.844 [0.818, 0.854] | 0.794 [0.772, 0.830] | 7/7 | candle faster | final-3a |
+| nolora | first request of the process (TTFT) | 51.0 ms | 50.0 ms | 0.961 [0.961, 0.962] | 0.962 [0.961, 0.980] | 0.608 [0.596, 0.608] | 7/7 | candle faster | final-3a |
+| nolora | model load | 198 ms | 149 ms | 0.753 [0.665, 0.767] | 0.767 [0.730, 0.780] | 0.744 [0.648, 0.755] | 7/7 | candle faster | final-3a |
+| nolora | peak memory footprint | 1644 MB | 1454 MB | 0.884 [0.883, 0.885] | 0.884 [0.883, 0.885] | 0.882 [0.881, 0.883] | 7/7 | candle faster | final-3a |
+| nolora | max resident set size | 591 MB | 1111 MB | 1.881 [1.875, 1.883] | 1.880 [1.875, 1.883] | 1.881 [1.874, 1.881] | 7/7 | MLX faster | final-3a |
+
+##### Edit tagger (bidirectional Qwen3, 6 layers, f32 activations)
+
+Per tag call, median over the inputs of the p50; the other rows are single inputs.
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | candle TF32 / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|---|
+| tag-call | median over the inputs of the p50 per tag call | 1.3 ms | 1.8 ms | 1.340 [1.320, 1.373] | 1.245 [1.232, 1.271] | 1.021 [1.012, 1.024] | 7/7 | MLX faster | final-3a |
+| tag-call | p50 of input fr_abort | 1.2 ms | 1.1 ms | 0.913 [0.904, 0.927] | 0.928 [0.899, 0.950] | 0.839 [0.831, 0.840] | 7/7 | candle faster | final-3a |
+| tag-call | p50 of input fr411_a100 | 1.4 ms | 1.8 ms | 1.342 [1.337, 1.400] | 1.304 [1.278, 1.309] | 1.069 [1.060, 1.080] | 7/7 | MLX faster | final-3a |
+| tag-call | p50 of input fr444_pm | 2.4 ms | 3.0 ms | 1.295 [1.272, 1.305] | 1.279 [1.265, 1.308] | 0.931 [0.905, 0.935] | 7/7 | MLX faster | final-3a |
+| tag-call | p50 of input synthetic256 | 5.7 ms | 8.9 ms | 1.486 [1.483, 1.511] | 1.487 [1.482, 1.502] | 0.986 [0.966, 0.999] | 7/7 | MLX faster | final-3a |
+
+##### Voice dictation (Qwen3-ASR 0.6B, `transcribe` over the audio set)
+
+The Pro model is not part of the harness cell.
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|
+| 0.6b | sum of the per-clip transcribe p50 | 722 ms | 479 ms | 0.660 [0.637, 0.665] | 0.894 [0.861, 0.895] | 7/7 | candle faster | final-1a |
+| 0.6b | live preview tick p50 (15 s clip) | 35.1 ms | 21.1 ms | 0.611 [0.598, 0.641] | 1.016 [0.919, 1.110] | 7/7 | candle faster | final-1a |
+| 0.6b | peak memory footprint | 6031 MB | 1977 MB | 0.328 [0.327, 0.328] | 0.330 [0.329, 0.330] | 7/7 | candle faster | final-1a |
+| 0.6b | max resident set size | 760 MB | 600 MB | 0.790 [0.778, 0.794] | 0.785 [0.780, 0.792] | 7/7 | candle faster | final-1a |
+
+##### ASR audio tower (encoder only, 15 s of audio)
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|
+| 0.6b | encode + sync p50 | 14.5 ms | 8.9 ms | 0.610 [0.608, 0.618] | 1.309 [1.308, 1.317] | 7/7 | candle faster | final-1b |
+| pro | encode + sync p50 | 19.5 ms | 11.9 ms | 0.608 [0.597, 0.609] | 1.302 [1.300, 1.306] | 7/7 | candle faster | final-1b |
+
+##### Cold start (W = system shader cache warm, C = cold; `candle+pc-off` = candle without its on-disk GPU-code file)
+
+Every run is a fresh copy of the binary, exec'd once before the measured start.
+
+| sub-cell | statistic | MLX | candle | candle / MLX [95% CI] | candle NAX off / MLX | candle without GPU-code file / MLX | valid / total rounds | verdict | session |
+|---|---|---|---|---|---|---|---|---|---|
+| neural/W | process wall (start to first result) | 0.16 s | 0.12 s | 0.770 [0.734, 0.773] | 0.816 [0.745, 0.870] | 0.801 [0.789, 0.839] | 5/5 | candle faster | final-4g |
+| rewrite/W | model load + first request TTFT | 240 ms | 198 ms | 0.818 [0.812, 0.887] | 0.821 [0.781, 0.854] | 0.833 [0.797, 0.858] | 5/5 | candle faster | final-4g |
+| tagger/W | process wall (load + first calls) | 0.36 s | 0.42 s | 1.151 [1.144, 1.192] | 1.136 [1.109, 1.151] | 1.139 [1.127, 1.172] | 5/5 | MLX faster | final-4g |
+| voice/W | load + warm-up + first clip | 219 ms | 127 ms | 0.583 [0.535, 0.602] | 0.643 [0.602, 0.654] | 0.608 [0.590, 0.610] | 5/5 | candle faster | final-4g |
+| neural/C | process wall (start to first result) | 1.33 s | 0.15 s | 0.115 [0.113, 0.123] | 0.103 [0.102, 0.107] | 0.313 [0.300, 0.326] | 5/5 | candle faster | final-4g |
+| rewrite/C | model load + first request TTFT | 943 ms | 201 ms | 0.213 [0.205, 0.217] | 0.216 [0.206, 0.220] | 0.288 [0.277, 0.294] | 5/5 | candle faster | final-4g |
+| tagger/C | process wall (load + first calls) | 2.07 s | 0.64 s | 0.311 [0.299, 0.315] | 0.301 [0.293, 0.304] | 0.311 [0.304, 0.316] | 5/5 | candle faster | final-4g |
+| voice/C | load + warm-up + first clip | 3043 ms | 177 ms | 0.059 [0.058, 0.059] | 0.058 [0.055, 0.059] | 0.189 [0.187, 0.204] | 5/5 | candle faster | final-4g |
+
+**Sizes** (`final-4b`, static facts): the candle-only CLI is 27.27 MB against 21.89 MB for the shipped MLX CLI (which also needs the separate 1.46 MB `mlx.metallib` and libc++); `libchime_ffi.a` 90.76 MB against 74.30 MB; both export the same 55 `chime_` C symbols; the candle binary embeds 34 precompiled Metal libraries and does not link libc++.
+
+**What is NOT claimed**, whatever the tables say: anything on M1 to M4 (`candle-nonax` simulates the kernel choice of such a GPU on an M5, not the hardware), other macOS versions, x86_64 or CUDA; the Pro voice model in the harness (only the 0.6B decoder is a harness cell; the tower is measured for both packs; the Pro decoder numbers of 6.8 are of earlier phases and indicative); anything on battery, in Low Power Mode or on a loaded machine; a comparison with an MLX newer than the shipped one (0.32.2, JIT metallib, macOS 14 deployment target, no NAX; the 0.32.5 wheel on an M5 uses NAX kernels at some shapes and would be faster than the product); energy and thermal behaviour; accuracy beyond the parity gates of 5.3. All numbers are of one Mac (M5 Max, 18 cores, 64 GB, macOS 26.7.1) and one commit pair (`be47a42`, fork `2f96ba47`); the sessions are calibration sessions (above).
 
 ### 6.6 Where candle is still slower than the shipped MLX engine
 
-<!-- RESULTS-WEAK-SPOTS -->
+Measured in the sessions of 6.5 (rows there); stated without softening:
 
-Three places are slower than MLX in the pre-views of the smoke and calibration sessions (the final table above confirms or corrects them); until it does they are open performance items, stated without softening: the **rewrite engine's time to first token** (f32 activations, TF32 off; about 1.3 times MLX's; the decode of that engine was faster than MLX's in the engine's own review, before the optimization wave: 3.6 to 3.7 ms per token against 4.8 for greedy decoding with the LoRA and level without it, indicative, so the gap is in the prefill), the **edit tagger per call** (about 1.3 times; the same f32 and TF32 question: the variant with `CANDLE_METAL_ALLOW_TF32=1` is measured in the final session as `candle-tf32`; an earlier quiet window of the review of the load work read 1.11 times with the per-call latency as the remaining lever: about 100 calls of 1.0 to 2.9 ms, median 1.76 ms), and the
-**ASR audio tower on a GPU without the neural accelerators** (`CANDLE_METAL_DISABLE_NAX=1`: about 1.3 times MLX's non-NAX kernels; with the accelerators about 0.6 times). The tagger is not at parity in any measurement of the port (1.11 times in the one quiet window, about 1.3 times in the pre-views). Also open (no timing exists): the Pinyin reranker's load is dominated by shared CPU work (the trie) that is MLX-visible; the attention of long decodes has no split-KV (about 12 % at 1000 keys, not done); x86_64 and CUDA CPU/GPU numbers.
+* **Rewrite time to first token with the default settings** (f32 activations, TF32 off): 1.41 times MLX's without LoRA (44.9 against 31.8 ms) and 1.30 times with LoRA (46.8 against 35.9 ms); the accelerators do not help (an f32 matmul does not use them without TF32). The decode of the engine is faster than MLX's (0.83 and 0.65 of the time per token). With `CANDLE_METAL_ALLOW_TF32=1` on this M5 the first token is 0.73 (23.3 ms) and 0.75 (interval touching 1: `parity`) of MLX's, the rewrite gates R.1/R.2 pass and the greedy tokens equal MLX's; TF32 stays off by default until the maintainer decides (decision c in 9.4).
+* **Edit tagger per call**: 1.34 times MLX's (1791 against 1345 us; 1.25 with the accelerators disabled), growing with the input length (1.49 for the 256-token input, 0.91 for the shortest dump). With TF32 it is 1.02 (1340 against 1314 us; the 256-token input 0.99), which the harness still words `MLX faster` because the interval stays above 1. The warm cold start of the tagger process is 1.15 times MLX's (0.4 s on both sides; the first tag call itself is faster, 5.4 against 13.3 ms): the cause was not investigated.
+* **ASR audio tower on a GPU without the neural accelerators** (`CANDLE_METAL_DISABLE_NAX=1`): 1.31 (0.6B) and 1.30 (Pro) times MLX's kernels; with the accelerators 0.61 and 0.61.
+* **Resident set size and binary size**: max RSS 1.26 to 1.48 times (Pinyin) and 1.9 to 2.0 times (rewrite) MLX's, although the peak footprint is lower (cause not investigated); the CLI is 5.4 MB larger (the embedded Metal libraries), the static library 16.5 MB larger.
+* **Not measured**: the Pro decoder in the harness, M1 to M4, other macOS versions, x86_64 and CUDA; the Pinyin reranker's load is dominated by shared CPU work (the trie) that is MLX-visible; the attention of long decodes has no split-KV (about 12 % at 1000 keys, not done).
 
-### 6.7 Memory and cold start (indicative, earlier phases; the cells `memory` and `cold-start` of the final session supersede them)
+### 6.7 Memory and cold start (earlier phases, indicative; the tables of 6.5 supersede them)
 
 Peak footprint (`/usr/bin/time -l`): Pinyin beam search 523 to 542 MB against MLX 0.55 GB (O4 round; with an unbounded arena 5.86 GB, which is why arena reclamation exists); voice 0.6B / Pro 2.4 / 2.9 GB against MLX 6.3 / 12.2 GB (the first quiet voice session, M5 Max, indicative; the cache cap of 3.7 came later and bounds what a long dictation leaves behind); the load work gave 0.62 to 0.91 times the peak footprint and 0.88 to 0.96 times the RSS
 of the loader before it. Cold start and load times: 4.3. The candle-only CLI is 27.3 MB, the shipped MLX CLI 21.9 MB plus its separate 1.46 MB `mlx.metallib` (`INPUTS.txt` of the final inputs; the AOT Metal libraries are embedded in the candle binary, the price of seconds of compile at first run), and the candle-only app has no `mlx.metallib` and no libc++ (1.6).
@@ -810,11 +953,11 @@ Sources: the final reports and reviews (`design/tasks/wsint5c-report.json`, `wsi
 
 ### 9.2 Performance
 
-* Open slow spots, to be confirmed by the final table (6.6): rewrite time to first token, tagger per call, audio tower without NAX. A f32 engine cannot use the accelerators without TF32 (decision c).
+* Open slow spots (6.6): rewrite time to first token (1.30 to 1.41 times MLX's), tagger per call (1.34 times), audio tower without NAX (1.3 times). A f32 engine cannot use the accelerators without TF32; with `CANDLE_METAL_ALLOW_TF32=1` the rewrite first token is 0.73 to 0.75 and the tagger 1.02 of MLX's on this M5 (decision c).
 * The Pinyin reranker's load is dominated by shared CPU work (the pinyin trie), which is MLX-visible code; the rewrite model's load by its tokenizer (`ByteLevelBpe` of `chime-nn`: 70 to 145 ms for the 150k tokens of Qwen3; the tokenizer thread of decision b hides most of it).
 * Attention of long decodes has no split-KV (about 12 % of the step at 1000 keys, not done); the few-vector kernel with a norm is taken at very large N (the heads, 51,648 to 151,936 rows: +25 to 90 us per token, 1 to 4 % of a step; the voice tables keep `head` out of the set); plain 41 to 48 row products on GPUs without NAX are 3 to 15 % slower than before the epilogue work (accept, or prefer the tile kernel there after a quiet measurement); the Pro tower's 1024x1024 attention-output residual at 208 rows has no fused kernel (72 of 528 residual products compose); an epilogue that rounds twice like MLX would let non-NAX GPUs fuse the residual.
 * CPU: the targets of the CPU round were not met (4 times per sentence at equal threads; under 200 ms per sentence on aarch64 server cores: VM 364 to 466 ms); with candle's wide plan off (inside `Device::with_context`, or a fixed `CANDLE_NUM_THREADS`) Apple's Accelerate is up to 1.2 times faster at 512 tokens and 1.7 to 3.4 times at one thread from 128 queries; the AVX2 tiled kernel was never timed.
-* Measurement hygiene: every session before the final benchmark is indicative (6.2): the load of the machine was never strictly quiet, the spike's 156 us GPU gate is not met by an idle GPU (only by a warm one), and the sessions that say "quiet gate passed" used a probe of their own; the 3 % rule of 3.5 rests on three sessions that agree within a point, but two Pro products sit within the noise of the line.
+* Measurement hygiene: every number outside 6.5 is indicative (6.2), and those of 6.5 come from calibration sessions: the load of the machine was never strictly quiet, the spike's 156 us GPU gate is not met by an idle GPU (only by a warm one), and the sessions that say "quiet gate passed" used a probe of their own; the 3 % rule of 3.5 rests on three sessions that agree within a point, but two Pro products sit within the noise of the line.
 
 ### 9.3 Tooling
 
@@ -829,7 +972,7 @@ Sources: the final reports and reviews (`design/tasks/wsint5c-report.json`, `wsi
 | | decision | options | recommendation of the port | cost / what to check first |
 |---|---|---|---|---|
 | a | **Q1: how CI and other developers get the fork** | vendored copy (prototype `candle/vendored-fork`) / git dependency on a published fork / sibling path (2.6) | vendored copy while the fork is not upstream; re-vendor with `tools/ci/vendor-fork.sh` when the fork moves | 4.9 MB per clone and update, `NOTICE` must carry candle's and the MLX-derived MIT notices, manifests re-recorded per fork snapshot; **without a decision `release.yml` and `make lint test` fail on a clean runner** |
-| g | **Flip the default backend** (`DefaultBackend`, per engine) | keep MLX / flip an engine at a time (engines select independently) / flip all | keep MLX the default for now. Before flipping an engine read the final table for that engine (ratio, verdict word, valid rounds, not a pre-view), replay on a GPU without NAX (M1 to M4), decide c, f and the waiver (e), record the ledger rows (h), and settle Q1 | a flip is two `cfg` lines per engine crate plus manifest defaults (`core`, `ffi`, `cli`, `Makefile` `BACKEND ?=`); MLX stays buildable behind its feature; removing MLX is the design note's M3 to M5 (rename `neural-mlx` gate and `VoiceError::Mlx`, stop bundling `mlx.metallib`, delete `crates/mlx` and `ios/vendor/mlx-sys`) and needs the goldens and oracles archived first |
+| g | **Flip the default backend** (`DefaultBackend`, per engine) | keep MLX / flip an engine at a time (engines select independently) / flip all | keep MLX the default for now. Before flipping an engine read its rows in 6.5 (ratio, verdict word, valid rounds; all sessions are calibration sessions: repeat the ones that decide on a quiet machine), replay on a GPU without NAX (M1 to M4), decide c, f and the waiver (e), record the ledger rows (h), and settle Q1 | a flip is two `cfg` lines per engine crate plus manifest defaults (`core`, `ffi`, `cli`, `Makefile` `BACKEND ?=`); MLX stays buildable behind its feature; removing MLX is the design note's M3 to M5 (rename `neural-mlx` gate and `VoiceError::Mlx`, stop bundling `mlx.metallib`, delete `crates/mlx` and `ios/vendor/mlx-sys`) and needs the goldens and oracles archived first |
 | c | **TF32 for the f32 engines** (rewrite, tagger) on NAX GPUs | off (now) / on for those two engines on NAX GPUs / on everywhere | decide from the `candle-tf32` variant of the final session; if the gates pass (rewrite R.1/R.2, tagger decisions) and it closes the gap, enable it per engine on NAX GPUs, as MLX does on that hardware | numbers change; the strict f64 tests fail by design; earlier indicative gains: rewrite first token 63.4 to 34.6 ms (p10), tagger 2.97 to 2.39 ms, 80/80 greedy texts equal and 0 of 1,769 tagger decisions different |
 | b | the reverted **tokenizer-thread** commit | stay reverted / `git revert d270f47` | re-apply as its own change with the MLX identity gates re-run | candle loads 3 to 56 ms shorter, MLX engines' loads 30 to 60 % shorter (author's A/B, not re-measured); touches code both backends run |
 | d, e | **one-row fusion table; residual waiver** | keep / `CHIME_CANDLE_ONE_ROW=all` for Pro (-16.8 % per token, 3 of 42 transcripts change) / `nax` (conservative residual) | keep the table; replay on one non-NAX Mac before the flip | `all` for Pro changes `zh_tech_01` of Pro+LoRA; the conservative residual costs 7 to 9 % of the 0.6B step on GPUs without NAX |
@@ -856,4 +999,4 @@ Dates are 2026-12-03 to 2026-12-08 (the whole port took five days of wall clock 
 * **Single-sequence decode and the load path (12-06 to 12-07).** O7A to O7C and O8 (section 6.8). Two reviews shaped the rules of 3.5: the O7B review found that fusing every one-row product moved one near tie of the Pro+LoRA replay, so **the parity gates decide** became the rule and the residual epilogue stays unfused on non-NAX GPUs (the same reason: a query of dev_suite that took another beam path); the O7A review found run-to-run wrong values of the few-row kernel under the shader validation, and the first fix's test claim ("same bits in 64,800 runs of 648 products") was itself wrong for one by-name product, which the last fork round corrected honestly (integ6b: a split test).
   The loader does not use mmap (3.9) because the tensors sit at arbitrary offsets and a truncated file under a mapping is a SIGBUS.
 * **Final integration (12-07 to 12-08).** After the panic two replacement agents finished the fork (`chime/integ6` `7733495a`, 85 commits since integ5; review: one medium in test and doc accuracy, fixed as four test-and-doc commits = integ6b) and the Chime tree (`candle/int4` `af1d906`, 111 commits over int3; review **ship**, no high or medium). The decisions they took and documented: the tokenizer-thread commit reverted (it changed code that the MLX engines run), the per-model one-row table, the residual waiver written down as a waiver, manifests re-recorded and held-out checked in both NAX modes, warm-up passes off by default. A polish round (12 commits: hostile layer counts, loader wiring made testable, stale counts pinned by a test, no MLX speed ratios in code docs, a safer `vendor-fork.sh`) was reviewed as the last gate before the benchmark: **ship** `be47a42`, six lows.
-  The final quiet benchmark session started on 12-08 (6.5); the sessions before it are calibration sessions.
+  The final benchmark ran on 12-08 in the sessions listed in 6.5; all of them are calibration sessions.
