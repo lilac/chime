@@ -1,22 +1,30 @@
-//! The two ways in which a checkout WITHOUT the candle fork meets this crate, run as real builds of
-//! the workspace in a scratch target directory (`CHIME_CANDLE_FORK=off`: what `Cargo.lock` of a
-//! checkout without the fork makes of it):
+//! How the workspace gets the candle fork the kit needs (it uses APIs that the crates.io release of
+//! candle does not have, see `README.md`), and the build checks that go with it:
 //!
-//! * an engine crate with its `candle` feature on (`-p chime-neural|voice|rewrite|chime-cli
-//!   --features candle`) stops at this crate with the steps to take (`tools/ci/fork-config.sh`),
-//!   not at fifteen unresolved imports of the engine that do not name the fork;
-//! * the crate is empty there, so a release build does not ask for the Metal compiler (`build.rs`:
-//!   the check is for the kernels of a crate that is compiled), also with only the Command Line
-//!   Tools selected.
+//! * **the vendored default**: a checkout with no `.cargo/config.local.toml` resolves
+//!   `candle-core`, `candle-nn` and `candle-metal-kernels` from `vendor/candle` through the
+//!   `[patch.crates-io]` of the root manifest, never from the registry;
+//! * **the external override**: a `[patch.crates-io]` of the cargo configuration (what
+//!   `tools/ci/fork-config.sh` writes into the untracked `.cargo/config.local.toml`; here the same
+//!   table comes from `--config`) takes the three crates from another checkout of the fork, crate
+//!   by crate, and the tracked lock accepts it;
+//! * **the Metal compiler**: a release build of the kit on a machine whose selected developer
+//!   directory has no Metal compiler stops at the build script with the steps to take
+//!   (`CHIME_CANDLE_AOT=off` is the way out), instead of producing a binary that compiles its GPU
+//!   kernels in every process.
 //!
-//! The builds take minutes (the dependencies of the kit are checked once in the scratch directory),
-//! so the tests are ignored by default: `cargo test -p chime-candle --test build_gate -- --ignored
-//! --test-threads=1`. They need the registry and the fork's sources (the workspace's own
-//! `.cargo/config.local.toml` is what makes the dependencies resolve), not a Metal compiler.
+//! The first two only resolve (`cargo metadata --offline --locked`, seconds). The third builds
+//! the candle dependencies in a scratch target directory (minutes), so it is ignored by default:
+//! `cargo test -p chime-candle --test build_gate -- --ignored --test-threads=1`. It needs the
+//! registry, not a Metal compiler.
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::print_stdout)]
 
-use std::{path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// The workspace root (this crate's manifest is `crates/candle/Cargo.toml`).
 fn root() -> PathBuf {
@@ -27,19 +35,127 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// `cargo check <args>` in the workspace with the fork treated as not consumed, in a target
-/// directory of its own; returns (success, stderr).
-fn check_without_the_fork(args: &[&str], extra_env: &[(&str, &str)]) -> (bool, String) {
+fn cargo() -> Command {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root());
+    cmd
+}
+
+const FORK_CRATES: [&str; 3] = ["candle-core", "candle-nn", "candle-metal-kernels"];
+
+/// `cargo metadata` of the workspace as the candle crates see it: for each of the three crates the
+/// registry source (or `""` for a path) and the directory of its manifest, with the extra
+/// `--config` arguments given. The lock must accept what cargo resolves (`--locked`), and nothing
+/// is fetched.
+fn candle_crates(config: &[String]) -> Vec<(String, String, PathBuf)> {
+    let mut cmd = cargo();
+    cmd.args(["metadata", "--format-version", "1", "--offline", "--locked"]);
+    for c in config {
+        cmd.args(["--config", c]);
+    }
+    // a scratch target directory is not needed (metadata builds nothing), but a developer's
+    // CARGO_TARGET_DIR must not matter either
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut found = Vec::new();
+    for package in meta["packages"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        if FORK_CRATES.contains(&name) {
+            let source = package["source"].as_str().unwrap_or("").to_owned();
+            let manifest = PathBuf::from(package["manifest_path"].as_str().unwrap());
+            found.push((
+                name.to_owned(),
+                source,
+                manifest.parent().unwrap().to_path_buf(),
+            ));
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found.len(),
+        3,
+        "the workspace does not use the three candle crates: {found:?}"
+    );
+    found
+}
+
+/// A copy of the vendored fork in a scratch directory: a stand-in for a checkout of the fork that a
+/// developer works on (it has the layout `fork-config.sh` wants: the three crates side by side).
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_checkout_with_no_local_config_consumes_the_vendored_fork() {
+    let local = root().join(".cargo").join("config.local.toml");
+    if local.exists() {
+        println!(
+            "SKIP: {} points this checkout at a fork of its own",
+            local.display()
+        );
+        return;
+    }
+    let vendored = root().join("vendor").join("candle");
+    for (name, source, dir) in candle_crates(&[]) {
+        assert_eq!(
+            source, "",
+            "{name} comes from the registry ({source}), not from vendor/candle"
+        );
+        assert_eq!(dir, vendored.join(&name), "{name} is not the vendored copy");
+    }
+}
+
+#[test]
+fn a_patch_of_the_cargo_configuration_takes_the_crates_from_another_checkout_of_the_fork() {
+    let scratch = std::env::temp_dir().join(format!("chime-fork-override-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    copy_dir(&root().join("vendor").join("candle"), &scratch);
+    // the three crates, as `fork-config.sh` writes them (all or none: the crates of the fork depend
+    // on each other by path, and cargo refuses two copies of `candle-core`)
+    let patch = |name: &str| {
+        format!(
+            "patch.crates-io.{name}.path={:?}",
+            scratch.join(name).to_string_lossy()
+        )
+    };
+    let found = candle_crates(&FORK_CRATES.map(patch));
+    fs::remove_dir_all(&scratch).unwrap();
+    for (name, source, dir) in &found {
+        assert_eq!(source, "", "{name}: a path, not the registry");
+        assert_eq!(
+            dir,
+            &scratch.join(name),
+            "{name} does not come from the checkout of the fork"
+        );
+    }
+}
+
+/// `cargo check` of the kit in the release profile with the Command Line Tools selected (they have
+/// the C toolchain that the build scripts link with and no Metal compiler: `xcrun -f metal` fails
+/// there), in a target directory of its own; returns (success, stderr).
+#[cfg(target_vendor = "apple")]
+fn check_release_without_the_metal_compiler(extra_env: &[(&str, &str)]) -> (bool, String) {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root().join("target"), PathBuf::from)
         .join("build-gate");
-    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(root())
-        .arg("check")
-        .arg("--offline")
-        .args(args)
+    let mut cmd = cargo();
+    cmd.args(["check", "--offline", "--release", "-p", "chime-candle"])
         .env("CARGO_TARGET_DIR", target)
-        .env("CHIME_CANDLE_FORK", "off")
+        .env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
         // a build that does not compile Metal libraries itself: the environment of the developer
         // (`require`, which would fail in the kernels' own build script) is not what is tested
         .env("CANDLE_METAL_AOT", "on")
@@ -56,79 +172,31 @@ fn check_without_the_fork(args: &[&str], extra_env: &[(&str, &str)]) -> (bool, S
 }
 
 #[test]
-#[ignore = "builds the candle dependencies in a scratch target directory (minutes)"]
-fn an_engine_that_asks_for_the_kit_without_the_fork_is_told_to_configure_it() {
-    for package in [
-        &[
-            "-p",
-            "chime-neural",
-            "--no-default-features",
-            "--features",
-            "candle",
-        ][..],
-        &[
-            "-p",
-            "chime-voice",
-            "--no-default-features",
-            "--features",
-            "candle",
-        ],
-        &[
-            "-p",
-            "chime-rewrite",
-            "--no-default-features",
-            "--features",
-            "candle",
-        ],
-        &[
-            "-p",
-            "chime-cli",
-            "--no-default-features",
-            "--features",
-            "candle",
-        ],
-    ] {
-        let (ok, stderr) = check_without_the_fork(package, &[]);
-        assert!(!ok, "{package:?}: the build must stop without the fork");
-        assert!(
-            stderr.contains("tools/ci/fork-config.sh"),
-            "{package:?}: the error names the script that configures the fork:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("unresolved import"),
-            "{package:?}: it stops at the kit, before the engines fail on its missing \
-             items:\n{stderr}"
-        );
-    }
-    // the kit alone, without the feature, is the empty crate and compiles
-    let (ok, stderr) = check_without_the_fork(&["-p", "chime-candle"], &[]);
-    assert!(ok, "the empty kit compiles:\n{stderr}");
-}
-
-#[test]
-#[ignore = "builds the candle dependencies in a scratch target directory (minutes)"]
+#[ignore = "checks the candle dependencies in a scratch target directory (minutes)"]
 #[cfg(target_vendor = "apple")]
-fn a_release_build_of_the_empty_kit_does_not_ask_for_the_metal_compiler() {
-    // the Command Line Tools have the C toolchain that the build scripts link with and no Metal
-    // compiler: `xcrun -f metal` fails there. Without them (or with a compiler in them) the
-    // condition cannot be made.
+fn a_release_build_of_the_kit_without_the_metal_compiler_stops_with_the_steps_to_take() {
     let tools = "/Library/Developer/CommandLineTools";
     let has_compiler = Command::new("xcrun")
         .args(["--sdk", "macosx", "-f", "metal"])
         .env("DEVELOPER_DIR", tools)
         .output()
         .is_ok_and(|o| o.status.success());
-    if !std::path::Path::new(tools).is_dir() || has_compiler {
+    if !Path::new(tools).is_dir() || has_compiler {
         println!("SKIP: no developer directory without the Metal compiler on this machine");
         return;
     }
-    let (ok, stderr) = check_without_the_fork(
-        &["--release", "-p", "chime-candle"],
-        &[("DEVELOPER_DIR", tools)],
+    let (ok, stderr) = check_release_without_the_metal_compiler(&[]);
+    assert!(!ok, "a release build without the Metal compiler must stop");
+    assert!(stderr.contains("needs the Metal compiler"), "{stderr}");
+    assert!(
+        stderr.contains("CHIME_CANDLE_AOT=off"),
+        "the way out is named:\n{stderr}"
     );
+    // the way out: a build that is only used to measure something
+    let (ok, stderr) = check_release_without_the_metal_compiler(&[("CHIME_CANDLE_AOT", "off")]);
     assert!(
         ok,
-        "the empty kit of a release build needs no Metal compiler:\n{stderr}"
+        "CHIME_CANDLE_AOT=off builds without the compiler:\n{stderr}"
     );
     assert!(!stderr.contains("needs the Metal compiler"), "{stderr}");
 }
@@ -151,31 +219,4 @@ fn the_backup_of_the_fork_config_is_ignored_by_git() {
             .success();
         assert!(ignored, "{name} is not ignored by git");
     }
-}
-
-/// The two documents that a developer reads first said "without the fork nothing else breaks",
-/// which is true of the default (MLX) commands only: `--all-features` turns the engines' `candle`
-/// features on and `--all-targets` compiles this crate's tests and examples, and both need the
-/// fork. The unqualified promise must not come back, and the README names the commands that are
-/// affected.
-#[test]
-fn the_documents_do_not_promise_that_nothing_else_breaks_without_the_fork() {
-    for (name, text) in [
-        ("crates/candle/README.md", include_str!("../README.md")),
-        (
-            "tools/ci/fork-config.sh",
-            include_str!("../../../tools/ci/fork-config.sh"),
-        ),
-    ] {
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            !flat.contains("Without the fork nothing else breaks"),
-            "{name}: the unqualified promise is back"
-        );
-    }
-    let readme = include_str!("../README.md");
-    assert!(
-        readme.contains("--all-features"),
-        "the README does not name the commands that turn the candle features on"
-    );
 }
