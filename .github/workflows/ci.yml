@@ -15,8 +15,6 @@ jobs:
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
-      CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
-      MLX_RS_METAL_PATH: /tmp/chime-mlx-metallib
     steps:
       - uses: actions/checkout@v4
 

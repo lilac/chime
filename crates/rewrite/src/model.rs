@@ -2096,6 +2096,9 @@ mod tests {
 
     #[test]
     fn synthetic_tiny_qwen3_streams_and_cancels_on_metal() {
+        if !chime_metal::MetalContext::is_available() {
+            return;
+        }
         let Ok(tmp) = tempdir() else {
             return;
         };
@@ -2168,6 +2171,9 @@ mod tests {
 
     #[test]
     fn sharded_safetensors_and_tokenizer_json_load_end_to_end() {
+        if !chime_metal::MetalContext::is_available() {
+            return;
+        }
         let Ok(tmp) = tempdir() else {
             return;
         };

@@ -84,29 +84,38 @@ pub fn format_selection_intent_input(selected_text: &str, spoken_utterance: &str
 ///
 /// MUST remain byte-for-byte identical to
 /// `tools/batch_label_v12_claude_haiku.py::VOICE_UNIFIED_POLISH_INSTRUCTION`.
-pub const VOICE_UNIFIED_POLISH_INSTRUCTION: &str = "\
-Polish this speech recognition transcript into clean, natural written text.\n\
-Rules:\n\
-1. Remove hesitation fillers (呃/嗯/啊/um/uh), false starts, and stutters cleanly.\n\
-2. Preserve EVERY factual clause, option, question, and meaning verbatim—NEVER delete valid content.\n\
-3. Apply spoken self-corrections ONLY when an explicit correction cue is present (e.g. 不对/不是/改成/oh no/actually).\n\
-4. If [CTX] terms are given, fix acoustically confusable spellings/acronyms/homophones ONLY when supported by both phonetics and context; NEVER insert unrelated [CTX] distractors.\n\
-5. Apply clean technical ITN (e.g. P零->P0, 六十四GB->64GB, A T P->ATP, four p.m.->4 p.m.) and natural, restrained punctuation.\n\
-6. Output ONLY `POLISH:<cleaned text>` (or `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV]).";
+pub const VOICE_UNIFIED_POLISH_INSTRUCTION: &str =
+    "\
+Polish this speech recognition transcript into clean, natural written text.\nRules:\n1. Remove \
+     hesitation fillers (呃/嗯/啊/um/uh), false starts, and stutters cleanly.\n2. Preserve EVERY \
+     factual clause, option, question, and meaning verbatim—NEVER delete valid content.\n3. Apply \
+     spoken self-corrections ONLY when an explicit correction cue is present (e.g. \
+     不对/不是/改成/oh no/actually).\n4. If [CTX] terms are given, fix acoustically confusable \
+     spellings/acronyms/homophones ONLY when supported by both phonetics and context; NEVER \
+     insert unrelated [CTX] distractors.\n5. Apply clean technical ITN (e.g. P零->P0, \
+     六十四GB->64GB, A T P->ATP, four p.m.->4 p.m.) and natural, restrained punctuation.\n6. \
+     Output ONLY `POLISH:<cleaned text>` (or `CANCEL` if aborting dictation, or `REPLACE:<cleaned \
+     prev>` if [PREV] is given and [RAW] corrects [PREV]).";
 
 /// Stage 2B Unified Speculative Voice Polish v13 instruction supporting read-only `[HISTORY]`
 /// session discourse context, 1-token `KEEP` early-exit, generalized symbolic ITN (CLI/code/paths/
 /// URLs/math), spoken character-disambiguation cues, and non-adjacent false starts.
-pub const VOICE_UNIFIED_POLISH_V13_INSTRUCTION: &str = "\
-Polish this speech recognition transcript into clean, natural written text.\n\
-Rules:\n\
-1. [HISTORY] is read-only prior session context for topic/terminology disambiguation—NEVER repeat, merge, or replace [HISTORY].\n\
-2. Remove hesitation fillers (呃/嗯/啊/um/uh), stutters, and spoken false starts (including non-adjacent restarts) while preserving legitimate correlative structures.\n\
-3. Preserve EVERY factual clause, option, question, and meaning—NEVER delete valid content.\n\
-4. Apply spoken self-corrections (including short cues like 不/呃不 and character-disambiguation cues like 瓶口的瓶) cleanly.\n\
-5. Use [HISTORY] and [CTX] to fix acoustically confusable spellings, acronyms, and cross-lingual homophones ONLY when supported by both phonetics and context; NEVER insert unrelated distractors.\n\
-6. Apply generalized symbolic & technical ITN (numbers, versions, CLI flags/operators, code identifiers, paths, URLs, emails, math symbols) when the local linguistic frame or context is technical, while staying strictly conservative in everyday prose.\n\
-7. Output ONLY `KEEP` if [RAW] is already clean written text, `POLISH:<cleaned text>` if edited, `CANCEL` if aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV].";
+pub const VOICE_UNIFIED_POLISH_V13_INSTRUCTION: &str =
+    "\
+Polish this speech recognition transcript into clean, natural written text.\nRules:\n1. [HISTORY] \
+     is read-only prior session context for topic/terminology disambiguation—NEVER repeat, merge, \
+     or replace [HISTORY].\n2. Remove hesitation fillers (呃/嗯/啊/um/uh), stutters, and spoken \
+     false starts (including non-adjacent restarts) while preserving legitimate correlative \
+     structures.\n3. Preserve EVERY factual clause, option, question, and meaning—NEVER delete \
+     valid content.\n4. Apply spoken self-corrections (including short cues like 不/呃不 and \
+     character-disambiguation cues like 瓶口的瓶) cleanly.\n5. Use [HISTORY] and [CTX] to fix \
+     acoustically confusable spellings, acronyms, and cross-lingual homophones ONLY when \
+     supported by both phonetics and context; NEVER insert unrelated distractors.\n6. Apply \
+     generalized symbolic & technical ITN (numbers, versions, CLI flags/operators, code \
+     identifiers, paths, URLs, emails, math symbols) when the local linguistic frame or context \
+     is technical, while staying strictly conservative in everyday prose.\n7. Output ONLY `KEEP` \
+     if [RAW] is already clean written text, `POLISH:<cleaned text>` if edited, `CANCEL` if \
+     aborting dictation, or `REPLACE:<cleaned prev>` if [PREV] is given and [RAW] corrects [PREV].";
 
 /// Formats the `[CTX]` / `[PREV]` / `[RAW]` payload for Stage 2B Unified Speculative Voice Polish.
 ///

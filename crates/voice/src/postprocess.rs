@@ -724,8 +724,8 @@ fn normalize_spoken_dotted_numbers(input: &str) -> String {
 ///    `3-bit 51K 4-bit`), while NEVER touching idiomatic/prose Chinese numbers (`这两句`,
 ///    `明天下午五点`, `第一性原理`, `三言两语`).
 /// 3. Spoken English integers immediately preceding clock/unit suffixes (`four p.m.` -> `4 p.m.`,
-///    `five a.m.` -> `5 a.m.`, `ten percent` -> `10%`, `sixty four GB` -> `64 GB`), while
-///    leaving ordinary English prose (`one of them`, `two people`) completely untouched.
+///    `five a.m.` -> `5 a.m.`, `ten percent` -> `10%`, `sixty four GB` -> `64 GB`), while leaving
+///    ordinary English prose (`one of them`, `two people`) completely untouched.
 #[must_use]
 pub(crate) fn normalize_bilingual_technical_itn(input: &str) -> String {
     let acronyms = collapse_spaced_acronyms(input);
@@ -832,15 +832,49 @@ fn normalize_ascii_prefix_zh_digits(input: &str) -> String {
             && i + 1 < n
             && !chars[i + 1].is_ascii_alphanumeric();
         if is_tech_prefix && let Some((val, end)) = parse_zh_int_value(&chars, i + 1) {
-            let single_ambiguous_yi_liang =
-                end == i + 2 && matches!(chars[i + 1], '一' | '两');
+            let single_ambiguous_yi_liang = end == i + 2 && matches!(chars[i + 1], '一' | '两');
             let next_blocks_coll = chars.get(end).is_some_and(|&nc| {
                 matches!(
                     nc,
-                    '下' | '个' | '次' | '点' | '起' | '种' | '般' | '直' | '样' | '些' | '定'
-                        | '边' | '会' | '遍' | '块' | '步' | '句' | '段' | '天' | '年' | '月'
-                        | '周' | '分' | '秒' | '倍' | '半' | '套' | '份' | '条' | '张' | '把'
-                        | '位' | '名' | '只' | '件' | '家' | '所' | '台' | '部' | '颗'
+                    '下' | '个'
+                        | '次'
+                        | '点'
+                        | '起'
+                        | '种'
+                        | '般'
+                        | '直'
+                        | '样'
+                        | '些'
+                        | '定'
+                        | '边'
+                        | '会'
+                        | '遍'
+                        | '块'
+                        | '步'
+                        | '句'
+                        | '段'
+                        | '天'
+                        | '年'
+                        | '月'
+                        | '周'
+                        | '分'
+                        | '秒'
+                        | '倍'
+                        | '半'
+                        | '套'
+                        | '份'
+                        | '条'
+                        | '张'
+                        | '把'
+                        | '位'
+                        | '名'
+                        | '只'
+                        | '件'
+                        | '家'
+                        | '所'
+                        | '台'
+                        | '部'
+                        | '颗'
                 )
             });
             // Guard `一` / `两` against Chinese classifiers/collocations (`A一下`, `B一个`,
@@ -993,7 +1027,8 @@ fn match_ascii_tech_unit(chars: &[char], pos: usize) -> Option<(String, usize, b
     if matches!(lower.as_str(), "bit" | "bits") {
         return Some((lower, uend, true));
     }
-    // Multi-letter case-insensitive tech units (`GB`, `MB`, `KB`, `TB`, `Hz`, `ms`, `fps`, `dB`, ...).
+    // Multi-letter case-insensitive tech units (`GB`, `MB`, `KB`, `TB`, `Hz`, `ms`, `fps`, `dB`,
+    // ...).
     let canonical = match lower.as_str() {
         "gb" => Some("GB"),
         "mb" => Some("MB"),
@@ -1048,7 +1083,11 @@ fn normalize_chinese_int_before_ascii_unit(input: &str) -> String {
             && let Some((val, num_end)) = parse_zh_int_value(&chars, i)
             && let Some((unit, unit_end, hyphen_bit)) = match_ascii_tech_unit(&chars, num_end)
         {
-            if out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
                 out.push(' ');
             }
             out.push_str(&val.to_string());
@@ -1129,10 +1168,7 @@ fn normalize_english_int_before_clock_or_unit(input: &str) -> String {
             let mut val = v1;
             let mut num_end = i;
             // Optional compound tens + ones (`sixty four`, `twenty-five`).
-            if v1 >= 20
-                && v1 % 10 == 0
-                && num_end + 1 < n
-                && matches!(bytes[num_end], b' ' | b'-')
+            if v1 >= 20 && v1 % 10 == 0 && num_end + 1 < n && matches!(bytes[num_end], b' ' | b'-')
             {
                 let w2_start = num_end + 1;
                 let mut w2_end = w2_start;
@@ -1181,19 +1217,21 @@ fn normalize_english_int_before_clock_or_unit(input: &str) -> String {
                     i = num_end + 1 + 7;
                     continue;
                 }
-                let unit_match = ["gb", "mb", "kb", "tb", "ms", "hz", "khz", "mhz", "ghz", "fps"]
-                    .iter()
-                    .find_map(|&u| {
-                        if tail_low.starts_with(u)
-                            && tail
-                                .as_bytes()
-                                .get(u.len())
-                                .is_none_or(|b| !b.is_ascii_alphanumeric())
-                        {
-                            return Some((&tail[..u.len()], num_end + 1 + u.len()));
-                        }
-                        None
-                    });
+                let unit_match = [
+                    "gb", "mb", "kb", "tb", "ms", "hz", "khz", "mhz", "ghz", "fps",
+                ]
+                .iter()
+                .find_map(|&u| {
+                    if tail_low.starts_with(u)
+                        && tail
+                            .as_bytes()
+                            .get(u.len())
+                            .is_none_or(|b| !b.is_ascii_alphanumeric())
+                    {
+                        return Some((&tail[..u.len()], num_end + 1 + u.len()));
+                    }
+                    None
+                });
                 if let Some((u_orig, after_u)) = unit_match {
                     out.push_str(&val.to_string());
                     out.push(' ');
@@ -1723,17 +1761,22 @@ mod tests {
             "Let's have a meeting, 4 p.m. tomorrow."
         );
         assert_eq!(
-            super::normalize_bilingual_technical_itn("古希腊的都可以生成四K，准确率百分之九十八点八。"),
+            super::normalize_bilingual_technical_itn(
+                "古希腊的都可以生成四K，准确率百分之九十八点八。"
+            ),
             "古希腊的都可以生成4K，准确率98.8%。"
         );
-        // Single-letter technical designators + Chinese digits (`P零、P一` -> `P0、P1`, `M五 Pro` ->
-        // `M5 Pro`, `H一百` -> `H100`, `L二` -> `L2`) while preserving `A一下` / `B一个` prose.
+        // Single-letter technical designators + Chinese digits (`P零、P一` -> `P0、P1`, `M五 Pro`
+        // -> `M5 Pro`, `H一百` -> `H100`, `L二` -> `L2`) while preserving `A一下` / `B一个` prose.
         assert_eq!(
-            super::normalize_bilingual_technical_itn("P零、P一都可以做，M五 Pro和H一百也行，A一下B一个不动。"),
+            super::normalize_bilingual_technical_itn(
+                "P零、P一都可以做，M五 Pro和H一百也行，A一下B一个不动。"
+            ),
             "P0、P1都可以做，M5 Pro和H100也行，A一下B一个不动。"
         );
-        // Spaced uppercase acronyms & single-char CJK stutters (`A T P` -> `ATP`, `测测试集` -> `测试集`)
-        // while keeping 2-letter English prose (`A B test`) and legitimate Chinese AA reduplications intact.
+        // Spaced uppercase acronyms & single-char CJK stutters (`A T P` -> `ATP`, `测测试集` ->
+        // `测试集`) while keeping 2-letter English prose (`A B test`) and legitimate Chinese AA
+        // reduplications intact.
         assert_eq!(
             super::normalize_bilingual_technical_itn(
                 "A T P的首页加载很慢，I S B N数据库和测测试集，还有按按钮，好好看看慢慢想想等等。"

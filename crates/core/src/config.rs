@@ -39,7 +39,8 @@ pub enum CandidateTheme {
     /// Native macOS translucent vibrancy + soft tinted accent (default).
     #[default]
     System,
-    /// Apple Pinyin-style frosted popover with solid accent-blue selected pill & white text (`#27`).
+    /// Apple Pinyin-style frosted popover with solid accent-blue selected pill & white text
+    /// (`#27`).
     AppleNative,
     /// Soft misty sky-blue (`雾蓝晴空`).
     MistBlue,

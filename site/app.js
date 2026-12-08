@@ -117,9 +117,9 @@ const I18N_EN = {
   "arch.c3Title": "481 MB 14B-BI-16L 4-bit QAT Beats 2.27 GB 4B",
   "arch.c3Body": "Distilled from Qwen3-14B-Base with Group-64 4-bit QAT (0.0049 nats quant gap) and calibrated defaults (margin=2.2, alpha=0.45), escalating only 14.5% of sentences to reach 94.55% blind holdout (MRR 0.9560, p50 93.4 ms) with 5-min idle auto-unload.",
   "arch.c4Title": "Dual-Tier Same-Model Voice: 75/75 Deliver & 2–3x Lower Code-Switch Error",
-  "arch.c4Body": "Default Wave 15 Standard (0.6B, 460 MB) is distilled from Pro 1.7B with Joint Encoder-Decoder QAT, slashing real-speech ASCEND CER 2.1x to 8.10%; optional Mac Pro 1.7B (1.16 GB) reaches 4.71% FLEURS and 5.79% ASCEND — both with 75/75 Deliver-75, lifetime Phonetic RAG, and pluggable MLX LoRA.",
+  "arch.c4Body": "Default Wave 15 Standard (0.6B, 460 MB) is distilled from Pro 1.7B with Joint Encoder-Decoder QAT, slashing real-speech ASCEND CER 2.1x to 8.10%; optional Mac Pro 1.7B (853 MB) reaches 4.71% FLEURS and 5.79% ASCEND — all running on Chime's zero-MLX native Metal 3.1 engine with 75/75 Deliver-75, lifetime Phonetic RAG, and pluggable Dual-Path LoRA.",
   "bench.eyebrow": "Strict Zero-Leakage Official Benchmarks (22,328 Pinyin + Full Voice Ablation Matrix)",
-  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.36.0 · Zero-MLX Native Metal 3.1 & Dual-Tier Voice)",
+  "bench.title": "End-to-End Accuracy & Memory Progression (v0.10.0 → v0.37.0 · Full-Stack Zero-MLX Native Metal 3.1 & Ultra-Fast Voice)",
   "bench.desc": "Keyboard suites span 22,328 prompts including two strictly blind holdouts (1,010 curated + 10,000 open-domain); voice suites span FLEURS, real-speech ASCEND code-switching, Bilingual-Tech-30, Deliver-75, and W12-Grad24.",
   "packs.eyebrow": "Prebuilt .imepack, Tier-2 & Dual-Tier Voice Hub",
   "packs.title": "Official 12L SNLM Cartridges, <500 MB Tier-2 & Dual-Tier Voice Packs",
@@ -144,7 +144,7 @@ const I18N_EN = {
   "diy.desc": "Everyone writes with a distinct vocabulary. Chime ships with a local privacy scrubber (stripping API keys, emails, phone numbers, and private URLs) so you can train a 12L SNLM-anchored Rank-8 private_pack cartridge from your Markdown notes and mount it solely on your Mac.",
   "rel.eyebrow": "Release Notes · Latest 12 Releases (Chinese)",
   "rel.title": "Recent Release Notes",
-  "rel.desc": "Chinese release notes for Chime's latest 12 Apple-notarized releases (existing users upgrade via ~17 MB slim app bundles with zero model re-downloads)."
+  "rel.desc": "Chinese release notes for Chime's latest 12 Apple-notarized releases (existing users upgrade via ~13 MB slim app bundles with zero model re-downloads)."
 };
 
 const I18N_ZH = {};

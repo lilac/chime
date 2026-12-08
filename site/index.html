@@ -140,7 +140,7 @@
             <div class="arch-step">04 · Dual-Tier Voice: Wave 15 0.6B (460 MB) &amp; Pro 1.7B (853 MB)</div>
             <h3 data-i18n="arch.c4Title">双档同模型两阶段离线语音：Deliver 75/75 满分与实声混说 2–3× 降错</h3>
             <p data-i18n="arch.c4Body">
-              默认 <strong>Wave 15 标准版（0.6B · 460 MB）</strong>由 <code>Pro 1.7B</code> 教师蒸馏并经联合编解码 QAT，真实人声中英混说 <code>ASCEND</code> CER 骤降至 <strong>8.10%</strong>；可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>更达 <strong>4.71%</strong> <code>FLEURS</code> 与 <strong>5.79%</strong> <code>ASCEND</code>。全系支持两阶段 <code>Chime Deliver Protocol v1</code>、终身 Phonetic RAG 与外挂双路 MLX LoRA。
+              默认 <strong>Wave 15 标准版（0.6B · 460 MB）</strong>由 <code>Pro 1.7B</code> 教师蒸馏并经联合编解码 QAT，真实人声中英混说 <code>ASCEND</code> CER 骤降至 <strong>8.10%</strong>；可选 <strong>Mac Pro 旗舰版（1.7B · 853 MB）</strong>更达 <strong>4.71%</strong> <code>FLEURS</code> 与 <strong>5.79%</strong> <code>ASCEND</code>。全系运行在零 MLX 原生 Metal 3.1 引擎，支持两阶段 <code>Chime Deliver Protocol v1</code>、终身 Phonetic RAG 与外挂双路 LoRA。
             </p>
           </article>
         </div>
@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.36.0 · 原生 Metal 3.1 零 MLX + 双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.37.0 · 全栈零 MLX 原生 Metal 3.1 + 极速双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0</code> · <strong>原生 Metal 3.1 零 MLX 引擎（分页 KV + 融合 SwiGLU + 单权重 Arena）</strong></td>
+                <td><code>v0.36.0–v0.37.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 语音 + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.36.0 原生 Metal 3.1 零 MLX vs MLX 实测对比（Apple Silicon 本机）</th>
+                <th>v0.37.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.36.0 原生 Metal 3.1</th>
+                <th class="num">v0.37.0 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -283,11 +283,17 @@
                 <td class="num"><strong>10.75 s / 121.9B</strong></td>
                 <td class="num"><strong>-89.7%（9.75× 降耗）</strong> · 指令减少 10.81×</td>
               </tr>
-              <tr>
-                <td>真实快打上屏（85 ms/key）Committed Top-1 &amp; 个人回放（1,000 条）Top-1</td>
-                <td class="num">55.00% / 85.00%（v0.34 基线）</td>
-                <td class="num"><strong>90.00% / 86.20%</strong></td>
-                <td class="num"><strong>+35.00% / +1.20%</strong>（延续 RFC-64 校准与推送唤醒）</td>
+              <tr class="highlight">
+                <td><code>Chime.app</code> 主程序体积 / 动态库依赖 / <code>mlx.metallib</code></td>
+                <td class="num">28 MB / 强依赖 <code>libc++</code> / 1.4 MB</td>
+                <td class="num"><strong>11 MB / 0 C++ 依赖 / 0 B</strong></td>
+                <td class="num"><strong>主二进制 -61% (-17 MB)</strong> · 全量构建提速 ~6.7×</td>
+              </tr>
+              <tr class="highlight">
+                <td>离线语音 <code>Qwen3-ASR Pro 1.7B</code> + 流式 VAD + Pass 2（<code>SPEC_K=7</code>）</td>
+                <td class="num">VAD 25 ms · Pass 1 229 ms · Pass 2 173 ms</td>
+                <td class="num"><strong>VAD 0.05 ms · Pass 1 47–119 ms · Pass 2 93–152 ms</strong></td>
+                <td class="num"><strong>VAD 提速 300×+ · 语音全链路提速 2–3×</strong>（100% 逐比特无损）</td>
               </tr>
             </tbody>
           </table>
@@ -551,7 +557,7 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <p class="eyebrow" data-i18n="rel.eyebrow">Release Notes · 最近 12 个版本更新日志</p>
           <h2 data-i18n="rel.title">最近版本更新记录</h2>
           <p data-i18n="rel.desc">
-            以下为 Chime 最近 12 个正式公证版本的中文更新日志（持续热升级，老用户仅需下载约 17 MB 瘦身差分包，无需重复下载大模型）。
+            以下为 Chime 最近 12 个正式公证版本的中文更新日志（持续热升级，老用户仅需下载约 13 MB 瘦身差分包，无需重复下载大模型）。
           </p>
         </div>
 
@@ -559,8 +565,24 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.28.0</span>
+                <span class="release-tag">v0.37.0</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-07</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.37.0" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>全栈 100% 零 MLX 原生 Metal 3.1 引擎、主程序瘦身 61% 与离线语音松手提速 2–3×</h3>
+            <ul class="release-list">
+              <li><strong>全栈彻底移除 MLX / C++ 运行时（<code>RFC-67</code> Stage 3A–3C）</strong>：将 <code>Qwen3-ASR</code>（AuT 音频编码器 + 28L 解码器 + 双路 LoRA + GPU 稀疏 <code>HotwordBiasTrie</code>）、<code>BidirEditTagger</code>、<code>Qwen3-1.7B</code> 改写/润色与可选 <code>Tier-2</code> 全部迁入原生 AOT Metal 3.1（<code>crates/metal</code>），删除 <code>crates/mlx</code>、<code>mlx-sys</code>、<code>libc++</code> 依赖与 <code>mlx.metallib</code>；<code>Chime.app</code> 主程序从 <code>28 MB</code> 暴降至 <strong><code>11 MB</code>（<code>-61%</code>）</strong>，兼容全部 <code>M1–M5</code> Apple Silicon 与 <code>macOS 14.0+</code>。</li>
+              <li><strong>三项 100% 数学无损语音低延迟优化</strong>：修复流式预览与终稿 <code>system_prompt</code> 漂移导致的松手清缓存问题（17.7 秒长句 Pass 1 降至 <strong><code>119 ms</code></strong>，短句 <strong><code>47–62 ms</code></strong>）；Pass 2 推测验证对齐 Metal 3.1 单 tile 阈值（<code>SPEC_K = 7</code>，消除 <code>m = 9</code> 双遍权重读取）；<code>CausalMelVad</code> 升级为逐比特等价的增量流式缓存（<code>fn_up</code> 耗时 <code>25 ms → 0.05 ms</code>，提速 <strong><code>300×+</code></strong>）。</li>
+              <li><strong>延续键盘零 MLX 性能标杆</strong>：键盘盲测 <code>test_holdout</code> <code>95.35%</code>（<code>p50 67.5 ms</code>，<code>CPU -89.7%</code>，峰值内存 <code>-37.1%</code>），冷启动常驻内存仅 <strong><code>~43 MB</code></strong>。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.28.0</span>
                 <span class="release-date">2026-12-03</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.28.0" target="_blank" rel="noopener">GitHub ↗</a>
@@ -816,7 +838,7 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <p><span id="footer-version">Chime 拼音</span> · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; MLX Metal.</p>
+      <p><span id="footer-version">Chime 拼音</span> · Dual-licensed under MIT OR Apache-2.0 · Built with Rust, Swift 6 &amp; Native Metal 3.1.</p>
       <p class="footer-links">
         <a href="https://github.com/tyrchen/chime/releases" target="_blank" rel="noopener">GitHub Releases</a>
         <span>·</span>

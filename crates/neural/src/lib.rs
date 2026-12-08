@@ -38,6 +38,12 @@ use crate::{
     routing::is_clean_ghost_piece,
 };
 
+/// Returns `true` when an Apple Metal GPU device is available on this host.
+#[must_use]
+pub fn is_metal_available() -> bool {
+    chime_metal::MetalContext::is_available()
+}
+
 /// Scoring mode controlling right-boundary punctuation closure and logit calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoringMode {
@@ -1742,6 +1748,9 @@ mod tests {
 
     #[test]
     fn test_should_load_safetensors_on_native_metal_and_batch_score() {
+        if !is_metal_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")])
             .unwrap_or_else(|_| std::process::abort());
@@ -1762,6 +1771,9 @@ mod tests {
 
     #[test]
     fn test_should_mount_multi_lora_sidecar_and_shift_scores_with_routing() {
+        if !is_metal_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("端侧", "量化")])
             .unwrap_or_else(|_| std::process::abort());
@@ -1878,6 +1890,9 @@ mod tests {
 
     #[test]
     fn test_batched_candidate_scoring_matches_individual_and_poetic_cadence_routing() {
+        if !is_metal_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("今天", "使用"), ("使用", "模型")])
             .unwrap_or_else(|_| std::process::abort());
@@ -1932,6 +1947,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_route_a_constrained_beam_and_incremental_kv_cache() {
+        if !is_metal_available() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
         TinyModelBuilder::write_demo_bundle(dir.path(), &[("今天", "使用"), ("使用", "模型")])
             .unwrap_or_else(|_| std::process::abort());
@@ -2056,6 +2074,9 @@ mod tests {
 
     #[test]
     fn test_smart_punct_and_eagle_ghost_on_real_bundle() {
+        if !is_metal_available() {
+            return;
+        }
         let model_dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/base_neural");
         if !model_dir

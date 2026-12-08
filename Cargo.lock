@@ -121,7 +121,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chime-cli"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "chime-core",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "chime-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-decoder",
  "chime-lexicon",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "chime-decoder"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-lexicon",
  "chime-phonetics",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "chime-ffi"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-core",
  "chime-rewrite",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "chime-lexicon"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cedarwood",
  "chime-phonetics",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "chime-metal"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "dispatch2",
  "half",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "chime-neural"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-metal",
  "chime-phonetics",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "chime-phonetics"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "pinyin",
  "rstest",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "chime-rewrite"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-metal",
  "safetensors",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "chime-voice"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chime-lexicon",
  "chime-metal",

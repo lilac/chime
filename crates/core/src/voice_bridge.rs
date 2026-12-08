@@ -113,7 +113,10 @@ impl ChimeEngine {
                 // Reject single-trailing-lowercase-letter alphanumeric typos (`A100c` when `A100`
                 // exists with stronger verified habit weight).
                 if surface.len() >= 4
-                    && surface.bytes().last().is_some_and(|b| b.is_ascii_lowercase())
+                    && surface
+                        .bytes()
+                        .last()
+                        .is_some_and(|b| b.is_ascii_lowercase())
                     && surface
                         .as_bytes()
                         .get(surface.len() - 2)
@@ -753,9 +756,7 @@ fn has_high_surprisal_cjk_component(lexicon: &Lexicon, surface: &str) -> bool {
         let start = prev_idx[cur];
         let span_len = cur - start;
         let lp = seg_lp[cur];
-        if (span_len == 1 && lp < RARE_CHAR_LOG_PROB)
-            || (span_len >= 2 && lp < RARE_SEG_LOG_PROB)
-        {
+        if (span_len == 1 && lp < RARE_CHAR_LOG_PROB) || (span_len >= 2 && lp < RARE_SEG_LOG_PROB) {
             return true;
         }
         cur = start;
@@ -1151,8 +1152,8 @@ fn ascii_levenshtein(a: &str, b: &str) -> usize {
 
 fn find_ascii_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option<String> {
     let target_lower = typed_word.to_ascii_lowercase();
-    let is_short_acronym = typed_word.len() == 3
-        && typed_word.bytes().all(|b| b.is_ascii_uppercase());
+    let is_short_acronym =
+        typed_word.len() == 3 && typed_word.bytes().all(|b| b.is_ascii_uppercase());
     let target_skel = ascii_consonant_skeleton(&target_lower);
     if !is_short_acronym && target_skel.len() < 2 {
         return None;
@@ -1231,7 +1232,9 @@ fn find_ascii_phonetic_repair_span(voice_text: &str, typed_word: &str) -> Option
             && target_skel.len() >= 3
             && tok_lower.len().abs_diff(target_lower.len()) <= 2
             && (target_skel.len() >= 4 || char_dist <= 4);
-        if exact_long_skel || (skel_dist == 0 && char_dist <= 3) || (skel_dist <= 1 && char_dist <= 2)
+        if exact_long_skel
+            || (skel_dist == 0 && char_dist <= 3)
+            || (skel_dist <= 1 && char_dist <= 2)
         {
             return Some(display);
         }
@@ -1940,8 +1943,16 @@ mod tests {
             "run cargo test --workspace --lib and cargo clippy --all-targets for git sql debug",
             12,
         );
-        for expected in ["cargo", "workspace", "lib", "clippy", "all-targets", "git", "sql", "debug"]
-        {
+        for expected in [
+            "cargo",
+            "workspace",
+            "lib",
+            "clippy",
+            "all-targets",
+            "git",
+            "sql",
+            "debug",
+        ] {
             assert!(
                 terms.iter().any(|t| t == expected),
                 "expected technical token `{expected}` in {terms:?}"
@@ -1967,7 +1978,9 @@ mod tests {
         let ghostty_prompt = engine.voice_bias_prompt_with_context(ghostty_sid, "", 1_700_000_000);
         let mut prompt_lines = ghostty_prompt.lines();
         let pass1_line = prompt_lines.next().unwrap_or("");
-        let mem_line = prompt_lines.find(|l| l.starts_with("memory:")).unwrap_or("");
+        let mem_line = prompt_lines
+            .find(|l| l.starts_with("memory:"))
+            .unwrap_or("");
 
         // Explicit cross-app correction (`SlimBadge`) stays in Line 1, whereas passive Chrome
         // screen entities (`OpenLibrary`, `ClaudeHaiku`) MUST NOT leak into Ghostty's Pass 1

@@ -957,20 +957,16 @@ impl LatticeDecoder {
                 // here — double-applying an unclamped negative penalty caused a single rejection
                 // to banish the rejected word out of all candidate pages (GitHub #49).
                 // Multi-edge composed paths (`st.edge_count >= 2`) only receive a bounded delta.
-                let user_delta =
-                    if st.text.chars().count() == 1 || is_single_syllable_input || st.edge_count <= 1
-                    {
-                        0.0
-                    } else {
-                        user_store
-                            .score_boost(
-                                raw_input,
-                                &st.text,
-                                ctx.app_bundle_id,
-                                ctx.now_epoch_secs,
-                            )
-                            .clamp(-1.25, 2.20)
-                    };
+                let user_delta = if st.text.chars().count() == 1
+                    || is_single_syllable_input
+                    || st.edge_count <= 1
+                {
+                    0.0
+                } else {
+                    user_store
+                        .score_boost(raw_input, &st.text, ctx.app_bundle_id, ctx.now_epoch_secs)
+                        .clamp(-1.25, 2.20)
+                };
                 // Demote rare single characters (`哏`, `艮`, `揯`) below top everyday 2-character
                 // words (`根据`, `根本`) ONLY when `left_context` is empty! With surrounding
                 // context (`玉` + `gui`), all homophone single characters must enter Stage-2 on
@@ -3565,7 +3561,8 @@ mod tests {
         assert_eq!(
             cands.first().map(|c| (c.text.as_str(), c.kind)),
             Some(("语义错误", MatchKind::Exact)),
-            "canonical exact Pinyin must never be overridden by a TypoCorrected pack word in Frame-0: {:?}",
+            "canonical exact Pinyin must never be overridden by a TypoCorrected pack word in \
+             Frame-0: {:?}",
             cands.iter().take(5).collect::<Vec<_>>()
         );
     }

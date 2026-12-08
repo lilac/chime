@@ -522,6 +522,9 @@ fn test_should_auto_correct_inline_english_preserve_case_exempt_terminals_and_un
 #[cfg(feature = "neural-mlx")]
 #[test]
 fn test_should_decode_with_route_a_constrained_neural_beam_in_engine() {
+    if !chime_neural::is_metal_available() {
+        return;
+    }
     let support = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
     let bundle = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
     let neural_dir = bundle.path().join("neural");

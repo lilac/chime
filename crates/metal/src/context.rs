@@ -74,6 +74,13 @@ unsafe impl Send for MetalContext {}
 unsafe impl Sync for MetalContext {}
 
 impl MetalContext {
+    /// Returns `true` when a Metal GPU device is available on this host (false on headless CI VMs
+    /// without a virtual GPU).
+    #[must_use]
+    pub fn is_available() -> bool {
+        MTLCreateSystemDefaultDevice().is_some()
+    }
+
     /// Initializes the default Apple Silicon GPU device, command queue, and embedded AOT Metal 3.1
     /// shader library.
     ///

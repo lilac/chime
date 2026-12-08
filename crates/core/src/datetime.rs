@@ -133,8 +133,8 @@ fn civil_from_signed_epoch_secs(shifted_secs: i64) -> LocalDateTime {
     }
 }
 
-/// Returns dynamic date/time strings for shortcut inputs (`rq`/`riqi`/`date`, `sj`/`shijian`/`time`,
-/// `xq`/`xingqi`/`week`). Returns an empty `Vec` for all other inputs.
+/// Returns dynamic date/time strings for shortcut inputs (`rq`/`riqi`/`date`,
+/// `sj`/`shijian`/`time`, `xq`/`xingqi`/`week`). Returns an empty `Vec` for all other inputs.
 #[must_use]
 pub fn date_time_expansions(raw_input: &str, dt: LocalDateTime) -> Vec<String> {
     let key = raw_input.trim().to_ascii_lowercase();
@@ -182,9 +182,7 @@ pub fn is_ephemeral_date_time_expansion(reading: &str, text: &str) -> bool {
             text.chars().any(|c| c.is_ascii_digit())
                 && (text.contains('-') || text.contains('/') || text.contains('年'))
         }
-        "sj" | "shijian" | "time" => {
-            text.chars().any(|c| c.is_ascii_digit()) && text.contains(':')
-        }
+        "sj" | "shijian" | "time" => text.chars().any(|c| c.is_ascii_digit()) && text.contains(':'),
         "xq" | "xingqi" | "week" => {
             text.starts_with("星期")
                 || text.starts_with('周')

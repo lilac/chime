@@ -10,28 +10,29 @@
 [![Paper](https://img.shields.io/badge/Paper-PDF%20Preprint-be123c)](https://tyrchen.github.io/chime/chime-paper.pdf)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin IME and offline bilingual voice dictation engine for **macOS 14+ on Apple Silicon**, written in **Rust**, **Native Metal 3.1 (zero-MLX keyboard engine)**, and **Swift 6**.
+**Chime** is a 100% offline, zero-telemetry neural Chinese Pinyin IME and offline bilingual voice dictation engine for **macOS 14+ on Apple Silicon**, written in **Rust**, **Full-Stack Zero-MLX Native Metal 3.1 (zero C++ dependencies)**, and **Swift 6**.
 
-In **`v0.36.0`** (shipping `RFC-66`, a portable zero-MLX native Apple Metal 3.1 keyboard inference engine), Chime replaces MLX across the entire resident keyboard IME pipeline for major gains in latency, memory footprint, and CPU energy efficiency across all `M1–M5` Apple Silicon Macs:
-- **Zero-MLX Native Metal 3.1 Keyboard Engine (`crates/metal` · M1–M5 / macOS 14.0+)**: AOT-compiled with `-std=metal3.1 -mmacosx-version-min=14.0` into a **206 KB** embedded `.metallib` covering `BI-12L SNLM`, Multi-LoRA, `LoraRouterHead`, `SmartPunctHead`, and `EAGLE-1L` Ghost Tab. Combines a **Single Weight Arena + zero-copy `mmap`**, **output-fused interleaved Gate+Up+SwiGLU**, **Tree-Indexed Paged GQA Attention** (zero-copy/zero-pad heterogeneous beams in one command encoder), and **10s idle release of the 60 MiB private KV/scratch pool** — the resident keyboard process never initializes MLX or maps `mlx.metallib`: blind `test_holdout` Acc@1 reaches **`95.35%`** (`+0.10%`, `Hit@3 97.43%`), **`p50` drops `-19.4%` (`83.8 → 67.5 ms`, `dev_suite 40.7 ms`), `p99` drops `-31.2%` (`383.8 → 264.1 ms`)**, active peak `phys_footprint` falls **`-180.4 MiB` (`486.7 → 306.3 MiB`, `-37.1%`)**, live idle `Chime.app` footprint drops to **`239 MB`** (`26` vs `893` `IOAccelerator` regions), and total CPU time falls **`9.75×` (`-89.7%`)**!
-- **Dual-Tier Offline Bilingual Voice + Single `1.7B` Owner + `78 KB` Causal Neural VAD v2**: Retains all `v0.35.0` RFC-64 upgrades (real-distribution fusion calibration at `86.20%` personal replay, `90.00%` burst-typing Committed Top-1, GPU push wakeup, and isolated `--voice-worker` / single-owner `Qwen3-1.7B` `--rewrite-worker` subprocesses).
+In **`v0.37.0`** (completing `RFC-67` Stage 3A–3C full-stack MLX removal plus three lossless voice latency fixes), Chime deletes `crates/mlx`, `mlx-sys`, `libc++`, and `mlx.metallib` completely — unifying keyboard, offline ASR, bidirectional edit-tagging, selected-text rewriting, and optional Tier-2 on one native Apple Metal 3.1 runtime:
+- **Full-Stack Zero-MLX Native Metal 3.1 Runtime (`crates/metal` · M1–M5 / macOS 14.0+ / iOS 17.0+)**: AOT-compiled with `-std=metal3.1 -mmacosx-version-min=14.0` into a compact embedded `.metallib` powering `BI-12L SNLM`, Multi-LoRA, `LoraRouterHead`, `SmartPunctHead`, `EAGLE-1L`, optional `Tier-2`, `BidirEditTagger`, `Qwen3-1.7B` Rewrite, and `Qwen3-ASR` (`AudioTower` + 28L Decoder + Dual-Path LoRA + sparse GPU `HotwordBiasTrie` + 4-SG Split-KV GQA). Shrinks `Chime.app`'s main binary **`-61%` (`28 → 11 MB`)**, cuts the slim auto-updater package from `18.2 MB` to **`13.2 MB`**, drops all `libc++.1.dylib` linkage, and speeds up full release builds **`~6.7×`**.
+- **Three 100% Lossless Voice Latency Fixes**: (1) aligns streaming preview and final `system_prompt` while preserving `metal_audio_cache` across `fn_up`, cutting 17.7 s long-utterance Pass 1 to **`119 ms`** (short utterances **`47–62 ms`**); (2) aligns Pass 2 speculative verification to `SPEC_K = 7` (`batch <= 8` single-tile Metal weight read, `115–152 ms` edit polish, `22 ms` `Keep` early-exit); and (3) upgrades `CausalMelVad` to bit-exact incremental `VadStreamCache`, slashing `fn_up` VAD from `~25 ms` to **`0.04–0.08 ms` (`300×+` faster)**.
+- **Keyboard Zero-MLX Benchmark Frontier**: Retains blind `test_holdout` Acc@1 **`95.35%`** (`+0.10%`, `Hit@3 97.43%`), **`p50/p95/p99` `67.5 / 226.3 / 264.1 ms`** (`dev_suite 40.7 ms`), **`-37.1%`** active peak `phys_footprint` (`306.3 MiB`), **`9.75×` (`-89.7%`)** lower CPU time, and `~43 MB` cold-start RSS.
 
 - **Website & Interactive Live Demo**: [https://tyrchen.github.io/chime/](https://tyrchen.github.io/chime/)
 - **Research Paper (PDF)**: [*Chime: High-Accuracy On-Device Neural Pinyin Input via Bayesian Beam Search, Self-Normalizing 12-Layer Distillation, and Sub-500 MB Two-Tier Reranking*](https://tyrchen.github.io/chime/chime-paper.pdf) ([Typst sources in `paper/`](paper/))
-- **Latest macOS Installer, Edit-Tagger, Dual Voice Packs & Cartridges (`v0.36.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
+- **Latest macOS Installer, Edit-Tagger, Dual Voice Packs & Cartridges (`v0.37.0`)**: [GitHub Releases](https://github.com/tyrchen/chime/releases/latest)
 
 ---
 
-## Download & Installation (`v0.36.0`)
+## Download & Installation (`v0.37.0`)
 
 Requires **macOS 14.0 (Sonoma) / macOS 15 (Sequoia) / macOS 26 (Tahoe) or newer** on **Apple Silicon (`M1` / `M2` / `M3` / `M4` / `M5`)**.
 
 | Artifact | Direct Download | Size | Notes |
 | :--- | :--- | ---: | :--- |
-| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.36.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `157 MB` | Bundles **Zero-MLX Native Metal 3.1 keyboard engine** + `v0.30.0` BI-12L SNLM + `EAGLE-1L` + SmartPunct + `78 KB` Causal Neural VAD v2 (`M1–M5` / `macOS 14.0+`); installs to `~/Library/Input Methods/Chime.app` for **passwordless `18.2 MB` slim future updates and automatic model syncing** |
-| **Portable App Bundle (`.zip`)** | [**`Chime-v0.36.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `157 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
-| **Slim App Auto-Update Bundle** | [**`Chime-app-v0.36.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.36.0/Chime-app-v0.36.0-macos-arm64.zip) | `18.2 MB` | App binary & resources only, used by the built-in silent updater |
-| **Bidirectional Voice Edit-Tagger (`v0.28.4`)** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6-layer bidirectional `Qwen3-0.6B` 51K lossless-vocab `BF16 + 4-bit MLX` Pass 2 tagger (`2–5 ms`, mathematically zero hallucination/truncation); 1-click install in **Settings → Voice Input** |
+| **macOS Full Installer (`.pkg`)** | [**`Chime-v0.37.0-macos-arm64.pkg`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.pkg) | `152 MB` | Bundles **Full-Stack Zero-MLX Native Metal 3.1 engine (`11 MB`, 0 C++ deps)** + `v0.30.0` BI-12L SNLM + `EAGLE-1L` + SmartPunct + `78 KB` incremental streaming Causal Neural VAD v2 (`M1–M5` / `macOS 14.0+`); installs to `~/Library/Input Methods/Chime.app` for **passwordless `13.2 MB` slim future updates and automatic model syncing** |
+| **Portable App Bundle (`.zip`)** | [**`Chime-v0.37.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/latest/download/Chime-macos-arm64.zip) | `152 MB` | Unzip, drag `Chime.app` into `~/Library/Input Methods/`, and open once |
+| **Slim App Auto-Update Bundle** | [**`Chime-app-v0.37.0-macos-arm64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.37.0/Chime-app-v0.37.0-macos-arm64.zip) | `13.2 MB` | App binary & resources only, used by the built-in silent updater |
+| **Bidirectional Voice Edit-Tagger (`v0.28.4`)** | [**`chime-voice-edit-tagger-v0.28.4.zip`**](https://github.com/tyrchen/chime/releases/download/v0.28.4/chime-voice-edit-tagger-v0.28.4.zip) | `74.4 MB` | 6-layer bidirectional `Qwen3-0.6B` 51K lossless-vocab 4-bit Native Metal 3.1 Pass 2 tagger (`~4.3 ms`, mathematically zero hallucination/truncation); 1-click install in **Settings → Voice Input** |
 | **Unified Polish & Rewrite LoRA (`v0.34.0`)** | [**`chime-rewrite-lora-qwen3-1.7b-r16-v14.zip`**](https://github.com/tyrchen/chime/releases/download/v0.34.0/chime-rewrite-lora-qwen3-1.7b-r16-v14.zip) | `15.3 MB` | Rank-16 `v14` unified voice polish & selected-text rewrite LoRA mounted on the single resident `Qwen3-1.7B` rewrite worker |
 | **Standard Voice Pack (`0.6B`, Default)** | [**`chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-qwen3-asr-0.6b-a4e8d4-g64.zip) | `456 MB` | Default tier: `Wave 15` Joint QAT (`a4e8d4-g64`), bilingual tech biasing, ITN & false-start rollback, `0/10` silence echo; 1-click install in **Settings → Voice Input** |
 | **Mac Pro Voice Pack (`1.7B`, Optional)** | [**`chime-voice-pro-1.7b-a4e8d4-g64.zip`**](https://github.com/tyrchen/chime/releases/download/v0.23.0/chime-voice-pro-1.7b-a4e8d4-g64.zip) | `807 MB` | Mac large tier: `Qwen3-ASR-1.7B` Joint QAT (`a4e8d4-g64`), **`4.71%`** `FLEURS`, **`5.79%`** `ASCEND`, **`75/75 (100%)`** `Deliver-75`; 1-click toggle in **Settings → Voice Input** |
@@ -118,20 +119,20 @@ Keystrokes + Sliding 96-Char Context + Host Bundle ID
 | **`v0.18.0–v0.22.0` · Dynamic Entities + Route-A Mixed Jianpin + `.chimesync` Sync (Solo)** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (`MRR 0.9707`) | **`94.06%`** (**`MRR 0.9530`**, `code_switch +5.08%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
 | **`v0.18.0–v0.22.0` · + Optional `<500 MB` `14B-BI-16L` Tier-2 (14.5%)** | **`139.6 MB` (+481 MB)** | **`96.7%+`** | **`96.10%`** (`MRR 0.9746`) | **`94.55%`** (`MRR 0.9560`) | — | — |
 | **`v0.35.0` · `v0.30.0` BI-12L + Learned Fusion + Shared Prefix KV + Polyphone Priors (MLX)** | **`139.6 MB`** | **`95.0%+`** | **`95.47%`** (`MRR 0.9711`) | **`95.54%`** (`p50 88.0 ms`, `polyphone 100%`) | — | **`82.07%`** (`Hit@5 91.25%`) |
-| **`v0.36.0` · Zero-MLX Native Metal 3.1 Engine (Paged KV + Fused SwiGLU + Single Arena)** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (**`p50 40.7 ms`**) | **`95.35%`** (**`p50 67.5 ms`**, **`-89.7%` CPU**) | — | **`82.07%`** (`Hit@5 91.25%`) |
+| **`v0.36.0–v0.37.0` · Full-Stack Zero-MLX Native Metal 3.1 (Keyboard + Voice + Rewrite + Tier-2 · 0 C++ Deps)** | **`139.6 MB`** | **`95.0%+`** | **`95.31%`** (**`p50 40.7 ms`**) | **`95.35%`** (**`p50 67.5 ms`**, **`-89.7%` CPU**) | — | **`82.07%`** (`Hit@5 91.25%`) |
 
-### `v0.36.0` Zero-MLX Native Metal 3.1 vs `v0.35.0` MLX Measured Benchmarks (Apple M5 Pro, Identical `BI-12L` Weights)
+### `v0.37.0` Full-Stack Zero-MLX Native Metal 3.1 vs `v0.35.0` MLX Measured Benchmarks (Apple M5 Pro)
 
-| Benchmark / Metric | `v0.35.0` MLX Baseline | `v0.36.0` Native Metal 3.1 | Improvement |
+| Benchmark / Metric | `v0.35.0` MLX Baseline | `v0.37.0` Full-Stack Zero-MLX Metal 3.1 | Improvement |
 | :--- | ---: | ---: | :--- |
 | **Blind `test_holdout` (1,010 cases, `beam=6`) Acc@1 / Hit@3** | `95.25% / 97.23%` | **`95.35% / 97.43%`** | **`+0.10% / +0.20%`** (`MRR 0.9627 → 0.9640`) |
 | **Blind `test_holdout` Latency `p50 / p95 / p99`** | `83.8 / 302.2 / 383.8 ms` | **`67.5 / 226.3 / 264.1 ms`** | **`-19.4% / -25.1% / -31.2%`** (`dev_suite p50 40.7 ms`) |
 | **Active Peak Physical Footprint (`phys_footprint`)** | `486.7 MiB` | **`306.3 MiB`** | **`-180.4 MiB (-37.1%)`** |
 | **Total CPU Time (user+sys) / Instructions Retired** | `104.77 s` / `1,317.7B` | **`10.75 s` / `121.9B`** | **`-89.7% (9.75× less CPU)` / `10.81×` fewer instructions** |
-| **Live Resident `Chime.app` Idle `footprint` & `IOAccelerator` Regions** | `263 MB` / `893` regions | **`239 MB` / `26` regions** | **`-24 MB`, `-97.1%` regions, zero `mlx.metallib` mapped** |
-| **Burst Typing (`85 ms/key`) Committed Top-1 / Personal Replay Top-1** | `90.00% / 86.20%` | **`90.00%+ / 86.20%`** | Retains RFC-64 push wakeup, learned fusion & single-`1.7B` voice owner |
+| **`Chime.app` Main Binary / Slim Update Zip / `mlx.metallib`** | `28 MB` / `18.2 MB` / `1.4 MB` | **`11 MB` / `13.2 MB` / `0 B`** | **`-61%` binary, zero `libc++`, `~6.7×` faster release build** |
+| **Offline Voice (`Pro 1.7B` + Stream VAD + Pass 2 `SPEC_K=7`)** | VAD `25 ms` · P1 `229 ms` · P2 `173 ms` | **VAD `0.05 ms` · P1 `47–119 ms` · P2 `93–152 ms`** | **`300×+` VAD, `2–3×` voice E2E speedup (100% lossless)** |
 
-### Offline Bilingual Voice ASR & Chime Deliver Protocol v1 Progression (`v0.19.0 → v0.36.0` · Wave 5 → Wave 15 / Pro 1.7B + Single 1.7B Polish)
+### Offline Bilingual Voice ASR & Chime Deliver Protocol v1 Progression (`v0.19.0 → v0.37.0` · Wave 5 → Wave 15 / Pro 1.7B + Full-Stack Zero-MLX)
 
 | Release & Model (`120K`-Vocab `Qwen3-ASR`) | Size | `FLEURS` CER ↓ | `ASCEND` Real CS ↓ | Biased Tech / Grad | `Deliver-75` (`Act` / `FR` / `Sil`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -197,9 +198,8 @@ rm -rf /tmp/chime_private_personal
 | `crates/phonetics` | Mandarin syllable algebra, Xiaohe/Ziranma/MS Shuangpin, dynamic fuzzy expansion, 4-operator motor-slip model, and code-switch phonotactics |
 | `crates/lexicon` | Zero-copy `mmap` `CHIMED02` binary dictionary, $O(\log C)$ FNV-1a verse continuations, `.scel`/`.bdict`/Rime importers, and `SQLite` (`WAL`) user habit store |
 | `crates/decoder` | Dual-track beam lattice decoder, probability-space separation, context next-verse promotion, and anti-jitter freeze window |
-| `crates/metal` | **Zero-MLX native Apple Metal 3.1 runtime** (`206 KB` AOT `.metallib`, Single Weight Arena, output-fused Gate+Up+SwiGLU, Tree-Indexed Paged GQA Attention, Multi-LoRA, EAGLE-1L, SmartPunct/LoraRouter, and 60 MiB idle working-set release) |
-| `crates/mlx` | Shared Apple Silicon Metal `mlx-rs 0.34` primitives (serving isolated `--voice-worker`, `--rewrite-worker`, and optional Tier-2) |
-| `crates/neural` | Apple Silicon Metal BI-12L `SNLM` `Qwen3` transformer, Shared Prefix KV beam search, `EAGLE-1L` Ghost Tab, `SmartPunctHead`, optional `14B-BI-16L` Tier-2, and Rank-Stacked Multi-LoRA |
+| `crates/metal` | **Full-stack zero-MLX native Apple Metal 3.1 runtime** (AOT `.metallib` powering keyboard `BI-12L` / `Multi-LoRA` / `EAGLE-1L` / `SmartPunct`, optional `Tier-2`, `BidirEditTagger`, `Qwen3-1.7B` Rewrite, and `Qwen3-ASR` with zero `libc++` dependencies) |
+| `crates/neural` | Native Metal 3.1 BI-12L `SNLM` `Qwen3` transformer, Shared Prefix KV beam search, `EAGLE-1L` Ghost Tab, `SmartPunctHead`, optional `14B-BI-16L` Tier-2, and Rank-Stacked Multi-LoRA |
 | `crates/rewrite` | Isolated `--rewrite-worker` acting as the single resident `Qwen3-1.7B-Instruct` 4-bit owner for selected-text rewriting and voice Pass-2 polish (with priority preemption and idle exit) |
 | `crates/voice` | 100% offline `Qwen3-ASR` bilingual voice engine (`HotwordBiasTrie`, log-prob Pass-2 gating, `BidirEditTagger`, Hysteresis VAD Min-Cut, lifetime Phonetic RAG, and `worker_guards`) |
 | `crates/core` | 32-slot LRU session state machine, async Route A (`route_a.rs`) & push-wake scheduler, TOML tuning config, runtime counters, cross-window entity memory, and `.imepack` v2 manager |
