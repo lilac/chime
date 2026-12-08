@@ -285,7 +285,7 @@ under `with-bench-lock`), or that the pack has to get a hidden size that the tab
 | `CHIME_CANDLE_FORK` | `on` / `off`: force `cfg(chime_fork)` (build time; the default reads `Cargo.lock`) |
 | `CHIME_CANDLE_AOT` | `require` / `off`: the build check for the Metal compiler (release builds check by default) |
 | `CHIME_CANDLE_PREWARM` | `0`: no warm-up of the Metal pipelines when an engine loads |
-| `CHIME_CANDLE_LOAD_PROFILE` | anything but `0`: every engine prints the table of the phases of its load to stderr when it is loaded (`src/profile.rs`) |
+| `CHIME_CANDLE_LOAD_PROFILE` | set, and not empty, `0`, `off`, `false` or `no` (case and surrounding spaces ignored; read once; `src/profile.rs`, `enabled`): every engine prints the table of the phases of its load to stderr when it is loaded |
 | `CHIME_CANDLE_LOAD_THREADS` | the threads that read a model file (default: the cores, at most 8; `1`: the calling thread alone) |
 | `CHIME_CANDLE_WARMUP` | `1`: the voice and the rewrite engine run forward passes on silence at the end of their load (off by default: see `src/device.rs`, `forward_warmup_requested`; the first request after a load is as fast without them only while the system's shader cache is warm, with a cold one it pays 0.15 to 0.5 s for the pipelines that the prewarm threads have not finished) |
 | `CHIME_CANDLE_PIPELINE_CACHE_DIR` | where the file of compiled GPU code goes (default: `~/Library/Caches/candle-metal`; cargo-started processes of this repository use `target/candle-metal`). A directory that cannot be used (read-only, sandboxed, not a directory) is no error and nothing is printed: the pipelines are compiled as usual; `CANDLE_METAL_LOG_COMPILE=1` says why there is no file |
