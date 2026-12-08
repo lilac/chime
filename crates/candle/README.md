@@ -5,7 +5,8 @@ The tensor kit that the candle engines of Chime (`crates/neural`, `crates/voice`
 RoPE, attention, multi-LoRA, the Qwen3 block, the fused ops of `src/ops/`. It is the analogue of
 `crates/mlx` for the candle backend (CPU everywhere, Metal and Accelerate on Apple). The reasoning
 is in the design of the port (`design/FINAL.md` of the port workspace), the Metal kernels and their
-cold start in `warmup/README.md`.
+cold start in `warmup/README.md`. The hand-off documentation of the whole port (the backend seam, building and
+testing, the policies, the results and the open decisions) is `docs/candle-backend.md`.
 
 ## The candle fork
 
