@@ -1050,8 +1050,10 @@ mod tagger {
     /// `f32` tensor, the slope of the TF32 values on the `f32` ones (1 is no bias), the per-atom
     /// argmax flips of the heads with their margins, and the decisions that differ. Needs the
     /// fixtures and a GPU with the neural accelerators (without them the two runs are the same
-    /// bits). Prints; it asserts only that the children ran and that the decisions of the 12 dumped
-    /// drafts and of the 17 cases are the same:
+    /// bits); the children run with the accelerators on whatever `CANDLE_METAL_DISABLE_NAX` and
+    /// `CANDLE_METAL_NAX_FAIL_BUILD` say here (the other environment, `CANDLE_METAL_POISON`
+    /// included, is inherited). Prints; it asserts only that the children ran and that the
+    /// decisions of the 12 dumped drafts and of the 17 cases are the same:
     ///
     /// ```text
     /// CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-voice --no-default-features --features candle \
