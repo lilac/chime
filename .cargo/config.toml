@@ -1,6 +1,7 @@
 # Cargo settings of every build of this repository. Nothing here names a path of a machine: a
-# checkout that needs settings of its own (for instance `[patch.crates-io]` pointing at a local
-# checkout of candle) puts them in `.cargo/config.local.toml`, which is not tracked.
+# checkout that needs settings of its own (for instance `[patch.crates-io]` pointing at a clone of the
+# candle fork instead of the vendored copy in vendor/candle, which tools/ci/fork-config.sh writes) puts
+# them in `.cargo/config.local.toml`, which is not tracked.
 include = [{ path = "config.local.toml", optional = true }]
 
 [env]
