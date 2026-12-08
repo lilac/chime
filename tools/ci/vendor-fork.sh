@@ -246,13 +246,13 @@ A fork snapshot with other files in this list needs the same change in \`NOTICE\
 ## How Chime consumes it
 
 The root \`Cargo.toml\` consumes it through \`[patch.crates-io]\` with relative paths and excludes the
-directory from the Chime workspace (the three crates inherit their manifests from the \`Cargo.toml\` of
-this directory, which is a workspace of its own). \`candle-kernels\` and the other dependencies of the
-CUDA features are declared there because the manifests inherit them; they are optional, their paths do
-not exist in this copy, no feature of Chime turns them on, and a feature that does would not build from
-here. A checkout that works on the fork itself points at its clone instead (\`tools/ci/fork-config.sh\`
-writes an untracked \`.cargo/config.local.toml\` whose \`[patch.crates-io]\` takes precedence over the
-tracked one).
+directory from the Chime workspace (\`candle-core\` and \`candle-nn\` inherit their package fields and the
+versions of their dependencies from the \`Cargo.toml\` of this directory, which is a workspace of its
+own). \`candle-kernels\` and the other dependencies of the CUDA features are declared there because the
+manifests inherit them; they are optional, their paths do not exist in this copy, no feature of Chime
+turns them on, and a feature that does would not build from here. A checkout that works on the fork
+itself points at its clone instead (\`tools/ci/fork-config.sh\` writes an untracked
+\`.cargo/config.local.toml\` whose \`[patch.crates-io]\` takes precedence over the tracked one).
 
 ## Updating
 
