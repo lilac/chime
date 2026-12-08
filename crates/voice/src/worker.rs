@@ -195,23 +195,50 @@ fn ends_with_terminal_sentence_punct(text: &str) -> bool {
     }
 }
 
-/// Measures exact contiguous trailing silence at the end of `pcm` in 20 ms frames (`rms < 0.0025`).
+/// Measures exact contiguous trailing silence at the end of `pcm` in 20 ms frames using an
+/// adaptive silence threshold that handles both normal-gain mics (`0.0025` RMS) and low-gain
+/// high-SNR inputs ducked `-25..-35 dB` by macOS `VoiceProcessing` / call apps (`EchoTalk`, Zoom,
+/// Meet, `FaceTime`).
 ///
 /// Scanning `active_pcm` directly from the tail is completely invariant to `CoreAudio` callback
 /// chunk size (`20 ms`, `32 ms`, `100 ms`), so continuous speech NEVER gets misclassified as
-/// silence even when `CoreAudio` delivers sub-60 ms callbacks.
+/// silence even when `CoreAudio` delivers sub-60 ms callbacks or attenuated audio.
 fn trailing_silence_samples_from_tail(pcm: &[f32]) -> usize {
     const FRAME_SAMPLES: usize = SAMPLE_RATE / 50; // 20 ms (320 samples)
-    const SILENCE_RMS_THRESHOLD: f32 = 0.0025;
+    const MAX_SILENCE_RMS_THRESHOLD: f32 = 0.0025;
     let full_frames = pcm.len() / FRAME_SAMPLES;
-    let mut silent_frames = 0usize;
-    for idx in (0..full_frames).rev() {
+    if full_frames == 0 {
+        return 0;
+    }
+    let mut frame_rms = Vec::with_capacity(full_frames);
+    for idx in 0..full_frames {
         let start = idx * FRAME_SAMPLES;
         let frame = &pcm[start..start + FRAME_SAMPLES];
         let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
         #[allow(clippy::cast_precision_loss)]
-        let rms = (sum_sq / (FRAME_SAMPLES as f32)).sqrt();
-        if rms < SILENCE_RMS_THRESHOLD {
+        frame_rms.push((sum_sq / (FRAME_SAMPLES as f32)).sqrt());
+    }
+    // Derive an adaptive silence threshold from the utterance's own non-zero frame distribution so
+    // low-gain speech (`rms ~ 0.0006..0.0020`, `floor ~ 0.00003`) is never mistaken for silence.
+    let mut nz: Vec<f32> = frame_rms.iter().copied().filter(|&r| r > 1e-6).collect();
+    let silence_thr = if nz.len() >= 12 {
+        nz.sort_by(f32::total_cmp);
+        let floor_nz = nz[nz.len() * 15 / 100];
+        let speech_ref = nz[nz.len() * 95 / 100];
+        if speech_ref < 0.010 && speech_ref >= floor_nz * 3.0 {
+            (floor_nz * 2.5)
+                .max(speech_ref * 0.22)
+                .min(MAX_SILENCE_RMS_THRESHOLD)
+        } else {
+            MAX_SILENCE_RMS_THRESHOLD
+        }
+    } else {
+        MAX_SILENCE_RMS_THRESHOLD
+    };
+
+    let mut silent_frames = 0usize;
+    for &rms in frame_rms.iter().rev() {
+        if rms < silence_thr {
             silent_frames += 1;
         } else {
             break;
@@ -2371,6 +2398,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                     if utt.last_emitted.is_empty()
                         && utt.trailing_silence_samples >= utt.active_pcm.len()
                         && utt.active_pcm.len() > IDLE_SILENCE_RING_SAMPLES * 2
+                        && !has_speech_energy(&utt.active_pcm)
                     {
                         let excess = utt.active_pcm.len() - IDLE_SILENCE_RING_SAMPLES;
                         utt.active_pcm.drain(..excess);
@@ -2392,9 +2420,16 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                     // naturally for `>= 0.95 s`, polish and commit that sentence immediately during
                     // the pause and reset `active_pcm` + `stream_cache` so long multi-sentence
                     // dictations stay O(1) in latency and memory instead of slowing down over time!
+                    let keep_tail = SAMPLE_RATE / 5;
+                    let pause_speech_end = utt
+                        .active_pcm
+                        .len()
+                        .saturating_sub(utt.trailing_silence_samples.saturating_sub(keep_tail));
                     let should_pause_roll = pending_frame.is_none()
                         && utt.active_pcm.len() >= PAUSE_ROLL_MIN_AUDIO_SAMPLES
                         && utt.trailing_silence_samples >= PAUSE_ROLL_SILENCE_SAMPLES
+                        && utt.trailing_silence_samples < utt.active_pcm.len()
+                        && pause_speech_end >= utt.active_pcm.len() / 2
                         && !utt.last_emitted_replace
                         && utt.last_emitted.chars().count() >= PAUSE_ROLL_MIN_CHARS
                         && ends_with_terminal_sentence_punct(&utt.last_emitted);
@@ -2404,11 +2439,7 @@ pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError
                         let (split, is_pause_boundary) = if should_pause_roll {
                             // Keep a natural 200 ms acoustic tail and discard trailing dead
                             // silence.
-                            let keep_tail = SAMPLE_RATE / 5;
-                            let speech_end = utt.active_pcm.len().saturating_sub(
-                                utt.trailing_silence_samples.saturating_sub(keep_tail),
-                            );
-                            (speech_end.max(SAMPLE_RATE), true)
+                            (pause_speech_end.max(SAMPLE_RATE), true)
                         } else {
                             (
                                 find_low_energy_split(
@@ -3510,6 +3541,29 @@ mod tests {
         // Genuine 1.8 s long pause crosses PAUSE_ROLL_SILENCE_SAMPLES cleanly.
         pcm.extend(std::iter::repeat_n(0.0_f32, (SAMPLE_RATE * 120) / 100));
         assert!(trailing_silence_samples_from_tail(&pcm) >= PAUSE_ROLL_SILENCE_SAMPLES);
+
+        // Low-gain continuous speech (`amp = 0.0018` over `0.00003` floor, simulating macOS
+        // VoiceProcessing ducking) must NOT be misclassified as trailing silence!
+        let mut ducked: Vec<f32> = Vec::with_capacity(SAMPLE_RATE * 4);
+        for i in 0..SAMPLE_RATE / 2 {
+            #[allow(clippy::cast_precision_loss)]
+            ducked.push(0.00003 * (i as f32 * 0.1).sin());
+        }
+        for i in 0..SAMPLE_RATE * 2 {
+            #[allow(clippy::cast_precision_loss)]
+            ducked.push(0.0018 * (i as f32 * 0.17).sin());
+        }
+        assert_eq!(
+            trailing_silence_samples_from_tail(&ducked),
+            0,
+            "continuous low-gain speech must report 0 trailing silence"
+        );
+        // After a real 1.8 s pause on the same low floor, trailing silence crosses pause-roll.
+        for i in 0..(SAMPLE_RATE * 180) / 100 {
+            #[allow(clippy::cast_precision_loss)]
+            ducked.push(0.00003 * (i as f32 * 0.1).sin());
+        }
+        assert!(trailing_silence_samples_from_tail(&ducked) >= PAUSE_ROLL_SILENCE_SAMPLES);
     }
 
     #[test]

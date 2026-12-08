@@ -151,7 +151,7 @@
       <div class="container">
         <div class="section-header">
           <p class="eyebrow" data-i18n="bench.eyebrow">零泄露官方评测基准（键盘 22,328 条 + 离线语音全消融矩阵）</p>
-          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.37.0 · 全栈零 MLX 原生 Metal 3.1 + 极速双档离线语音）</h2>
+          <h2 data-i18n="bench.title">端到端准确率与内存演进（v0.10.0 → v0.37.1 · 全栈零 MLX 原生 Metal 3.1 + 极速双档离线语音）</h2>
           <p data-i18n="bench.desc">
             键盘侧覆盖 5 套官方测试集（含 <code>test_holdout</code> 1,010 条与 <code>test_holdout_10k</code> 10,000 条严格盲测）；语音侧覆盖 <code>FLEURS</code>、<code>ASCEND</code> 真实人声中英混说、<code>Bilingual-Tech-30</code>（75 实体）、<code>Deliver-75</code> 与 <code>W12-Grad24</code> 毕业套件。
           </p>
@@ -243,7 +243,7 @@
                 <td class="num"><strong>82.07%</strong> (Hit@5 91.25%)</td>
               </tr>
               <tr class="highlight">
-                <td><code>v0.36.0–v0.37.0</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 语音 + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
+                <td><code>v0.36.0–v0.37.1</code> · <strong>全栈零 MLX 原生 Metal 3.1（键盘 + 语音常驻/低增益自恢复 + 改写 + Tier-2 · 0 C++ 依赖）</strong></td>
                 <td class="num"><strong>139.6 MB</strong></td>
                 <td class="num"><strong>95.31%</strong> (p50 40.7 ms)</td>
                 <td class="num"><strong>95.35%</strong> (+0.10% vs MLX)</td>
@@ -258,9 +258,9 @@
           <table class="bench-table">
             <thead>
               <tr>
-                <th>v0.37.0 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
+                <th>v0.37.1 全栈零 MLX 原生 Metal 3.1 vs MLX 实测对比（Apple M5 Pro 本机）</th>
                 <th class="num">v0.35.0 MLX 基线</th>
-                <th class="num">v0.37.0 全栈零 MLX Metal 3.1</th>
+                <th class="num">v0.37.1 全栈零 MLX Metal 3.1</th>
                 <th class="num">改善幅度</th>
               </tr>
             </thead>
@@ -565,8 +565,25 @@ chime pack install /tmp/chime_private/personal-style.imepack</code></pre>
           <article class="release-card release-card-latest">
             <div class="release-head">
               <div class="release-meta">
-                <span class="release-tag">v0.37.0</span>
+                <span class="release-tag">v0.37.1</span>
                 <span class="release-badge-latest">最新</span>
+                <span class="release-date">2026-12-08</span>
+              </div>
+              <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.37.1" target="_blank" rel="noopener">GitHub ↗</a>
+            </div>
+            <h3>macOS 离线语音默认常驻、冷加载 HUD 提示、通话模式低增益自恢复与 iOS 原生键盘交互全套升级</h3>
+            <ul class="release-list">
+              <li><strong>语音与改写模型默认常驻 + 可配空闲释放 + 冷加载提示（<code>clade:DES-409</code>）</strong>：<code>--voice-worker</code> 与 <code>--rewrite-worker</code> 默认常驻内存（告别 2 分钟后重新冷加载等待），在「偏好设置 → 语音输入」新增「空闲自动释放模型内存」开关（2 / 5 / 10 / 15 / 30 / 60 分钟热更新）与「立即释放模型内存」一键按钮；冷加载时 HUD 立即展示蓝色呼吸圆点与「正在加载语音模型…（可直接说话）」，继续 <code>t = 0 ms</code> 预录不吞首字。</li>
+              <li><strong>macOS 通话/语音隔离模式低增益高信噪比自恢复</strong>：修复在并发运行 EchoTalk / Zoom / Meet / FaceTime 等开启 <code>VoiceProcessing</code> 硬件 DSP 的应用时，麦克风电平被压低约 <code>-26 dB</code> 导致被 <code>0.0028</code> 固定下限误杀静音的问题；新增低底噪 SNR 放行路径与零拷贝轻量安全 AGC 归一化（正常音量 0 开销不变、实测 10/10 真实漏录语音恢复、纯底噪零幻觉）。</li>
+              <li><strong><code>Fn</code> 语音快捷键稳定性加固</strong>：消除双层 5.8 s RPC 超时级联（单次收紧至 1.2 s），保护 <code>.finishing</code> 短句不被误取消，修复 Ghostty 瞬态焦点缺失与 1 帧 <code>Fn</code> 抖动。</li>
+              <li><strong>iOS 原生键盘体验全面升级</strong>：连续横向滑动候选栏与 6 列展开网格、空格即按即滑光标轨、退格左滑撤销、声调筛选与长按降权、全行上滑符号、T9 数字九宫格、横屏/单手自适应、离线纯 UIKit Emoji 面板与零弹窗剪贴板胶囊。</li>
+            </ul>
+          </article>
+
+          <article class="release-card">
+            <div class="release-head">
+              <div class="release-meta">
+                <span class="release-tag">v0.37.0</span>
                 <span class="release-date">2026-12-07</span>
               </div>
               <a class="release-link" href="https://github.com/tyrchen/chime/releases/tag/v0.37.0" target="_blank" rel="noopener">GitHub ↗</a>

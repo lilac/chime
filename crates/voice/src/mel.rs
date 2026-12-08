@@ -388,9 +388,9 @@ pub fn has_speech_energy(pcm: &[f32]) -> bool {
     const MAX_ADAPTIVE_RMS: f32 = 0.015;
     const MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms of non-silence
     const LOW_GAIN_MAX_FLOOR: f32 = 0.0005;
-    const LOW_GAIN_MIN_PEAK: f32 = 0.0020;
-    const LOW_GAIN_MIN_FRAME_RMS: f32 = 0.00055;
-    const LOW_GAIN_MIN_PEAK_RMS: f32 = 0.0010;
+    const LOW_GAIN_MIN_PEAK: f32 = 0.0012;
+    const LOW_GAIN_MIN_FRAME_RMS: f32 = 0.00030;
+    const LOW_GAIN_MIN_PEAK_RMS: f32 = 0.00050;
     const LOW_GAIN_MIN_ACTIVE_FRAMES: usize = 5; // >= 100 ms speech contour
 
     if pcm.len() < FRAME_SAMPLES * MIN_ACTIVE_FRAMES {
@@ -436,10 +436,10 @@ pub fn has_speech_energy(pcm: &[f32]) -> bool {
     if sample_peak < LOW_GAIN_MIN_PEAK {
         return false;
     }
-    if rmax < (floor_nz * 10.0).max(LOW_GAIN_MIN_PEAK_RMS) {
+    if rmax < (floor_nz * 7.5).max(LOW_GAIN_MIN_PEAK_RMS) {
         return false;
     }
-    let low_thr = (floor_nz * 6.0).max(LOW_GAIN_MIN_FRAME_RMS);
+    let low_thr = (floor_nz * 4.5).max(LOW_GAIN_MIN_FRAME_RMS);
     let low_active = rms.iter().filter(|&&r| r >= low_thr).count();
     low_active >= LOW_GAIN_MIN_ACTIVE_FRAMES
 }
@@ -451,10 +451,10 @@ pub fn has_speech_energy(pcm: &[f32]) -> bool {
 #[must_use]
 pub fn normalize_low_gain_speech_pcm(pcm: &[f32]) -> Cow<'_, [f32]> {
     const NORMAL_PEAK_FLOOR: f32 = 0.03;
-    const MIN_BOOSTABLE_PEAK: f32 = 0.0015;
+    const MIN_BOOSTABLE_PEAK: f32 = 0.0010;
     const MAX_FLOOR_RMS: f32 = 0.0008;
     const TARGET_PEAK: f32 = 0.14;
-    const MAX_GAIN: f32 = 28.0;
+    const MAX_GAIN: f32 = 45.0;
 
     if pcm.len() < 320 * 5 {
         return Cow::Borrowed(pcm);
@@ -474,7 +474,7 @@ pub fn normalize_low_gain_speech_pcm(pcm: &[f32]) -> Cow<'_, [f32]> {
     let floor_nz = nonzero_rms[nonzero_rms.len() * 15 / 100];
     let rmax = nonzero_rms[nonzero_rms.len() - 1];
     // Never amplify steady noise floor; only boost genuine high-SNR low-gain speech.
-    if floor_nz >= MAX_FLOOR_RMS || rmax < floor_nz * 6.0 {
+    if floor_nz >= MAX_FLOOR_RMS || rmax < floor_nz * 5.0 {
         return Cow::Borrowed(pcm);
     }
     let gain = (TARGET_PEAK / sample_peak).clamp(1.0, MAX_GAIN);
