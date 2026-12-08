@@ -17,10 +17,11 @@ name: Portable backends (manual)
 # package) and `cargo pkgid` (which directory each candle crate comes from: it decodes the lock and resolves
 # nothing, so by itself it cannot see a stale lock). `cargo metadata` is not used: it wants the packages of every
 # platform and the MLX crates that a candle job leaves out, and stops offline on a runner whose cargo home holds
-# only what its own build downloaded. Checked on a Mac, in a `git archive` export with an empty cargo home (the
+# only what its own build downloaded. Checked on a Mac, in a `git archive` export of the tree that has the
+# vendored fork, the tokenizer thread and TF32 together (this comment aside), with an empty cargo home (the
 # build fills it before the tests run) and an empty target directory: `cargo test --workspace --all-features`
-# (MLX environment; 218 crates in the cargo home; 706 passed, 0 failed, 51 ignored) and `make BACKEND=candle test`
-# (193 crates, none of the MLX ones; 693 passed, 0 failed, 46 ignored). Nothing here has run on a hosted runner
+# (MLX environment; 218 crates in the cargo home; 743 passed, 0 failed, 53 ignored) and `make BACKEND=candle test`
+# (193 crates, none of the MLX ones; 730 passed, 0 failed, 48 ignored). Nothing here has run on a hosted runner
 # (see below what that leaves open).
 #
 # Runner requirements
