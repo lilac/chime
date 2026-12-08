@@ -3,9 +3,9 @@
 State of 2026-12-08, Chime commit `be47a42` + this documentation; statements about branches, pushes, validation and the open decisions are as of that date.
 
 Status: written on branch `candle/docs` (documentation only) on top of `candle/int4` at
-`be47a42627f0dd7a0cd1d5a1855052b82e8d4622`. Nothing in this document has been pushed, merged into
-`feat/candle-backend` of the maintainer's checkout, or sent to anyone (no push, no pull request, no
-issue, no comment on GitHub). The default backend of Chime is still MLX.
+`be47a42627f0dd7a0cd1d5a1855052b82e8d4622`. On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at
+`878a62e`) was fast-forwarded to this branch (2.7). All branches are local: nothing has been pushed or sent to anyone (no push, no pull
+request, no issue, no comment on GitHub). The default backend of Chime is still MLX.
 
 Contents: [0 Reading guide](#0-reading-guide) · [1 What it is](#1-what-it-is-and-the-shape-of-the-repository) ·
 [2 Building and testing](#2-building-and-testing) · [3 Devices, dtypes, policies](#3-devices-dtypes-and-policies) ·
@@ -30,7 +30,7 @@ paths have tests, not timings, except where 6 says otherwise).
 
 | what | where | notes |
 |---|---|---|
-| Chime repository | branch `candle/int4` = `be47a42` (the reviewed, final tree), this documentation on `candle/docs`; base `878a62e` (main when the port started, 2026-12-03); `feat/candle-backend` of the maintainer's checkout is still at `878a62e` | local branches, never pushed. 332 commits, 200 files, +74,468 / -3,176 lines against the base |
+| Chime repository | branch `candle/int4` = `be47a42` (the reviewed, final tree), this documentation on `candle/docs`; base `878a62e` (main when the port started, 2026-12-03); `feat/candle-backend` of the maintainer's checkout was at `878a62e` and was fast-forwarded to `candle/docs` on 2026-12-08 | local branches, never pushed. 332 commits, 200 files, +74,468 / -3,176 lines against the base |
 | candle fork | the `chime/*` branches of a clone of `huggingface/candle`: pinned snapshot `chime/integ6` @ `2f96ba473c` ("integ6b"; `<fork checkout>` below is a checkout of it), base `huggingface/candle` @ `f8d46450` (2026-12-01, "Bump minijinja to 3 (#4137)"); 291 commits (254 non-merge), 132 files, +56,853 / -1,451 lines; `chime/integ7` (`c6e3406b`, the final fork head, equal to `chime/main` of the clone) is integ6b plus the merge of two test-only commits (unique temporary directories in the tests of the pipeline cache) and was validated on 2026-12-08: the tests of `candle-metal-kernels` pass in 12 lanes (233 passed, 0 failed, 15 ignored in each: default, accelerators off, accelerator build failing, poison, TF32, three command-buffer sizes, four AOT-by-environment builds) and the pipeline-cache tests 30 times, and 10 times with 16 test threads | a separate repository, local only, never pushed. Its plan for upstreaming is `UPSTREAM.md` on branch `chime/docs` of the fork. The clone itself has `chime/main` checked out, which on 2026-12-08 was fast-forwarded to the final fork head: see "Which fork checkout" below |
 | port workspace (`$CHIME_PORT`) | model packs (`models/`: public release packs and locally built overlays, 5.1), Python MLX oracles (`oracle/`), goldens (`golden/`), helper scripts (`bin/`), the final benchmark harness (`bench/final/`), design notes and reviews (`design/`), logs, scratch | **not in the repository**; several gates of section 5 and the benchmark of section 6 need it. What to keep before deleting it is a decision (9.4) |
 
@@ -344,11 +344,7 @@ on the machine of the port (and as a copy in the prototype branch of the Chime r
 
 ### 2.7 Landing the branch
 
-`feat/candle-backend` of the maintainer's checkout is at `878a62e`; `candle/docs` is a fast-forward of it. Before the fast-forward: the shared
-`.git/info/exclude` has the lines `/.cargo/config.toml` and `/.cargo/config.local.toml`; remove the first (it hides local edits of what is now a tracked
-file), make sure no untracked `.cargo/config.toml` is lying in a worktree that will be updated (a fast-forward would replace the fork patch with the
-tracked file silently), then run `tools/ci/fork-config.sh <fork checkout>` (the pin, section 0) in the checkout. The older task worktrees of the port (one per
-workstream, branches `candle/*`) carry such untracked files (section 9.4, housekeeping).
+On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at `878a62e`, clean) was fast-forwarded to `candle/docs`; nothing else was changed there. The checkout has **no** `.cargo/config.local.toml` on purpose: with it every cargo command of the workspace, also the default MLX build, applies the fork patch and rewrites `Cargo.lock`. To build the candle engine run `tools/ci/fork-config.sh <fork checkout>` (the pin, section 0) and run `git checkout Cargo.lock` before a commit. The shared `.git/info/exclude` had the line `/.cargo/config.toml`, which hid local edits of what is now a tracked file; it was removed on 2026-12-08 (the line `/.cargo/config.local.toml` stays). The older task worktrees of the port (one per workstream, branches `candle/*`) carry untracked `.cargo/config.toml` files of their own; a fast-forward of such a worktree to a branch that tracks the file would replace them silently (section 9.4, housekeeping).
 
 ## 3. Devices, dtypes and policies
 
