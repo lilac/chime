@@ -1,11 +1,17 @@
 # The candle backend of Chime: hand-off documentation
 
-State of 2026-12-08, Chime commit `be47a42` + this documentation; statements about branches, pushes, validation and the open decisions are as of that date.
+State of 2026-12-09, Chime commit `7d2c1b3` (branch `candle/final`) + this documentation; statements about branches, pushes, validation and the open decisions are as of that date.
 
-Status: written on branch `candle/docs` (documentation only) on top of `candle/int4` at
-`be47a42627f0dd7a0cd1d5a1855052b82e8d4622`. On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at
-`878a62e`) was fast-forwarded to this branch (2.7). All branches are local: nothing has been pushed or sent to anyone (no push, no pull
-request, no issue, no comment on GitHub). The default backend of Chime is still MLX.
+Status: this version is written on branch `candle/docs2` (documentation only) on top of `candle/final` at
+`7d2c1b3dee2dafa5b116bec2257d445df83fc975`: the tree of the first version of this text (`candle/int4` at `be47a42`, with its documentation on
+`candle/docs` at `1be878d`) plus three changes that the maintainer decided on 2026-12-08 (about 21:05) and that were built, independently reviewed and
+merged: **the candle fork is vendored into the repository** (`vendor/candle`, 2.2 and 2.6), **TF32 is on by default for the two f32 engines on
+GPUs with the neural accelerators** (3.4), and **the tokenizer thread is back for both backends** (3.9, 1.6). The maintainer also decided that nothing is
+contributed to upstream candle for now (9.4, decision j). On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at `878a62e`) was
+fast-forwarded to `candle/docs` (2.7); it is still there, and it fast-forwards to `candle/final` and to this branch when the maintainer decides. All
+branches are local: nothing has been pushed or sent to anyone (no push, no pull request, no issue, no comment on GitHub). The default backend of
+Chime is still MLX. The integration's own last-gate review of `candle/final` (`design/recovery/wsint6-review.json` of the port workspace) had not finished
+when this was written: this text describes `7d2c1b3`, and a fix round after it would move the head.
 
 Contents: [0 Reading guide](#0-reading-guide) · [1 What it is](#1-what-it-is-and-the-shape-of-the-repository) ·
 [2 Building and testing](#2-building-and-testing) · [3 Devices, dtypes, policies](#3-devices-dtypes-and-policies) ·
@@ -24,24 +30,27 @@ quiet gate, date, machine) are given or pointed to. *Indicative* means measured 
 gate of the final harness (see 6.1 and 6.2; some earlier sessions passed a gate of their own, and say so): the ratios are real observations, the absolute numbers are not to be quoted as results. *Not measured*
 means exactly that: no number exists. Everything was run on ONE machine, an Apple M5 Max (18 cores, 64 GB) with macOS
 26.7.1 and Xcode 27.2; M1 to M4, other macOS versions, x86_64 CPUs and CUDA were not measured (the kernels and the CPU
-paths have tests, not timings, except where 6 says otherwise).
+paths have tests, not timings, except where 6 says otherwise). The revision of 2026-12-09 that brought this text up to `7d2c1b3` ran
+nothing itself (no build, no test, no benchmark: the machine was in use by the last-gate review of the integration): every number it
+carries was measured by the report that is named beside it, and what a report did not run is said as not run.
 
 **Where things are.** The work lives in three places, and only the first is the repository:
 
 | what | where | notes |
 |---|---|---|
-| Chime repository | branch `candle/int4` = `be47a42` (the reviewed, final tree), this documentation on `candle/docs`; base `878a62e` (main when the port started, 2026-12-03); `feat/candle-backend` of the maintainer's checkout was at `878a62e` and was fast-forwarded to `candle/docs` on 2026-12-08 | local branches, never pushed. 332 commits, 200 files, +74,468 / -3,176 lines against the base |
-| candle fork | the `chime/*` branches of a clone of `huggingface/candle`: pinned snapshot `chime/integ6` @ `2f96ba473c` ("integ6b"; `<fork checkout>` below is a checkout of it), base `huggingface/candle` @ `f8d46450` (2026-12-01, "Bump minijinja to 3 (#4137)"); 291 commits (254 non-merge), 132 files, +56,853 / -1,451 lines; `chime/integ7` (`c6e3406b`, the final fork head, equal to `chime/main` of the clone) is integ6b plus the merge of two test-only commits (unique temporary directories in the tests of the pipeline cache) and was validated on 2026-12-08: the tests of `candle-metal-kernels` pass in 12 lanes (233 passed, 0 failed, 15 ignored in each: default, accelerators off, accelerator build failing, poison, TF32, three command-buffer sizes, four AOT-by-environment builds) and the pipeline-cache tests 30 times, and 10 times with 16 test threads | a separate repository, local only, never pushed. Its plan for upstreaming is `UPSTREAM.md` on branch `chime/docs` of the fork. The clone itself has `chime/main` checked out, which on 2026-12-08 was fast-forwarded to the final fork head: see "Which fork checkout" below |
+| Chime repository | branch `candle/final` = `7d2c1b3` (the integrated and reviewed tree: `candle/docs` `1be878d` plus the vendored fork, the tokenizer thread and TF32, 48 commits), this documentation on `candle/docs2` on top of it; the first version of this text and its tree `be47a42` (`candle/int4`) are on `candle/docs`; base `878a62e` (main when the port started, 2026-12-03); `feat/candle-backend` of the maintainer's checkout was at `878a62e`, was fast-forwarded to `candle/docs` (`1be878d`) on 2026-12-08 and is still there | local branches, never pushed. `candle/final` is 403 commits, 450 files, +205,423 / -3,173 lines against the base (211 files, +79,954 / -3,173 without `vendor/candle`) |
+| candle fork | the `chime/*` branches of a clone of `huggingface/candle`; **the repository carries the fork**: `vendor/candle` is a copy of three of its crates at `chime/integ7` @ `c6e3406b` (the final fork head, equal to `chime/main` of the clone; `vendor/candle/PROVENANCE.md` names it; 2.2). Base `huggingface/candle` @ `f8d46450` (2026-12-01, "Bump minijinja to 3 (#4137)"); 294 commits (256 non-merge), 132 files, +56,895 / -1,451 lines against it. `chime/integ7` is `chime/integ6` @ `2f96ba47` ("integ6b": `7733495a` plus the four test-and-doc commits of its review) plus the merge of two test-only commits (unique temporary directories in the tests of the pipeline cache), and was validated on 2026-12-08: the tests of `candle-metal-kernels` pass in 12 lanes (233 passed, 0 failed, 15 ignored in each: default, accelerators off, accelerator build failing, poison, TF32, three command-buffer sizes, four AOT-by-environment builds) and the pipeline-cache tests 30 times, and 10 times with 16 test threads. A result of an earlier round that names `2f96ba47` (integ6b: the fork of the earlier gates and of the sessions of 6.5 at the commit named there) was taken on a fork that differs from the vendored `c6e3406b` in test code only (46 lines of one `cfg(test)` module of `pipeline_cache.rs`) | a separate repository, local only, never pushed. Its plan for upstreaming is `UPSTREAM.md` on branch `chime/docs` of the fork; the maintainer decided on 2026-12-08 not to contribute anything to candle for now (9.4, decision j). The clone has `chime/main` checked out, which since 2026-12-08 is `chime/integ7`: see "Which fork" below |
 | port workspace (`$CHIME_PORT`) | model packs (`models/`: public release packs and locally built overlays, 5.1), Python MLX oracles (`oracle/`), goldens (`golden/`), helper scripts (`bin/`), the final benchmark harness (`bench/final/`), design notes and reviews (`design/`), logs, scratch | **not in the repository**; several gates of section 5 and the benchmark of section 6 need it. What to keep before deleting it is a decision (9.4) |
 
-`$CHIME_PORT` is the port workspace directory; on the machine of the port it is `/Users/USER/chime-port`.
+`$CHIME_PORT` is the port workspace directory (on the machine of the port a directory named `chime-port` in the home directory of the user who ran the port; the document does not spell the path out, because the repository keeps machine paths out of its tracked files).
 
-**Which fork checkout.** `<fork checkout>` in the commands of this document is a checkout of the fork **at the pin** `2f96ba473c` (`chime/integ6`; `git worktree add --detach <fork checkout> 2f96ba473c` in the fork's clone makes one) or, once it exists, of the final fork head. The clone itself (the directory that holds the `chime/*` branches) has `chime/main` checked out; until 2026-12-08 that was the old integration `df6b4f4d` (222 commits behind the pin, without the optimization rounds O1 to O8: ragged attention, asynchronous readback, host tensors, the neural-accelerator kernels, AOT), and `tools/ci/fork-config.sh` would have accepted it (it only checks that the three crates and `candle-nn/src/affine/mod.rs` exist) while the kit missed APIs it uses. On 2026-12-08, after the validation of `chime/integ7`, `chime/main` was fast-forwarded to it (`c6e3406b`), so the clone now is a valid `<fork checkout>` too; it moves whenever the branch moves, which is why the commands of this document use a checkout at the pin, the tree every measurement and gate of 6.5 and 5 was taken on (integ7 differs from it in test code only).
+**Which fork.** The one in `vendor/candle` (the fork at `c6e3406b`): the commands of this document need no checkout of the fork, no `tools/ci/fork-config.sh` run and no `.cargo/config.local.toml` (2.2). A checkout of the fork is needed in two cases only: to work on the fork itself (`tools/ci/fork-config.sh <fork checkout>`, the override of 2.2) and to replace the copy (`tools/ci/vendor-fork.sh <fork checkout>`, which wants a clean checkout of the commit to vendor). Either wants a commit of the fork's `chime/*` branches that is not older than the vendored one, and the scripts do not check that: `fork-config.sh` only asks that the three crates and `candle-nn/src/affine/mod.rs` exist. Until 2026-12-08 the clone's own `chime/main` was the old integration `df6b4f4d` (222 commits behind the pin, without the optimization rounds O1 to O8: ragged attention, asynchronous readback, host tensors, the neural-accelerator kernels, AOT), which that check would have accepted while the kit missed APIs it uses. Since the validation of `chime/integ7` the clone has `chime/main` = `chime/integ7` = `c6e3406b` checked out, so it is a valid checkout too, but it moves whenever the branch moves: `git worktree add --detach <dir> c6e3406b` in the clone makes a checkout at the vendored commit.
 
-**Out of scope: iOS.** `ios/` is not part of the candle backend: no file of it changed (`git diff 878a62e be47a42 -- ios` is empty), the two iOS xcframework build selections are only checked by two rows of `graph-guard` (dependency graphs, no compilation: the IME one has neither MLX nor candle, the voice one MLX and no candle), and no iOS build is recorded in the port's reports.
+**Out of scope: iOS.** `ios/` is not part of the candle backend: no file of it changed (`git diff 878a62e 7d2c1b3 -- ios` is empty), the two iOS xcframework build selections are only checked by two rows of `graph-guard` (dependency graphs, no compilation: the IME one has neither MLX nor candle, the voice one MLX and no candle), and no iOS build is recorded in the port's reports.
 
-Companion texts: `crates/candle/README.md` (the kit: fork, tests, loader, decode loops, shipping a pack),
-`crates/candle/warmup/README.md` (cold start, manifests, recording), the fork's `candle-metal-kernels/README.md` and
+Companion texts: `crates/candle/README.md` (the kit: the fork and how it is consumed, tests, loader, decode loops, TF32, shipping a pack),
+`crates/candle/warmup/README.md` (cold start, manifests, recording), `vendor/candle/PROVENANCE.md` (which fork commit the copy is, its licences),
+the fork's `candle-metal-kernels/README.md` and
 `NAX_BOUNDS.md`, the fork's `UPSTREAM.md`, and `design/OPEN-DECISIONS.md` of the port workspace (the decisions of 9.4 as a
 standalone list). This document links to them instead of restating them; where it restates a number it says where it comes from.
 
@@ -95,10 +104,10 @@ forwarders never change; a new required method needs the sign-off of every imple
 | crate | role | size |
 |---|---|---|
 | `chime-nn` (`crates/nn`) | tensor-free foundation: `Backend`, `BackendKind`, `ComputeDevice`, `NnError`, `ByteLevelBpe` (moved here from `chime-mlx`), `QuantConfig`, safetensors header helpers | 6 files |
-| `chime-candle` (`crates/candle`), "the kit" | the candle analogue of `chime-mlx`: affine-quantized `Linear` / `Embedding`, `KvArena` and `BeamKvHandle`, norms, RoPE, attention, multi-LoRA, `Qwen3Block`, conv, `EagleDraftHead`, the bidirectional encoder, the parallel safetensors loader, device policy, the fused ops of `src/ops/`, the warm-up manifests | 23 kLOC of source with its unit tests; `README.md`, `warmup/README.md` |
+| `chime-candle` (`crates/candle`), "the kit" | the candle analogue of `chime-mlx`: affine-quantized `Linear` / `Embedding`, `KvArena` and `BeamKvHandle`, norms, RoPE, attention, multi-LoRA, `Qwen3Block`, conv, `EagleDraftHead`, the bidirectional encoder, the parallel safetensors loader, device policy, the fused ops of `src/ops/`, the TF32 policy of the f32 engines (`src/tf32.rs`, 3.4), the warm-up manifests; compiled on every checkout, because the fork it needs is `vendor/candle` (2.2) | 23.6 kLOC of source with its unit tests; `README.md`, `warmup/README.md` |
 | `chime-mlx` (`crates/mlx`) | FROZEN MLX kit, `#![cfg(target_vendor = "apple")]` so it is an empty crate off Apple | 5 files; the port changed its manifest, the `cfg`, added the `MlxBackend` marker and re-exports `QuantConfig` and the BPE from `chime-nn` (+/- 60 lines, `bpe.rs` moved) |
 | `chime-golden` (`crates/golden`, `publish = false`) | fixture loader and tolerance judge (`candle_tol` of the goldens), the product-parity judge and its CLI `chime-parity`, token-id and CER helpers | dev only |
-| `chime-neural`, `chime-voice`, `chime-rewrite` | the domain crates: shared logic generic over the backend, the frozen MLX engine files (`cfg(chime_mlx)`), and the candle engine in `src/candle/` (`cfg(feature = "candle")`) | `src/candle/`: neural 3.8 kLOC, voice 15.4 kLOC (6.6 kLOC in its test modules), rewrite 4.6 kLOC |
+| `chime-neural`, `chime-voice`, `chime-rewrite` | the domain crates: shared logic generic over the backend, the frozen MLX engine files (`cfg(chime_mlx)`), and the candle engine in `src/candle/` (`cfg(feature = "candle")`) | `src/candle/`: neural 3.9 kLOC, voice 16.0 kLOC, 6.9 kLOC of them in its test modules, rewrite 5.2 kLOC (lines at `7d2c1b3`) |
 | `chime-core`, `chime-ffi`, `chime-cli` (`apps/cli`) | feature wiring only (selection lines), the CLI `--backend`, the ledger row of non-MLX engines (`apps/cli/src/ledger.rs`) | |
 | `chime-lexicon`, `chime-decoder`, `chime-phonetics` | backend-free, untouched | |
 
@@ -109,7 +118,7 @@ kernel that needs `unsafe` would live in `crates/candle/src/ops/` (none does tod
 ### 1.4 Features and selection
 
 * **Features** (per engine crate): `mlx` (default; the dependencies are in an Apple target table, so on any other target the feature
-  is a no-op) and `candle` (`dep:chime-candle`, `chime-candle/engine`). `build.rs` of each engine crate defines the cfg alias
+  is a no-op) and `candle` (`candle = ["dep:chime-candle"]`: the optional dependency on the kit; there is no `chime-candle/engine` feature any more, and the kit has no `cfg(chime_fork)`: since the vendoring it is compiled whenever a command asks for it). `build.rs` of each engine crate defines the cfg alias
   `chime_mlx` (Apple target AND feature `mlx`); sources gate on `cfg(chime_mlx)` and `cfg(feature = "candle")`, never on
   `feature = "mlx"`. Both features may be on at once (the A/B configuration, and what `--all-features` builds). `chime-ffi` has
   `neural-`, `voice-`, `rewrite-` x `mlx` / `candle`; `chime-core` has `backend-mlx` / `backend-candle`; `chime-cli` has `mlx`
@@ -127,7 +136,7 @@ kernel that needs `unsafe` would live in `crates/candle/src/ops/` (none does tod
   engines into one binary (`cargo build -p chime-cli --features candle`) to A/B them on the same data, as `tools/ci/ab-neural.sh`
   does. There is deliberately **no** `CHIME_*_BACKEND` environment override: a silent engine switch in an IME is a support risk.
 * **Make**: `make BACKEND=candle <target>` (default `mlx`) switches `build`, `test`, `lint`, `swift-build`, `swift-test`,
-  `macos-bundle`, the `bench-*` recipes and the pack/dictionary builders to the candle feature set (Makefile lines 53-130).
+  `macos-bundle`, the `bench-*` recipes and the pack/dictionary builders to the candle feature set (Makefile lines 53-125).
   `BACKEND=mlx` expands every recipe to exactly its former text (`make -n` identity, 1.6). Ledger rows of `bench-*` get the tag
   suffix `-candle` and a `"backend"` field. `make test-portable`, `make graph-guard`, `make linux-check` are new targets (2.5).
 * **Candle-only app**: `make BACKEND=candle macos-bundle` builds the macOS app with no `mlx.metallib` and no libc++ in the link
@@ -147,20 +156,24 @@ kernel that needs `unsafe` would live in `crates/candle/src/ops/` (none does tod
 
 ### 1.6 What was deliberately NOT changed
 
-The MLX path is the product that ships. Its behaviour is unchanged, and the evidence is behavioural, taken in the integration round
-(on `9b79d99`) and re-run in part on the final tree (commands and the exact split in 5 and 5.2): the Route-A candidate dumps of the four suites (contextual 60, dev_suite 1258, test_holdout 1010,
+The MLX path is the product that ships. What it OUTPUTS is unchanged, and there is exactly ONE documented exception to "its behaviour is unchanged": the
+tokenizer thread, which changes how long the MLX voice, tagger and rewrite engines take to load, not what they produce (the bullet below, 3.9, 4.3). The evidence
+is behavioural, taken in the integration round (on `9b79d99`) and re-run IN FULL on the final tree (the integrator's export `35cf942` of `candle/final`; `7d2c1b3`
+differs from it in one comment of `portable.yml`; commands and the exact split in 5 and 5.2): the Route-A candidate dumps of the four suites (contextual 60, dev_suite 1258, test_holdout 1010,
 v27_stress 866 queries = 3194) are byte-identical to the dumps of the pristine engine (`max_abs_score_diff` 0.00000); the
 libchime_ffi static library exports the same 55 symbols; `make -n` of every `.PHONY` target is identical to `main`'s Makefile
-for `BACKEND=mlx` (78 of 78 comparisons; 84 of 84 against the Makefile of the first integration branch); the real voice, tagger and rewrite engines produce byte-identical output
+for `BACKEND=mlx` (78 of 78 comparisons; the 84 of 84 against the Makefile of the first integration branch were last run on the tokenizer-thread branch); the real voice, tagger and rewrite engines produce byte-identical output
 (`ab_voice` on the three packs, `ab_tagger`, `ab_rewrite` with and without LoRA: 6 of 6 identical) and the replays of the real
 engine's dumps have 0 mismatches. The AGENTS.md trio (`cargo +nightly fmt --all`, `cargo clippy --workspace --lib --bins -- -D warnings`,
-`cargo test --workspace --lib`) is green with unchanged MLX test counts (`fmt --check` shows only the five hunks that `main` already has, 2.4).
+`cargo test --workspace --lib`) is green; the MLX crates' test counts differ from the earlier rounds only by the tests of the tokenizer thread (rewrite 39 to 41, voice 63 to 65 plus 2 ignored),
+and the trio now also builds and tests the kit, which is a member crate on every checkout (465 passed, 0 failed, 3 ignored in all, 2.4); `fmt --check` shows only the five hunks that `main` already has (2.4).
+What else the vendoring changed for the default (MLX) build is in the last paragraph of this section.
 
 The MLX files were touched only by moves, delegation and type-parameter plumbing (a rewrite carries an equality test). The
-list below is complete: it names every commit of `git log 878a62e..be47a42` that touches a file the MLX build compiles outside
+list below is complete: it names every commit of `git log 878a62e..7d2c1b3` that touches a file the MLX build compiles outside
 the candle modules and the kit (`-- crates/nn crates/neural crates/voice crates/rewrite crates/core crates/ffi crates/mlx
 crates/golden apps Cargo.toml`, minus `crates/candle` and the `src/candle/` directories). Diffstat of the three engine crates
-without their candle modules: 45 files, +10,125 / -2,981, most of it new files (the seam, `engine.rs`, `spec_decode.rs`, the
+without their candle modules: 45 files, +10,317 / -2,986, most of it new files (the seam, `engine.rs`, `spec_decode.rs`, the
 test harnesses) and verbatim moves.
 
 * **neural (stage 0A)**: `17ff0b2` chime-nn, BPE moved out of `chime-mlx`; `1d539ee` LoRA vocabulary and policy to `lora.rs`;
@@ -178,30 +191,38 @@ test harnesses) and verbatim moves.
 * **wiring**: `b53ee41`, `15e41c6`, `63a9b52` CLI `--backend` and the `reference` feature; `19fcdcb` rustfmt of the external
   reranker pipe handles; `610cc68` text of the help and of the workflow header; `628f124` the ledger row names the engine;
   `242cd92`, `50d7f2b`, `85638dd`, `d16d807` ffi tests and `522affb` a doc comment; `66e12b9` and `8bf8487` root and engine
-  manifests (the kit's warm-up parts; an engine's `candle` feature without the fork stops at the kit); `f619f6f` no machine path in a
-  tracked file.
+  manifests (the kit's warm-up parts; the stop at the kit that they gave an engine's `candle` feature without the fork is gone since the vendoring,
+  `654d83d`); `f619f6f` no machine path in a tracked file.
 * **corrections of MLX-side docs and guards**: `81243bc`, `94e3662`, `2fdd350` (doc comments of the voice seam), `b66a023` (a NaN
   never passes a conformance comparator).
 * **new shared file used only by candle** (additive): `839e08b` `host_mel.rs`, `cfef0f6`, `ac236e4` its tests.
-* **the one proposal that changes code both backends run, reverted**: `f0dbac7` (build the tokenizer while the backend loads the
-  weights) with its test and doc commits `2d0cdfa` and `141edf1` (and the merges `ed111a2`, `3df5f5b`), taken out again by the single
-  commit `d270f47`; `git revert d270f47` brings it back for both backends (9.4 decision b). The six load-order tests of `fe6f552`
-  (`cfg(test)`) stay.
+* **the vendored fork** (`candle/vend`, decision a of 2026-12-08, merged as `25ca1cc`): `13881ed` the root `Cargo.toml` (`exclude = ["vendor/candle"]` and a `[patch.crates-io]` of three relative paths), `Cargo.lock` (the
+  three candle crates become path packages) and `.gitattributes`; `55d44e4` the directory `vendor/candle`; `267536d` `NOTICE`; `654d83d` the kit is always compiled (`cfg(chime_fork)`, `CHIME_CANDLE_FORK` and the
+  kit's `engine` feature are gone, which changes ONE line of each engine manifest: `candle = ["dep:chime-candle"]`). The default (MLX) build is otherwise untouched: `cargo build -p chime-cli` and `-p chime-ffi` do not have the kit in their graph
+  (`tools/ci/graph-guard.sh`), but a command that covers the whole workspace (the AGENTS.md trio, `--all-targets`, `--all-features`) now compiles the vendored candle and the kit as one more member crate.
+* **the one change that alters code both backends run, re-applied by decision b (2026-12-08): the tokenizer thread.** `f0dbac7` (build the tokenizer while the backend loads the
+  weights) with its test and doc commits `2d0cdfa` and `141edf1` (and the merges `ed111a2`, `3df5f5b`) had been taken out by the single
+  commit `d270f47`, to keep the MLX path as it was. `2c6044f` is `git revert d270f47`: the same change back in three files, `crates/voice/src/engine.rs`, `crates/voice/src/edit_tagger.rs` and `crates/rewrite/src/model.rs`
+  (`AsrEngine::load_from_dir`, `EditTagger::load_from_dir` and `Qwen3RewriteModel::load` build their tokenizer on a scoped thread while the backend loads its weights; the rewrite tokenizer reads the 26 `added_tokens` of
+  `tokenizer.json` with a struct of that one field instead of a `serde_json::Value` of the whole 11 MB file), with `62c60f6` (two tagger load-order tests), `88a55a7` and `57fd839` (documentation and comments),
+  merged as `c00ca7f`. The eight load-order tests (`cfg(test)`: the six of `fe6f552` and the two of `62c60f6`) say which error a load reports when the tokenizer and the backend both fail (the tokenizer's, as before). The change is
+  visible to the MLX engines in how long a load takes (3.9, 4.3), not in what they output (5.2: the MLX identity lanes ran on the merged tree).
 
-Not changed at all: the model-pack formats and every file of `ios/`, `site/`, `paper/`, `packaging/`, `benchmarks/`, both READMEs and
-`AGENTS.md`; the release process; `benchmarks/history.jsonl` (no candle row was recorded, 9.4 decision h). Outside the Rust code
-the port touched `macos/Package.swift` (the `CHIME_BACKEND` switch), one Swift smoke test, `.gitignore`, `Makefile`, `tools/`
-(`tools/ci/*.sh`, `tools/candle_warmup_manifest.py`, 8 lines of `tools/e2e_upgrade_sandbox.py`) and `.github/workflows/portable.yml`
-(manual, disabled by default).
+Not changed at all (`git diff 878a62e 7d2c1b3` is empty for them): the model-pack formats and every file of `ios/`, `site/`, `paper/`, `packaging/`, `benchmarks/`, both READMEs, `AGENTS.md`
+and `.github/workflows/release.yml`; `benchmarks/history.jsonl` (no candle row was recorded, 9.4 decision h). The READMEs still describe `NOTICE` as the list of the third-party lexical data, which is
+narrower than the file is now (9.4, decision n). The release process is the same: `release.yml` runs `cargo test --workspace --all-features`, which works on a clean checkout since the vendoring (2.6), and what
+ships differs by the `NOTICE` of the bundle (a new source-code section: candle, the MLX-derived kernels, what candle itself ports) and, for a candle build, by the engines. Outside the Rust code the port touched `macos/Package.swift`
+(the `CHIME_BACKEND` switch), one Swift smoke test, `.gitignore`, `Makefile` (`BACKEND`), `tools/` (`tools/ci/*.sh`, `tools/candle_warmup_manifest.py`, 8 lines of `tools/e2e_upgrade_sandbox.py`),
+`.github/workflows/portable.yml` (manual, disabled by default), `.cargo/config.toml` (the settings of every build and the optional include of the untracked `.cargo/config.local.toml`) and, since the vendoring, the root `Cargo.toml` and
+`Cargo.lock`, `.gitattributes`, `NOTICE` and the directory `vendor/candle`.
 
 ## 2. Building and testing
 
-**Quick start** (Apple Silicon Mac; details in 2.1 to 2.5, `<fork checkout>` is explained in section 0):
+**Quick start** (Apple Silicon Mac; details in 2.1 to 2.5):
 
 1. Rust 1.100.0 (`rust-toolchain.toml` selects it; a nightly rustfmt only for `fmt` and `lint`) and Xcode with its Metal toolchain: `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
-2. `tools/ci/fork-config.sh <fork checkout>`: a checkout of the fork at the pin `2f96ba473c` (the clone's own `chime/main` has the same production code since 2026-12-08 but moves with the branch). It writes the untracked `.cargo/config.local.toml`; cargo then rewrites `Cargo.lock`, which is never committed.
-3. `make BACKEND=candle build`, then `make BACKEND=candle test` (681 passed, 0 failed, 47 ignored without fixtures). The default (MLX) build needs no fork.
-4. The gates of section 5 need the port workspace: packs, goldens and clips through `CHIME_MODELS`, `CHIME_GOLDEN_DIR`, `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` (5.1); without them the tests skip and pass unless `CHIME_REQUIRE_FIXTURES=1`.
+2. Clone the repository, then `make BACKEND=candle build` and `make BACKEND=candle test` (730 passed, 0 failed, 48 ignored without fixtures: measured on a clean `git archive` export of `35cf942` with an empty cargo home and a fresh target directory; 2.4). Nothing else has to be set up: the candle fork is **vendored in the repository** (2.2), so no fork checkout, no `tools/ci/fork-config.sh` run and no `.cargo/config.local.toml` is needed, for the candle backend or for the default (MLX) build. `tools/ci/fork-config.sh` is now the OVERRIDE for work on the fork itself.
+3. The gates of section 5 need the port workspace: packs, goldens and clips through `CHIME_MODELS`, `CHIME_GOLDEN_DIR`, `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` (5.1); without them the tests skip and pass unless `CHIME_REQUIRE_FIXTURES=1`.
 
 ### 2.1 Toolchain and prerequisites
 
@@ -212,39 +233,57 @@ the port touched `macos/Package.swift` (the `CHIME_BACKEND` switch), one Swift s
   Tools: `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (the Makefile does it for you when the selected
   developer directory has no `metal`). The candle engines compile their Metal kernels **when the build runs** (AOT, section 4); without
   the compiler the build still works, warns, and every process then compiles the kernels at its first use (3 to 6 s per engine, 6
-  to 12 s for a cold start). A release-profile build without the compiler is an error (`crates/candle/build.rs`).
+  to 12 s for a cold start). A release-profile build of the kit without the compiler is an error (`crates/candle/build.rs`; `CHIME_CANDLE_AOT=off` builds it anyway). The shipping builds of the default product (`-p chime-ffi`, `-p chime-cli`) do not have the kit in their graph, but `cargo build --release --workspace` does, and on a Mac without Xcode's Metal toolchain it stops there with the steps to take.
 * Linux: `libsqlite3-dev`, `pkg-config` and a C toolchain (rusqlite has no `bundled` feature). No GPU is needed or used. On
   **aarch64 Linux a debug build of candle's `gemm-common` fails** (`instruction requires: fullfp16`) unless dependencies are
-  optimized; `tools/ci/fork-config.sh` writes `[profile.dev.package."*"] opt-level = 3` for that reason (a CI job that does not use that
-  script needs the same setting, or `--release`).
+  optimized: `tools/ci/fork-config.sh --optimize-dependencies` writes `[profile.dev.package."*"] opt-level = 3` (and nothing else, no fork patch) into the untracked
+  `.cargo/config.local.toml` for that reason, and the arm64 job of `portable.yml` runs it (a CI job that does not use that script needs the same setting, or `--release`). The claim rests on
+  the VM runs of earlier rounds (`cargo test --workspace` rc 0 with that profile); a clean aarch64 debug build without the setting was not repeated on this tree.
+  The same setting makes candle's CPU kernels fast enough for the tests on any host: the voice tests that run on the CPU were unusable with unoptimized dependencies (a lane of the integrator was killed after more than 70 minutes; with the setting it took 300 s).
 
-### 2.2 The fork: `tools/ci/fork-config.sh`, `.cargo/config.local.toml`, `cfg(chime_fork)`
+### 2.2 The fork: `vendor/candle`, the lock gate, and the override `tools/ci/fork-config.sh`
 
 The kit needs APIs that crates.io's candle 0.11.1 does not have (`candle_nn::affine`, the ragged and fused attention, `rope_rows`,
-`kv_append_rows`, the NAX kernels, host tensors, asynchronous readback, AOT libraries, the pipeline cache). Until the maintainer
-decides how the fork is consumed (2.6), a checkout points at a local checkout of it:
+`kv_append_rows`, the NAX kernels, host tensors, asynchronous readback, AOT libraries, the pipeline cache). Since the decision of 2026-12-08
+(9.4, decision a, taken; branch `candle/vend`, merged as `25ca1cc`) **the repository carries the fork**, so a clean checkout builds and tests the
+candle backend, and every `--all-features` / `--all-targets` command, with no local setup:
 
-```sh
-tools/ci/fork-config.sh <fork checkout>    # writes .cargo/config.local.toml; a checkout of the pin of the final tree (section 0)
-tools/ci/fork-config.sh --check            # is the fork consumed? (make BACKEND=candle runs this first)
-```
-
-* `.cargo/config.local.toml` is **untracked** (`.gitignore`): it names a path of the machine and holds `[patch.crates-io]` for
-  `candle-core`, `candle-nn`, `candle-metal-kernels` plus the dev-profile optimization above. The tracked `.cargo/config.toml` has the
-  settings of every build (`[env]`: `CANDLE_METAL_AOT = "on"`, `CANDLE_METAL_AOT_AFFINE`, `CHIME_CANDLE_PIPELINE_CACHE_DIR`) and
-  `include`s the local file when it exists. Never write the patch into the tracked file.
-* While the patch is active cargo **rewrites `Cargo.lock`** (the three candle crates lose their registry source): never commit that lock
-  (`git checkout Cargo.lock` before a commit).
-* **`cfg(chime_fork)`**: the kit crate is *empty* unless this cfg is set. `crates/candle/build.rs` sets it when `Cargo.lock` names
-  `candle-nn` from anywhere but the registry (a path patch or a git dependency), or when `CHIME_CANDLE_FORK=on` (`off` forces empty).
-  That is what keeps every command of the default (MLX) build working on a checkout that has no fork. The engine crates' `candle`
-  features switch on the kit's `engine` feature, which is a `compile_error!` without the fork that names `tools/ci/fork-config.sh`; a
-  hazard follows: the lock tells the build script whether the fork is consumed, so do not reset `Cargo.lock` while cargo runs; if it was
-  reset and cargo did not rewrite it, a build that does not ask for an engine feature compiles the kit empty (the next cargo run rewrites the lock).
-* Which fork: the manifests of section 4 were recorded against `7733495a` (integ6); the final tree was gated against integ6b
-  (`2f96ba47`, documentation and tests only on top of integ6; the product code is the same line for line). Use integ6b, as a checkout of
-  that commit (section 0: a checkout of the pin; the clone's own `chime/main` works too since 2026-12-08 but moves with the branch). A later fork
-  snapshot means re-recording the manifests (4.2).
+* **`vendor/candle`** is a copy of three crates of the fork at `chime/integ7` @ `c6e3406b` (`candle-core`, `candle-nn`, `candle-metal-kernels`) with the fork's two licence
+  files, a generated workspace `Cargo.toml` and `PROVENANCE.md`: 239 files, 4,627,676 bytes. `PROVENANCE.md` names the fork commit and its subject, the licences, the 15 copied files that name
+  Apple Inc. (what the fork ported from MLX) and how to replace the copy; the tests, test data, benchmarks and examples that no manifest declares, and the other crates of the fork, stay in the fork. The
+  copy is **generated, never edited** (`.gitattributes` marks it `linguist-vendored linguist-generated`): change the fork, then run `tools/ci/vendor-fork.sh`. The vendored crates inherit their manifests from
+  `vendor/candle/Cargo.toml`, a workspace of its own, so the root `Cargo.toml` has `exclude = ["vendor/candle"]`, and its tracked `[patch.crates-io]` puts the three copies (relative paths) in the place of crates.io's candle.
+  The tracked `Cargo.lock` resolves the three crates as path packages (no registry source, no checksum, no path of a machine), so it stays as committed. The integrator re-ran the script on the pin in a scratch worktree of
+  `7d2c1b3`: `git status` stayed empty, i.e. the committed copy is byte for byte what the script makes of `c6e3406b`.
+* **Three ways the workspace gets the fork.** (1) **Vendored, the default**: nothing to do; `tools/ci/fork-config.sh --check` (it needs `jq`) says that cargo takes the candle crates from the vendored copy and
+  names its fork commit. (2) **External override**, for work on the fork itself in a clone of its own: `tools/ci/fork-config.sh <fork checkout>` writes the untracked `.cargo/config.local.toml` (listed in `.gitignore`;
+  `.cargo/config.toml`, which is tracked and has the settings of every build, `include`s it when it exists), whose `[patch.crates-io]` takes precedence over the tracked one. It names all three crates, from ONE checkout (they depend on
+  each other by path, and cargo refuses a mixture: "package collision in the lockfile"), and adds the dev-profile optimization of 2.1; `--force` replaces an existing file (the old one goes to `.cargo/config.local.toml.bak`, also
+  ignored by git); `rm .cargo/config.local.toml` goes back to the vendored copy. A clone that has the dependencies of the vendored copy leaves `Cargo.lock` as committed; one that has others makes cargo rewrite it, and that lock is
+  never committed (`git checkout Cargo.lock`). With the override the kit builds the same kernels: the vendored build and a pin-override build of `c6e3406b` have the same `KERNELS_ID` (`9055922915b96a2e`) and 34 of 34
+  precompiled libraries byte-identical (the integrator's check). (3) **MLX only, unaffected**: `cargo build -p chime-cli` and `-p chime-ffi` (the shipping builds) do not have the kit in their graph (`tools/ci/graph-guard.sh`).
+  What does change for the default build is that a command covering the whole workspace now compiles the vendored candle and the kit as one more member crate (1.6, 2.4), and a RELEASE build of the whole workspace compiles
+  the kit in the release profile, whose build script wants the Metal compiler (2.1). `tools/ci/fork-config.sh --optimize-dependencies` writes the same file with the optimization alone and no patch.
+* **The lock gate** (`crates/candle/tests/build_gate.rs`, part of `cargo test -p chime-candle`: 7 tests and 1 ignored). `cargo update --workspace --offline --locked` makes cargo resolve the whole workspace with the lock frozen,
+  so a manifest of the workspace or of `vendor/candle` that asks for a dependency or a version that `Cargo.lock` lacks (a new snapshot of the fork, a release bump without `cargo update --workspace`) fails with cargo's own words. It reads the
+  registry index that a build leaves in the cargo home and downloads nothing; in a cargo home that never resolved the workspace there is no index and the test fails with a message that says so (a test run is never in that state:
+  the build fills the index first). `cargo pkgid` asks the other question, which directory each candle crate comes from (the vendored one by default, another checkout under an override): it decodes the lock and resolves nothing, so by
+  itself it cannot see a stale lock. Further tests pin that a patch of some of the three crates only is refused and that the override takes all three; the ignored one (minutes, `--ignored`) pins that a release build of the kit without
+  a Metal compiler stops with the steps to take. `cargo metadata` was tried and rejected for the gate: it wants the packages of every platform and fails offline on a runner whose cargo home holds only what its own build downloaded.
+* **Replacing the copy** (`vendor/candle/PROVENANCE.md`, "Updating"): `tools/ci/vendor-fork.sh <clean checkout of the commit to vendor>`, then `cargo update --workspace` (online), then one commit with the copy and `Cargo.lock`. The script
+  refuses a checkout with local changes and a destination its `rm -rf` must not touch, only READS the fork (`GIT_OPTIONAL_LOCKS=0`, files from the objects of HEAD, cargo is never run there), gives the same bytes for the same commit, and needs
+  python3 >= 3.11 (`tomllib`; the Command Line Tools' 3.9 stops it with a message). A snapshot with other kernels also needs the warm-up manifests recorded again (4.2), and `NOTICE` has to name every file that names Apple Inc.
+  `crates/candle/tests/vendored_fork.rs` pins the licence files, the manifests, the `PROVENANCE.md` list, that `NOTICE` names each of those files (whole names, item 6 only), the copyright line of each licence block of `NOTICE`, and that the
+  copy names no path of a machine. It cannot see a hand edit of a vendored file that names no Apple (a digest manifest with a verify mode was considered and not added), and AGENTS.md has no line that says never to edit `vendor/candle`.
+  The two scripts have hermetic tests (`tools/ci/vendor-fork-test.sh`, `tools/ci/fork-config-test.sh`: a scratch repository, a stand-in fork, a stand-in `cargo`; all cases pass, also under bash 3.2), which the graph-guard job of
+  `portable.yml` runs.
+* **`NOTICE`** carries what vendoring requires: candle's notice (MIT OR Apache-2.0; its licence files carry no copyright line), the MIT permission notice of the MLX-derived files (Copyright (c) 2023-2026 Apple Inc.), and the notices of what
+  candle itself ports (llama.cpp / ggml, YaRN). The app bundle already ships it (`Contents/Resources/NOTICE`). Its wording and the READMEs' and the site's are the maintainer's (9.4, decision n).
+* **Size.** `vendor/candle` is 239 files and 4.6 MB; `git archive` of the repository grew from 17.80 to 22.86 MB (tar) and from 5.45 to 6.42 MB gzipped: a clone, and every re-vendor in the history, costs about 1 MB compressed.
+* **What the vendoring removed.** The kit's `cfg(chime_fork)` (an empty crate without the fork), `CHIME_CANDLE_FORK`, the `engine` feature with its `compile_error!`, and the Makefile's `candle-fork-check` prerequisite are gone. If somebody
+  deletes the three `[patch.crates-io]` lines the kit now stops with unresolved-import errors (26 in a mutation run) instead of a pointed message; `fork-config.sh --check` and the gate say what happened (`git checkout Cargo.toml Cargo.lock`).
+* **Which fork the manifests of section 4 were recorded against**: `pinyin_lm`, `audio_tower` and `asr_decoder` against `7733495a` (integ6; integ6b and integ7 have the same product code, line for line) and the two f32 manifests,
+  `edit_tagger` and `rewrite_lm`, against `c6e3406b` (re-recorded for TF32, 4.1). A later fork snapshot with other kernels means re-recording them (4.2).
 
 ### 2.3 AOT, Xcode and `DEVELOPER_DIR`
 
@@ -259,24 +298,28 @@ Cargo does not rerun a build script when a toolchain is installed or selected: `
 afterwards. `CHIME_CANDLE_AOT=off` skips the release check of the kit for a build that is only used to measure something else.
 Details, sizes and what AOT buys: section 4 and `crates/candle/warmup/README.md`.
 
-### 2.4 The commands, and which of them need the fork
+### 2.4 The commands, and what each of them needs
 
-| command | needs the fork | note |
+Since the vendoring no command needs a checkout of the fork, a local config file or a hand-edited lock: what a command needs is the toolchain it needed anyway. Numbers are of the clean export of `35cf942` (`git archive`, no `.cargo/config.local.toml`,
+an empty cargo home, a fresh target directory; `7d2c1b3` differs from it in one comment of `portable.yml`), no fixtures unless a row says otherwise, from `design/tasks/wsint6-report.json` of the port workspace.
+
+| command | needs | note |
 |---|---|---|
-| `cargo +nightly fmt --all`, `cargo clippy --workspace --lib --bins -- -D warnings`, `cargo test --workspace --lib` (the AGENTS.md trio) | no | the kit is an empty crate without the fork; with it the kit's lib tests run too (`cargo test -p chime-candle`: 255 passed, 0 failed, 3 ignored at `be47a42`) |
-| `cargo build -p chime-cli` (MLX), `tools/ci/graph-guard.sh`, `cargo tree` | no | resolves and compiles from a clean checkout |
-| `cargo build -p chime-cli --no-default-features --features candle`, any `candle` feature, any `make BACKEND=candle ...` | **yes** | stops at the kit with the pointed message (rc 101); `candle-fork-check` runs first in the Make recipes |
-| `cargo ... --all-features`, `cargo ... --all-targets` on the workspace: `make lint`, `make test` (MLX), `release.yml`'s `cargo test --workspace --all-features` | **yes** | `--all-features` turns on the `candle` features, `--all-targets` compiles the kit's integration tests and examples (not gated). **On a clean runner they fail**; see 2.6 |
-| `make linux-check` | yes (off Apple the engine crates force candle) | `tools/ci/linux-check.sh`: `cargo check` and `clippy -D warnings` for x86_64 and aarch64 Linux from any host; needs the rust-std of both targets (`LINUX_TOOLCHAIN`, recipe in the script header). Proves cfg gating and type-checking only, not linking or running |
-| `make test-portable` | the second line only | first the no-backend shared-logic suites (`-p chime-nn -p chime-neural -p chime-voice -p chime-rewrite --no-default-features --lib`, `RefBackend` and mock devices), then the candle-only workspace `--lib` |
+| `cargo +nightly fmt --all`, `cargo clippy --workspace --lib --bins -- -D warnings`, `cargo test --workspace --lib` (the AGENTS.md trio) | the MLX toolchain (Xcode with its Metal toolchain); nothing about the fork | the kit is a member crate on every checkout, so the trio builds, lints and tests it: its 216 lib tests are in the 465 passed, 0 failed, 3 ignored of `cargo test --workspace --lib` (kit 216, core 21, decoder 13, ffi 2 + 1 ignored, golden 41, lexicon 8, mlx 1, neural 43, nn 4, phonetics 10, rewrite 41, voice 65 + 2 ignored). It does NOT build the candle modules of the three engine crates (`cfg(feature = "candle")`): they come with the `candle` features, below. `cargo test -p chime-candle` (lib and integration tests): 279 passed, 0 failed, 2 ignored, with and without the fixtures |
+| `cargo build -p chime-cli` (MLX), `cargo build --release -p chime-ffi`, `tools/ci/graph-guard.sh`, `cargo tree`, `cargo metadata --locked` | no | the kit and the vendored candle are not in the graph of the shipping builds (graph-guard: 20 of 20 rows); the builds and `cargo metadata --locked` rc 0 on the export |
+| `cargo build -p chime-cli --no-default-features --features candle`, any `candle` feature, any `make BACKEND=candle ...` | on a Mac, Xcode's Metal toolchain for the ahead-of-time kernels (`CANDLE_AOT=off` without it); nothing about the fork | `make BACKEND=candle build` rc 0 in 66 s; `make BACKEND=candle test` 730 passed, 0 failed, 48 ignored in 253 s (193 crates in the cargo home, none of the MLX ones) |
+| `cargo ... --all-features`, `cargo ... --all-targets` on the workspace: `make lint`, `make test` (MLX), `release.yml`'s `cargo test --workspace --all-features` | the MLX toolchain | `--all-features` turns on the `candle` features and `--all-targets` compiles the kit's integration tests and examples. `cargo test --workspace --all-features` 743 passed, 0 failed, 53 ignored (438 s, 218 crates in the cargo home); `cargo check --locked --workspace --all-targets --all-features` rc 0; `cargo build -p chime-cli` rc 0; `cargo metadata --locked` rc 0; `Cargo.lock` unchanged by all of them. Before the vendoring these stopped at the kit with rc 101 on a clean checkout |
+| `make linux-check` | the rust-std of both Linux targets (`LINUX_TOOLCHAIN`, recipe in the script header) | `tools/ci/linux-check.sh`: `cargo check` and `clippy -D warnings` for x86_64 and aarch64 Linux from any host (ok, 59 s). Proves cfg gating and type-checking only, not linking or running |
+| `make test-portable` | no | first the no-backend shared-logic suites (`-p chime-nn -p chime-neural -p chime-voice -p chime-rewrite --no-default-features --lib`, `RefBackend` and mock devices), then the candle-only workspace `--lib` |
 | `make graph-guard` | no | 20 rows, no compilation, seconds |
+| `tools/ci/vendor-fork-test.sh`, `tools/ci/fork-config-test.sh` | bash, git, python3 >= 3.11 (the first), `jq` (the second) | hermetic (a scratch repository, a stand-in fork, a stand-in `cargo`): all cases passed, also under bash 3.2 |
 
-Three facts about the checks above. The AGENTS.md trio passes on a checkout without the fork **because** the kit is empty there; it
-therefore says nothing about the candle code: with the fork configured run `make BACKEND=candle test` (candle-only workspace: `--workspace --exclude
-chime-mlx --no-default-features --features <the candle set>,chime-neural/conformance`) and the clippy line below. **`make BACKEND=candle lint` cannot pass as the tree stands**: its
+Three facts about the checks above. First, what the AGENTS.md trio covers: it runs on every checkout and includes the kit (its lib tests and its lints), but not the candle modules of the engines: for those run `make BACKEND=candle test`
+(candle-only workspace: `--workspace --exclude chime-mlx --no-default-features --features <the candle set>,chime-neural/conformance`), `cargo test --workspace --all-features` and the clippy line below. (Before the vendoring the trio passed on a
+checkout without the fork *because* the kit was an empty crate there, and said nothing about the candle code.) Second, **`make BACKEND=candle lint` cannot pass as the tree stands**: its
 first line is `cargo +nightly fmt --all -- --check`, and five rustfmt hunks that exist on `main` (`crates/core/src/lib.rs` x2, `crates/ffi/src/lib.rs` x3) were left alone on purpose
 (decision Q7: keep the seam diffs focused), so `cargo fmt --check` shows exactly those (on `main` too) and the recipe stops there until they are fixed (a separate formatting commit would do it).
-Its second line, the clippy half, does pass at `be47a42` (rc 0, no warning, all targets; in the reports of the polish round and of its review) and is the lint to run until then:
+Its second line, the clippy half, does pass at `7d2c1b3` (rc 0, no warning, all targets; the integrator's run, which also ran the form of `make lint` for the MLX backend, `clippy --workspace --all-targets --all-features -D warnings`, rc 0) and is the lint to run until then:
 
 ```sh
 CANDLE_METAL_AOT=require cargo clippy --workspace --exclude chime-mlx --no-default-features --all-targets \
@@ -285,66 +328,70 @@ CANDLE_METAL_AOT=require cargo clippy --workspace --exclude chime-mlx --no-defau
 ```
 
 (`make -n BACKEND=candle lint` prints it.) Third, two rustdoc warnings of `chime-neural` (`tier2.rs`, a private link and an unresolved
-`chime_mlx::ByteLevelBpe`; three with the `conformance` feature) make `RUSTDOCFLAGS='-D warnings' cargo doc -p chime-neural` fail as on `main`.
+`chime_mlx::ByteLevelBpe`; three with the `conformance` feature) make `RUSTDOCFLAGS='-D warnings' cargo doc -p chime-neural` fail as on `main`; the kit, `chime-voice` and `chime-rewrite` (candle features) document cleanly under `-D warnings`.
 
 ### 2.5 macOS, Linux, CPU only
 
 * **macOS**: `make BACKEND=candle build | test | lint` (candle-only workspace, Metal kernels compiled ahead of time), `make BACKEND=candle
   swift-build | swift-test | macos-bundle` (static `libchime_ffi.a` with the candle engines, then the Swift app). `cargo test -p chime-candle`
-  runs the kit's tests on the CPU and the GPU; `CHIME_TEST_DEVICES=cpu` restricts them to the CPU. At `be47a42`: `make BACKEND=candle test`
-  with no fixtures = 681 passed, 0 failed, 47 ignored (tests that need packs or goldens skip unless `CHIME_REQUIRE_FIXTURES=1`).
+  runs the kit's tests on the CPU and the GPU; `CHIME_TEST_DEVICES=cpu` restricts them to the CPU. At `7d2c1b3` (the export of `35cf942`, 2.4): `make BACKEND=candle test`
+  with no fixtures = 730 passed, 0 failed, 48 ignored (681 / 0 / 47 at `be47a42`; tests that need packs or goldens skip unless `CHIME_REQUIRE_FIXTURES=1`).
 * **CPU only** (any host): the CPU path is the portable path. On Apple, force it per process with `CHIME_CANDLE_DEVICE=cpu` (Pinyin
   engine; developer knob), `CHIME_TEST_DEVICES=cpu` (tests), or in the product `chime_voice_inprocess_set_cpu_mode` /
   `Backend::set_compute_device(ComputeDevice::Cpu)` (iOS background audio must not touch the GPU; tensors and engines created before the switch
   keep their device). A machine without any Metal device (VM, sandbox, headless runner) falls back to the CPU instead of aborting: candle's constructor
   panics there and the kit catches it in one place (`device::default_device`).
-* **Linux**: a flag-less `cargo build|check|test --workspace` is a candle CPU build. `make linux-check` type-checks both architectures from a Mac.
-  The Linux container recipe (header of `.github/workflows/portable.yml`; the fork must be mounted at the path that `.cargo/config.local.toml`
-  names, read-only):
+* **Linux**: a flag-less `cargo build|check|test --workspace` is a candle CPU build. `make linux-check` type-checks both architectures from a Mac (ok, 59 s on the export).
+  The Linux container recipe (header of `.github/workflows/portable.yml`; the fork is in the repository, so nothing is mounted but the repository itself, read-only; on an arm64 host the dependencies must be optimized, 2.1):
   ```sh
   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
-    -v /path/to/candle-fork:/path/to/candle-fork:ro docker.io/library/rust:1.100.0-bookworm bash -c '
+    docker.io/library/rust:1.100.0-bookworm bash -c '
       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
+      tools/ci/fork-config.sh --optimize-dependencies
       cargo test --workspace --lib --no-fail-fast'
   ```
-  About 4 minutes on 6 virtual CPUs; the volume grows to about 16 GB (`podman volume rm chime-linux-work` afterwards). This ran an aarch64
-  Linux VM on the M5 Mac, **not** x86_64 and not native Linux: x86_64 is type-checked and clippy-checked only (`make linux-check`), and the
-  AVX2/FMA CPU kernels have unit tests with a portable reference but were never timed on real hardware. In that VM at `9b79d99` (fork integ6, the integration report): the kit with fixtures 198 tests, neural gates 40 passed / 0 failed,
-  `cargo test --workspace --no-fail-fast` rc 0, and `chime bench` on the CPU gave contextual_open_suite Top-1 56/60 (93.33 %), Top-3 60/60,
-  `chime-parity` 60/60 identical (max score difference 0.0146 = 0.111 of the tolerance); at `be47a42` (fork integ6b, the final review) the kit lib's
-  209 tests and the new voice, rewrite and neural tests pass on the Linux CPU. The CI workflow `.github/workflows/portable.yml` is **manual and disabled by default** (jobs: graph-guard, linux
-  on `ubuntu-latest` and `ubuntu-24.04-arm`, macos for both backends, ab-neural); its `pull_request` trigger is commented out; no run on a hosted
-  runner is recorded in the port's reports, and whether a hosted macOS runner exposes a Metal GPU was not verified.
+  The form above, with the vendored fork and the `--optimize-dependencies` step, has not been run as written (the header of `portable.yml` says so). Its ingredients were run by the integrator on the aarch64 Linux VM of the M5 Mac (the official `rust:1.100.0-bookworm` image,
+  the export of `35cf942` mounted read-only, `tools/ci/fork-config.sh --optimize-dependencies`, through a script of its own): `cargo test --workspace --lib` rc 0 in 170 s (kit 213, neural 77, rewrite 77 + 9 ignored, voice 181 + 27 ignored, 0 failed), the kit
+  with the real fixtures on the CPU rc 0 (213 lib tests and every integration test, among them `tf32_policy` 7, `build_gate` 7, `vendored_fork` 7), and the neural gates 45 passed, 0 failed (one process per test). The earlier form of the recipe, which mounted the fork,
+  took about 4 minutes on 6 virtual CPUs, and the volume grows to about 16 GB (`podman volume rm chime-linux-work` afterwards). This ran an aarch64 Linux VM on the M5 Mac, **not** x86_64 and not native Linux: x86_64 is type-checked and clippy-checked only
+  (`make linux-check`), and the AVX2/FMA CPU kernels have unit tests with a portable reference but were never timed on real hardware. Earlier rounds in that VM: at `9b79d99` (fork integ6, the integration report) the kit with fixtures 198 tests, neural gates 40 passed / 0 failed,
+  `cargo test --workspace --no-fail-fast` rc 0, and `chime bench` on the CPU gave contextual_open_suite Top-1 56/60 (93.33 %), Top-3 60/60, `chime-parity` 60/60 identical (max score difference 0.0146 = 0.111 of the tolerance); at `be47a42` (fork integ6b, the final review) the kit lib's
+  209 tests and the new voice, rewrite and neural tests passed on the Linux CPU.
+* **CI** (`.github/workflows/portable.yml`, **manual and disabled by default**; its `pull_request` trigger is commented out). Jobs: graph-guard (which also runs the two script tests of 2.2), linux on `ubuntu-latest` and `ubuntu-24.04-arm` (the arm64 leg optimizes the dependencies first),
+  macos for both backends, ab-neural. **No job has run on a hosted runner.** What no hosted runner has verified (the header of the workflow says it too): that `macos-15` exposes a Metal GPU that the kit's tests can use (a paravirtualized one may lack what a kernel needs;
+  `CHIME_TEST_DEVICES=cpu` restricts the tests to the CPU, and candle falls back to its CPU device when there is no GPU); how long the build and the kit's tests take on 3 cores with unoptimized dependencies (which make candle's CPU kernels slow); that `xcodebuild -downloadComponent
+  MetalToolchain` works on the image of the day; and the two Linux jobs, for which what was done is `make linux-check` with an empty cargo home (222 crates, no Windows-only one) and, in that cargo home, `cargo update --workspace --offline --locked` and `cargo pkgid --offline` for the
+  three candle crates, which answer there (`cargo metadata --offline` does not), so `build_gate.rs` should pass in them. `release.yml` is unchanged and needs no setup: its `cargo test --workspace --all-features` line is the one of 2.4.
 
-### 2.6 How CI and other developers get the fork (open decision, Q1)
 
-Today only a checkout that ran `fork-config.sh` can build the candle backend, and `release.yml` (`cargo test --workspace --all-features` on
-`macos-15`) and `make lint` / `make test` of the MLX backend fail on a clean runner, at the kit, with rc 101 and the message that names the
-script (`logs/int5c/clean_check_all_targets_9650488.log`, port workspace). Merging `candle/int4` as it is therefore needs this decision first
-or a workflow change. The three options, with the costs the integration report gave:
+### 2.6 How CI and other developers get the fork (decision a: vendored, taken on 2026-12-08)
 
-1. **Vendored copy** (prototype on branch `candle/vendored-fork` @ `fb1cb29`, 5 commits on `af1d906`, **not merged**): `tools/ci/vendor-fork.sh
-   <fork-checkout>` copies what cargo needs (`candle-core`, `candle-nn`, `candle-metal-kernels`: 239 files, 4.9 MB for `7733495a`; a full fork is
-   about 7.8 MB, 300 files) to `vendor/candle` with a tracked relative `[patch.crates-io]`; `.gitattributes` marks it vendored. Proven on a clean
-   `git archive` export with no local config: graph-guard 20/20, `cargo check --workspace --all-targets --all-features`, `clippy ... --all-targets
-   --all-features -D warnings`, AGENTS.md trio, builds of `chime-cli` (MLX and candle-only), kit tests with fixtures, neural board 41/41, all rc 0.
-   Costs: 4.9 MB per clone and per update in history; every fork update is a re-vendor commit plus re-recording of the warm-up manifests; the
-   repository's `NOTICE` must then carry candle's notices and the MIT notice of the MLX-derived kernels (the prototype did not touch `NOTICE`); the
-   prototype vendors `7733495a`, so adopting integ6b means re-running the script (5 files differ: docs, tests, provenance) and a new commit.
-   `vendor-fork.sh` refuses a destination its `rm -rf` must not touch (tested by `tools/ci/vendor-fork-test.sh`: 12 refusals, 4 accepted cases).
-2. **Git dependency on a published fork**: 0 bytes in the repository and the revision is pinned by the lock, but the fork exists only locally
-   (publishing it is a decision of its own), `deny.toml` has `unknown-git = "deny"` (needs an `allow-git` entry), and every CI build and release
+**Decision (the maintainer, 2026-12-08 about 21:05): the repository vendors the fork** (option 1 below), implemented on `candle/vend` and merged as `25ca1cc` (reviews: `design/recovery/wsvend-review.json`, `wsvend-rereview.json`; two fix rounds). Before it only a checkout that had run `fork-config.sh` could build the candle backend, and `release.yml`
+(`cargo test --workspace --all-features` on `macos-15`) and `make lint` / `make test` of the MLX backend stopped on a clean runner at the kit with rc 101 and the message that names the script (`logs/int5c/clean_check_all_targets_9650488.log`, port workspace). The three options, with the costs
+the integration report gave:
+
+1. **Vendored copy** (chosen). The prototype was branch `candle/vendored-fork` @ `fb1cb29` (5 commits on `af1d906`, never merged; it vendored `7733495a` and left `NOTICE` alone); the mechanism was re-applied on `candle/vend` on top of the tree of `candle/docs`, with the final fork head (`c6e3406b`).
+   `tools/ci/vendor-fork.sh <fork checkout>` copies what cargo needs (`candle-core`, `candle-nn`, `candle-metal-kernels`; a full fork is about 7.8 MB, 300 files) to `vendor/candle` with a tracked relative `[patch.crates-io]`, and `.gitattributes` marks it vendored. **What it costs**: 4.6 MB in the tree (239 files, 4,627,676 bytes; the
+   prototype's `7733495a` was 4.9 MB), about 1 MB compressed per clone and per update in history (`git archive` 17.80 to 22.86 MB, gzip 5.45 to 6.42 MB), a re-vendor commit plus `cargo update --workspace` plus re-recorded warm-up manifests for every fork update, `NOTICE` carrying candle's notices and the MIT notice of the MLX-derived kernels
+   (done, 2.2), and the lock gate (2.2). **What it proves**, on a clean `git archive` export with no local config, an empty cargo home and a fresh target directory (the integrator, 5.2): `cargo test --workspace --all-features` (the line of `release.yml`) 743 passed, 0 failed, 53 ignored; `cargo check --locked --workspace --all-targets --all-features`, `cargo build -p chime-cli`,
+   `cargo metadata --locked`, `make BACKEND=candle build`, `make BACKEND=candle test` (730 passed, 0 failed, 48 ignored) and `make linux-check`, all rc 0 (the vendoring review's run of the `release.yml` line, at its own head `1d351c9`, was 700 passed, 0 failed, 51 ignored). **What it does not prove**: a hosted runner has not run it (2.5).
+2. **Git dependency on a published fork**: 0 bytes in the repository and the revision is pinned by the lock, but the fork exists only locally (publishing it is a decision of its own), `deny.toml` has `unknown-git = "deny"` (needs an `allow-git` entry), and every CI build and release
    needs network access to that host for the life of the project.
-3. **Sibling path** (`../candle`): 0 bytes, but every developer and CI job must have the fork at that relative path, there is no pin, and
-   `git archive` / `cargo package` break: the worst for reproducibility.
+3. **Sibling path** (`../candle`): 0 bytes, but every developer and CI job must have the fork at that relative path, there is no pin, and `git archive` / `cargo package` break: the worst for reproducibility.
 
-The port's recommendation is option 1 while the fork is not upstream (9.4, decision a). Whatever is chosen, the fork exists today **only**
-on the machine of the port (and as a copy in the prototype branch of the Chime repository): back it up (`git bundle`) before anything else.
+The port had recommended option 1 while the fork is not upstream; the maintainer took it, and decided at the same time not to contribute anything to candle for now (9.4, decision j), which keeps the vendored copy the form of the fork until he says otherwise. Whatever happens to the clone of the fork,
+it exists today **only** on the machine of the port (and, for the three crates, in `vendor/candle`): back it up (`git bundle`) before anything else.
+
 
 ### 2.7 Landing the branch
 
-On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at `878a62e`, clean) was fast-forwarded to `candle/docs`; nothing else was changed there. The checkout has **no** `.cargo/config.local.toml` on purpose: with it every cargo command of the workspace, also the default MLX build, applies the fork patch and rewrites `Cargo.lock`. To build the candle engine run `tools/ci/fork-config.sh <fork checkout>` (the pin, section 0) and run `git checkout Cargo.lock` before a commit. The shared `.git/info/exclude` had the line `/.cargo/config.toml`, which hid local edits of what is now a tracked file; it was removed on 2026-12-08 (the line `/.cargo/config.local.toml` stays). The older task worktrees of the port (one per workstream, branches `candle/*`) carry untracked `.cargo/config.toml` files of their own; a fast-forward of such a worktree to a branch that tracks the file would replace them silently (section 9.4, housekeeping).
+On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at `878a62e`, clean) was fast-forwarded to `candle/docs` (`1be878d`); nothing else was changed there, and it is still there. `candle/final` (`7d2c1b3`) is 48 commits on top of `1be878d`, so the branch fast-forwards to it
+(`git merge-base --is-ancestor 1be878d 7d2c1b3` is true; the integrator checked), and `candle/docs2` is `candle/final` plus this documentation. The maintainer does that, not the port. **The checkout needs no `.cargo/config.local.toml`**: the fork is vendored and the candle backend builds as it is; the file is only for work on the fork (2.2). (Until the vendoring
+the advice was the opposite, to leave it out on purpose, because with the fork patch every cargo command of the workspace, the default MLX build too, rewrote `Cargo.lock`: that is obsolete now that `Cargo.lock` is tracked with the three crates as path packages.) The shared `.git/info/exclude` had the line `/.cargo/config.toml`, which hid local edits of what is now a tracked
+file; it was removed on 2026-12-08 (the line `/.cargo/config.local.toml` stays). The older task worktrees of the port (one per workstream, branches `candle/*`) carry untracked `.cargo/config.toml` files of their own, and the worktrees of `candle/tok` and `candle/tf32` an untracked `.cargo/config.local.toml` that names the fork pin (it overrides the vendored copy with the same
+bytes; removing it builds the vendored one): a fast-forward of such a worktree to a branch that tracks the file would replace the first silently (section 9.4, housekeeping).
+
 
 ## 3. Devices, dtypes and policies
 
