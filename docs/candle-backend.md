@@ -253,8 +253,8 @@ candle backend, and every `--all-features` / `--all-targets` command, with no lo
   Apple Inc. (what the fork ported from MLX) and how to replace the copy; the tests, test data, benchmarks and examples that no manifest declares, and the other crates of the fork, stay in the fork. The
   copy is **generated, never edited** (`.gitattributes` marks it `linguist-vendored linguist-generated`): change the fork, then run `tools/ci/vendor-fork.sh`. The vendored crates inherit their manifests from
   `vendor/candle/Cargo.toml`, a workspace of its own, so the root `Cargo.toml` has `exclude = ["vendor/candle"]`, and its tracked `[patch.crates-io]` puts the three copies (relative paths) in the place of crates.io's candle.
-  The tracked `Cargo.lock` resolves the three crates as path packages (no registry source, no checksum, no path of a machine), so it stays as committed. The integrator re-ran the script on the pin in a scratch worktree of
-  `7d2c1b3`: `git status` stayed empty, i.e. the committed copy is byte for byte what the script makes of `c6e3406b`.
+  The tracked `Cargo.lock` resolves the three crates as path packages (no registry source, no checksum, no path of a machine), so it stays as committed. The integrator re-ran the script on the pin in a scratch worktree of the merged tree:
+  `git status` stayed empty, i.e. the committed copy is byte for byte what the script makes of `c6e3406b`.
 * **Three ways the workspace gets the fork.** (1) **Vendored, the default**: nothing to do; `tools/ci/fork-config.sh --check` (it needs `jq`) says that cargo takes the candle crates from the vendored copy and
   names its fork commit. (2) **External override**, for work on the fork itself in a clone of its own: `tools/ci/fork-config.sh <fork checkout>` writes the untracked `.cargo/config.local.toml` (listed in `.gitignore`;
   `.cargo/config.toml`, which is tracked and has the settings of every build, `include`s it when it exists), whose `[patch.crates-io]` takes precedence over the tracked one. It names all three crates, from ONE checkout (they depend on
