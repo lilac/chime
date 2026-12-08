@@ -324,3 +324,121 @@ on the machine of the port (and as a copy in the prototype branch of the Chime r
 file), make sure no untracked `.cargo/config.toml` is lying in a worktree that will be updated (a fast-forward would replace the fork patch with the
 tracked file silently), then run `tools/ci/fork-config.sh <integ6b checkout>` in the checkout. The older worktrees of the port (`/Users/USER/src/chime-wt/*`)
 carry such untracked files (section 9.4, housekeeping).
+
+## 3. Devices, dtypes and policies
+
+### 3.1 Device selection and fallbacks
+
+* One GPU device per process (`device::default_device`, created lazily; `CandleBackend::configure`, the first call of every engine's load, starts
+  its creation and first command submission on a thread, `device::start_gpu`): candle compiles its Metal kernels per device and all engines share
+  one command queue and one allocator. Default = Metal on Apple targets when a GPU can be created, the CPU everywhere else. `set_compute_device(Cpu)`
+  forces the CPU for every device resolved afterwards (the ffi `set_cpu_mode` path); `CHIME_CANDLE_DEVICE=cpu|gpu` does it per process for the
+  Pinyin engine (a developer knob: it selects the device of the engine the caller chose, never the engine).
+* No Metal device (a VM, a sandbox, a headless runner), or a device that cannot be created: candle's constructor *panics* there, the kit catches it
+  at that one place and answers "no GPU": the default device is the CPU, an explicit GPU request is an `Err`.
+* Empty tensors (a step of no rows, a prompt of no tokens) are legal inputs of every kit entry point and give an empty result on every device: several
+  of candle's Metal kernels panic on zero elements *while holding the device's command lock*, which poisons every later Metal call of the process, so
+  the kit answers such inputs itself (swept by `tests/degenerate_inputs.rs`).
+* A hostile or damaged model file is an `Err` (never a hang, never unbounded memory), see 3.9.
+
+### 3.2 Activation dtypes per engine
+
+| engine | GPU | CPU | why |
+|---|---|---|---|
+| Pinyin (kit `Qwen3Block`) | the dtype of the embedding rows: f16 in the shipped pack | the same (the engine does not change dtype on the CPU) | like MLX; the dense tiny test bundles are f32 |
+| voice audio tower and decoder | f16 | f32 (candle's CPU matmul has no half kernel) | like MLX |
+| edit tagger | **f32** | f32 | the CPU and Metal then run the same kernels and give the same decisions; f32 matches an independent f32 evaluation to a few 1e-5 relative with 10 to 1000 times less error than the reference engine's bf16, and is as fast as bf16 for a 6-layer model that reads 85 MB of weights per call (`tagger.rs`, `default_dtype`) |
+| rewrite (Qwen3-1.7B) | **f32** | f32 | MLX runs the 4-bit base in bf16 and promotes the whole network to f32 once the LoRA is mounted, so f32 is the regime of the shipped variant and, for the bare base, removes the bf16 rounding noise instead of copying it. Weights, scales and biases stay packed 4-bit / bf16 on the device |
+
+bf16 activations with quantized weights are used by no engine; the fused ops fall back to the composed code for them (`ops::fusable`).
+
+### 3.3 The neural-accelerator (NAX) kernels
+
+The M5-class GPU (Metal GPU generation 17 or later) has neural accelerators that Metal 4 reaches through tensor operations
+(`MetalPerformancePrimitives`). The fork has kernels for them (`affine_qmv_nax_*`, `affine_qmm_t_nax_*`, the dense `gemm_nax_*`; the structure follows the NAX
+kernels of MLX 0.32.5), used for **4 or more rows** of a quantized product and for the dense f16/bf16 product. They are chosen only where
+`candle_metal_kernels::nax_supported(device)` is true: the architecture name Metal reports says generation 17 or later (`applegpu_g17s`; an unknown name counts as
+old) **and** macOS is 26.2 or later (asked at run time with `objc2::available!`, so the crate builds and runs on older systems and GPUs) **and** the kernels did not fail to build **and**
+they are not switched off. Consequences worth knowing:
+
+* `CANDLE_METAL_DISABLE_NAX=1` switches them off (what every other Mac does: used by the validation CI of 7.1, by the second recording of the manifests, by the
+  second and third modes of the test board in 5); `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes a failure of their source to build at the first use (the process then
+  remembers the failure, runs that product and every later one on the other kernels, and a fused product that only the accelerators cover is answered with separate operations).
+  The gates run in the three modes **on / off / fail**; M1 to M4 were never available, so "off" is a simulation of the kernel choice, not of the hardware.
+* The Metal-4 sources cannot be in the library table compiled for Metal 3.1 / macOS 14, so the AOT build has a **second table** (`xcrun metal -std=metal4.0
+  -mmacosx-version-min=26.2`; a library compiled for 26.0 gives wrong results with Xcode 27.2, 26.2 gives what the run-time compiler gives, bit for bit). Only an NAX
+  GPU on 26.2+ looks into it; with an Xcode before 26 the NAX libraries are compiled at their first use (183 ms against 37 ms for the first 4-row product, measured).
+  Default AOT build of the fork: 51 libraries (37 of Metal 3.1, 14 of Metal 4), about 20 MB; the 7 affine formats of the shipped packs that Chime's list asks for are 1.56 MB of that kind. `CANDLE_METAL_AOT_NAX=off`,
+  `CANDLE_METAL_AOT_AFFINE_NAX`, `CANDLE_METAL_AOT_SOURCES` restrict it (section 8).
+* **f32 and bf16 activations**: with f32 the accelerators cut both operands at 10 bits of mantissa (TF32: results 0.9993 times the exact ones on average, 7.5e-4 of
+  their size away), so those products take them only with TF32 allowed (3.4); with bf16 the host never chooses NAX kernels (the decoded weights would be rounded to 8 bits).
+* NAX kernels are an *optimization with the same numbers within the tolerances*, not a different model: the gates (section 5) run on, off and fail and must agree, with the known near ties of 5.3.
+* A near tie of the Pinyin beam search moved between kernel choices in the beginning (a query of the 4 suites, 0.825 against 0.792), which is why the residual add is not fused on non-NAX GPUs (3.5).
+* Known hazard: under the Metal validation layers the NAX kernels with a fused norm and the 33-48 row simdgroup-matrix products are unstable (7.1).
+
+### 3.4 TF32
+
+Off in every engine, by decision (`tests/tf32_off.rs`). `CANDLE_METAL_ALLOW_TF32=1` (or `set_allow_tf32`) lets f32 activations run on the accelerators at TF32 precision, where
+MLX's `MLX_ENABLE_TF32` is on by default; this matters for the two f32 engines (rewrite, tagger) on an M5, where it may close part of the gap of 6.2. Turning it on
+changes numbers; the data is the `candle-tf32` variant of the final benchmark session. It is a maintainer decision (9.4, decision c).
+
+### 3.5 Fusion policies (`ops::FusionPolicy`)
+
+Every fused op is a function with the signature of the composed kit code it replaces and **falls back to it** (CPU, dense weights, bf16, shapes no kernel covers, an active LoRA
+on a fused projection), so correctness never depends on a kernel; `ops::fused_calls()` counts the fused kernels per thread so that the tests can assert a fusion happened.
+
+* **More than one row** (beam steps, prefill, tower windows): `rms_norm_linear` (input norm + QKV), `rms_norm_gate_up_swiglu`, `linear_residual` (+ residual add), `linear_gelu` (tower),
+  used inside measured row ranges (`FusedRows::MEASURED`: norm+QKV 4 to 16 rows, gate/up from 2, residual from 2, GELU from 4; one row is *not* fused: 2 to 6 % behind). `CHIME_CANDLE_FUSION`
+  (`0`/`off`/`none`, or a list of `norm_linear`, `gate_up`, `residual`) and `CHIME_CANDLE_FUSION_ROWS` override them for A/B runs.
+* **The residual rule.** The residual add of more than one row is fused only on a GPU **with** the neural accelerators (`ops::residual_fusion_allowed`); on every other GPU it stays a separate dispatch.
+  Reason: the fused epilogue rounds the sum once where MLX rounds the product to f16 and then the sum, and the beam search of the Pinyin model is sensitive enough to take another path at a near tie
+  (the `dev_suite` query `nashiyiduannanwangdehuiyi`, candidates 0.4 to 0.8 below MLX's with the residual fused next to the fused gate/up on the simdgroup-matrix kernels). The accelerators are not free
+  of such ties (a fresh query `mingtianhaiyaojinhuo`: gate/up and norm+QKV each move one candidate by about 0.47, 89 % of a tolerance of 0.528), which is why the margin on queries outside the 4 suites is
+  put at about 11 %. A set `CHIME_CANDLE_FUSION` decides on every GPU. No kernel is wrong: a fused epilogue that rounds like MLX would remove the restriction (a request in the fork's backlog, 9.2).
+* **One row** (the decode step of a single sequence, voice decoders): the matrix-vector kernel `affine_qmv_few` takes the RMS norm, the gated SiLU, the bias and the residual inside the product (6 dispatches per
+  layer instead of 12; 5 with the one-dispatch attention). The choice is **per model** (`crates/voice/src/candle/one_row.rs`, keyed by the decoder's hidden size), and the rule is "the parity gates decide":
+  a product is in a model's default set only if (1) taking it out of the set costs at least 3 % per token (locked interleaved A/B) and (2) the set leaves every transcript of the 42-transcript replay as the
+  composed code leaves it, with the accelerators, without and with their kernels failing.
+
+| decoder | fused by default | evidence (indicative: M5 Max, AC, lock, idle-GPU round trip 250 to 280 us so the strict gate was not passed) |
+|---|---|---|
+| hidden 1024 (voice 0.6B) | norm+QKV, gate/up, residual adds, the attention of the step | each costs when taken out: 4.2 %, 13.8 %, 7.2 %, 5.1 %; the set takes the step from 1.59 to 1.22 ms (-23 %); head 0.4 % (not in); replay 42/42 in all three modes |
+| hidden 2048 (voice Pro, with or without the acoustic adapter) | gate/up only | alone -4.0 to -4.4 % per token; the attention adds only 2.0 to 3.1 % on top (not shown to cross the line); `CHIME_CANDLE_ONE_ROW=all` would give -16.8 % but moves `zh_tech_01` of Pro+LoRA (3 of 42 transcripts: "4D简化" for "4D算量化", a near tie) |
+| any other size | none | not measured |
+
+  The key is the hidden size alone **on purpose** (a key with bit widths would silently switch a shipped pack off when its widths change); the price is that a retrained or requantized pack of the same hidden size
+  inherits the entry untested, so such a pack must be **replayed before it ships** (`crates/candle/README.md`, "Shipping a new pack", with the full recipe; a test pins that the real configs of the shipped packs select their entries).
+  `CHIME_CANDLE_ONE_ROW` replaces the table as a whole (`0|none`, `1|all`, `nax`, or a list of `norm_linear,gate_up,residual,head,attention`). The rewrite decoder has its own composed layer and takes
+  the one-dispatch attention (`CHIME_CANDLE_FUSED_DECODE_ATTN`, `auto`: the rewrite decoder on every GPU, the 0.6B voice decoder on NAX GPUs only, never from 1,024 keys or for bf16 / a beam step / a prefill) -8 to -9 % per token (indicative).
+* **The waiver (decision e).** Both table entries say `residual_everywhere: true`: the residual add of ONE row is fused on **every** GPU although that of more rows is not. The only evidence is the M5 replay of the three packs with
+  `CANDLE_METAL_DISABLE_NAX=1` and `NAX_FAIL_BUILD=1`, which changes the kernels of the products of more rows and not the one-row kernel; the argument is that the one-row kernel (`affine_qmv_few`) is selected by the planner before any branch
+  for the accelerators or the GPU generation. Nothing was run on an M1 to M4. `CHIME_CANDLE_ONE_ROW=nax` restores the conservative behaviour at 7 to 9 % of the 0.6B step on those GPUs.
+
+### 3.6 The CPU attention route
+
+On the CPU, `attn::sdpa` runs the fork's tiled CPU attention kernel (`candle_nn::ops::sdpa`, tiled from 64 queries and spread over the rayon pool) at every size on Apple silicon and on aarch64 Linux, where it beat the composed
+matrix-product route by 1.3 to 8.9 times at the shapes of the engines (indicative, `cpu_bench attn-large`); on any other CPU (x86_64: `Matmul::Unmeasured`) it takes the composed route from 256 queries, as a precaution. `CHIME_CANDLE_CPU_ATTENTION=fused|composed` forces a route for A/B;
+`cargo run --release -p chime-candle --example cpu_bench -- attn-large` is the timing gate (exit 1 when the kit's route is more than 15 % slower than the better one; PASS at 0.97 to 1.01 at `9ab8643`, with the caveat that it compares the route with itself on Apple and aarch64, 9.2).
+
+### 3.7 The allocator
+
+The fork replaces candle's Metal allocator with a bounded, recycling one (small blocks from MTLHeaps, a residency set committed once per submission, buffers recycled instead of freed at every sync; `CANDLE_METAL_POISON=nan` fills every block handed out
+with unspecified contents with 0xFF bytes, NaN in every float type, to catch reads of unwritten memory). The cache is bounded by 1/8 of the recommended working set unless `CANDLE_METAL_CACHE_LIMIT_MB` says otherwise. The **voice engine caps its idle cache at 1 GiB** when it loads
+(`device::cap_gpu_cache`, `CHIME_CANDLE_VOICE_CACHE_CAP_MB`, `0` = none): the audio tower's convolutions run on the whole utterance (about 35 MB per second of audio, a 60 s clip peaks near 2 GB), and without a cap a long dictation leaves its peak
+behind for the life of the process (2.0 GB footprint after a 60 s clip). Cost of the cap, end to end `transcribe`, indicative: +4 % at p10 for a 22 s window, nothing for 5 s (`asr.rs`). Memory numbers of the engines: 6.4.
+
+### 3.8 The lookahead decode loop
+
+A greedy decode on a GPU runs **one step ahead** of the host (voice and rewrite decoders; Pinyin beam steps use a single readback per call instead). The token of step *t* is the device `argmax` (`argmax_row`, lowest index wins ties like MLX), stays in
+shared memory, and the embedding of step *t+1* reads it there, so step *t+1* is encoded and committed before the host has seen token *t*; the host reads each token one step late (`PendingVec` of the fork, whose documentation is the contract) and handles it (end of sequence, repetition
+guard, cancellation, callback) while the device runs the next step. Promises (`crates/candle/README.md`, tests in `voice/candle/decoder.rs`, `rewrite/candle/ahead.rs`): (1) **the same ids, bit for bit, as the sequential loop** (`CHIME_CANDLE_VOICE_PIPELINE=0`,
+`CHIME_CANDLE_REWRITE_AHEAD=0`, and always on the CPU); (2) **the extra step is harmless**: when a decode ends (end of sequence, budget, repetition loop, cancel) one step is in flight and nobody reads it; it wrote its K/V into the arena slot the host gave it, the host does not advance the arena length, so
+that slot is garbage beyond the end that the next use overwrites and no attention reads (the tests run the arena filled with NaN beyond what was written); a decision that depends on the value of token *t* (a stop, a guard, a forced token) is taken one step late and the step committed meanwhile is discarded; (3) **cancellation** is polled once per token and returns after the step in flight (about 1 ms for the 0.6B, 4 to 13 ms for Pro).
+
+### 3.9 The engine load path
+
+`loader::load_raw_tensors*` reads a validated safetensors file straight into the memory of its tensors with positioned reads on up to 8 threads (`CHIME_CANDLE_LOAD_THREADS`): no host copy; on Metal the tensor *is* the shared buffer that was read into (`HostTensor`, `Allocator::alloc_for_host_write` of the fork). The q/k/v and gate/up
+projections are read into the rows of one tensor each (the fusion `Linear::concat_outputs` would build by copying), and the bounds that the fused-norm safety check needs (`ops::norm_product_is_safe`) are computed from the bytes on the way in (instead of 6 read-backs per layer). The file is **not memory-mapped**: tensors are at arbitrary offsets
+(none page- or 16-byte-aligned; in three packs not even 4-byte-aligned, which the packed u32 weights need), a file truncated under a mapping is a SIGBUS where `pread` gives an `Err`, and the first GPU touch of a mapped buffer was slower (87 against 38 ms for the 508 MB of the 0.6B pack, indicative). **Validation of hostile files stays**: the header is checked completely and with checked arithmetic against the file length before anything is
+allocated (819,977 mutations and 401 crafted files compared with the `safetensors` crate in the review: zero panics), every shard of a sharded model has its header names checked, the fusion planner walks the layer indices the *file* has (a `num_hidden_layers` of 5e7, 1e9 or `usize::MAX` is the error of the first missing layer in 10 to 600 MB and 0.01 to 0.5 s in all five engines), and the tests of that contract run the load in a child process that `chime_candle::hostile` kills past a memory cap or time limit.
+One residual hazard of that contract (review of the last commit, low): the voice engine prebuilds its KV arena on a thread from the *unvalidated* configuration before the weights are checked; the footprint grows about 4 MiB per counted layer (250 layers: 1.7 GB, 500: 2.8 GB; capped at 16 GiB) until the first error (9.1). Engine load times and their phases: 4.4 and `CHIME_CANDLE_LOAD_PROFILE=1`.
