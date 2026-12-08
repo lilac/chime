@@ -281,3 +281,201 @@ fn a_cpu_load_does_not_ask() {
     assert_eq!(tf32::requested_here(Engine::Rewrite), before);
     drop(lm);
 }
+
+/// Set for the child of `tf32_against_f32_on_the_real_packs`: the directory it writes to.
+const DUMP: &str = "CHIME_REWRITE_TF32_DUMP";
+
+/// The child of the report: loads the two real packs (with and without the rewrite `LoRA`) on the
+/// default device and, for every dumped prompt, writes the logits of the prefill and the greedy
+/// decode (token and margin between the two largest logits of every step, 160 steps at most). The
+/// environment of the process (`CANDLE_METAL_ALLOW_TF32`) says which precision it ran at.
+#[test]
+fn child_dumps_the_first_logits_and_the_greedy_rewrites() {
+    let Some(dir) = hostile::child_value(DUMP) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let golden = super::voice_golden_dir().unwrap();
+    for variant in ["lora", "nolora"] {
+        let pack = super::model_pack(&golden, &format!("rewrite-run-{variant}")).unwrap();
+        let cfg: crate::Qwen3Config =
+            serde_json::from_slice(&std::fs::read(pack.join("config.json")).unwrap()).unwrap();
+        let lm = CandleChatLm::load_on(&pack, &cfg, &device::default_device()).unwrap();
+        let tokenizer = crate::RewriteTokenizer::load_dir(&pack, &cfg).unwrap();
+        for case in super::golden::golden_cases(&golden, variant) {
+            let mut kv = lm.new_kv();
+            let mut logits = lm.forward_tokens(&case.prompt_ids, &mut kv).unwrap();
+            let first: Vec<u8> = sample::host_logits(&logits)
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            std::fs::write(dir.join(format!("{variant}.{}.first", case.name)), first).unwrap();
+            let mut lines = Vec::new();
+            let mut rng = 0u64;
+            for step in 0..160 {
+                let row = sample::host_logits(&logits).unwrap();
+                let (mut best, mut second) = (f32::MIN, f32::MIN);
+                for &v in &row {
+                    if v > best {
+                        second = best;
+                        best = v;
+                    } else if v > second {
+                        second = v;
+                    }
+                }
+                let token = lm
+                    .sample_next(&logits, &crate::SamplingConfig::greedy(), &mut rng)
+                    .unwrap();
+                lines.push(format!("{step} {token} {}", best - second));
+                if tokenizer.is_eos(token) {
+                    break;
+                }
+                logits = lm
+                    .forward_tokens(&[i32::try_from(token).unwrap()], &mut kv)
+                    .unwrap();
+            }
+            std::fs::write(
+                dir.join(format!("{variant}.{}.greedy", case.name)),
+                lines.join("\n"),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// The numerics of TF32 against `f32` for the rewrite model on the real packs (the report of the
+/// decision to turn TF32 on for it): two child processes, `CANDLE_METAL_ALLOW_TF32=0` and `=1`,
+/// run the dumped prompts of both variants; the logits of the prefill are compared (rms and largest
+/// difference as a fraction of the rms and of the largest `f32` logit, the slope of the TF32 values
+/// on the `f32` ones: 1 is no bias) and so are the greedy decodes (the first step at which the two
+/// differ, with the margin between the two largest logits of each run there, and the near ties of
+/// the `f32` decode: the steps whose margin is below 0.1, which are where a different rounding
+/// could turn the choice). Needs the fixtures and a GPU with the neural accelerators (without them
+/// the two runs are the same bits). Prints; it asserts only that the children ran and that the
+/// decoded tokens of every prompt are the same:
+///
+/// ```text
+/// CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-rewrite --no-default-features --features candle \
+///   --lib candle::tests::tf32_policy::tf32_against_f32_on_the_real_packs -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "measurement: prints the numerics of TF32 against f32 on the real packs"]
+fn tf32_against_f32_on_the_real_packs() {
+    let Some(golden) = super::voice_golden_dir() else {
+        return;
+    };
+    for variant in ["lora", "nolora"] {
+        if super::model_pack(&golden, &format!("rewrite-run-{variant}")).is_none() {
+            return;
+        }
+    }
+    let run = |tf32: &str| -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("chime-rewrite-tf32-{}-{tf32}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = hostile::run_test_env(
+            "candle::tests::tf32_policy::child_dumps_the_first_logits_and_the_greedy_rewrites",
+            &[
+                (DUMP, Some(dir.to_str().unwrap())),
+                (tf32::ENV, Some(tf32)),
+                ("CANDLE_METAL_DISABLE_NAX", None),
+                ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+            ],
+            Limits {
+                rss_mib: 6 * 1024,
+                time: Duration::from_mins(15),
+            },
+        );
+        assert!(run.passed(), "{run}");
+        dir
+    };
+    let (exact_dir, tf32_dir) = (run("0"), run("1"));
+    let read = |dir: &std::path::Path, name: &str| -> Vec<f32> {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let greedy = |dir: &std::path::Path, name: &str| -> Vec<(u32, f32)> {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let mut w = l.split_whitespace().skip(1);
+                (
+                    w.next().unwrap().parse().unwrap(),
+                    w.next().unwrap().parse().unwrap(),
+                )
+            })
+            .collect()
+    };
+    eprintln!(
+        "{:<28}{:>8}{:>14}{:>10}{:>10}{:>10}{:>10}  greedy (steps; near ties below 0.1 of the f32 \
+         run)",
+        "prefill logits", "values", "rms diff/rms", "max/rms", "max/max", "max abs", "slope"
+    );
+    let mut different_tokens = Vec::new();
+    for variant in ["lora", "nolora"] {
+        for case in super::golden::golden_cases(&golden, variant) {
+            let key = format!("{variant}.{}", case.name);
+            let (a, b) = (
+                read(&exact_dir, &format!("{key}.first")),
+                read(&tf32_dir, &format!("{key}.first")),
+            );
+            let (mut sq_diff, mut sq, mut dot, mut max_diff, mut max) =
+                (0f64, 0f64, 0f64, 0f64, 0f64);
+            for (x, y) in a.iter().zip(&b) {
+                let (x, y) = (f64::from(*x), f64::from(*y));
+                sq_diff += (x - y).powi(2);
+                sq += x * x;
+                dot += x * y;
+                max_diff = max_diff.max((x - y).abs());
+                max = max.max(x.abs());
+            }
+            let n = a.len() as f64;
+            let rms = (sq / n).sqrt();
+            let (ga, gb) = (
+                greedy(&exact_dir, &format!("{key}.greedy")),
+                greedy(&tf32_dir, &format!("{key}.greedy")),
+            );
+            let first_difference = ga.iter().zip(&gb).position(|(x, y)| x.0 != y.0);
+            let near_ties = ga.iter().filter(|(_, margin)| *margin < 0.1).count();
+            let smallest = ga.iter().fold(f32::MAX, |m, (_, margin)| m.min(*margin));
+            eprintln!(
+                "{key:<28}{:>8}{:>14.2e}{:>10.2e}{:>10.2e}{:>10.4}{:>10.5}  {} steps, {} near \
+                 ties (smallest margin {smallest:.3}), {}",
+                a.len(),
+                (sq_diff / n).sqrt() / rms,
+                max_diff / rms,
+                max_diff / max,
+                max_diff,
+                dot / sq,
+                ga.len(),
+                near_ties,
+                first_difference.map_or_else(
+                    || "tokens equal".to_string(),
+                    |s| format!(
+                        "FIRST DIFFERENCE at step {s}: f32 {} (margin {:.4}), TF32 {} (margin \
+                         {:.4})",
+                        ga[s].0, ga[s].1, gb[s].0, gb[s].1
+                    )
+                )
+            );
+            if first_difference.is_some() || ga.len() != gb.len() {
+                different_tokens.push(key);
+            }
+        }
+    }
+    for dir in [&exact_dir, &tf32_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(
+        different_tokens.is_empty(),
+        "the greedy tokens of TF32 and of f32 differ for {different_tokens:?}"
+    );
+}

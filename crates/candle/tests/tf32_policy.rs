@@ -57,7 +57,7 @@ use chime_candle::{
     ops::has_accelerators,
     tf32::{self, Engine},
 };
-use common::{decode_4bit, exact_product, host, relative_error};
+use common::{decode_4bit, exact_product, host, relative_error, slope};
 
 /// Set for the child: what it pretends to be (`rewrite`, `tagger`, `pinyin`, `voice`,
 /// `rewrite-bf16`, `rewrite-cpu`).
@@ -174,10 +174,10 @@ impl Products {
         }
     }
 
-    /// Runs every case: `(hash of the result, error against the exact product when it is an `f32`
-    /// quantized one)`; `None` for a product that the device cannot run (half precision on the
-    /// CPU).
-    fn run(&self) -> Vec<Option<(u64, Option<f64>)>> {
+    /// Runs every case: `(hash of the result, error and slope against the exact product when it is
+    /// an `f32` quantized one)`; `None` for a product that the device cannot run (half precision on
+    /// the CPU).
+    fn run(&self) -> Vec<Option<Measured>> {
         CASES
             .iter()
             .zip(&self.inputs)
@@ -196,12 +196,12 @@ impl Products {
                     x.matmul(&w.t().unwrap()).ok()?
                 };
                 let values = host(&out);
-                let error = (c.quantized && c.dtype == DType::F32).then(|| {
+                let exact = (c.quantized && c.dtype == DType::F32).then(|| {
                     let (_, decoded) = &self.quantized["bf16"];
                     let want = exact_product(&host(x), decoded, (c.rows, N, K));
-                    relative_error(&values, &want)
+                    (relative_error(&values, &want), slope(&values, &want))
                 });
-                Some((hash(&values), error))
+                Some((hash(&values), exact.map(|e| e.0), exact.map(|e| e.1)))
             })
             .collect()
     }
@@ -248,15 +248,11 @@ fn child_asks_the_policy_and_runs_the_products() {
         tf32::may_apply(&device)
     );
     for ((c, b), a) in CASES.iter().zip(&before).zip(&after) {
-        let fmt = |r: &Option<(u64, Option<f64>)>| {
+        let fmt = |r: &Option<Measured>| {
+            let number = |v: Option<f64>| v.map_or_else(|| "-".into(), |v| format!("{v:e}"));
             r.map_or_else(
                 || "-".to_string(),
-                |(h, e)| {
-                    format!(
-                        "{h:016x}/{}",
-                        e.map_or_else(|| "-".into(), |e| format!("{e:e}"))
-                    )
-                },
+                |(h, e, s)| format!("{h:016x}/{}/{}", number(e), number(s)),
             )
         };
         println!("TF32PRODUCT {} before={} after={}", c.name, fmt(b), fmt(a));
@@ -267,9 +263,13 @@ fn candle_name(device: &Device) -> &'static str {
     chime_candle::device::name(device)
 }
 
-/// What one run of a product gave: the hash of the result and, for an `f32` quantized product, its
-/// error against the exact one.
-type Run = (Option<u64>, Option<f64>);
+/// What a product gave: the hash of the result and, for an `f32` quantized product, its error and
+/// its slope against the exact one.
+type Measured = (u64, Option<f64>, Option<f64>);
+
+/// The same as read back from the report of a child (`None`: the run did not happen, or the
+/// device cannot run the product).
+type Run = (Option<u64>, Option<f64>, Option<f64>);
 
 /// What a child reported.
 #[derive(Debug)]
@@ -290,7 +290,7 @@ impl Report {
     fn changed(&self) -> Vec<&str> {
         self.products
             .iter()
-            .filter(|(_, ((hb, _), (ha, _)))| hb.is_some() && ha.is_some() && hb != ha)
+            .filter(|(_, ((hb, _, _), (ha, _, _)))| hb.is_some() && ha.is_some() && hb != ha)
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -308,6 +308,14 @@ impl Report {
             .0
             .1
             .unwrap_or_else(|| panic!("{name}: no error measured: {self:?}"))
+    }
+
+    /// The slope of the product `name` on the exact one after the request.
+    fn slope_after(&self, name: &str) -> f64 {
+        self.products[name]
+            .1
+            .2
+            .unwrap_or_else(|| panic!("{name}: no slope measured: {self:?}"))
     }
 }
 
@@ -377,15 +385,20 @@ fn run_child(kind: &str, env: Env, ask_first: bool) -> Report {
             .to_string()
     };
     let flag = |key: &str| field(key) == "true";
-    let parse = |s: &str| -> (Option<u64>, Option<f64>) {
+    let parse = |s: &str| -> Run {
         if s == "-" {
-            return (None, None);
+            return (None, None, None);
         }
-        let (h, e) = s.split_once('/').unwrap();
-        (
-            Some(u64::from_str_radix(h, 16).unwrap()),
-            (e != "-").then(|| e.parse().unwrap()),
-        )
+        let mut fields = s.split('/');
+        let hash = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let mut number = || {
+            fields
+                .next()
+                .filter(|v| *v != "-")
+                .map(|v| v.parse().unwrap())
+        };
+        let (error, slope) = (number(), number());
+        (Some(hash), error, slope)
     };
     let products = text
         .lines()
@@ -452,6 +465,13 @@ fn an_f32_engine_on_the_accelerators_turns_tf32_on_and_nothing_else_changes() {
             assert!(r.error_before(name) <= F32_ERROR, "{kind} {name}: {r:?}");
             assert!(r.error_after(name) >= TF32_ERROR, "{kind} {name}: {r:?}");
             assert!(r.error_after(name) <= 5e-2, "{kind} {name}: {r:?}");
+            // the results of TF32 are no larger than the exact ones, and 0.9993 of them on
+            // average (the cut-off of the operands is a rounding toward zero): no bias beyond that
+            let slope = r.slope_after(name);
+            assert!(
+                (0.995..=1.001).contains(&slope),
+                "{kind} {name}: slope {slope}: {r:?}"
+            );
         }
     }
 }
