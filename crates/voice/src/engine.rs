@@ -117,8 +117,20 @@ impl<B: VoiceBackend> AsrEngine<B> {
                 st_path.display()
             )));
         }
-        let tokenizer = Qwen3Tokenizer::from_dir(dir)?;
-        let (dev, info) = B::Asr::load(dir, &cfg)?;
+        // The tokenizer and the device do not depend on each other: the tokenizer (15 to 27 ms
+        // built alone) is built on a thread of its own while the backend loads the weights, which a
+        // backend that reads them eagerly takes as long over. An error of the tokenizer is the one
+        // that is reported when both fail, as when it was built first.
+        let (tokenizer, loaded) = std::thread::scope(|scope| {
+            let tokenizer = scope.spawn(|| Qwen3Tokenizer::from_dir(dir));
+            let loaded = B::Asr::load(dir, &cfg);
+            (tokenizer.join(), loaded)
+        });
+        let tokenizer = match tokenizer {
+            Ok(tokenizer) => tokenizer?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        let (dev, info) = loaded?;
         let model_version = crate::model_config::resolve_model_version(dir, &info.lora_names);
         Ok(Self {
             cfg,
@@ -584,9 +596,8 @@ mod tests {
         dir
     }
 
-    /// When the tokenizer and the device both fail, the error of the tokenizer is the one that
-    /// comes back: the tokenizer is built first, and a load that builds the two side by side (the
-    /// load work of the candle backend did, see the history of this file) must keep that.
+    /// The tokenizer and the device are built side by side, and when both fail the error of the
+    /// tokenizer is the one that comes back, as when the tokenizer was built first.
     #[test]
     fn load_reports_the_error_of_the_tokenizer_when_the_tokenizer_and_the_device_both_fail() {
         let dir = pack_dir(false);

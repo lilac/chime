@@ -318,12 +318,23 @@ impl<B: VoiceBackend> EditTagger<B> {
         let cfg_bytes = fs::read(dir.join("config.json"))?;
         let cfg: EditTaggerConfig = serde_json::from_slice(&cfg_bytes)
             .map_err(|e| VoiceError::Mlx(format!("edit_tagger config.json parse failed: {e}")))?;
-        let bpe = ByteLevelBpe::from_dir(dir)?;
+        // The tokenizer and the network do not depend on each other: the tokenizer is built on a
+        // thread of its own while the backend loads the weights. An error of the tokenizer is
+        // the one that is reported when both fail, as when it was built first.
+        let (bpe, net) = std::thread::scope(|scope| {
+            let bpe = scope.spawn(|| ByteLevelBpe::from_dir(dir));
+            let net = B::Tagger::load(dir, &cfg);
+            (bpe.join(), net)
+        });
+        let bpe = match bpe {
+            Ok(bpe) => bpe?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         let bos_id = bpe
             .raw_token_id("<|endoftext|>")
             .or_else(|| bpe.raw_token_id("<|im_start|>"))
             .unwrap_or(151_643);
-        let net = B::Tagger::load(dir, &cfg)?;
+        let net = net?;
         let tagger = Self {
             cfg,
             bpe,
@@ -1632,9 +1643,8 @@ mod tests {
         dir
     }
 
-    /// A tokenizer that does not load is an error of the load whatever the network does (the mock
-    /// network loads): the tokenizer is built first, and a load that builds it beside the network
-    /// must keep that.
+    /// The tokenizer is built beside the network, and a tokenizer that does not load is an error
+    /// of the load whatever the network does (the mock network loads).
     #[test]
     fn load_reports_the_error_of_the_tokenizer_even_when_the_network_loads() {
         let dir = tagger_dir(false);
@@ -1653,5 +1663,71 @@ mod tests {
             .unwrap_or_else(|_| std::process::abort());
         assert_eq!(tagger.bos_id, 151_643);
         assert!(tagger.edit_draft("你好。", &[], false).is_ok());
+    }
+
+    /// A backend whose edit-tagging network cannot load: the network of the mock backend always
+    /// loads (its device never does), so the order of the two errors needs this one.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct NetworkThatCannotLoad;
+
+    impl chime_nn::Backend for NetworkThatCannotLoad {
+        const KIND: chime_nn::BackendKind = chime_nn::BackendKind::Reference;
+
+        fn configure(_model_dir: &Path) {}
+
+        fn set_cache_limit(_bytes: usize) {}
+
+        fn clear_cache() {}
+
+        fn set_compute_device(_device: chime_nn::ComputeDevice) -> Result<(), chime_nn::NnError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NetworkOfNothing;
+
+    impl TaggerNet for NetworkOfNothing {
+        fn load(_dir: &Path, _cfg: &EditTaggerConfig) -> Result<Self, VoiceError> {
+            Err(VoiceError::InvalidPack("mock network cannot load".into()))
+        }
+
+        fn tag(
+            &self,
+            _ids: &[u32],
+            _atom_pos: &[usize],
+            _ent_pos: &[usize],
+        ) -> Result<crate::backend::TagHeads, VoiceError> {
+            Err(VoiceError::InvalidPack("mock network cannot tag".into()))
+        }
+    }
+
+    impl VoiceBackend for NetworkThatCannotLoad {
+        type Asr = crate::testing::MockDevice;
+        type Tagger = NetworkOfNothing;
+    }
+
+    /// When the tokenizer and the network both fail, the error of the tokenizer is the one that
+    /// comes back, whichever of the two the loader builds first or finishes first.
+    #[test]
+    fn load_reports_the_error_of_the_tokenizer_when_the_tokenizer_and_the_network_both_fail() {
+        let dir = tagger_dir(false);
+        let err = EditTagger::<NetworkThatCannotLoad>::load_from_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(err.to_string().contains("vocab.json"), "{err:?}");
+    }
+
+    /// With a tokenizer that loads, the error of the network is the one that comes back.
+    #[test]
+    fn load_reports_the_error_of_the_network_when_only_the_network_fails() {
+        let dir = tagger_dir(true);
+        let err = EditTagger::<NetworkThatCannotLoad>::load_from_dir(dir.path())
+            .err()
+            .unwrap_or_else(|| std::process::abort());
+        assert!(
+            matches!(&err, VoiceError::InvalidPack(m) if m == "mock network cannot load"),
+            "{err:?}"
+        );
     }
 }
