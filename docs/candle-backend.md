@@ -42,7 +42,7 @@ tensor toolbox of the candle engines. *fork*: the modified candle that the kit n
 M5-class GPU (Metal 4 tensor operations), see 3.3. *AOT*: Metal libraries compiled when the build runs (section 4). *near tie*:
 a greedy decision or a beam score whose margin is inside the rounding noise of the two backends, so that either answer is
 right (the gates are written around it, 5.3). *oracle*: the Python MLX programs that generate goldens. *replay*: the 42-transcript
-run of the voice worker (5.5).
+run of the voice worker (5.2).
 
 ## 1. What it is and the shape of the repository
 
@@ -140,13 +140,13 @@ kernel that needs `unsafe` would live in `crates/candle/src/ops/` (none does tod
 ### 1.6 What was deliberately NOT changed
 
 The MLX path is the product that ships. Its behaviour is unchanged, and the evidence is behavioural, taken on the final tree
-(command lines in 5.6): the Route-A candidate dumps of the four suites (contextual 60, dev_suite 1258, test_holdout 1010,
+(commands in 5.2): the Route-A candidate dumps of the four suites (contextual 60, dev_suite 1258, test_holdout 1010,
 v27_stress 866 queries = 3194) are byte-identical to the dumps of the pristine engine (`max_abs_score_diff` 0.00000); the
 libchime_ffi static library exports the same 55 symbols; `make -n` of every `.PHONY` target is identical to `main`'s Makefile
 for `BACKEND=mlx` (78 of 78 and 84 of 84 comparisons); the real voice, tagger and rewrite engines produce byte-identical output
 (`ab_voice` on the three packs, `ab_tagger`, `ab_rewrite` with and without LoRA: 6 of 6 identical) and the replays of the real
 engine's dumps have 0 mismatches. The AGENTS.md trio (`cargo +nightly fmt --all`, `cargo clippy --workspace --lib --bins -- -D warnings`,
-`cargo test --workspace --lib`) is green with unchanged MLX test counts.
+`cargo test --workspace --lib`) is green with unchanged MLX test counts (`fmt --check` shows only the five hunks that `main` already has, 2.4).
 
 The MLX files were touched only by moves, delegation and type-parameter plumbing (a rewrite carries an equality test). The
 list below is complete: it names every commit of `git log 878a62e..be47a42` that touches a file the MLX build compiles outside
@@ -228,7 +228,7 @@ tools/ci/fork-config.sh --check                                # is the fork con
   reset and cargo did not rewrite it, a build that does not ask for an engine feature compiles the kit empty (the next cargo run rewrites the lock).
 * Which fork: the manifests of section 4 were recorded against `7733495a` (integ6); the final tree was gated against integ6b
   (`2f96ba47`, documentation and tests only on top of integ6; the product code is the same line for line). Use integ6b. A later fork
-  snapshot means re-recording the manifests (4.3).
+  snapshot means re-recording the manifests (4.2).
 
 ### 2.3 AOT, Xcode and `DEVELOPER_DIR`
 
@@ -379,7 +379,7 @@ they are not switched off. Consequences worth knowing:
 ### 3.4 TF32
 
 Off in every engine, by decision (`tests/tf32_off.rs`). `CANDLE_METAL_ALLOW_TF32=1` (or `set_allow_tf32`) lets f32 activations run on the accelerators at TF32 precision, where
-MLX's `MLX_ENABLE_TF32` is on by default; this matters for the two f32 engines (rewrite, tagger) on an M5, where it may close part of the gap of 6.2. Turning it on
+MLX's `MLX_ENABLE_TF32` is on by default; this matters for the two f32 engines (rewrite, tagger) on an M5, where it may close part of the gap of 6.6. Turning it on
 changes numbers; the data is the `candle-tf32` variant of the final benchmark session. It is a maintainer decision (9.4, decision c).
 
 ### 3.5 Fusion policies (`ops::FusionPolicy`)
@@ -418,14 +418,14 @@ on a fused projection), so correctness never depends on a kernel; `ops::fused_ca
 
 On the CPU, `attn::sdpa` runs the fork's tiled CPU attention kernel (`candle_nn::ops::sdpa`, tiled from 64 queries and spread over the rayon pool) at every size on Apple silicon and on aarch64 Linux, where it beat the composed
 matrix-product route by 1.3 to 8.9 times at the shapes of the engines (indicative, `cpu_bench attn-large`); on any other CPU (x86_64: `Matmul::Unmeasured`) it takes the composed route from 256 queries, as a precaution. `CHIME_CANDLE_CPU_ATTENTION=fused|composed` forces a route for A/B;
-`cargo run --release -p chime-candle --example cpu_bench -- attn-large` is the timing gate (exit 1 when the kit's route is more than 15 % slower than the better one; PASS at 0.97 to 1.01 at `9ab8643`, with the caveat that it compares the route with itself on Apple and aarch64, 9.2).
+`cargo run --release -p chime-candle --example cpu_bench -- attn-large` is the timing gate (exit 1 when the kit's route is more than 15 % slower than the better one; PASS at 0.97 to 1.01 at `9ab8643`, with the caveat that it compares the route with itself on Apple and aarch64, 9.3).
 
 ### 3.7 The allocator
 
 The fork replaces candle's Metal allocator with a bounded, recycling one (small blocks from MTLHeaps, a residency set committed once per submission, buffers recycled instead of freed at every sync; `CANDLE_METAL_POISON=nan` fills every block handed out
 with unspecified contents with 0xFF bytes, NaN in every float type, to catch reads of unwritten memory). The cache is bounded by 1/8 of the recommended working set unless `CANDLE_METAL_CACHE_LIMIT_MB` says otherwise. The **voice engine caps its idle cache at 1 GiB** when it loads
 (`device::cap_gpu_cache`, `CHIME_CANDLE_VOICE_CACHE_CAP_MB`, `0` = none): the audio tower's convolutions run on the whole utterance (about 35 MB per second of audio, a 60 s clip peaks near 2 GB), and without a cap a long dictation leaves its peak
-behind for the life of the process (2.0 GB footprint after a 60 s clip). Cost of the cap, end to end `transcribe`, indicative: +4 % at p10 for a 22 s window, nothing for 5 s (`asr.rs`). Memory numbers of the engines: 6.4.
+behind for the life of the process (2.0 GB footprint after a 60 s clip). Cost of the cap, end to end `transcribe`, indicative: +4 % at p10 for a 22 s window, nothing for 5 s (`asr.rs`). Memory numbers of the engines: 6.7.
 
 ### 3.8 The lookahead decode loop
 
@@ -441,9 +441,11 @@ that slot is garbage beyond the end that the next use overwrites and no attentio
 projections are read into the rows of one tensor each (the fusion `Linear::concat_outputs` would build by copying), and the bounds that the fused-norm safety check needs (`ops::norm_product_is_safe`) are computed from the bytes on the way in (instead of 6 read-backs per layer). The file is **not memory-mapped**: tensors are at arbitrary offsets
 (none page- or 16-byte-aligned; in three packs not even 4-byte-aligned, which the packed u32 weights need), a file truncated under a mapping is a SIGBUS where `pread` gives an `Err`, and the first GPU touch of a mapped buffer was slower (87 against 38 ms for the 508 MB of the 0.6B pack, indicative). **Validation of hostile files stays**: the header is checked completely and with checked arithmetic against the file length before anything is
 allocated (819,977 mutations and 401 crafted files compared with the `safetensors` crate in the review: zero panics), every shard of a sharded model has its header names checked, the fusion planner walks the layer indices the *file* has (a `num_hidden_layers` of 5e7, 1e9 or `usize::MAX` is the error of the first missing layer in 10 to 600 MB and 0.01 to 0.5 s in all five engines), and the tests of that contract run the load in a child process that `chime_candle::hostile` kills past a memory cap or time limit.
-One residual hazard of that contract (review of the last commit, low): the voice engine prebuilds its KV arena on a thread from the *unvalidated* configuration before the weights are checked; the footprint grows about 4 MiB per counted layer (250 layers: 1.7 GB, 500: 2.8 GB; capped at 16 GiB) until the first error (9.1). Engine load times and their phases: 4.4 and `CHIME_CANDLE_LOAD_PROFILE=1`.
+One residual hazard of that contract (review of the last commit, low): the voice engine prebuilds its KV arena on a thread from the *unvalidated* configuration before the weights are checked; the footprint grows about 4 MiB per counted layer (250 layers: 1.7 GB, 500: 2.8 GB; capped at 16 GiB) until the first error (9.1). Engine load times: 4.3; their phases: `CHIME_CANDLE_LOAD_PROFILE=1` (7.2).
 
 ## 4. Cold start and warm-up
+
+### 4.0 The layers
 
 Metal compiles a kernel twice: source to AIR (a library, seconds) and AIR to GPU code (a pipeline, 5 to 150 ms). 94 % of the original cold start of the candle engines was the first step (the Metal compiler front end: `reduce.metal` 3.1 to 3.6 s,
 `mlx_gemm` 2.8 to 3.2 s, `sdpa` 1.7 to 2.0 s). Three layers remove it, a fourth is off by default (all details and numbers: `crates/candle/warmup/README.md`):
@@ -662,7 +664,7 @@ The workstreams were numbered O1, O2, O4 to O8 (there was no O3). Numbers are in
 * **O7A, O7B, O7C: the single-sequence decode step.** The fork got an asynchronous readback (`to_vec1_async`, `PendingVec`), a device `argmax`, the few-row matrix-vector kernel with its fused epilogues and a per-query-head fused attention; the kit got one-row fusion policies, the pipelined decode loops (3.8) and the per-model table (3.5). Decode wall per token in the locked A/B (lock load 2.7 to 2.9 for the fork's `decode_step`, 215 cached keys): 0.6B 1,678 / 1,694 us (p10 / p50) composed to 1,238 / 1,240 us with the fused products and the asynchronous readback (-26 %), Pro 2,538 to 2,127 us at p10 (-16 %); in the engine's own loop (A/B in one process, load 10 to 91) the 0.6B went from 2.6 - 2.8 to 1.6 ms. A whole 15 s clip gains only 4 to 9 % because the tower and the prefill dominate. The first review of the few-row kernel found run-to-run wrong values under the Metal validation layers; the fix changed the loop shape (and the bits) and the determinism test was split in two (7.1).
 * **O8, the load path (`chime/o8-load`, `candle/o8`).** The in-place parallel loader, fused rows read into their destination, norm bounds from the bytes, the pipeline archive read in the background: load times of 262 / 591 / 560 / 136 / 161 ms (0.6B, Pro, rewrite, tagger, Pinyin) went to 66 / 79 / 166 / 64 / 74 ms (7 interleaved processes, lock load 13, quiet gate passed). What is left is the first GPU submission of the process (device creation 12 to 13 ms, first blit and wait 35 to 55 ms), the rewrite tokenizer (143 to 155 ms) and the Pinyin reranker's trie. The tokenizer-thread part was reverted in the final tree (1.6).
 
-What limits the rest, in the port's own words: the decode step is a chain of about 150 to 250 dependent small dispatches and one dependent dispatch costs 1.1 to 1.9 us of GPU time plus 1 to 3 us of host encode, so after fusion (341 dispatches per step composed, 12 per layer; with the final table 145 for the 0.6B decoder, 5 per layer, and 257 for the Pro decoder) the step sits at 220 to 350 GB/s on its matrix-vector products against 430 to 540 GB/s for a pure streaming kernel and a DRAM floor of about 0.71 ms (0.6B) / 1.63 ms (Pro) per token; the attention is latency- and ALU-bound; f32 engines pay the lack of TF32; the first dictation after an OS update pays the shader compile (4.4).
+What limits the rest, in the port's own words: the decode step is a chain of about 150 to 250 dependent small dispatches and one dependent dispatch costs 1.1 to 1.9 us of GPU time plus 1 to 3 us of host encode, so after fusion (341 dispatches per step composed, 12 per layer; with the final table 145 for the 0.6B decoder, 5 per layer, and 257 for the Pro decoder) the step sits at 220 to 350 GB/s on its matrix-vector products against 430 to 540 GB/s for a pure streaming kernel and a DRAM floor of about 0.71 ms (0.6B) / 1.63 ms (Pro) per token; the attention is latency- and ALU-bound; f32 engines pay the lack of TF32; the first dictation after an OS update pays the shader compile (4.0).
 
 ## 7. Debugging and validation
 
@@ -707,7 +709,7 @@ All were met during the port and each cost hours; every timing taken during one 
 
 ## 8. Environment variable reference
 
-Every `CHIME_*`, `CANDLE_*` and `MTL_*` variable that the kit, the engines or the fork reads, from the sources of `be47a42` and the fork at `2f96ba47` (grep, not memory). **Kind**: **P** product behaviour (an installed app may see it), **D** developer or A/B switch, **B** read at build time, **T** test, fixture or benchmark only (never set in a product). "Read once" means the first call fixes the value for the process. Boolean-ish values: the fork's reader takes `1`, `true`, `t`, `yes`, `y`; the kit's own switches take the values listed.
+Every `CHIME_*`, `CANDLE_*` and `MTL_*` variable that the kit, the engines or the fork reads, from the sources of `be47a42` and the fork at `2f96ba47` (grep, not memory). **Kind**: **P** product behaviour (an installed app may see it), **D** developer or A/B switch, **B** read at build time, **T** test, fixture or benchmark only (never set in a product). "Read once" means the first call fixes the value for the process. Boolean-ish values: the fork's reader takes `1`, `true`, `t`, `yes`, `y`; the kit's own switches take the values listed. Paths in the last column are relative to the crate (the kit is `crates/candle/`, the engines `crates/{neural,voice,rewrite}/src/candle/`, the fork's crates are `candle-core`, `candle-nn`, `candle-metal-kernels`).
 
 | variable | kind | default | effect | read in |
 |---|---|---|---|---|
