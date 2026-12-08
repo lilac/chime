@@ -54,16 +54,19 @@
 //!
 //! What a load of the 0.6B pack costs, system shader cache warm. This tree, which builds the
 //! tokenizer beside the weights (the tokenizer thread of `engine.rs`, see the README of the kit):
-//! 59.6 ms (56.8 to 63.4) in the first session and 60.7 ms (55.9 to 62.9) in the second, the Pro
-//! pack 63.5 ms (59.6 to 75.2) and 64.0 ms (62.6 to 79.2) (two sessions of 9 fresh processes of
-//! each build, interleaved with the build below, the `load_ms` of the engine's load, M5 Max,
-//! `with-bench-lock` acquired at loads of 3.9 and 4.3, AC power, the quiet gate passed at the start
-//! of both: GPU round trip 155 and 151 us, INDICATIVE; the file of compiled pipelines was the 22 MB
-//! that all the engines of a build fill it with). The build that builds the tokenizer before it
-//! reads the weights (the tree before the thread, `candle/docs`) took 65.3 ms (54.6 to 68.1) and
-//! 64.2 ms (60.2 to 67.2) for the 0.6B pack and 70.1 ms (65.4 to 74.0) and 70.4 ms (67.7 to 73.0)
-//! for the Pro pack in the same sessions: 4 to 7 ms more, where the tokenizer takes 20 to 26 ms
-//! built alone. The loader before the load work took 262 ms (253.9 to 314.2)
+//! 52 to 69 ms for the 0.6B pack and 61 to 77 ms for the Pro pack (the lowest and the highest
+//! median of a session with one driver: seven sessions of 9 to 15 pairs of fresh processes of the
+//! two builds, interleaved, the `load_ms` of the engine's load, M5 Max, `with-bench-lock` acquired
+//! at loads of 3.9 to 7.6, AC power, the quiet gate passed at the start of each: GPU round trip 102
+//! to 272 us, INDICATIVE; the file of compiled pipelines was the 22 MB that all the engines of a
+//! build fill it with). The build that builds the tokenizer before it reads the weights (the tree
+//! before the thread, `candle/docs`) took 52 to 74 ms and 67 to 85 ms in the same sessions: 2.8 ms
+//! more (-0.3 to 5.7 from one session to another) for the 0.6B pack and 6.5 ms (4.5 to 8.9) for the
+//! Pro pack at the median of the pairs, where the tokenizer takes 15 to 27 ms built alone. The 0.6B
+//! pack's 2.8 ms is as large as the noise of one session; `CandleBackend::configure`, the first
+//! call of the load, has started the creation of the GPU on a thread when the tokenizer is built,
+//! so that the sequential build probably has most of the tokenizer overlapped with it already (not
+//! tested). The loader before the load work took 262 ms (253.9 to 314.2)
 //! and 591 ms (519.0 to 624.1) (7 fresh processes of each build, `with-bench-lock` acquired at a
 //! load of 13, quiet gate passed, GPU round trip 92 us, AC power): it copied every tensor twice, on
 //! one thread, ran forward passes at the end and read six tensors back per layer. Loads of the

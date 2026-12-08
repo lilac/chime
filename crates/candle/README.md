@@ -146,28 +146,44 @@ heads of the tagger): they need the first pipelines, so they wait for the file o
 the first command buffer of the process. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a
 load goes, per phase and per thread.
 
-What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, M5 Max on AC power, two
-sessions of 9 interleaved fresh processes of each of the two builds below, both under `with-bench-lock`, acquired at
-loads of 3.9 and 4.3, with the quiet gate of the final benchmark (GPU round trip p50 <= 300 us, spin ratio <= 1.3)
-passed at the start of both (155 and 151 us) and after every lane (141 to 203 us); the load of the machine rose to 7
-to 15 during the candle lane of the second session: INDICATIVE, a sanity check and not a result). This tree builds the
-tokenizer beside the weights; the build before it (`candle/docs`) built it before the weights were read. Medians of
-`load_ms`, first session / second session:
+What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, M5 Max on AC power). This
+tree builds the tokenizer beside the weights; the build before it (`candle/docs`) built it before the weights were read.
+The two ran as interleaved fresh processes (a pair is one process of each, the order flipped from pair to pair, one
+unmeasured run of each first): 72 to 156 pairs per row of the table, from seven sessions (five of them with two drivers,
+one that loads in a fresh process and one that builds the tokenizer once before the load; a session with one driver is
+a cell, 8 to 12 cells per row), every session one hold of `with-bench-lock` at a load of 3.9 to 7.6, AC power, power
+mode 0, with the quiet gate of the final benchmark (GPU round trip p50 <= 300 us, spin ratio <= 1.3: 102 to 272 us)
+passed at its start and after every lane; the load of the machine was 3 to 26 while they ran, and no run failed:
+INDICATIVE, a sanity check and not a result. The table gives what the thread saves in one load, the median over all the
+pairs of the load before minus the load of this tree, with the lowest and the highest median of a cell in brackets, and
+the load of this tree (the lowest and the highest median of a cell; the loads themselves move a lot from one session to
+the next with the state of the machine, the MLX tagger's from 73 to 142 ms):
 
-| engine | candle, before | candle, with the thread | MLX, before | MLX, with the thread |
+| engine | candle: saved | candle: load of this tree | MLX: saved | MLX: load of this tree |
 |---|---|---|---|---|
-| voice 0.6B | 65 / 64 ms | 60 / 61 ms | 98 / 104 ms | 62 / 78 ms |
-| voice Pro | 70 / 70 ms | 64 / 64 ms | 113 / 116 ms | 91 / 93 ms |
-| rewrite model | 147 / 158 ms | 93 / 110 ms | 211 / 185 ms | 100 / 95 ms |
-| rewrite model with the LoRA | 153 / 177 ms | 96 / 116 ms | 237 / 192 ms | 100 / 97 ms |
-| edit tagger | 68 / 74 ms | 66 / 71 ms | 120 / 115 ms | 92 / 90 ms |
+| voice 0.6B | 2.8 ms (-0.3 to 5.7) | 52 to 69 ms | 17 ms (5 to 26) | 61 to 107 ms |
+| voice Pro | 6.5 ms (4.5 to 8.9) | 61 to 77 ms | 15 ms (5 to 31) | 72 to 108 ms |
+| rewrite model | 56 ms (45 to 72) | 90 to 110 ms | 100 ms (72 to 119) | 95 to 110 ms |
+| rewrite model with the LoRA | 61 ms (55 to 70) | 95 to 118 ms | 102 ms (72 to 120) | 97 to 126 ms |
+| edit tagger | 2.8 ms (-5.8 to 9.8) | 49 to 71 ms | 19 ms (5 to 33) | 73 to 142 ms |
 
-The thread takes 4 to 7 ms off the voice loads, about 3 ms off the tagger's and 47 to 60 ms off the rewrite loads of
-the candle engines (the rewrite model is held up by its tokenizer, `ByteLevelBpe` of `chime-nn`: built alone by the
-driver it takes 124 ms (118 to 181) for the 150k tokens of Qwen3 with a `serde_json::Value` of the whole
-`tokenizer.json`, of which that value is 39 to 54 ms, and 85 ms (74 to 123) with the typed read of `added_tokens`; the
-voice tokenizer 20 to 26 ms), and the MLX engines load 19 to 58 % sooner. The Pinyin reranker builds no tokenizer that
-way and its load is as it was. Before the load work (the loader that copied every tensor twice, on one thread, ran
+How far to trust it. The thread can hide the time of the tokenizer and no more: built alone as the first thing of a fresh
+process, the voice and tagger tokenizers take 15 to 27 ms (the median of a cell; single processes 15 to 45 ms) and the
+rewrite model's 85 ms (72 to 114), 125 ms (117 to 156) with the `serde_json::Value` of the whole `tokenizer.json` that the
+typed read of `added_tokens` replaced. On the MLX engines the voice, Pro and tagger loads came out 15 to 19 % shorter at
+the median of all pairs, and the sessions fall into two groups whose difference this work could not explain: four
+sessions with 22 to 24 ms (20 to 23 %) at the median of their pairs and 15 to 33 ms in their cells, about all that the
+thread can hide, and three with 7 to 9 ms (7 to 9 %) and 5 to 16 ms (same sources, same driver code, the quiet gate
+passed in all; a test with 8 and with 24 busy processes on the machine, and one without the pause between two
+processes, left the saving of the MLX voice 0.6B and tagger loads at 19 to 38 ms). Read these rows as "about 7 to 24
+ms", not as a figure. On the candle engines the voice loads gain 0 to 9 ms (2.8 ms of the 0.6B pack and 6.5 ms of the
+Pro pack at the median) and the tagger's 2.8 ms at the median, -6 to 10 ms in the cells: the 0.6B pack's and the
+tagger's are as large as the noise of one session. (The first call of a candle load, `CandleBackend::configure`, starts
+the creation of the GPU on a thread before the tokenizer is built, so that the sequential build probably has most of the
+tokenizer overlapped with it already: not tested.) The rewrite model gains the most because its tokenizer is the longest
+part of its load: about half of the MLX load and a third of the candle load, of which 40 ms are the typed read of
+`added_tokens` (the tokenizer 125 ms against 85 ms) and the rest is the thread. The Pinyin reranker builds no tokenizer
+that way and its load is as it was. Before the load work (the loader that copied every tensor twice, on one thread, ran
 forward passes at the end and read six tensors back per layer) the loads were 262, 591, 560 (609 with the LoRA), 136
 and 161 ms, the quiet session of the load work, 7 interleaved processes, lock acquired at a load of 13.
 `crates/voice/src/candle/asr.rs` has the conditions and the phases.
@@ -195,11 +211,11 @@ own); the tagger's also say that a tokenizer that does not load is an error what
 both loaded the tagger is complete. They pass on the sequential loaders too, and a loader that reports the error of
 the backend first fails one of them in each of the three engines. A build that has to keep the load of the MLX engines
 exactly as it was reverts that commit: the tokenizer is then built before the weights are read, and its time is added
-to the load of the candle engines (4 to 7 ms for the voice engine and about 3 ms for the tagger, whose tokenizers take
-20 to 26 ms built alone: the GPU that `CandleBackend::configure` starts first on a thread is being created meanwhile;
-47 to 60 ms for the rewrite model, whose tokenizer takes 124 ms built alone). The load profile
-(`CHIME_CANDLE_LOAD_PROFILE=1`) has no row for the tokenizer, which is built in code that no backend owns: its `voice
-load` row is the backend's load alone.
+to the loads (the table above: for the candle engines 2.8 to 6.5 ms of the voice loads and 2.8 ms of the tagger's, whose
+tokenizers take 15 to 27 ms built alone, 56 to 61 ms of the rewrite model's, whose tokenizer takes 125 ms built alone; for
+the MLX engines 15 to 19 ms of the voice, Pro and tagger loads at the median, 5 to 33 ms in a single cell, and about
+100 ms of the rewrite model's). The load profile (`CHIME_CANDLE_LOAD_PROFILE=1`) has no row for the tokenizer, which is
+built in code that no backend owns: its `voice load` row is the backend's load alone.
 
 ## The decode loops of the voice and the rewrite engines
 

@@ -117,10 +117,10 @@ impl<B: VoiceBackend> AsrEngine<B> {
                 st_path.display()
             )));
         }
-        // The tokenizer and the device do not depend on each other: the tokenizer (25 to 40 ms) is
-        // built on a thread of its own while the backend loads the weights, which a backend that
-        // reads them eagerly takes as long over. An error of the tokenizer is the one that is
-        // reported when both fail, as when it was built first.
+        // The tokenizer and the device do not depend on each other: the tokenizer (15 to 27 ms
+        // built alone) is built on a thread of its own while the backend loads the weights, which a
+        // backend that reads them eagerly takes as long over. An error of the tokenizer is the one
+        // that is reported when both fail, as when it was built first.
         let (tokenizer, loaded) = std::thread::scope(|scope| {
             let tokenizer = scope.spawn(|| Qwen3Tokenizer::from_dir(dir));
             let loaded = B::Asr::load(dir, &cfg);
