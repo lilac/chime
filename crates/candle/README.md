@@ -36,7 +36,9 @@ integration tests and examples of this crate): `make lint` and `make test` of th
   the lock is stale). A snapshot with other kernels also needs the warm-up manifests recorded again
   (`warmup/README.md`), and `NOTICE` has to name every file that names Apple Inc. (what the fork
   ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does not, and it pins
-  the licence files and the list in `PROVENANCE.md`.
+  the licence files, the list in `PROVENANCE.md` and the copyright line of each licence block of
+  `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and ggml code that candle
+  ports).
 * A checkout that works on the fork itself points at its clone instead of the vendored copy; the
   `[patch.crates-io]` of the untracked `.cargo/config.local.toml` takes precedence over the one of
   the root manifest (`tests/build_gate.rs` proves it with the same table given on the command line).
