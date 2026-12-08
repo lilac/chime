@@ -352,8 +352,10 @@ fn child_dumps_the_first_logits_and_the_greedy_rewrites() {
 /// differ, with the margin between the two largest logits of each run there, and the near ties of
 /// the `f32` decode: the steps whose margin is below 0.1, which are where a different rounding
 /// could turn the choice). Needs the fixtures and a GPU with the neural accelerators (without them
-/// the two runs are the same bits). Prints; it asserts only that the children ran and that the
-/// decoded tokens of every prompt are the same:
+/// the two runs are the same bits); the children run with the accelerators on whatever
+/// `CANDLE_METAL_DISABLE_NAX` and `CANDLE_METAL_NAX_FAIL_BUILD` say here (the other environment,
+/// `CANDLE_METAL_POISON` included, is inherited). Prints; it asserts only that the children ran
+/// and that the decoded tokens of every prompt are the same:
 ///
 /// ```text
 /// CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-rewrite --no-default-features --features candle \
