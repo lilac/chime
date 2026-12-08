@@ -2176,13 +2176,13 @@ pub fn deliver_single_utterance(
 }
 
 /// Entry point invoked by `Chime --voice-worker`. Reads frames from `stdin`, writes replies to
-/// `stdout`, and exits cleanly on `Shutdown`, EOF, or `idle_timeout`.
+/// `stdout`, and exits cleanly on `Shutdown`, EOF, or `idle_timeout` (`None` = stay resident).
 ///
 /// # Errors
 ///
 /// Returns [`VoiceError`] on fatal I/O errors.
 #[allow(clippy::too_many_lines)]
-pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
+pub fn run_stdio_worker(idle_timeout: Option<Duration>) -> Result<(), VoiceError> {
     let (tx, rx) = mpsc::channel::<Result<InboundHostFrame, VoiceError>>();
     let control_gen = Arc::new(AtomicU64::new(0));
     let control_gen_reader = Arc::clone(&control_gen);
@@ -2221,6 +2221,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
     let mut prompt_cache = WorkerPromptCache::default();
     let mut current: Option<ActiveUtterance> = None;
     let mut pending_frame: Option<InboundHostFrame> = None;
+    let mut current_idle_timeout = idle_timeout;
 
     loop {
         let frame = if let Some(queued) = pending_frame.take() {
@@ -2232,13 +2233,18 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            } else {
-                match rx.recv_timeout(idle_timeout) {
+            } else if let Some(timeout) = current_idle_timeout {
+                match rx.recv_timeout(timeout) {
                     Ok(f) => f,
                     Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
                         // Idle timeout elapsed: exit cleanly so OS reclaims 100% of Metal memory.
                         break;
                     }
+                }
+            } else {
+                match rx.recv() {
+                    Ok(f) => f,
+                    Err(mpsc::RecvError) => break,
                 }
             };
 
@@ -2262,6 +2268,10 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
             InboundHostFrame::Control(HostMsg::Cancel) => {
                 current = None;
             }
+            InboundHostFrame::Control(HostMsg::SetIdleTimeout { idle_timeout_secs }) => {
+                current_idle_timeout =
+                    (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
+            }
             InboundHostFrame::Control(HostMsg::Init {
                 session_id,
                 model_dir,
@@ -2275,6 +2285,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                 let needs_load =
                     loaded_dir.as_deref() != Some(dir_path.as_path()) || engine.is_none();
                 if needs_load {
+                    let _ = write_json_frame(&mut stdout, &WorkerMsg::Loading { session_id });
                     match Qwen3AsrEngine::load_from_dir(Path::new(&model_dir)) {
                         Ok(loaded) => {
                             edit_tagger = discover_edit_tagger_dir(&dir_path)

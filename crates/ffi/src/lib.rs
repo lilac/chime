@@ -1224,15 +1224,24 @@ pub unsafe extern "C" fn chime_engine_valid_next_pinyin_keys(
 }
 
 /// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`, `DES-370
-/// §2.1`).
+/// §2.1`) in default resident mode (`idle_timeout_secs = 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn chime_rewrite_worker_main() -> i32 {
+    chime_rewrite_worker_main_with_timeout(0)
+}
+
+/// Runs the isolated offline MLX selection-rewrite worker (`Chime --rewrite-worker`) with a
+/// configurable idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
+/// that many seconds of inactivity; `clade:DES-409`).
+#[unsafe(no_mangle)]
+pub extern "C" fn chime_rewrite_worker_main_with_timeout(idle_timeout_secs: u64) -> i32 {
     #[cfg(feature = "rewrite-mlx")]
     {
-        chime_rewrite::run_worker_main()
+        chime_rewrite::run_worker_main_with_idle_timeout(idle_timeout_secs)
     }
     #[cfg(not(feature = "rewrite-mlx"))]
     {
+        let _ = idle_timeout_secs;
         1
     }
 }

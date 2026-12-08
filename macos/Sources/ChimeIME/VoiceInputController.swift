@@ -88,6 +88,7 @@ struct VoiceSnapshotDTO: Decodable {
     let level: Float
     let elapsed_ms: UInt64
     let busy: Bool
+    let loading_model: Bool?
     let error: String?
     let limit_reached: Bool
     let commit_chunks: [String]?
@@ -801,6 +802,14 @@ public final class ChimeVoiceController {
         phase != .idle
     }
 
+    /// Synchronizes the idle auto-exit timeout (`0` = resident; `> 0` = seconds before unload)
+    /// into `--voice-worker`.
+    public func syncIdleTimeout(_ secs: UInt64) {
+        if let handle {
+            chime_voice_set_idle_timeout(handle, secs)
+        }
+    }
+
     /// Terminates the warm `--voice-worker` subprocess immediately (e.g. when user disables voice
     /// or cleans up local model files).
     public func shutdownWorker() {
@@ -808,6 +817,12 @@ public final class ChimeVoiceController {
         if let handle {
             chime_voice_shutdown_worker(handle)
         }
+    }
+
+    /// Immediately releases both `--voice-worker` and `--rewrite-worker` unified memory on demand.
+    public func releaseLoadedModelsNow() {
+        shutdownWorker()
+        RewriteManager.shared.shutdownWorker()
     }
 
     // MARK: - Event intake
@@ -1209,6 +1224,10 @@ public final class ChimeVoiceController {
             )
             : ""
 
+        let idleSecs = config.effectiveIdleTimeoutSecs
+        chime_voice_set_idle_timeout(handle, idleSecs)
+        RewriteManager.shared.syncIdleTimeout(idleSecs)
+
         let errPtr: UnsafeMutablePointer<CChar>? = exePath.withCString { exeC in
             modelDir.withCString { dirC in
                 biasPrompt.withCString { promptC in
@@ -1267,7 +1286,12 @@ public final class ChimeVoiceController {
         voiceLog.info("voice dictation recording started (clipboard=\(isClipboard, privacy: .public), ipc=\(ipcDriven, privacy: .public))")
         // Present the HUD immediately at ~80 ms while CoreAudio promotes on `audioQueue`.
         let hudLabel = isClipboard ? "剪贴板模式" : (ipcDriven ? "本机触发" : spec.label)
-        VoiceInputPanel.shared.present(anchor: caret, hotkeyLabel: hudLabel)
+        let initialLoadingModel = snapshot(handle)?.loading_model ?? false
+        VoiceInputPanel.shared.present(
+            anchor: caret,
+            hotkeyLabel: hudLabel,
+            loadingModel: initialLoadingModel
+        )
         startPolling()
 
         capture.promoteOrStart(handle: handle) { [weak self] errMsg in
@@ -1937,7 +1961,8 @@ public final class ChimeVoiceController {
             elapsedMs: snap.elapsed_ms,
             hotkeyLabel: activeHudLabel,
             errorMessage: snap.error.map { "⚠︎ \($0)" },
-            listening: phase == .recording
+            listening: phase == .recording,
+            loadingModel: snap.loading_model ?? false
         )
         return true
     }

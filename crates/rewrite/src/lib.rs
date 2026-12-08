@@ -37,7 +37,7 @@ pub use prompt::{
 pub use worker::{
     DEFAULT_IDLE_EXIT_SECS, InboundRewriteCommand, OutboundRewriteEvent, VoiceRepairRpcRequest,
     VoiceRepairRpcResponse, default_repair_socket_path, run_worker_main,
-    try_remote_selection_intent_gate, try_remote_voice_repair_gate,
-    try_remote_voice_unified_polish, try_remote_voice_unified_polish_with_history,
-    try_remote_voice_unified_prepolish_with_history,
+    run_worker_main_with_idle_timeout, try_remote_selection_intent_gate,
+    try_remote_voice_repair_gate, try_remote_voice_unified_polish,
+    try_remote_voice_unified_polish_with_history, try_remote_voice_unified_prepolish_with_history,
 };

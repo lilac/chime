@@ -42,6 +42,12 @@ pub enum HostMsg {
     Flush,
     /// Aborts the active utterance without exiting the warm worker process.
     Cancel,
+    /// Dynamically updates the worker's idle auto-exit timeout (`0` = stay resident forever;
+    /// `> 0` = exit cleanly after that many seconds of inactivity).
+    SetIdleTimeout {
+        /// Idle timeout in seconds (`0` disables idle auto-exit).
+        idle_timeout_secs: u64,
+    },
     /// Asks the worker process to exit cleanly so the OS reclaims 100% of unified memory.
     Shutdown,
 }
@@ -91,6 +97,13 @@ pub struct VoiceDebugTrace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerMsg {
+    /// Worker has started cold-loading model weights into unified memory (not emitted when
+    /// reusing an already-warm resident model).
+    Loading {
+        /// Host session identifier echoed from [`HostMsg::Init`].
+        #[serde(default)]
+        session_id: u64,
+    },
     /// Worker loaded (or reused) the model and is ready for PCM frames.
     Ready {
         /// Host session identifier echoed from [`HostMsg::Init`].
@@ -156,7 +169,8 @@ impl WorkerMsg {
     #[must_use]
     pub const fn session_id(&self) -> u64 {
         match self {
-            Self::Ready { session_id, .. }
+            Self::Loading { session_id }
+            | Self::Ready { session_id, .. }
             | Self::Partial { session_id, .. }
             | Self::CommitSegment { session_id, .. }
             | Self::Final { session_id, .. }

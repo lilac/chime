@@ -331,7 +331,7 @@ public final class VoiceInputPanel: NSPanel {
         contentView = vibrancy
     }
 
-    public func present(anchor: NSRect, hotkeyLabel: String) {
+    public func present(anchor: NSRect, hotkeyLabel: String, loadingModel: Bool = false) {
         flashDismissTask?.cancel()
         flashDismissTask = nil
         anchorCaret = anchor
@@ -349,7 +349,8 @@ public final class VoiceInputPanel: NSPanel {
             elapsedMs: 0,
             hotkeyLabel: hotkeyLabel,
             errorMessage: nil,
-            listening: true
+            listening: true,
+            loadingModel: loadingModel
         )
     }
 
@@ -359,7 +360,8 @@ public final class VoiceInputPanel: NSPanel {
         elapsedMs: UInt64,
         hotkeyLabel: String,
         errorMessage: String?,
-        listening: Bool
+        listening: Bool,
+        loadingModel: Bool = false
     ) {
         let isError = errorMessage != nil
         dotContainer.isHidden = isError
@@ -374,20 +376,34 @@ public final class VoiceInputPanel: NSPanel {
             charCountLabel.isHidden = true
             stopPulseAnimation()
         } else {
-            let dotColor = listening ? NSColor.systemRed : NSColor.systemOrange
+            let dotColor: NSColor = if loadingModel {
+                .systemBlue
+            } else if listening {
+                .systemRed
+            } else {
+                .systemOrange
+            }
             dotCore.layer?.backgroundColor = dotColor.cgColor
             dotHalo.layer?.backgroundColor = dotColor.withAlphaComponent(0.24).cgColor
             waveform.update(level: level, listening: listening)
 
-            statusLabel.stringValue = listening ? "聆听中" : "生成最终稿…"
+            if loadingModel {
+                statusLabel.stringValue = listening
+                    ? "正在加载语音模型…（可直接说话）"
+                    : "正在加载语音模型并出字…"
+            } else {
+                statusLabel.stringValue = listening ? "聆听中" : "生成最终稿…"
+            }
             statusLabel.textColor = .labelColor
 
             let secs = Int(elapsedMs / 1000)
             timerLabel.stringValue = String(format: "%d:%02d", secs / 60, secs % 60)
             hotkeyPill.text = "松开 \(hotkeyLabel)"
 
-            if !listening {
+            if !listening && !loadingModel {
                 stopPulseAnimation()
+            } else {
+                startPulseAnimation()
             }
         }
 
@@ -404,7 +420,7 @@ public final class VoiceInputPanel: NSPanel {
             charCountLabel.isHidden = true
         }
 
-        let targetWidth = computePanelWidth(for: trimmed, isError: isError)
+        let targetWidth = computePanelWidth(for: trimmed, isError: isError, loadingModel: loadingModel)
         let contentWidth = targetWidth - Self.horizontalInset * 2
 
         if hasText {
@@ -489,19 +505,20 @@ public final class VoiceInputPanel: NSPanel {
         textView.textStorage?.setAttributedString(attributed)
     }
 
-    private func computePanelWidth(for text: String, isError: Bool) -> CGFloat {
+    private func computePanelWidth(for text: String, isError: Bool, loadingModel: Bool = false) -> CGFloat {
+        let minWidth: CGFloat = loadingModel ? 428 : Self.compactWidth
         if isError {
-            return max(Self.compactWidth, 360)
+            return max(minWidth, 360)
         }
         if text.isEmpty {
-            return Self.compactWidth
+            return minWidth
         }
         let oneLineWidth = ceil((text as NSString).size(withAttributes: [
             .font: NSFont.systemFont(ofSize: 14.5, weight: .regular)
         ]).width) + Self.horizontalInset * 2 + 8
         let screenMax = (NSScreen.main?.visibleFrame.width ?? 1440) * 0.44
-        let cap = min(Self.expandedWidth, max(Self.compactWidth, screenMax))
-        return max(Self.compactWidth, min(cap, oneLineWidth))
+        let cap = min(Self.expandedWidth, max(minWidth, screenMax))
+        return max(minWidth, min(cap, oneLineWidth))
     }
 
     private func measureTranscriptHeight(width: CGFloat) -> CGFloat {

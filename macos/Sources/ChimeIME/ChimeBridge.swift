@@ -215,6 +215,14 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
     public var custom_fillers: String
     public var debug_mode: Bool
     public var allow_clipboard_fallback: Bool
+    public var auto_unload_idle: Bool
+    public var idle_unload_minutes: UInt64
+
+    /// Effective worker idle exit timeout in seconds (`0` = stay resident forever).
+    public var effectiveIdleTimeoutSecs: UInt64 {
+        guard auto_unload_idle else { return 0 }
+        return min(1440, max(1, idle_unload_minutes)) * 60
+    }
 
     public static let `default` = ChimeVoiceConfigDTO(
         enabled: false,
@@ -225,7 +233,9 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         output_style: "light_clean",
         custom_fillers: "",
         debug_mode: false,
-        allow_clipboard_fallback: false
+        allow_clipboard_fallback: false,
+        auto_unload_idle: false,
+        idle_unload_minutes: 5
     )
 
     public init(
@@ -237,7 +247,9 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         output_style: String = "light_clean",
         custom_fillers: String = "",
         debug_mode: Bool = false,
-        allow_clipboard_fallback: Bool = false
+        allow_clipboard_fallback: Bool = false,
+        auto_unload_idle: Bool = false,
+        idle_unload_minutes: UInt64 = 5
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
@@ -248,6 +260,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.custom_fillers = custom_fillers
         self.debug_mode = debug_mode
         self.allow_clipboard_fallback = allow_clipboard_fallback
+        self.auto_unload_idle = auto_unload_idle
+        self.idle_unload_minutes = idle_unload_minutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -262,6 +276,8 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
         self.debug_mode = try c.decodeIfPresent(Bool.self, forKey: .debug_mode) ?? d.debug_mode
         self.allow_clipboard_fallback = try c.decodeIfPresent(Bool.self, forKey: .allow_clipboard_fallback) ?? d.allow_clipboard_fallback
+        self.auto_unload_idle = try c.decodeIfPresent(Bool.self, forKey: .auto_unload_idle) ?? d.auto_unload_idle
+        self.idle_unload_minutes = try c.decodeIfPresent(UInt64.self, forKey: .idle_unload_minutes) ?? d.idle_unload_minutes
     }
 }
 
@@ -1499,6 +1515,9 @@ public final class ChimeEngineBridge {
             ChimeNetworkProxy.setProxyURL(config.network_proxy)
             CandidatePanel.shared.applyTheme(id: config.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: config.candidate_theme)
+            let idleSecs = config.voice.effectiveIdleTimeoutSecs
+            ChimeVoiceController.shared.syncIdleTimeout(idleSecs)
+            RewriteManager.shared.syncIdleTimeout(idleSecs)
         }
         return ok
     }
@@ -1532,6 +1551,9 @@ public final class ChimeEngineBridge {
             ChimeNetworkProxy.setProxyURL(cfg.network_proxy)
             CandidatePanel.shared.applyTheme(id: cfg.candidate_theme)
             StatusToastPanel.shared.applyTheme(id: cfg.candidate_theme)
+            let idleSecs = cfg.voice.effectiveIdleTimeoutSecs
+            ChimeVoiceController.shared.syncIdleTimeout(idleSecs)
+            RewriteManager.shared.syncIdleTimeout(idleSecs)
         }
     }
 

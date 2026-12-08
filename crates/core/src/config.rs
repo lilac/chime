@@ -115,6 +115,13 @@ pub struct VoiceConfig {
     /// Allow triggering voice dictation even when no editable text field is focused, copying the
     /// final transcript to the system clipboard instead (opt-in, default `false`, GitHub #23).
     pub allow_clipboard_fallback: bool,
+    /// Automatically exit idle `--voice-worker` and `--rewrite-worker` subprocesses after
+    /// `idle_unload_minutes` to reclaim Metal unified memory (default `false` = stay resident for
+    /// zero cold-start latency, `clade:DES-409`).
+    pub auto_unload_idle: bool,
+    /// Idle timeout in minutes before auto-unloading voice & rewrite workers when
+    /// `auto_unload_idle` is enabled (`1..=1440`, default `5`).
+    pub idle_unload_minutes: u64,
 }
 
 impl Default for VoiceConfig {
@@ -129,6 +136,20 @@ impl Default for VoiceConfig {
             custom_fillers: String::new(),
             debug_mode: false,
             allow_clipboard_fallback: false,
+            auto_unload_idle: false,
+            idle_unload_minutes: 5,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// Returns the effective worker idle exit timeout in seconds (`0` = stay resident forever).
+    #[must_use]
+    pub fn effective_idle_timeout_secs(&self) -> u64 {
+        if self.auto_unload_idle {
+            self.idle_unload_minutes.clamp(1, 1440) * 60
+        } else {
+            0
         }
     }
 }
@@ -322,6 +343,7 @@ impl ChimeConfig {
         cfg.tier2_margin_threshold = cfg.tier2_margin_threshold.clamp(0.5, 10.0);
         cfg.tier2_alpha = cfg.tier2_alpha.clamp(0.0, 1.0);
         cfg.voice.max_record_secs = cfg.voice.max_record_secs.clamp(10, 1800);
+        cfg.voice.idle_unload_minutes = cfg.voice.idle_unload_minutes.clamp(1, 1440);
         cfg.voice.output_style = normalize_voice_output_style(&cfg.voice.output_style);
         cfg.voice.custom_fillers = cfg.voice.custom_fillers.trim().to_string();
         Ok(cfg)
@@ -359,6 +381,7 @@ impl ChimeConfig {
         clean.tier2_margin_threshold = clean.tier2_margin_threshold.clamp(0.5, 10.0);
         clean.tier2_alpha = clean.tier2_alpha.clamp(0.0, 1.0);
         clean.voice.max_record_secs = clean.voice.max_record_secs.clamp(10, 1800);
+        clean.voice.idle_unload_minutes = clean.voice.idle_unload_minutes.clamp(1, 1440);
         clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
         clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
         let encoded = toml::to_string_pretty(&clean)?;
@@ -408,6 +431,9 @@ tier2_alpha = -0.5
         assert_eq!(defaults.voice.max_record_secs, 600);
         assert_eq!(defaults.voice.output_style, "light_clean");
         assert_eq!(defaults.voice.custom_fillers, "");
+        assert!(!defaults.voice.auto_unload_idle);
+        assert_eq!(defaults.voice.idle_unload_minutes, 5);
+        assert_eq!(defaults.voice.effective_idle_timeout_secs(), 0);
 
         let voice_clamped = ChimeConfig::from_toml_str(
             r#"
@@ -418,6 +444,8 @@ live_preview = false
 max_record_secs = 9999
 output_style = "WRITTEN_POLISH"
 custom_fillers = "  那个, 就是说  "
+auto_unload_idle = true
+idle_unload_minutes = 9999
 "#,
         )?;
         assert!(voice_clamped.voice.enabled);
@@ -426,6 +454,19 @@ custom_fillers = "  那个, 就是说  "
         assert_eq!(voice_clamped.voice.max_record_secs, 1800);
         assert_eq!(voice_clamped.voice.output_style, "written_polish");
         assert_eq!(voice_clamped.voice.custom_fillers, "那个, 就是说");
+        assert!(voice_clamped.voice.auto_unload_idle);
+        assert_eq!(voice_clamped.voice.idle_unload_minutes, 1440);
+        assert_eq!(voice_clamped.voice.effective_idle_timeout_secs(), 1440 * 60);
+
+        let voice_min_idle = ChimeConfig::from_toml_str(
+            r#"
+[voice]
+auto_unload_idle = true
+idle_unload_minutes = 0
+"#,
+        )?;
+        assert_eq!(voice_min_idle.voice.idle_unload_minutes, 1);
+        assert_eq!(voice_min_idle.voice.effective_idle_timeout_secs(), 60);
 
         let voice_fallback = ChimeConfig::from_toml_str(
             r#"

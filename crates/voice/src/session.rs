@@ -10,7 +10,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -57,6 +57,9 @@ pub struct VoiceSnapshot {
     pub elapsed_ms: u64,
     /// Whether the worker is actively decoding.
     pub busy: bool,
+    /// True while `--voice-worker` is cold-loading weights into unified memory (startup or after
+    /// idle unload / model switch); cleared immediately on `WorkerMsg::Ready`.
+    pub loading_model: bool,
     /// Most recent error message, if any.
     pub error: Option<String>,
     /// True if `max_record_secs` automatically ended capture.
@@ -84,6 +87,7 @@ impl Default for VoiceSnapshot {
             level: 0.0,
             elapsed_ms: 0,
             busy: false,
+            loading_model: false,
             error: None,
             limit_reached: false,
             commit_chunks: Vec::new(),
@@ -125,6 +129,9 @@ enum ControlCmd {
     Cancel {
         session_id: u64,
     },
+    SetIdleTimeout {
+        idle_timeout_secs: u64,
+    },
     ShutdownWorker,
 }
 
@@ -155,6 +162,10 @@ pub struct VoiceCoordinator {
     /// Bounded lossy realtime PCM channel fed from `AVAudioEngine`'s audio tap.
     pcm_tx: Sender<PcmCmd>,
     shared: Arc<Mutex<SharedState>>,
+    /// Configured idle exit timeout in seconds (`0` = stay resident forever).
+    idle_timeout_secs: Arc<AtomicU64>,
+    /// True when `--voice-worker` is currently alive with its model loaded in unified memory.
+    worker_warm: Arc<AtomicBool>,
 }
 
 impl Default for VoiceCoordinator {
@@ -176,14 +187,28 @@ impl VoiceCoordinator {
             samples_accepted: 0,
             sample_limit: SAMPLE_RATE * 600,
         }));
+        let idle_timeout_secs = Arc::new(AtomicU64::new(0));
+        let worker_warm = Arc::new(AtomicBool::new(false));
         let bg_shared = Arc::clone(&shared);
+        let bg_idle_timeout = Arc::clone(&idle_timeout_secs);
+        let bg_worker_warm = Arc::clone(&worker_warm);
         let _ = thread::Builder::new()
             .name("chime-voice-host".into())
-            .spawn(move || supervisor_loop(&ctrl_rx, &pcm_rx, &bg_shared));
+            .spawn(move || {
+                supervisor_loop(
+                    &ctrl_rx,
+                    &pcm_rx,
+                    &bg_shared,
+                    &bg_idle_timeout,
+                    &bg_worker_warm,
+                );
+            });
         Self {
             ctrl_tx,
             pcm_tx,
             shared,
+            idle_timeout_secs,
+            worker_warm,
         }
     }
 
@@ -213,6 +238,7 @@ impl VoiceCoordinator {
         }
 
         let max_secs = req.max_record_secs.clamp(10, 1800);
+        let cold_start = !self.worker_warm.load(Ordering::Acquire);
         let sid = {
             let mut g = lock(&self.shared);
             g.session_id = g.session_id.wrapping_add(1).max(1);
@@ -224,6 +250,7 @@ impl VoiceCoordinator {
                 level: 0.0,
                 elapsed_ms: 0,
                 busy: true,
+                loading_model: cold_start,
                 error: None,
                 limit_reached: false,
                 commit_chunks: Vec::new(),
@@ -304,6 +331,7 @@ impl VoiceCoordinator {
             g.snapshot.state = VoiceState::Cancelled;
             g.snapshot.text.clear();
             g.snapshot.busy = false;
+            g.snapshot.loading_model = false;
             g.snapshot.level = 0.0;
             g.session_id
         };
@@ -316,9 +344,21 @@ impl VoiceCoordinator {
         g.snapshot = VoiceSnapshot::default();
     }
 
+    /// Updates the idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
+    /// that many seconds of inactivity) and hot-updates any live `--voice-worker`.
+    pub fn set_idle_timeout_secs(&self, idle_timeout_secs: u64) {
+        self.idle_timeout_secs
+            .store(idle_timeout_secs, Ordering::Release);
+        let _ = self
+            .ctrl_tx
+            .send(ControlCmd::SetIdleTimeout { idle_timeout_secs });
+    }
+
     /// Terminates the warm `--voice-worker` subprocess immediately (called when the user disables
-    /// voice input or deletes the local model pack so 100% of unified memory is reclaimed).
+    /// voice input, clicks manual memory release, or deletes the local model pack so 100% of
+    /// unified memory is reclaimed).
     pub fn shutdown_worker(&self) {
+        self.worker_warm.store(false, Ordering::Release);
         self.cancel();
         let _ = self.ctrl_tx.send(ControlCmd::ShutdownWorker);
     }
@@ -353,9 +393,18 @@ struct LiveWorker {
 }
 
 impl LiveWorker {
-    fn spawn(executable: &PathBuf, shared: Arc<Mutex<SharedState>>) -> Result<Self, VoiceError> {
+    fn spawn(
+        executable: &PathBuf,
+        idle_timeout_secs: u64,
+        shared: Arc<Mutex<SharedState>>,
+        worker_warm: Arc<AtomicBool>,
+    ) -> Result<Self, VoiceError> {
         let mut child = Command::new(executable)
-            .arg("--voice-worker")
+            .args([
+                "--voice-worker",
+                "--idle-timeout",
+                &idle_timeout_secs.to_string(),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -378,9 +427,10 @@ impl LiveWorker {
             .spawn(move || {
                 loop {
                     if let Ok(Some(msg)) = read_worker_msg(&mut stdout) {
-                        apply_worker_msg(msg, &shared);
+                        apply_worker_msg(msg, &shared, &worker_warm);
                     } else {
                         dead_flag.store(true, Ordering::Release);
+                        worker_warm.store(false, Ordering::Release);
                         let mut g = lock(&shared);
                         if matches!(
                             g.snapshot.state,
@@ -389,6 +439,7 @@ impl LiveWorker {
                             g.snapshot.error = Some("语音推理进程已退出，请重试".into());
                             g.snapshot.state = VoiceState::Done;
                             g.snapshot.busy = false;
+                            g.snapshot.loading_model = false;
                             g.snapshot.level = 0.0;
                         }
                         break;
@@ -417,7 +468,7 @@ impl LiveWorker {
     }
 }
 
-fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
+fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>, worker_warm: &AtomicBool) {
     let msg_sid = msg.session_id();
     let mut g = lock(shared);
     if msg_sid != 0 && msg_sid != g.session_id {
@@ -425,10 +476,25 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
         return;
     }
     match msg {
+        WorkerMsg::Loading { .. } => {
+            if matches!(
+                g.snapshot.state,
+                VoiceState::Recording | VoiceState::Finishing
+            ) {
+                g.snapshot.loading_model = true;
+            }
+        }
         WorkerMsg::Ready { native_written, .. } => {
-            if g.snapshot.state == VoiceState::Recording {
-                g.snapshot.busy = false;
+            worker_warm.store(true, Ordering::Release);
+            if matches!(
+                g.snapshot.state,
+                VoiceState::Recording | VoiceState::Finishing
+            ) {
+                g.snapshot.loading_model = false;
                 g.snapshot.native_written = native_written;
+                if g.snapshot.state == VoiceState::Recording {
+                    g.snapshot.busy = false;
+                }
             }
         }
         WorkerMsg::Partial {
@@ -468,6 +534,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
                 g.snapshot.debug = debug;
                 g.snapshot.state = VoiceState::Done;
                 g.snapshot.busy = false;
+                g.snapshot.loading_model = false;
                 g.snapshot.level = 0.0;
             }
         }
@@ -479,6 +546,7 @@ fn apply_worker_msg(msg: WorkerMsg, shared: &Mutex<SharedState>) {
                 g.snapshot.error = Some(message);
                 g.snapshot.state = VoiceState::Done;
                 g.snapshot.busy = false;
+                g.snapshot.loading_model = false;
                 g.snapshot.level = 0.0;
             }
         }
@@ -493,11 +561,13 @@ fn mark_session_done(shared: &Mutex<SharedState>, session_id: u64, error: Option
         }
         g.snapshot.state = VoiceState::Done;
         g.snapshot.busy = false;
+        g.snapshot.loading_model = false;
         g.snapshot.level = 0.0;
     }
 }
 
-fn teardown_worker(worker: &mut Option<LiveWorker>) {
+fn teardown_worker(worker: &mut Option<LiveWorker>, worker_warm: &AtomicBool) {
+    worker_warm.store(false, Ordering::Release);
     if let Some(dead) = worker.take() {
         dead.shutdown();
     }
@@ -530,13 +600,31 @@ fn next_supervisor_event(
 fn handle_start_cmd(
     worker: &mut Option<LiveWorker>,
     shared: &Arc<Mutex<SharedState>>,
+    idle_timeout_secs: u64,
+    worker_warm: &Arc<AtomicBool>,
     req: StartSessionRequest,
     session_id: u64,
 ) {
     let alive = worker.as_mut().is_some_and(LiveWorker::is_alive);
     if !alive {
-        teardown_worker(worker);
-        match LiveWorker::spawn(&req.executable_path, Arc::clone(shared)) {
+        teardown_worker(worker, worker_warm);
+        {
+            let mut g = lock(shared);
+            if g.session_id == session_id
+                && matches!(
+                    g.snapshot.state,
+                    VoiceState::Recording | VoiceState::Finishing
+                )
+            {
+                g.snapshot.loading_model = true;
+            }
+        }
+        match LiveWorker::spawn(
+            &req.executable_path,
+            idle_timeout_secs,
+            Arc::clone(shared),
+            Arc::clone(worker_warm),
+        ) {
             Ok(w) => *worker = Some(w),
             Err(e) => {
                 mark_session_done(shared, session_id, Some(format!("无法启动语音子进程：{e}")));
@@ -556,7 +644,7 @@ fn handle_start_cmd(
         };
         if let Err(e) = write_json_frame(&mut w.stdin, &init_msg) {
             mark_session_done(shared, session_id, Some(format!("发送语音初始化失败：{e}")));
-            teardown_worker(worker);
+            teardown_worker(worker, worker_warm);
         }
     }
 }
@@ -565,6 +653,8 @@ fn supervisor_loop(
     ctrl_rx: &Receiver<ControlCmd>,
     pcm_rx: &Receiver<PcmCmd>,
     shared: &Arc<Mutex<SharedState>>,
+    idle_timeout_secs: &Arc<AtomicU64>,
+    worker_warm: &Arc<AtomicBool>,
 ) {
     let mut worker: Option<LiveWorker> = None;
     let mut active_sid: u64 = 0;
@@ -574,13 +664,13 @@ fn supervisor_loop(
             .as_ref()
             .is_some_and(|w| w.dead.load(Ordering::Acquire))
         {
-            teardown_worker(&mut worker);
+            teardown_worker(&mut worker, worker_warm);
         }
 
         let Some(event) = next_supervisor_event(ctrl_rx, pcm_rx) else {
-            // Reap worker cleanly if it exited on its own after the 120s idle timeout.
+            // Reap worker cleanly if it exited on its own after the configured idle timeout.
             if worker.as_mut().is_some_and(|w| !w.is_alive()) {
-                teardown_worker(&mut worker);
+                teardown_worker(&mut worker, worker_warm);
             }
             continue;
         };
@@ -588,12 +678,29 @@ fn supervisor_loop(
         match event {
             SupervisorEvent::Disconnected => break,
             SupervisorEvent::Ctrl(ControlCmd::ShutdownWorker) => {
-                teardown_worker(&mut worker);
+                teardown_worker(&mut worker, worker_warm);
                 active_sid = 0;
+            }
+            SupervisorEvent::Ctrl(ControlCmd::SetIdleTimeout {
+                idle_timeout_secs: secs,
+            }) => {
+                if let Some(w) = worker.as_mut()
+                    && w.is_alive()
+                    && write_json_frame(
+                        &mut w.stdin,
+                        &HostMsg::SetIdleTimeout {
+                            idle_timeout_secs: secs,
+                        },
+                    )
+                    .is_err()
+                {
+                    teardown_worker(&mut worker, worker_warm);
+                }
             }
             SupervisorEvent::Ctrl(ControlCmd::Start { req, session_id }) => {
                 active_sid = session_id;
-                handle_start_cmd(&mut worker, shared, req, session_id);
+                let timeout = idle_timeout_secs.load(Ordering::Acquire);
+                handle_start_cmd(&mut worker, shared, timeout, worker_warm, req, session_id);
             }
             SupervisorEvent::Pcm(PcmCmd {
                 session_id,
@@ -605,12 +712,13 @@ fn supervisor_loop(
                 if let Some(w) = worker.as_mut()
                     && write_pcm_frame(&mut w.stdin, &samples).is_err()
                 {
-                    teardown_worker(&mut worker);
+                    teardown_worker(&mut worker, worker_warm);
                     let mut g = lock(shared);
                     if g.session_id == session_id && g.snapshot.state == VoiceState::Recording {
                         g.snapshot.error = Some("语音音频通道中断，请重试".into());
                         g.snapshot.state = VoiceState::Done;
                         g.snapshot.busy = false;
+                        g.snapshot.loading_model = false;
                         g.snapshot.level = 0.0;
                     }
                 }
@@ -626,13 +734,13 @@ fn supervisor_loop(
                         && let Some(w) = worker.as_mut()
                         && write_pcm_frame(&mut w.stdin, &pcm.samples).is_err()
                     {
-                        teardown_worker(&mut worker);
+                        teardown_worker(&mut worker, worker_warm);
                         break;
                     }
                 }
                 if let Some(w) = worker.as_mut() {
                     if write_json_frame(&mut w.stdin, &HostMsg::Flush).is_err() {
-                        teardown_worker(&mut worker);
+                        teardown_worker(&mut worker, worker_warm);
                         mark_session_done(shared, session_id, None);
                     }
                 } else {
@@ -646,13 +754,13 @@ fn supervisor_loop(
                 if let Some(w) = worker.as_mut()
                     && write_json_frame(&mut w.stdin, &HostMsg::Cancel).is_err()
                 {
-                    teardown_worker(&mut worker);
+                    teardown_worker(&mut worker, worker_warm);
                 }
             }
         }
     }
 
-    teardown_worker(&mut worker);
+    teardown_worker(&mut worker, worker_warm);
 }
 
 #[cfg(test)]
@@ -666,11 +774,13 @@ mod tests {
             snapshot: VoiceSnapshot {
                 state: VoiceState::Recording,
                 busy: true,
+                loading_model: true,
                 ..VoiceSnapshot::default()
             },
             samples_accepted: 0,
             sample_limit: SAMPLE_RATE * 60,
         });
+        let worker_warm = AtomicBool::new(false);
 
         apply_worker_msg(
             WorkerMsg::Final {
@@ -681,11 +791,17 @@ mod tests {
                 debug: None,
             },
             &shared,
+            &worker_warm,
         );
 
         let snap = lock(&shared).snapshot.clone();
         assert_eq!(snap.state, VoiceState::Recording);
         assert_eq!(snap.text, "");
+        assert!(snap.loading_model);
+        assert!(!worker_warm.load(Ordering::Acquire));
+
+        apply_worker_msg(WorkerMsg::Loading { session_id: 2 }, &shared, &worker_warm);
+        assert!(lock(&shared).snapshot.loading_model);
 
         apply_worker_msg(
             WorkerMsg::Ready {
@@ -693,9 +809,12 @@ mod tests {
                 native_written: true,
             },
             &shared,
+            &worker_warm,
         );
         let snap2 = lock(&shared).snapshot.clone();
         assert!(!snap2.busy);
+        assert!(!snap2.loading_model);
         assert!(snap2.native_written);
+        assert!(worker_warm.load(Ordering::Acquire));
     }
 }

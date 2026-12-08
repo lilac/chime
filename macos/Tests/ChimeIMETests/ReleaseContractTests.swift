@@ -46,6 +46,8 @@ final class ReleaseContractTests: XCTestCase {
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
         cfg.voice.allow_clipboard_fallback = true
+        cfg.voice.auto_unload_idle = true
+        cfg.voice.idle_unload_minutes = 15
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
         let setOk = encodedStr.withCString { chime_set_config_json(engine, $0) }
@@ -63,6 +65,8 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
         XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
+        XCTAssertTrue(cfg2.voice.auto_unload_idle)
+        XCTAssertEqual(cfg2.voice.idle_unload_minutes, 15)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO
         let statusPtr = try XCTUnwrap(chime_get_status_json(engine))

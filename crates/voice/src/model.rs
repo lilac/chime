@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     VoiceError,
     hotword_trie::{HotwordBiasTrie, HotwordTrieConfig},
-    mel::{WhisperMelExtractor, has_speech_energy},
+    mel::{WhisperMelExtractor, has_speech_energy, normalize_low_gain_speech_pcm},
     tokenizer::{ASR_TEXT_TAG, Qwen3Tokenizer, parse_asr_output},
 };
 
@@ -431,9 +431,10 @@ impl Qwen3AsrEngine {
         if !has_speech_energy(pcm_16k) {
             return Ok(String::new());
         }
+        let normalized_pcm = normalize_low_gain_speech_pcm(pcm_16k);
         let asr_tag_id = self.tokenizer.special_id(ASR_TEXT_TAG).unwrap_or(151_704);
         let (prefix_ids, suffix_ids) = self.tokenizer.build_asr_prompt_parts(system_prompt);
-        let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(pcm_16k);
+        let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(&normalized_pcm);
         let mut guard = self
             .metal
             .lock()
@@ -655,7 +656,8 @@ impl Qwen3AsrEngine {
             system_prompt.clone_into(&mut cache.last_system_prompt);
         }
 
-        let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(pcm_16k);
+        let normalized_pcm = normalize_low_gain_speech_pcm(pcm_16k);
+        let (mel_f32, feat_len, mel_max) = self.mel.extract_f32_with_max(&normalized_pcm);
         if cancel.is_some_and(PreviewCancel::is_cancelled) {
             return Ok(None);
         }

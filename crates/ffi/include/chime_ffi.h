@@ -147,6 +147,7 @@ void chime_voice_push_pcm(ChimeVoiceHandle *voice, const float *samples, size_t 
 void chime_voice_stop(ChimeVoiceHandle *voice);
 void chime_voice_cancel(ChimeVoiceHandle *voice);
 void chime_voice_end(ChimeVoiceHandle *voice);
+void chime_voice_set_idle_timeout(ChimeVoiceHandle *voice, uint64_t idle_timeout_secs);
 void chime_voice_shutdown_worker(ChimeVoiceHandle *voice);
 char *chime_voice_snapshot(ChimeVoiceHandle *voice);
 
@@ -168,6 +169,7 @@ void chime_voice_inprocess_destroy(ChimeInProcessVoiceHandle *handle);
 
 uint32_t chime_engine_valid_next_pinyin_keys(ChimeEngineHandle *engine, uint64_t session_id);
 int32_t chime_rewrite_worker_main(void);
+int32_t chime_rewrite_worker_main_with_timeout(uint64_t idle_timeout_secs);
 int32_t chime_classify_selection_intent(
     const char *selected_text,
     const char *spoken_utterance,

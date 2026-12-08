@@ -271,6 +271,16 @@ enum ChimeBootstrap {
     private static var sleepObserver: NSObjectProtocol?
     private static var wakeObserver: NSObjectProtocol?
 
+    private static func parseIdleTimeoutArg(_ args: [String]) -> UInt64 {
+        guard let idx = args.firstIndex(of: "--idle-timeout"),
+              idx + 1 < args.count,
+              let secs = UInt64(args[idx + 1])
+        else {
+            return 0
+        }
+        return secs
+    }
+
     static func run() {
         // Swift binaries do not inherit Rust's default `SIGPIPE -> SIG_IGN`. Without this,
         // writing to a freshly exited `--voice-worker` stdin pipe kills the entire IME daemon
@@ -280,12 +290,12 @@ enum ChimeBootstrap {
         let args = CommandLine.arguments
         // Isolated offline MLX voice worker subprocess: never initialize NSApplication or IMKServer.
         if args.contains("--voice-worker") {
-            let status = chime_voice_worker_main(120)
+            let status = chime_voice_worker_main(parseIdleTimeoutArg(args))
             exit(status)
         }
         // Isolated offline MLX selection-rewrite worker subprocess (`DES-370 §2.1`).
         if args.contains("--rewrite-worker") {
-            let status = chime_rewrite_worker_main()
+            let status = chime_rewrite_worker_main_with_timeout(parseIdleTimeoutArg(args))
             exit(status)
         }
         if let regIdx = args.firstIndex(of: "--reregister") {
@@ -369,6 +379,10 @@ enum ChimeBootstrap {
         // Eagerly initialize ChimeVoiceController so local IPC triggers (`--voice-start` /
         // `--voice-stop` / `--voice-cancel`, #36) are live immediately after daemon login.
         _ = ChimeVoiceController.shared
+        // Synchronize initial voice/rewrite idle residency timeout (`clade:DES-409`).
+        let initialIdleSecs = ChimeEngineBridge.shared.currentConfig.voice.effectiveIdleTimeoutSecs
+        ChimeVoiceController.shared.syncIdleTimeout(initialIdleSecs)
+        RewriteManager.shared.syncIdleTimeout(initialIdleSecs)
 
         let wsCenter = NSWorkspace.shared.notificationCenter
         sleepObserver = wsCenter.addObserver(

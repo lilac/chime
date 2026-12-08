@@ -124,6 +124,11 @@ private struct InboundCancelCmd: Encodable {
     let request_id: UInt64
 }
 
+private struct InboundSetIdleTimeoutCmd: Encodable {
+    let type = "set_idle_timeout"
+    let idle_timeout_secs: UInt64
+}
+
 private struct InboundShutdownCmd: Encodable {
     let type = "shutdown"
 }
@@ -150,12 +155,13 @@ private final class RewriteWorkerConnection: @unchecked Sendable {
 
     init(
         executableURL: URL,
+        idleTimeoutSecs: UInt64 = 0,
         onEvent: @escaping @Sendable (OutboundWorkerEvent) -> Void,
         onExit: @escaping @Sendable (Int32) -> Void
     ) throws {
         let proc = Process()
         proc.executableURL = executableURL
-        proc.arguments = ["--rewrite-worker"]
+        proc.arguments = ["--rewrite-worker", "--idle-timeout", "\(idleTimeoutSecs)"]
 
         let inPipe = Pipe()
         let outPipe = Pipe()
@@ -264,6 +270,7 @@ public final class RewriteManager: ObservableObject {
 
     private var connection: RewriteWorkerConnection?
     private var loadedModelDir: String?
+    private var configuredIdleTimeoutSecs: UInt64 = 0
     private var nextRequestSeq: UInt64 = 0
     private var activeAccumulatedText: String = ""
     private var activeRequestStartTime: CFAbsoluteTime = 0
@@ -499,6 +506,15 @@ public final class RewriteManager: ObservableObject {
         }
     }
 
+    /// Updates the idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
+    /// that many seconds of inactivity) and hot-updates any live `--rewrite-worker`.
+    public func syncIdleTimeout(_ secs: UInt64) {
+        configuredIdleTimeoutSecs = secs
+        if let conn = connection, conn.process.isRunning {
+            _ = conn.send(InboundSetIdleTimeoutCmd(idle_timeout_secs: secs))
+        }
+    }
+
     /// Pre-warms `--rewrite-worker` in the background on >16 GiB Macs when `Qwen3-1.7B` is
     /// installed so the shared Unix socket serves 1-token selection-intent & voice-repair RPCs
     /// with zero cold-start latency.
@@ -512,6 +528,7 @@ public final class RewriteManager: ObservableObject {
         }
         guard let conn = try? RewriteWorkerConnection(
             executableURL: exeURL,
+            idleTimeoutSecs: configuredIdleTimeoutSecs,
             onEvent: { [weak self] event in
                 Task { @MainActor in
                     self?.handleWorkerEvent(event)
@@ -620,6 +637,7 @@ public final class RewriteManager: ObservableObject {
             do {
                 conn = try RewriteWorkerConnection(
                     executableURL: exeURL,
+                    idleTimeoutSecs: configuredIdleTimeoutSecs,
                     onEvent: { [weak self] event in
                         Task { @MainActor in
                             self?.handleWorkerEvent(event)

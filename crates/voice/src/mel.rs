@@ -2,7 +2,7 @@
 //! Cooley-Tukey RFFT + sparse Slaney filterbank, zero GPU contention) and lightweight energy-based
 //! voice activity detection.
 
-use std::f64::consts::PI;
+use std::{borrow::Cow, f64::consts::PI};
 
 use crate::VoiceError;
 
@@ -374,14 +374,24 @@ pub fn compute_level(pcm: &[f32]) -> f32 {
 /// Returns `true` when `pcm` contains enough acoustic speech energy to justify ASR decoding,
 /// preventing hallucinations on pure silence or steady ambient microphone floor noise.
 ///
-/// Uses an adaptive threshold relative to the recording's 15th-percentile noise floor
-/// (`clade:RFC-64` M3.4) while preserving quiet short utterances above the `0.0028` floor.
+/// Supports two paths:
+/// 1. Standard adaptive floor relative to the recording's 15th-percentile noise floor
+///    (`clade:RFC-64` M3.4) for normal-gain microphones (`>= 0.0028` RMS).
+/// 2. High-SNR low-gain speech path for macOS `VoiceProcessing` / call-mode ducked inputs (e.g.
+///    concurrent `EchoTalk` / Zoom / Meet / `FaceTime` or distant mics, where `CoreAudio` DSP
+///    attenuates third-party capture by `-20..-30 dB` while preserving a clean `>= 20 dB` SNR above
+///    an ultra-quiet `< 0.0005` floor).
 #[must_use]
 pub fn has_speech_energy(pcm: &[f32]) -> bool {
     const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
     const MIN_ABS_RMS: f32 = 0.0028;
     const MAX_ADAPTIVE_RMS: f32 = 0.015;
     const MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms of non-silence
+    const LOW_GAIN_MAX_FLOOR: f32 = 0.0005;
+    const LOW_GAIN_MIN_PEAK: f32 = 0.0020;
+    const LOW_GAIN_MIN_FRAME_RMS: f32 = 0.00055;
+    const LOW_GAIN_MIN_PEAK_RMS: f32 = 0.0010;
+    const LOW_GAIN_MIN_ACTIVE_FRAMES: usize = 5; // >= 100 ms speech contour
 
     if pcm.len() < FRAME_SAMPLES * MIN_ACTIVE_FRAMES {
         return false;
@@ -406,7 +416,72 @@ pub fn has_speech_energy(pcm: &[f32]) -> bool {
         MIN_ABS_RMS
     };
     let active = rms.iter().filter(|&&r| r >= adaptive_thr).count();
-    active >= MIN_ACTIVE_FRAMES
+    if active >= MIN_ACTIVE_FRAMES {
+        return true;
+    }
+
+    // High-SNR low-gain fallback (e.g. macOS CoreAudio VoiceProcessing DSP attenuation).
+    // Compute the noise floor over non-zero frames so leading zero-filled CoreAudio startup buffers
+    // never artificially pull the floor to 0.
+    let nonzero_sorted: Vec<f32> = sorted.into_iter().filter(|&r| r > 1e-6).collect();
+    if nonzero_sorted.len() < 12 {
+        return false;
+    }
+    let floor_nz = nonzero_sorted[nonzero_sorted.len() * 15 / 100];
+    let rmax = nonzero_sorted[nonzero_sorted.len() - 1];
+    if floor_nz >= LOW_GAIN_MAX_FLOOR {
+        return false;
+    }
+    let sample_peak = pcm.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+    if sample_peak < LOW_GAIN_MIN_PEAK {
+        return false;
+    }
+    if rmax < (floor_nz * 10.0).max(LOW_GAIN_MIN_PEAK_RMS) {
+        return false;
+    }
+    let low_thr = (floor_nz * 6.0).max(LOW_GAIN_MIN_FRAME_RMS);
+    let low_active = rms.iter().filter(|&&r| r >= low_thr).count();
+    low_active >= LOW_GAIN_MIN_ACTIVE_FRAMES
+}
+
+/// Safely boosts low-gain high-SNR speech PCM (e.g. `-26 dB` `CoreAudio` `VoiceProcessing` /
+/// call-mode attenuated microphone input) back into Whisper log-mel's optimal dynamic range while
+/// leaving normal-gain audio (`peak >= 0.03`) and pure ambient noise completely untouched
+/// (zero-copy).
+#[must_use]
+pub fn normalize_low_gain_speech_pcm(pcm: &[f32]) -> Cow<'_, [f32]> {
+    const NORMAL_PEAK_FLOOR: f32 = 0.03;
+    const MIN_BOOSTABLE_PEAK: f32 = 0.0015;
+    const MAX_FLOOR_RMS: f32 = 0.0008;
+    const TARGET_PEAK: f32 = 0.14;
+    const MAX_GAIN: f32 = 28.0;
+
+    if pcm.len() < 320 * 5 {
+        return Cow::Borrowed(pcm);
+    }
+    let sample_peak = pcm.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+    if sample_peak >= NORMAL_PEAK_FLOOR || sample_peak < MIN_BOOSTABLE_PEAK {
+        return Cow::Borrowed(pcm);
+    }
+    let mut nonzero_rms: Vec<f32> = frame_rms_20ms(pcm)
+        .into_iter()
+        .filter(|&r| r > 1e-6)
+        .collect();
+    if nonzero_rms.len() < 8 {
+        return Cow::Borrowed(pcm);
+    }
+    nonzero_rms.sort_by(f32::total_cmp);
+    let floor_nz = nonzero_rms[nonzero_rms.len() * 15 / 100];
+    let rmax = nonzero_rms[nonzero_rms.len() - 1];
+    // Never amplify steady noise floor; only boost genuine high-SNR low-gain speech.
+    if floor_nz >= MAX_FLOOR_RMS || rmax < floor_nz * 6.0 {
+        return Cow::Borrowed(pcm);
+    }
+    let gain = (TARGET_PEAK / sample_peak).clamp(1.0, MAX_GAIN);
+    if gain <= 1.05 {
+        return Cow::Borrowed(pcm);
+    }
+    Cow::Owned(pcm.iter().map(|&s| (s * gain).clamp(-0.98, 0.98)).collect())
 }
 
 /// Finds a low-energy split index inside `[min_sample, max_sample]` for long-utterance chunking.
@@ -565,6 +640,58 @@ mod tests {
             .collect();
         assert!(has_speech_energy(&tone));
         assert!(compute_level(&tone) > 0.2);
+        assert!(matches!(
+            normalize_low_gain_speech_pcm(&tone),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn low_gain_high_snr_speech_passes_energy_gate_and_normalizes_safely() {
+        // Simulate CoreAudio VoiceProcessing (-26 dB) ducking: quiet 0.00005 floor + 0.0042 speech.
+        let mut ducked = vec![0.0_f32; SAMPLE_RATE * 2];
+        for (i, s) in ducked.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let phase = i as f32 * 0.13;
+            let amp = if (SAMPLE_RATE / 2..SAMPLE_RATE * 3 / 2).contains(&i) {
+                0.0042
+            } else {
+                0.00005
+            };
+            *s = amp * phase.sin();
+        }
+        assert!(
+            has_speech_energy(&ducked),
+            "high-SNR low-gain speech must not be dropped by the fixed 0.0028 RMS floor"
+        );
+        let boosted = normalize_low_gain_speech_pcm(&ducked);
+        assert!(matches!(boosted, Cow::Owned(_)));
+        let boosted_peak = boosted.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+        assert!(
+            (0.09..=0.15).contains(&boosted_peak),
+            "unexpected boosted peak: {boosted_peak}"
+        );
+
+        // Steady low-level fan hum (poor SNR) must still be rejected and never amplified.
+        #[allow(clippy::cast_precision_loss)]
+        let steady_hum: Vec<f32> = (0..SAMPLE_RATE)
+            .map(|i| 0.0004 * (i as f32 * 0.07).sin())
+            .collect();
+        assert!(!has_speech_energy(&steady_hum));
+        assert!(matches!(
+            normalize_low_gain_speech_pcm(&steady_hum),
+            Cow::Borrowed(_)
+        ));
+
+        // Single brief 40 ms keyclick spike on quiet floor must be rejected.
+        let mut click = vec![0.00004_f32; SAMPLE_RATE];
+        for (i, s) in click.iter_mut().enumerate().take(640) {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                *s = 0.005 * (i as f32 * 0.25).sin();
+            }
+        }
+        assert!(!has_speech_energy(&click));
     }
 
     #[test]

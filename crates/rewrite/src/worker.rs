@@ -60,6 +60,12 @@ pub enum InboundRewriteCommand {
         /// Request ID to cancel (`0` cancels any active request).
         request_id: u64,
     },
+    /// Dynamically updates the worker's idle auto-exit timeout (`0` = stay resident forever;
+    /// `> 0` = exit cleanly after that many seconds of inactivity).
+    SetIdleTimeout {
+        /// Idle timeout in seconds (`0` disables idle auto-exit).
+        idle_timeout_secs: u64,
+    },
     /// Gracefully exits the worker subprocess so macOS reclaims all unified memory immediately.
     Shutdown,
 }
@@ -340,20 +346,25 @@ enum WorkerInput {
     Eof,
 }
 
-/// Entry point for the isolated `Chime --rewrite-worker` subprocess.
-///
-/// Reads NDJSON [`InboundRewriteCommand`] lines from `stdin`, streams [`OutboundRewriteEvent`]
-/// lines to `stdout`, serves shared voice self-repair RPCs over [`default_repair_socket_path`],
-/// and automatically exits with code `0` after [`DEFAULT_IDLE_EXIT_SECS`] (60s) of inactivity so
-/// macOS reclaims 100% of Metal unified memory.
+/// Entry point for the isolated `Chime --rewrite-worker` subprocess (default resident mode,
+/// `idle_timeout_secs = 0`; see [`run_worker_main_with_idle_timeout`]).
 #[must_use]
 pub fn run_worker_main() -> i32 {
+    run_worker_main_with_idle_timeout(0)
+}
+
+/// Entry point for the isolated `Chime --rewrite-worker` subprocess with a configurable idle
+/// auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after that many seconds of
+/// inactivity so macOS reclaims 100% of Metal unified memory).
+#[must_use]
+pub fn run_worker_main_with_idle_timeout(idle_timeout_secs: u64) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let idle_timeout = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
     run_worker_loop_with_socket(
         stdin,
         stdout.lock(),
-        Duration::from_secs(DEFAULT_IDLE_EXIT_SECS),
+        idle_timeout,
         default_repair_socket_path(),
     )
 }
@@ -715,7 +726,7 @@ fn handle_rewrite_command<W: Write>(
 }
 
 #[cfg(test)]
-fn run_worker_loop<R, W>(reader: R, writer: W, idle_timeout: Duration) -> i32
+fn run_worker_loop<R, W>(reader: R, writer: W, idle_timeout: Option<Duration>) -> i32
 where
     R: io::Read + Send + 'static,
     W: Write,
@@ -726,7 +737,7 @@ where
 fn run_worker_loop_with_socket<R, W>(
     reader: R,
     mut writer: W,
-    idle_timeout: Duration,
+    mut idle_timeout: Option<Duration>,
     socket_path: Option<PathBuf>,
 ) -> i32
 where
@@ -754,13 +765,25 @@ where
         if signals.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        let item = match rx.recv_timeout(idle_timeout) {
-            Ok(msg) => msg,
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        let item = if let Some(timeout) = idle_timeout {
+            match rx.recv_timeout(timeout) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(msg) => msg,
+                Err(mpsc::RecvError) => break,
+            }
         };
 
         let step = match item {
             WorkerInput::Eof | WorkerInput::Command(InboundRewriteCommand::Shutdown) => break,
+            WorkerInput::Command(InboundRewriteCommand::SetIdleTimeout { idle_timeout_secs }) => {
+                idle_timeout =
+                    (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
+                Ok(())
+            }
             WorkerInput::SocketRepairGate { req, reply_tx } => {
                 // Preempt queued low-priority background pre-polish requests immediately when a
                 // final utterance request is already waiting (`clade:RFC-64` M4.1).
@@ -854,6 +877,16 @@ mod tests {
             Some(rewrite)
         );
 
+        let set_idle = InboundRewriteCommand::SetIdleTimeout {
+            idle_timeout_secs: 300,
+        };
+        let set_idle_json = serde_json::to_string(&set_idle).unwrap_or_default();
+        assert!(set_idle_json.contains("\"type\":\"set_idle_timeout\""));
+        assert_eq!(
+            serde_json::from_str::<InboundRewriteCommand>(&set_idle_json).ok(),
+            Some(set_idle)
+        );
+
         let done = OutboundRewriteEvent::Done {
             request_id: 42,
             final_text: "你好".into(),
@@ -880,7 +913,7 @@ mod tests {
         let code = run_worker_loop(
             Cursor::new(input.as_bytes().to_vec()),
             &mut output,
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
         );
         assert_eq!(code, 0);
         let out_str = String::from_utf8(output).unwrap_or_default();
@@ -903,7 +936,21 @@ mod tests {
             }
         }
         let mut output = Vec::new();
-        let code = run_worker_loop(NeverEndingReader, &mut output, Duration::from_millis(60));
+        let code = run_worker_loop(
+            NeverEndingReader,
+            &mut output,
+            Some(Duration::from_millis(60)),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(output, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn worker_loop_stays_resident_when_idle_timeout_is_none_until_shutdown() {
+        let input =
+            "{\"type\":\"set_idle_timeout\",\"idle_timeout_secs\":0}\n{\"type\":\"shutdown\"}\n";
+        let mut output = Vec::new();
+        let code = run_worker_loop(Cursor::new(input.as_bytes().to_vec()), &mut output, None);
         assert_eq!(code, 0);
         assert_eq!(output, [] as [u8; 0]);
     }
@@ -929,7 +976,7 @@ mod tests {
             run_worker_loop_with_socket(
                 WaitReader,
                 &mut out,
-                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
                 Some(sock_for_worker),
             )
         });

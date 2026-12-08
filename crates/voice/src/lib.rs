@@ -32,7 +32,7 @@ pub use crate::{
     hotword_trie::{HotwordBiasTrie, HotwordTrieConfig, HotwordTrieState},
     mel::{
         HOP_LENGTH, N_FFT, NUM_MEL_BINS, SAMPLE_RATE, WhisperMelExtractor, compute_level,
-        has_speech_energy,
+        has_speech_energy, normalize_low_gain_speech_pcm,
     },
     model::{
         AudioTowerConfig, Qwen3AsrEngine, StreamCache, TextDecoderConfig, TranscriptConfidence,

@@ -83,6 +83,7 @@ struct ChimeSettingsView: View {
     @State private var confirmRemoveVoiceModel = false
     @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
     @State private var syncStatusMessage: String?
+    @State private var memoryReleaseNotice: String?
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
@@ -771,7 +772,38 @@ struct ChimeSettingsView: View {
                 Toggle("无焦点输入框时仍允许语音输入并自动复制到剪贴板（适合远程桌面 / 串流 / 画布应用）", isOn: $config.voice.allow_clipboard_fallback)
                 Toggle("Debug 飞行记录模式（本地留存最近 200 条 WAV 与转写全链路日志，用于打分与微调）", isOn: $config.voice.debug_mode)
 
-                Text("按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 2 分钟自动退出推理子进程，100% 释放统一内存。")
+                Toggle("空闲时自动释放模型内存（关闭则常驻内存，随时按下零冷启动延迟）", isOn: $config.voice.auto_unload_idle)
+
+                if config.voice.auto_unload_idle {
+                    Picker("空闲多久后释放", selection: $config.voice.idle_unload_minutes) {
+                        Text("2 分钟").tag(UInt64(2))
+                        Text("5 分钟（推荐）").tag(UInt64(5))
+                        Text("10 分钟").tag(UInt64(10))
+                        Text("15 分钟").tag(UInt64(15))
+                        Text("30 分钟").tag(UInt64(30))
+                        Text("60 分钟").tag(UInt64(60))
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button("立即释放模型内存") {
+                        ChimeVoiceController.shared.releaseLoadedModelsNow()
+                        memoryReleaseNotice = "已释放语音与改写模型内存，下次使用时将自动重新加载。"
+                    }
+                    .controlSize(.small)
+
+                    if let memoryReleaseNotice {
+                        Text(memoryReleaseNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text(
+                    config.voice.auto_unload_idle
+                        ? "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；空闲 \(config.voice.idle_unload_minutes) 分钟后自动退出推理子进程并释放统一内存，下次冷加载时 HUD 会提示正在加载。"
+                        : "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。密码框自动熔断不录音；当前已开启模型常驻模式（仅首次冷加载或系统睡眠后需重新加载）。"
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

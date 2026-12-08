@@ -11,8 +11,8 @@ use std::{
 };
 
 use chime_voice::{
-    DEFAULT_IDLE_EXIT_SECS, Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator,
-    VoiceOutputStyle, has_speech_energy, run_stdio_worker,
+    Qwen3AsrEngine, SAMPLE_RATE, StartSessionRequest, VoiceCoordinator, VoiceOutputStyle,
+    has_speech_energy, run_stdio_worker,
 };
 use serde::Serialize;
 
@@ -53,14 +53,13 @@ unsafe fn with_voice_ref<T>(
 /// Entry point invoked by `Chime.app/Contents/MacOS/Chime --voice-worker` BEFORE `IMKServer` or
 /// `NSApplication` is ever initialized. Runs the isolated MLX ASR worker loop and returns an exit
 /// status (`0` on clean exit, `1` on fatal error).
+///
+/// `idle_timeout_secs == 0` keeps the worker resident forever until explicit shutdown or host exit;
+/// `> 0` exits cleanly after that many seconds of inactivity.
 #[unsafe(no_mangle)]
 pub extern "C" fn chime_voice_worker_main(idle_timeout_secs: u64) -> i32 {
-    let secs = if idle_timeout_secs == 0 {
-        DEFAULT_IDLE_EXIT_SECS
-    } else {
-        idle_timeout_secs
-    };
-    match std::panic::catch_unwind(|| run_stdio_worker(Duration::from_secs(secs))) {
+    let timeout = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
+    match std::panic::catch_unwind(|| run_stdio_worker(timeout)) {
         Ok(Ok(())) => 0,
         Ok(Err(_)) | Err(_) => 1,
     }
@@ -196,6 +195,25 @@ pub unsafe extern "C" fn chime_voice_end(voice: *mut ChimeVoiceHandle) {
     // SAFETY: Caller contract.
     unsafe {
         with_voice_ref(voice, (), VoiceCoordinator::end);
+    }
+}
+
+/// Updates the idle auto-exit timeout (`0` = stay resident forever; `> 0` = exit cleanly after
+/// that many seconds of inactivity) and hot-updates any live `--voice-worker`.
+///
+/// # Safety
+///
+/// `voice` must be null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_voice_set_idle_timeout(
+    voice: *mut ChimeVoiceHandle,
+    idle_timeout_secs: u64,
+) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_voice_ref(voice, (), |coord| {
+            coord.set_idle_timeout_secs(idle_timeout_secs);
+        });
     }
 }
 

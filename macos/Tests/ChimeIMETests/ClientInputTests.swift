@@ -238,6 +238,9 @@ final class ClientInputTests: XCTestCase {
         XCTAssertTrue(legacy.voice.context_biasing)
         XCTAssertEqual(legacy.voice.hotkey, "right_option")
         XCTAssertEqual(legacy.voice.max_record_secs, 600)
+        XCTAssertFalse(legacy.voice.auto_unload_idle)
+        XCTAssertEqual(legacy.voice.idle_unload_minutes, 5)
+        XCTAssertEqual(legacy.voice.effectiveIdleTimeoutSecs, 0)
 
         let longText = String(repeating: "这是一段超过三分钟的长语音测试句子，用于验证安全分片上屏绝不丢字。", count: 25)
         let chunks = ChimeVoiceController.chunkTextForIMK(longText, maxChars: 120)
@@ -246,7 +249,7 @@ final class ClientInputTests: XCTestCase {
         XCTAssertEqual(chunks.joined(), longText)
 
         let customJSON = """
-        {"voice":{"enabled":true,"hotkey":"fn","live_preview":false,"context_biasing":false,"max_record_secs":90}}
+        {"voice":{"enabled":true,"hotkey":"fn","live_preview":false,"context_biasing":false,"max_record_secs":90,"auto_unload_idle":true,"idle_unload_minutes":15}}
         """
         let custom = try JSONDecoder().decode(ChimeConfigDTO.self, from: Data(customJSON.utf8))
         XCTAssertTrue(custom.voice.enabled)
@@ -254,6 +257,9 @@ final class ClientInputTests: XCTestCase {
         XCTAssertFalse(custom.voice.live_preview)
         XCTAssertFalse(custom.voice.context_biasing)
         XCTAssertEqual(custom.voice.max_record_secs, 90)
+        XCTAssertTrue(custom.voice.auto_unload_idle)
+        XCTAssertEqual(custom.voice.idle_unload_minutes, 15)
+        XCTAssertEqual(custom.voice.effectiveIdleTimeoutSecs, 900)
     }
 
     func testVoiceModelPackInstallAndFullCleanup() throws {
