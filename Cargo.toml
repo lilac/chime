@@ -1,6 +1,10 @@
 [workspace]
 members = ["crates/*", "apps/*"]
 default-members = ["crates/*", "apps/*"]
+# vendor/candle is a workspace of its own: third-party code whose crates inherit their manifests from
+# vendor/candle/Cargo.toml (a path dependency inside this directory would otherwise become a member of THIS
+# workspace)
+exclude = ["vendor/candle"]
 resolver = "3"
 
 [workspace.package]
@@ -42,7 +46,9 @@ toml = "1.2"
 rstest = "0.29"
 tempfile = "3.27"
 
-# candle (crates.io release). Metal and Accelerate are enabled per target in `crates/candle`.
+# candle. The version is the one of the crates.io release; what is built is the fork that `[patch.crates-io]`
+# below puts in its place (the kit needs APIs the release does not have). Metal and Accelerate are enabled per
+# target in `crates/candle`.
 candle-core = { version = "0.11", default-features = false }
 candle-nn = { version = "0.11", default-features = false }
 # Apple targets only, in `crates/candle`: the kit asks the kernels which GPU it has (`nax_supported`).
@@ -63,3 +69,11 @@ chime-rewrite = { version = "0.27.0", path = "crates/rewrite", default-features 
 
 [patch.crates-io]
 mlx-sys = { path = "ios/vendor/mlx-sys" }
+# The candle fork that the candle backend needs (candle_nn::affine, the ragged attention, the neural-accelerator
+# kernels, ...), vendored: vendor/candle/PROVENANCE.md names the commit, tools/ci/vendor-fork.sh replaces the copy.
+# A checkout that works on the fork itself points at its clone instead, in the untracked
+# .cargo/config.local.toml (tools/ci/fork-config.sh): a `[patch.crates-io]` in a cargo config takes precedence
+# over the one here, crate by crate.
+candle-core = { path = "vendor/candle/candle-core" }
+candle-nn = { path = "vendor/candle/candle-nn" }
+candle-metal-kernels = { path = "vendor/candle/candle-metal-kernels" }
