@@ -24,17 +24,6 @@ pub enum VoiceError {
     Protocol(String),
 }
 
-impl From<chime_mlx::MlxError> for VoiceError {
-    fn from(err: chime_mlx::MlxError) -> Self {
-        match err {
-            chime_mlx::MlxError::MissingTensor(k) => {
-                Self::InvalidPack(format!("missing tensor `{k}` in model.safetensors"))
-            }
-            other => Self::Mlx(other.to_string()),
-        }
-    }
-}
-
 impl From<chime_metal::MetalError> for VoiceError {
     fn from(err: chime_metal::MetalError) -> Self {
         match err {

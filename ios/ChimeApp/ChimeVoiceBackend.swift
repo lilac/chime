@@ -15,7 +15,7 @@ public struct VoiceTranscriptionResult: Sendable {
 /// Clean Swift abstraction over the on-device offline ASR engine (`DES-359 §5.1`).
 ///
 /// Allows `Chime.app` to compile cleanly on both iOS Simulator and physical iPhone regardless of
-/// whether `ChimeVoice.xcframework` (`mlx-rs` / Metal GPU) is linked for the target architecture.
+/// whether `ChimeVoice.xcframework` (Native Metal 3.1 GPU) is linked for the target architecture.
 public protocol ChimeVoiceBackend: Sendable {
     var backendName: String { get }
     var isNativeInferenceAvailable: Bool { get }
@@ -48,9 +48,9 @@ public enum ChimeVoiceBackendError: LocalizedError {
 }
 
 #if canImport(ChimeVoice)
-/// In-process MLX Metal `Qwen3-ASR-0.6B` backend (physical iPhone with `ChimeVoice.xcframework`).
+/// In-process Native Metal 3.1 `Qwen3-ASR-0.6B` backend (physical iPhone with `ChimeVoice.xcframework`).
 public actor MLXInProcessVoiceBackend: ChimeVoiceBackend {
-    public nonisolated let backendName = "MLX Metal (Qwen3-ASR-0.6B a4e8d4)"
+    public nonisolated let backendName = "Native Metal 3.1 (Qwen3-ASR-0.6B a4e8d4)"
     public nonisolated let isNativeInferenceAvailable = true
     public nonisolated let diagnosticStatus = "就绪（进程内 Metal GPU 推理，零子进程）"
 
@@ -212,10 +212,10 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
     public init() {
         #if targetEnvironment(simulator)
         self.backendName = "iOS 模拟器诊断后端"
-        self.diagnosticStatus = "iOS 模拟器不支持 MLX Metal GPU 推理；已就绪验证录音与 App Group 跨进程回填链路。"
+        self.diagnosticStatus = "iOS 模拟器不支持原生 Metal GPU 推理；已就绪验证录音与 App Group 跨进程回填链路。"
         #else
         self.backendName = "待链接 ChimeVoice.xcframework"
-        self.diagnosticStatus = "当前构建未链接 MLX iOS Metal 语音库（上游 mlx-sys v0.7.0 CMake 仅配置 macosx SDK）；录音与 App Group 回填链路已就绪。"
+        self.diagnosticStatus = "当前构建未链接原生 Metal 3.1 语音库（请先运行 make ios-rust-voice）；录音与 App Group 回填链路已就绪。"
         #endif
     }
 
@@ -257,7 +257,7 @@ public actor DiagnosticVoiceBackend: ChimeVoiceBackend {
 }
 
 public enum ChimeVoiceBackendFactory {
-    /// Shared process-wide backend instance so the loaded MLX Metal weights remain warm across
+    /// Shared process-wide backend instance so the loaded Metal weights remain warm across
     /// repeated `chime://dictate` sessions (0 ms reload overhead on subsequent dictations).
     public static let shared: any ChimeVoiceBackend = makeDefault()
 

@@ -1,5 +1,5 @@
 //! Non-autoregressive Bidirectional Edit-Tagging Pass 2 (`BidirEditTagger`, 6-layer Qwen3-0.6B
-//! Full-BPE, 4-bit MLX Metal, `< 10 ms`).
+//! Full-BPE, 4-bit Native Metal 3.1, `< 10 ms`).
 //!
 //! Replaces unconstrained free-form autoregressive Pass 2 rewriting for all `[APPEND]` utterances:
 //! every draft atom is tagged in ONE unmasked bidirectional Metal forward pass with bounded
@@ -13,22 +13,7 @@
 
 use std::{collections::HashMap, fs, path::Path, sync::Mutex};
 
-use chime_metal::{MetalBidirQwen3, load_optional_tensors_f32};
-use chime_mlx::{
-    ByteLevelBpe, Embedding, Linear, QuantConfig, Qwen3AttnConfig, Qwen3Layer, configure_metallib,
-    eval_batch, mlx_dim, take_tensor, transpose_2d,
-};
-use mlx_rs::{
-    Array, Dtype as MlxDtype,
-    fast::{rms_norm, scaled_dot_product_attention},
-    nn::silu,
-    ops::{
-        concatenate,
-        indexing::{TryIndexOp, argmax_axis, take_axis},
-        softmax_axis,
-    },
-    transforms::eval,
-};
+use chime_metal::{ByteLevelBpe, MetalBidirQwen3, load_optional_tensors_f32};
 use serde::Deserialize;
 
 use crate::{VoiceError, phonetic_rag::PhoneticMemoryIndex};
@@ -247,29 +232,8 @@ pub enum EditTagDecision {
 }
 
 #[derive(Debug, Deserialize)]
-struct EditTaggerQuantConfig {
-    bits: i32,
-    group_size: i32,
-    #[serde(default)]
-    embed_bits: Option<i32>,
-    #[serde(default)]
-    embed_group_size: Option<i32>,
-}
-
-#[derive(Debug, Deserialize)]
 struct EditTaggerConfig {
     hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    #[serde(default = "default_rms_eps")]
-    rms_norm_eps: f32,
-    #[serde(default = "default_rope_theta")]
-    rope_theta: f32,
-    #[serde(default)]
-    quantization: Option<EditTaggerQuantConfig>,
     /// Present when `action_head.2.bias` already had `-ln(w)` baked during export (`v0.25.0+`).
     #[serde(default)]
     bayes_action_prior_weights: Option<Vec<f32>>,
@@ -296,317 +260,6 @@ const fn default_repair_router_threshold() -> f32 {
 
 const fn default_repair_router_num_heads() -> usize {
     4
-}
-
-const fn default_rms_eps() -> f32 {
-    1e-6
-}
-
-const fn default_rope_theta() -> f32 {
-    1_000_000.0
-}
-
-#[derive(Debug)]
-struct MlpHead {
-    w0_t: Array,
-    b0: Array,
-    w2_t: Array,
-    b2: Array,
-}
-
-impl MlpHead {
-    fn load(
-        raw: &mut std::collections::HashMap<String, Array>,
-        prefix: &str,
-    ) -> Result<Self, VoiceError> {
-        let w0_t = transpose_2d(&take_tensor(raw, &format!("{prefix}.0.weight"))?)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let b0 = take_tensor(raw, &format!("{prefix}.0.bias"))?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let w2_t = transpose_2d(&take_tensor(raw, &format!("{prefix}.2.weight"))?)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let b2 = take_tensor(raw, &format!("{prefix}.2.bias"))?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        Ok(Self { w0_t, b0, w2_t, b2 })
-    }
-
-    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        out.push(&self.w0_t);
-        out.push(&self.b0);
-        out.push(&self.w2_t);
-        out.push(&self.b2);
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
-        let h1 = silu(
-            &x.matmul(&self.w0_t)
-                .and_then(|v| v.add(&self.b0))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?,
-        )
-        .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        h1.matmul(&self.w2_t)
-            .and_then(|v| v.add(&self.b2))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))
-    }
-}
-
-#[derive(Debug)]
-struct DenseLinearF32 {
-    w_t: Array,
-    b: Array,
-}
-
-impl DenseLinearF32 {
-    fn load(
-        raw: &mut std::collections::HashMap<String, Array>,
-        prefix: &str,
-    ) -> Result<Self, VoiceError> {
-        let w_t = transpose_2d(&take_tensor(raw, &format!("{prefix}.weight"))?)?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let b = take_tensor(raw, &format!("{prefix}.bias"))?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        Ok(Self { w_t, b })
-    }
-
-    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        out.push(&self.w_t);
-        out.push(&self.b);
-    }
-
-    fn forward(&self, x: &Array) -> Result<Array, VoiceError> {
-        x.matmul(&self.w_t)
-            .and_then(|v| v.add(&self.b))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))
-    }
-}
-
-/// Optional 1-layer Bidirectional Self-Attention block (`d_model=256`, `4 heads`, `~1.7 MB` BF16)
-/// mounted inside [`RepairRouterHead`] so the router can attend across retracted and replacement
-/// spans while keeping all 84 `v3` backbone tensors 100% frozen (`DES-372`).
-#[derive(Debug)]
-struct RepairRouterTransformer {
-    in_proj: DenseLinearF32,
-    pos_emb: Array,
-    norm1: Array,
-    qkv: DenseLinearF32,
-    o_proj: DenseLinearF32,
-    norm2: Array,
-    ff1: DenseLinearF32,
-    ff2: DenseLinearF32,
-    d_model: usize,
-    num_heads: usize,
-    head_dim: usize,
-    max_pos: usize,
-}
-
-impl RepairRouterTransformer {
-    fn load(
-        raw: &mut std::collections::HashMap<String, Array>,
-        num_heads: usize,
-    ) -> Result<Self, VoiceError> {
-        let in_proj = DenseLinearF32::load(raw, "repair_router.in_proj")?;
-        let pos_emb = take_tensor(raw, "repair_router.pos_emb")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let norm1 = take_tensor(raw, "repair_router.norm1")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let qkv = DenseLinearF32::load(raw, "repair_router.qkv")?;
-        let o_proj = DenseLinearF32::load(raw, "repair_router.o_proj")?;
-        let norm2 = take_tensor(raw, "repair_router.norm2")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let ff1 = DenseLinearF32::load(raw, "repair_router.ff1")?;
-        let ff2 = DenseLinearF32::load(raw, "repair_router.ff2")?;
-        let shape = pos_emb.shape();
-        if shape.len() != 2 {
-            return Err(VoiceError::Mlx(format!(
-                "repair_router.pos_emb expected 2D shape, got {shape:?}"
-            )));
-        }
-        let max_pos =
-            usize::try_from(shape[0]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
-        let d_model =
-            usize::try_from(shape[1]).map_err(|_| VoiceError::Mlx("bad pos_emb".into()))?;
-        if d_model == 0 || !d_model.is_multiple_of(num_heads) {
-            return Err(VoiceError::Mlx(format!(
-                "repair_router d_model={d_model} not divisible by num_heads={num_heads}"
-            )));
-        }
-        Ok(Self {
-            in_proj,
-            pos_emb,
-            norm1,
-            qkv,
-            o_proj,
-            norm2,
-            ff1,
-            ff2,
-            d_model,
-            num_heads,
-            head_dim: d_model / num_heads,
-            max_pos,
-        })
-    }
-
-    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        self.in_proj.collect_arrays(out);
-        out.push(&self.pos_emb);
-        out.push(&self.norm1);
-        self.qkv.collect_arrays(out);
-        self.o_proj.collect_arrays(out);
-        out.push(&self.norm2);
-        self.ff1.collect_arrays(out);
-        self.ff2.collect_arrays(out);
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn forward(&self, h_draft: &Array) -> Result<Array, VoiceError> {
-        let seq = usize::try_from(h_draft.shape()[0])
-            .map_err(|_| VoiceError::Mlx("invalid router seq len".into()))?;
-        let s_i32 = mlx_dim("router_seq", seq)?;
-        let d_i32 = mlx_dim("router_d_model", self.d_model)?;
-        let nh_i32 = mlx_dim("router_heads", self.num_heads)?;
-        let hd_i32 = mlx_dim("router_head_dim", self.head_dim)?;
-
-        let mut x = self.in_proj.forward(h_draft)?; // [S, d_model]
-        let pos_slice = if seq <= self.max_pos {
-            self.pos_emb
-                .try_index((..s_i32, ..))
-                .map_err(|e| VoiceError::Mlx(format!("router pos_emb slice failed: {e}")))?
-        } else {
-            let max_last = mlx_dim("router_max_pos_last", self.max_pos.saturating_sub(1))?;
-            let idx: Vec<i32> = (0..seq)
-                .map(|i| mlx_dim("pos_i", i).map(|v| v.min(max_last)))
-                .collect::<Result<_, _>>()?;
-            let idx_arr = Array::from_slice(&idx, &[s_i32]);
-            take_axis(&self.pos_emb, &idx_arr, 0)
-                .map_err(|e| VoiceError::Mlx(format!("router pos_emb gather failed: {e}")))?
-        };
-        x = x
-            .add(&pos_slice)
-            .map_err(|e| VoiceError::Mlx(format!("router pos add failed: {e}")))?;
-
-        // 1. Bidirectional self-attention block
-        let xn = rms_norm(&x, Some(&self.norm1), 1e-6)
-            .map_err(|e| VoiceError::Mlx(format!("router norm1 failed: {e}")))?;
-        let qkv = self.qkv.forward(&xn)?; // [S, 3*d_model]
-        let q = qkv
-            .try_index((.., ..d_i32))
-            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
-            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let k = qkv
-            .try_index((.., d_i32..2 * d_i32))
-            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
-            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let v = qkv
-            .try_index((.., 2 * d_i32..))
-            .and_then(|a| a.reshape(&[1, s_i32, nh_i32, hd_i32]))
-            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
-        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)
-            .and_then(|a| a.transpose_axes(&[0, 2, 1, 3]))
-            .and_then(|a| a.reshape(&[s_i32, d_i32]))
-            .map_err(|e| VoiceError::Mlx(format!("router sdpa failed: {e}")))?;
-        let o_out = self.o_proj.forward(&attn)?;
-        x = x.add(&o_out).map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-        // 2. SiLU FFN block
-        let xn2 = rms_norm(&x, Some(&self.norm2), 1e-6)
-            .map_err(|e| VoiceError::Mlx(format!("router norm2 failed: {e}")))?;
-        let f1 = self.ff1.forward(&xn2)?;
-        let f_act = silu(&f1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let f2 = self.ff2.forward(&f_act)?;
-        x.add(&f2).map_err(|e| VoiceError::Mlx(e.to_string()))
-    }
-}
-
-/// Binary semantic self-repair router (`~2.2 MB` BF16, `< 0.25 ms`) mounted on frozen
-/// `BidirEditTagger v3` hidden states (`DES-372`) to detect intra-utterance spoken self-repairs.
-#[derive(Debug)]
-struct RepairRouterHead {
-    transformer: Option<RepairRouterTransformer>,
-    probes_t: Array,
-    fc1: DenseLinearF32,
-    fc2: DenseLinearF32,
-    inv_sqrt_d: f32,
-    threshold: f32,
-}
-
-impl RepairRouterHead {
-    fn load(
-        raw: &mut std::collections::HashMap<String, Array>,
-        hidden_size: usize,
-        num_heads: usize,
-        threshold: f32,
-    ) -> Result<Self, VoiceError> {
-        let transformer = if raw.contains_key("repair_router.in_proj.weight") {
-            Some(RepairRouterTransformer::load(raw, num_heads.max(1))?)
-        } else {
-            None
-        };
-        let probes = take_tensor(raw, "repair_router.probes")?
-            .as_dtype(MlxDtype::Float32)
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        let probes_t = transpose_2d(&probes)?; // [D_pool, P]
-        let fc1 = DenseLinearF32::load(raw, "repair_router.fc1")?;
-        let fc2 = DenseLinearF32::load(raw, "repair_router.fc2")?;
-        let pool_dim = transformer.as_ref().map_or(hidden_size, |t| t.d_model);
-        #[allow(clippy::cast_precision_loss)]
-        let inv_sqrt_d = 1.0_f32 / (pool_dim as f32).sqrt();
-        Ok(Self {
-            transformer,
-            probes_t,
-            fc1,
-            fc2,
-            inv_sqrt_d,
-            threshold,
-        })
-    }
-
-    fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
-        if let Some(ref tr) = self.transformer {
-            tr.collect_arrays(out);
-        }
-        out.push(&self.probes_t);
-        self.fc1.collect_arrays(out);
-        self.fc2.collect_arrays(out);
-    }
-
-    /// Computes scalar router logit `[1, 1]` over `[S_draft, D]` FP32 hidden states.
-    fn forward_logit(&self, h_draft: &Array) -> Result<Array, VoiceError> {
-        let h_in = match &self.transformer {
-            Some(tr) => tr.forward(h_draft)?,
-            None => h_draft.clone(),
-        };
-        let scale = Array::from_f32(self.inv_sqrt_d);
-        let scores = h_in
-            .matmul(&self.probes_t)
-            .and_then(|s| s.multiply(&scale))
-            .map_err(|e| VoiceError::Mlx(format!("repair_router score matmul failed: {e}")))?;
-        let attn = softmax_axis(&scores, 0, true)
-            .map_err(|e| VoiceError::Mlx(format!("repair_router softmax failed: {e}")))?;
-        let attn_t = transpose_2d(&attn)?; // [P, S_draft]
-        let pooled = attn_t
-            .matmul(&h_in)
-            .map_err(|e| VoiceError::Mlx(format!("repair_router pool matmul failed: {e}")))?;
-        let flat_dim = pooled.size();
-        let flat = pooled
-            .reshape(&[1, mlx_dim("repair_router_flat", flat_dim)?])
-            .map_err(|e| VoiceError::Mlx(format!("repair_router reshape failed: {e}")))?;
-        let h1 = self.fc1.forward(&flat)?;
-        let act = silu(&h1).map_err(|e| VoiceError::Mlx(e.to_string()))?;
-        self.fc2.forward(&act)
-    }
 }
 
 /// Pure-Rust FP32 dense linear projection (`weight [out_dim, in_dim]`, `bias [out_dim]`) for
@@ -970,27 +623,7 @@ struct MetalEditTaggerInner {
     repair_router: Option<CpuRepairRouterHead>,
 }
 
-#[derive(Debug)]
-struct MlxEditTaggerInner {
-    embed: Embedding,
-    layers: Vec<Qwen3Layer>,
-    norm_w: Array,
-    action_head: MlpHead,
-    punct_head: MlpHead,
-    ent_q: DenseLinearF32,
-    ent_k: DenseLinearF32,
-    null_ent_key: Option<Array>,
-    utt_head: MlpHead,
-    repair_router: Option<RepairRouterHead>,
-}
-
-#[derive(Debug)]
-enum EditTaggerBackend {
-    NativeMetal(Box<Mutex<MetalEditTaggerInner>>),
-    Mlx(Box<MlxEditTaggerInner>),
-}
-
-/// Raw head predictions returned by either the native Metal 3.1 or MLX backend.
+/// Raw head predictions returned by the native Metal 3.1 backend.
 struct EditTaggerRawOutput {
     utt_cls: i32,
     act_logits: Vec<f32>,
@@ -1038,30 +671,18 @@ const EDIT_TAGGER_HEAD_TENSORS: &[&str] = &[
     "repair_router.ff2.bias",
 ];
 
-fn prefer_native_metal_edit_tagger(cfg: &EditTaggerConfig) -> bool {
-    if std::env::var("CHIME_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("mlx")) {
-        return false;
-    }
-    cfg.quantization
-        .as_ref()
-        .is_some_and(|q| matches!(q.bits, 4 | 8) && matches!(q.embed_bits.unwrap_or(q.bits), 4 | 8))
-}
-
 /// 6-layer Bidirectional Qwen3-0.6B Edit-Tagging Pass 2 engine (`< 10 ms` on Apple Silicon Metal).
 #[derive(Debug)]
 pub struct BidirEditTagger {
     cfg: EditTaggerConfig,
     bpe: ByteLevelBpe,
     bos_id: u32,
-    backend: EditTaggerBackend,
+    inner: Box<Mutex<MetalEditTaggerInner>>,
 }
 
 impl BidirEditTagger {
     /// Loads a `BidirEditTagger` directory containing `config.json`, `vocab.json`, `merges.txt`,
-    /// and `model.safetensors` (4-bit) or `edit_tagger_fp16.safetensors`.
-    ///
-    /// Defaults to native Metal 3.1 (zero MLX) for quantized checkpoints unless
-    /// `CHIME_BACKEND=mlx` is explicitly set.
+    /// and `model.safetensors` (4-bit) or `edit_tagger_fp16.safetensors` on native Metal 3.1.
     ///
     /// # Errors
     ///
@@ -1070,16 +691,6 @@ impl BidirEditTagger {
         let cfg_bytes = fs::read(dir.join("config.json"))?;
         let cfg: EditTaggerConfig = serde_json::from_slice(&cfg_bytes)
             .map_err(|e| VoiceError::Mlx(format!("edit_tagger config.json parse failed: {e}")))?;
-        let use_metal = prefer_native_metal_edit_tagger(&cfg);
-        Self::load_from_dir_inner(dir, cfg, use_metal)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn load_from_dir_inner(
-        dir: &Path,
-        cfg: EditTaggerConfig,
-        use_metal: bool,
-    ) -> Result<Self, VoiceError> {
         let bpe = ByteLevelBpe::from_dir(dir)?;
         let bos_id = bpe
             .raw_token_id("<|endoftext|>")
@@ -1099,196 +710,67 @@ impl BidirEditTagger {
             ))
         })?;
 
-        let backend = if use_metal {
-            let backbone =
-                MetalBidirQwen3::load(dir, Some(&st_path), MAX_SEQ_LEN).map_err(|e| {
-                    VoiceError::Mlx(format!("edit_tagger native metal load failed: {e}"))
-                })?;
-            let mut heads = load_optional_tensors_f32(&st_path, EDIT_TAGGER_HEAD_TENSORS)
-                .map_err(|e| VoiceError::Mlx(format!("edit_tagger head load failed: {e}")))?;
-            let action_head = CpuMlpHead::from_map(&mut heads, "action_head")?;
-            let mut punct_head = CpuMlpHead::from_map(&mut heads, "punct_head")?;
-            if cfg.bayes_action_prior_weights.is_some() && cfg.bayes_punct_prior_weights.is_none() {
-                for (b, &w) in punct_head
-                    .l2
-                    .bias
-                    .iter_mut()
-                    .zip(LEGACY_V25_PUNCT_PRIOR_WEIGHTS.iter())
-                {
-                    *b -= w.ln();
-                }
+        let backbone = MetalBidirQwen3::load(dir, Some(&st_path), MAX_SEQ_LEN)
+            .map_err(|e| VoiceError::Mlx(format!("edit_tagger native metal load failed: {e}")))?;
+        let mut heads = load_optional_tensors_f32(&st_path, EDIT_TAGGER_HEAD_TENSORS)
+            .map_err(|e| VoiceError::Mlx(format!("edit_tagger head load failed: {e}")))?;
+        let action_head = CpuMlpHead::from_map(&mut heads, "action_head")?;
+        let mut punct_head = CpuMlpHead::from_map(&mut heads, "punct_head")?;
+        if cfg.bayes_action_prior_weights.is_some() && cfg.bayes_punct_prior_weights.is_none() {
+            for (b, &w) in punct_head
+                .l2
+                .bias
+                .iter_mut()
+                .zip(LEGACY_V25_PUNCT_PRIOR_WEIGHTS.iter())
+            {
+                *b -= w.ln();
             }
-            let ent_q = CpuDenseLinear::from_map(&mut heads, "ent_q")?;
-            let ent_k = CpuDenseLinear::from_map(&mut heads, "ent_k")?;
-            let null_ent_key = heads.remove("null_ent_key").map(|(_, v)| v);
-            let utt_head = CpuMlpHead::from_map(&mut heads, "utt_head")?;
-            let repair_router = if heads.contains_key("repair_router.probes") {
-                Some(CpuRepairRouterHead::from_map(
-                    &mut heads,
-                    cfg.hidden_size,
-                    cfg.repair_router_num_heads,
-                    cfg.repair_router_threshold,
-                )?)
-            } else {
-                None
-            };
-            EditTaggerBackend::NativeMetal(Box::new(Mutex::new(MetalEditTaggerInner {
-                backbone,
-                action_head,
-                punct_head,
-                ent_q,
-                ent_k,
-                null_ent_key,
-                utt_head,
-                repair_router,
-            })))
+        }
+        let ent_q = CpuDenseLinear::from_map(&mut heads, "ent_q")?;
+        let ent_k = CpuDenseLinear::from_map(&mut heads, "ent_k")?;
+        let null_ent_key = heads.remove("null_ent_key").map(|(_, v)| v);
+        let utt_head = CpuMlpHead::from_map(&mut heads, "utt_head")?;
+        let repair_router = if heads.contains_key("repair_router.probes") {
+            Some(CpuRepairRouterHead::from_map(
+                &mut heads,
+                cfg.hidden_size,
+                cfg.repair_router_num_heads,
+                cfg.repair_router_threshold,
+            )?)
         } else {
-            configure_metallib(dir);
-            let mut raw = Array::load_safetensors(&st_path).map_err(|e| {
-                VoiceError::Mlx(format!("edit_tagger load_safetensors failed: {e}"))
-            })?;
-
-            let layer_qcfg = cfg.quantization.as_ref().map(|q| QuantConfig {
-                bits: q.bits,
-                group_size: q.group_size,
-            });
-            let embed_qcfg = cfg.quantization.as_ref().map(|q| QuantConfig {
-                bits: q.embed_bits.unwrap_or(q.bits),
-                group_size: q.embed_group_size.unwrap_or(q.group_size),
-            });
-
-            let embed = Embedding::load(&mut raw, "model.embed_tokens", embed_qcfg)?;
-            let norm_w = take_tensor(&mut raw, "model.norm.weight")?;
-            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-            for i in 0..cfg.num_hidden_layers {
-                let p = format!("model.layers.{i}");
-                let in_norm = take_tensor(&mut raw, &format!("{p}.input_layernorm.weight"))?;
-                let q = Linear::load(&mut raw, &format!("{p}.self_attn.q_proj"), layer_qcfg)?;
-                let k = Linear::load(&mut raw, &format!("{p}.self_attn.k_proj"), layer_qcfg)?;
-                let v = Linear::load(&mut raw, &format!("{p}.self_attn.v_proj"), layer_qcfg)?;
-                let qkv_proj = Linear::concat_outputs_lazy(&[&q, &k, &v])?;
-                let q_norm = take_tensor(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?;
-                let k_norm = take_tensor(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?;
-                let o_proj = Linear::load(&mut raw, &format!("{p}.self_attn.o_proj"), layer_qcfg)?;
-                let post_norm =
-                    take_tensor(&mut raw, &format!("{p}.post_attention_layernorm.weight"))?;
-                let gate = Linear::load(&mut raw, &format!("{p}.mlp.gate_proj"), layer_qcfg)?;
-                let up = Linear::load(&mut raw, &format!("{p}.mlp.up_proj"), layer_qcfg)?;
-                let gate_up_proj = Linear::concat_outputs_lazy(&[&gate, &up])?;
-                let down_proj = Linear::load(&mut raw, &format!("{p}.mlp.down_proj"), layer_qcfg)?;
-                layers.push(Qwen3Layer {
-                    input_norm: in_norm,
-                    qkv_proj,
-                    q_bias: None,
-                    q_norm: Some(q_norm),
-                    k_bias: None,
-                    k_norm: Some(k_norm),
-                    v_bias: None,
-                    o_proj,
-                    post_attn_norm: post_norm,
-                    gate_up_proj,
-                    down_proj,
-                    q_lora: Vec::new(),
-                    v_lora: Vec::new(),
-                    o_lora: Vec::new(),
-                    down_lora: Vec::new(),
-                });
-            }
-
-            let action_head = MlpHead::load(&mut raw, "action_head")?;
-            let mut punct_head = MlpHead::load(&mut raw, "punct_head")?;
-            if cfg.bayes_action_prior_weights.is_some() && cfg.bayes_punct_prior_weights.is_none() {
-                let neg_log_w: Vec<f32> = LEGACY_V25_PUNCT_PRIOR_WEIGHTS
-                    .iter()
-                    .map(|w| -w.ln())
-                    .collect();
-                let adj = Array::from_slice(&neg_log_w, &[7]);
-                punct_head.b2 = punct_head.b2.add(&adj).map_err(|e| {
-                    VoiceError::Mlx(format!("punct_head Bayes prior shift failed: {e}"))
-                })?;
-            }
-            let ent_q = DenseLinearF32::load(&mut raw, "ent_q")?;
-            let ent_k = DenseLinearF32::load(&mut raw, "ent_k")?;
-            let null_ent_key =
-                if raw.contains_key("null_ent_key") {
-                    let k = take_tensor(&mut raw, "null_ent_key")?
-                        .as_dtype(MlxDtype::Float32)
-                        .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-                    let dim = k.shape().last().copied().unwrap_or(256);
-                    Some(k.reshape(&[1, dim]).map_err(|e| {
-                        VoiceError::Mlx(format!("null_ent_key reshape failed: {e}"))
-                    })?)
-                } else {
-                    None
-                };
-            let utt_head = MlpHead::load(&mut raw, "utt_head")?;
-            let repair_router = if raw.contains_key("repair_router.probes") {
-                Some(RepairRouterHead::load(
-                    &mut raw,
-                    cfg.hidden_size,
-                    cfg.repair_router_num_heads,
-                    cfg.repair_router_threshold,
-                )?)
-            } else {
-                None
-            };
-
-            let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 32);
-            to_eval.push(&norm_w);
-            for l in &layers {
-                l.collect_eval_arrays(&mut to_eval);
-                l.o_proj.collect_arrays(&mut to_eval);
-                l.down_proj.collect_arrays(&mut to_eval);
-            }
-            action_head.collect_arrays(&mut to_eval);
-            punct_head.collect_arrays(&mut to_eval);
-            ent_q.collect_arrays(&mut to_eval);
-            ent_k.collect_arrays(&mut to_eval);
-            if let Some(ref k_null) = null_ent_key {
-                to_eval.push(k_null);
-            }
-            utt_head.collect_arrays(&mut to_eval);
-            if let Some(ref rr) = repair_router {
-                rr.collect_arrays(&mut to_eval);
-            }
-            eval_batch(&to_eval)?;
-
-            EditTaggerBackend::Mlx(Box::new(MlxEditTaggerInner {
-                embed,
-                layers,
-                norm_w,
-                action_head,
-                punct_head,
-                ent_q,
-                ent_k,
-                null_ent_key,
-                utt_head,
-                repair_router,
-            }))
+            None
         };
+        let inner = Box::new(Mutex::new(MetalEditTaggerInner {
+            backbone,
+            action_head,
+            punct_head,
+            ent_q,
+            ent_k,
+            null_ent_key,
+            utt_head,
+            repair_router,
+        }));
 
         let tagger = Self {
             cfg,
             bpe,
             bos_id,
-            backend,
+            inner,
         };
         // Warm up bidirectional Metal kernels on a tiny synthetic draft.
         let _ = tagger.edit_draft("今天天气不错。", &["天气".to_string()], false);
         Ok(tagger)
     }
 
-    /// Returns `true` when running on the zero-MLX native Metal 3.1 backend.
+    /// Returns `true` (always running on the zero-MLX native Metal 3.1 backend).
     #[must_use]
     pub const fn is_native_metal(&self) -> bool {
-        matches!(self.backend, EditTaggerBackend::NativeMetal(_))
+        true
     }
 
     /// Releases transient GPU scratchpad & KV working memory when idle.
     pub fn trim_memory(&self) {
-        if let EditTaggerBackend::NativeMetal(ref inner) = self.backend
-            && let Ok(mut guard) = inner.lock()
-        {
+        if let Ok(mut guard) = self.inner.lock() {
             guard.backbone.trim_memory();
         }
     }
@@ -1338,28 +820,19 @@ impl BidirEditTagger {
             .filter(|c| !c.is_whitespace() && !is_punct_char(*c))
             .count();
 
-        let raw_out = match &self.backend {
-            EditTaggerBackend::NativeMetal(inner_mutex) => {
-                let mut inner = inner_mutex
-                    .lock()
-                    .map_err(|_| VoiceError::Mlx("edit_tagger metal mutex poisoned".into()))?;
-                self.eval_heads_native_metal(
-                    &mut inner,
-                    &ids,
-                    &atom_pos,
-                    &ent_pos,
-                    draft_tok_len,
-                    content_chars,
-                )?
-            }
-            EditTaggerBackend::Mlx(inner) => self.eval_heads_mlx(
-                inner,
+        let raw_out = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| VoiceError::Mlx("edit_tagger metal mutex poisoned".into()))?;
+            self.eval_heads_native_metal(
+                &mut inner,
                 &ids,
                 &atom_pos,
                 &ent_pos,
                 draft_tok_len,
                 content_chars,
-            )?,
+            )?
         };
 
         if raw_out.utt_cls == UTT_ABORT {
@@ -1540,149 +1013,6 @@ impl BidirEditTagger {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn eval_heads_mlx(
-        &self,
-        inner: &MlxEditTaggerInner,
-        ids: &[u32],
-        atom_pos: &[usize],
-        ent_pos: &[usize],
-        draft_tok_len: usize,
-        content_chars: usize,
-    ) -> Result<EditTaggerRawOutput, VoiceError> {
-        let h_all = self.forward_hidden_mlx(inner, ids)?; // [1, S, D]
-
-        let repair_logit_opt = if content_chars > 5
-            && let Some(ref router) = inner.repair_router
-        {
-            let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
-            let h_draft = h_all
-                .try_index((0, ..dl, ..))
-                .and_then(|a| a.as_dtype(MlxDtype::Float32))
-                .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
-            Some(router.forward_logit(&h_draft)?)
-        } else {
-            None
-        };
-
-        let atom_idx_i32: Vec<i32> = atom_pos
-            .iter()
-            .map(|&p| mlx_dim("atom_pos", p))
-            .collect::<Result<_, _>>()?;
-        let atom_idx = Array::from_slice(&atom_idx_i32, &[mlx_dim("atoms", atom_idx_i32.len())?]);
-        let h_atoms = take_axis(&h_all, &atom_idx, 1)
-            .and_then(|a| a.squeeze_axes(&[0]))
-            .and_then(|a| a.as_dtype(MlxDtype::Float32))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-        let bos_idx = Array::from_slice(&[0_i32], &[1]);
-        let h_bos = take_axis(&h_all, &bos_idx, 1)
-            .and_then(|a| a.squeeze_axes(&[0]))
-            .and_then(|a| a.as_dtype(MlxDtype::Float32))
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-        let act_lg = inner.action_head.forward(&h_atoms)?;
-        let pnc_lg = inner.punct_head.forward(&h_atoms)?;
-        let utt_lg = inner.utt_head.forward(&h_bos)?;
-
-        let pnc_pred = argmax_axis(&pnc_lg, -1, false)
-            .map_err(|e| VoiceError::Mlx(format!("punct argmax failed: {e}")))?;
-        let utt_pred = argmax_axis(&utt_lg, -1, false)
-            .map_err(|e| VoiceError::Mlx(format!("utt argmax failed: {e}")))?;
-
-        let (act_pred, ptr_pred) = if ent_pos.is_empty() {
-            let keep_del = act_lg
-                .try_index((.., ..2))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let ap = argmax_axis(&keep_del, -1, false)
-                .map_err(|e| VoiceError::Mlx(format!("act argmax failed: {e}")))?;
-            (ap, None)
-        } else {
-            let ent_idx_i32: Vec<i32> = ent_pos
-                .iter()
-                .map(|&p| mlx_dim("ent_pos", p))
-                .collect::<Result<_, _>>()?;
-            let ent_idx = Array::from_slice(&ent_idx_i32, &[mlx_dim("ents", ent_idx_i32.len())?]);
-            let h_ents = take_axis(&h_all, &ent_idx, 1)
-                .and_then(|a| a.squeeze_axes(&[0]))
-                .and_then(|a| a.as_dtype(MlxDtype::Float32))
-                .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-            let q_e = inner.ent_q.forward(&h_atoms)?;
-            let k_e = inner.ent_k.forward(&h_ents)?;
-            let k_all = if let Some(ref k_null) = inner.null_ent_key {
-                concatenate(&[k_null, &k_e], 0)
-                    .map_err(|e| VoiceError::Mlx(format!("null_ent_key concat failed: {e}")))?
-            } else {
-                k_e
-            };
-            let k_all_t = transpose_2d(&k_all)?;
-            let ptr_lg = q_e
-                .matmul(&k_all_t)
-                .map_err(|e| VoiceError::Mlx(format!("entity pointer matmul failed: {e}")))?;
-            let ap = argmax_axis(&act_lg, -1, false)
-                .map_err(|e| VoiceError::Mlx(format!("act argmax failed: {e}")))?;
-            let pp = argmax_axis(&ptr_lg, -1, false)
-                .map_err(|e| VoiceError::Mlx(format!("ptr argmax failed: {e}")))?;
-            (ap, Some(pp))
-        };
-
-        let mut eval_list: Vec<&Array> = vec![&act_lg, &act_pred, &pnc_pred, &utt_pred];
-        if let Some(ref pp) = ptr_pred {
-            eval_list.push(pp);
-        }
-        if let Some(ref rl) = repair_logit_opt {
-            eval_list.push(rl);
-        }
-        eval_batch(&eval_list)?;
-
-        let repair_prob_opt =
-            if let (Some(router), Some(rl)) = (&inner.repair_router, &repair_logit_opt) {
-                let logit = rl.as_slice::<f32>()[0];
-                let prob = 1.0_f32 / (1.0_f32 + (-logit).exp());
-                (prob >= router.threshold).then_some(prob)
-            } else {
-                None
-            };
-
-        let utt_cls = utt_pred.as_slice::<u32>()[0].cast_signed();
-        let act_logits = act_lg.as_slice::<f32>().to_vec();
-        let pncs: Vec<i32> = pnc_pred
-            .as_slice::<u32>()
-            .iter()
-            .map(|&v| v.cast_signed())
-            .collect();
-        let raw_acts: Vec<i32> = act_pred
-            .as_slice::<u32>()
-            .iter()
-            .map(|&v| v.cast_signed())
-            .collect();
-        let has_null_slot = inner.null_ent_key.is_some() || self.cfg.has_null_ent_slot;
-        let ptrs: Vec<i32> = match ptr_pred {
-            Some(pp) => pp
-                .as_slice::<u32>()
-                .iter()
-                .map(|&v| {
-                    let raw = v.cast_signed();
-                    if has_null_slot {
-                        if raw <= 0 { -1 } else { raw - 1 }
-                    } else {
-                        raw
-                    }
-                })
-                .collect(),
-            None => vec![-1; raw_acts.len()],
-        };
-
-        Ok(EditTaggerRawOutput {
-            utt_cls,
-            act_logits,
-            raw_acts,
-            pncs,
-            ptrs,
-            repair_prob_opt,
-        })
-    }
-
     /// Evaluates the optional `SemanticRepairRouter` probability (`[0.0, 1.0]`) on `draft` alone.
     ///
     /// Returns `Ok(None)` when the loaded checkpoint does not carry `repair_router.*` tensors.
@@ -1692,49 +1022,27 @@ impl BidirEditTagger {
     /// Returns [`VoiceError::Mlx`] if Metal execution fails.
     pub fn predict_repair_prob(&self, draft: &str) -> Result<Option<f32>, VoiceError> {
         let atoms = split_edit_atoms(draft);
-        match &self.backend {
-            EditTaggerBackend::NativeMetal(inner_mutex) => {
-                let mut inner = inner_mutex
-                    .lock()
-                    .map_err(|_| VoiceError::Mlx("edit_tagger metal mutex poisoned".into()))?;
-                if inner.repair_router.is_none() {
-                    return Ok(None);
-                }
-                if atoms.is_empty() {
-                    return Ok(Some(0.0));
-                }
-                let (ids, _, _, draft_tok_len) = self.encode_input(&atoms, &[], None);
-                let h_all = inner.backbone.forward_hidden_f32(&ids).map_err(|e| {
-                    VoiceError::Mlx(format!("edit_tagger native metal forward failed: {e}"))
-                })?;
-                let d = self.cfg.hidden_size;
-                let dl = draft_tok_len.max(1).min(ids.len());
-                let logit = inner
-                    .repair_router
-                    .as_ref()
-                    .map_or(0.0, |r| r.forward_logit(&h_all[..dl * d], dl));
-                Ok(Some(1.0_f32 / (1.0_f32 + (-logit).exp())))
-            }
-            EditTaggerBackend::Mlx(inner) => {
-                let Some(ref router) = inner.repair_router else {
-                    return Ok(None);
-                };
-                if atoms.is_empty() {
-                    return Ok(Some(0.0));
-                }
-                let (ids, _, _, draft_tok_len) = self.encode_input(&atoms, &[], None);
-                let h_all = self.forward_hidden_mlx(inner, &ids)?;
-                let dl = mlx_dim("draft_tok_len", draft_tok_len.max(1))?;
-                let h_draft = h_all
-                    .try_index((0, ..dl, ..))
-                    .and_then(|a| a.as_dtype(MlxDtype::Float32))
-                    .map_err(|e| VoiceError::Mlx(format!("repair_router slice failed: {e}")))?;
-                let rl = router.forward_logit(&h_draft)?;
-                eval([&rl]).map_err(|e| VoiceError::Mlx(e.to_string()))?;
-                let logit = rl.as_slice::<f32>()[0];
-                Ok(Some(1.0_f32 / (1.0_f32 + (-logit).exp())))
-            }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| VoiceError::Mlx("edit_tagger metal mutex poisoned".into()))?;
+        if inner.repair_router.is_none() {
+            return Ok(None);
         }
+        if atoms.is_empty() {
+            return Ok(Some(0.0));
+        }
+        let (ids, _, _, draft_tok_len) = self.encode_input(&atoms, &[], None);
+        let h_all = inner.backbone.forward_hidden_f32(&ids).map_err(|e| {
+            VoiceError::Mlx(format!("edit_tagger native metal forward failed: {e}"))
+        })?;
+        let d = self.cfg.hidden_size;
+        let dl = draft_tok_len.max(1).min(ids.len());
+        let logit = inner
+            .repair_router
+            .as_ref()
+            .map_or(0.0, |r| r.forward_logit(&h_all[..dl * d], dl));
+        Ok(Some(1.0_f32 / (1.0_f32 + (-logit).exp())))
     }
 
     fn encode_input(
@@ -1794,42 +1102,6 @@ impl BidirEditTagger {
             }
         }
         (ids, atom_pos, ent_pos, draft_tok_len)
-    }
-
-    fn forward_hidden_mlx(
-        &self,
-        inner: &MlxEditTaggerInner,
-        token_ids: &[u32],
-    ) -> Result<Array, VoiceError> {
-        let seq_i32 = mlx_dim("seq_len", token_ids.len())?;
-        let d_model = mlx_dim("hidden_size", self.cfg.hidden_size)?;
-        let n_heads = mlx_dim("num_attention_heads", self.cfg.num_attention_heads)?;
-        let n_kv = mlx_dim("num_key_value_heads", self.cfg.num_key_value_heads)?;
-        let head_dim = mlx_dim("head_dim", self.cfg.head_dim)?;
-        let inter_size = mlx_dim("intermediate_size", self.cfg.intermediate_size)?;
-        let eps = self.cfg.rms_norm_eps;
-        let theta = self.cfg.rope_theta;
-
-        let ids_arr = Array::from_slice(token_ids, &[seq_i32]);
-        let mut h = inner
-            .embed
-            .lookup_ids(&ids_arr)?
-            .reshape(&[1, seq_i32, d_model])
-            .map_err(|e| VoiceError::Mlx(e.to_string()))?;
-
-        let attn_cfg = Qwen3AttnConfig {
-            n_heads,
-            n_kv_heads: n_kv,
-            head_dim,
-            inter_size,
-            eps,
-            rope_theta: theta,
-        };
-        for layer in &inner.layers {
-            h = layer.forward_bidirectional(&h, &attn_cfg)?;
-        }
-
-        rms_norm(&h, Some(&inner.norm_w), eps).map_err(|e| VoiceError::Mlx(e.to_string()))
     }
 }
 
@@ -3239,7 +2511,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires local installed edit_tagger weights"]
-    fn edit_tagger_native_metal_vs_mlx_parity() {
+    #[allow(clippy::cast_precision_loss, clippy::expect_used)]
+    fn edit_tagger_native_metal_speed_and_smoke() {
         let dir = std::env::var("CHIME_VOICE_EDIT_TAGGER_DIR").unwrap_or_else(|_| {
             format!(
                 "{}/Library/Application Support/Chime/voice-models/edit_tagger",
@@ -3247,16 +2520,8 @@ mod tests {
             )
         });
         let path = Path::new(&dir);
-        let cfg_bytes = fs::read(path.join("config.json")).expect("read edit_tagger config.json");
-        let cfg_m: EditTaggerConfig = serde_json::from_slice(&cfg_bytes).expect("parse config");
-        let cfg_x: EditTaggerConfig = serde_json::from_slice(&cfg_bytes).expect("parse config");
-
-        let metal = BidirEditTagger::load_from_dir_inner(path, cfg_m, true)
-            .expect("load native metal edit_tagger");
-        let mlx =
-            BidirEditTagger::load_from_dir_inner(path, cfg_x, false).expect("load mlx edit_tagger");
+        let metal = BidirEditTagger::load_from_dir(path).expect("load native metal edit_tagger");
         assert!(metal.is_native_metal());
-        assert!(!mlx.is_native_metal());
 
         let cases: &[(&str, &[&str], bool)] = &[
             ("今天天气不错。", &["天气"], false),
@@ -3283,7 +2548,6 @@ mod tests {
         ];
 
         let mut metal_total_us = 0u128;
-        let mut mlx_total_us = 0u128;
         for (draft, ents, has_prev) in cases {
             let ents_vec: Vec<String> = ents.iter().map(|s| (*s).to_string()).collect();
             let t0 = std::time::Instant::now();
@@ -3291,27 +2555,14 @@ mod tests {
                 .edit_draft(draft, &ents_vec, *has_prev)
                 .expect("metal edit_draft");
             metal_total_us += t0.elapsed().as_micros();
-
-            let t1 = std::time::Instant::now();
-            let out_x = mlx
-                .edit_draft(draft, &ents_vec, *has_prev)
-                .expect("mlx edit_draft");
-            mlx_total_us += t1.elapsed().as_micros();
-
-            assert_eq!(
-                out_m, out_x,
-                "BidirEditTagger parity mismatch on `{draft}` (ents={ents:?}):\n  \
-                 metal={out_m:?}\n  mlx  ={out_x:?}"
-            );
+            eprintln!("  [{draft}] -> {out_m:?}");
         }
         let n = cases.len() as f64;
         eprintln!(
-            "BidirEditTagger parity PASS ({}/{} exact match) | Metal avg: {:.2} ms vs MLX avg: \
-             {:.2} ms",
+            "BidirEditTagger native Metal PASS ({}/{} cases) | avg: {:.2} ms",
             cases.len(),
             cases.len(),
             (metal_total_us as f64) / n / 1000.0,
-            (mlx_total_us as f64) / n / 1000.0,
         );
     }
 }

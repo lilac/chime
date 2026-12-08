@@ -10,12 +10,12 @@ TARGET_DIR="$(cargo metadata --manifest-path "${ROOT_DIR}/Cargo.toml" --format-v
 MODE="${1:-ime}"
 
 build_ime_xcframework() {
-    echo "==> Building pure-Rust IME static library for aarch64-apple-ios (0 Metal/MLX)..."
+    echo "==> Building pure-Rust IME static library for aarch64-apple-ios (0 Metal)..."
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
         cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
             --release -p chime-ffi --no-default-features --target aarch64-apple-ios
 
-    echo "==> Building pure-Rust IME static library for aarch64-apple-ios-sim (0 Metal/MLX)..."
+    echo "==> Building pure-Rust IME static library for aarch64-apple-ios-sim (0 Metal)..."
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
         cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
             --release -p chime-ffi --no-default-features --target aarch64-apple-ios-sim
@@ -51,9 +51,7 @@ EOF
 }
 
 build_voice_xcframework() {
-    echo "==> Building MLX Metal Voice static library + iOS mlx.metallib for aarch64-apple-ios..."
-    mkdir -p "${IOS_DIR}/Resources"
-    MLX_RS_METAL_PATH="${IOS_DIR}/Resources" \
+    echo "==> Building zero-MLX Native Metal 3.1 Voice static library for aarch64-apple-ios..."
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
         cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
             --release -p chime-ffi --no-default-features --features voice-mlx --target aarch64-apple-ios
@@ -68,7 +66,6 @@ build_voice_xcframework() {
 module ChimeVoice {
     header "chime_ffi.h"
     link "sqlite3"
-    link "c++"
     link "objc"
     link framework "Metal"
     link framework "Accelerate"
@@ -84,8 +81,8 @@ EOF
         -headers "${STAGE_DIR}/voice/headers" \
         -output "${OUT_DIR}/ChimeVoice.xcframework"
 
-    echo "==> Packaged ${OUT_DIR}/ChimeVoice.xcframework + ${IOS_DIR}/Resources/mlx.metallib"
-    ls -lh "${STAGE_DIR}/voice/device/libchime_voice_ios.a" "${IOS_DIR}/Resources/mlx.metallib"
+    echo "==> Packaged ${OUT_DIR}/ChimeVoice.xcframework (zero-MLX Native Metal 3.1)"
+    ls -lh "${STAGE_DIR}/voice/device/libchime_voice_ios.a"
 }
 
 case "${MODE}" in

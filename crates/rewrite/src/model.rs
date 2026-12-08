@@ -1,11 +1,11 @@
-//! Pure-Rust Apple Silicon Metal (`mlx-rs`) Qwen3 Instruct causal generator for offline
+//! Pure-Rust native Apple Metal 3.1 Qwen3 Instruct causal generator for offline
 //! selected-text voice rewriting.
 //!
 //! Supports Qwen3 QK-Norm (`q_norm`, `k_norm`), Grouped-Query Attention (GQA), `RoPE`, `SwiGLU`
-//! MLP, tied or untied `lm_head`, dense FP16/BF16/F32 and 4-bit/8-bit affine MLX quantization,
-//! single or sharded `.safetensors` (`model.safetensors.index.json`), `tokenizer.json` or
-//! `vocab.json` + `merges.txt`, streaming token callbacks with immediate cancellation, and the
-//! 4-gram repetition loop circuit breaker.
+//! MLP, tied or untied `lm_head`, 4-bit/8-bit affine quantization, single or sharded
+//! `.safetensors` (`model.safetensors.index.json`), `tokenizer.json` or `vocab.json` +
+//! `merges.txt`, streaming token callbacks with immediate cancellation, and the 4-gram repetition
+//! loop circuit breaker.
 
 use std::{
     cell::RefCell,
@@ -15,17 +15,7 @@ use std::{
     time::Instant,
 };
 
-use chime_metal::MetalCausalQwen3;
-use chime_mlx::{
-    ByteLevelBpe, ChunkedKvCache, Embedding, Linear, LoraOverlay, QuantConfig, Qwen3AttnConfig,
-    Qwen3Layer, configure_metallib, eval_batch, mlx_dim, take_tensor, transpose_2d,
-};
-use mlx_rs::{
-    Array, Dtype as MlxDtype,
-    fast::rms_norm,
-    ops::indexing::{TryIndexOp, argmax_axis},
-    transforms::eval,
-};
+use chime_metal::{ByteLevelBpe, MetalCausalQwen3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -208,7 +198,7 @@ pub struct RewriteGenerationResult {
     pub stopped_by_repetition_guard: bool,
 }
 
-/// Pure-Rust Qwen3 Instruct tokenizer backed by [`chime_mlx::ByteLevelBpe`], loading either
+/// Pure-Rust Qwen3 Instruct tokenizer backed by [`chime_metal::ByteLevelBpe`], loading either
 /// `vocab.json` + `merges.txt` or `tokenizer.json`.
 #[derive(Debug, Clone)]
 pub struct RewriteTokenizer {
@@ -525,13 +515,6 @@ struct RewriteLoraConfig {
 const DEFAULT_KEEP_EARLY_EXIT_MARGIN: f32 = 6.0;
 const CANCEL_OVERRIDE_MARGIN: f32 = 1.5;
 
-struct RawLoraBundle {
-    tensors: HashMap<String, Array>,
-    scale: f32,
-    capabilities: LoraCapabilities,
-    keep_early_exit_margin: f32,
-}
-
 fn load_rewrite_lora_meta(
     model_dir: &Path,
 ) -> Result<Option<(std::path::PathBuf, f32, LoraCapabilities, f32)>, RewriteError> {
@@ -562,102 +545,6 @@ fn load_rewrite_lora_meta(
         )
     };
     Ok(Some((st_path, scale, capabilities, keep_early_exit_margin)))
-}
-
-fn load_optional_rewrite_lora(model_dir: &Path) -> Result<Option<RawLoraBundle>, RewriteError> {
-    let Some((st_path, scale, capabilities, keep_early_exit_margin)) =
-        load_rewrite_lora_meta(model_dir)?
-    else {
-        return Ok(None);
-    };
-    let tensors = Array::load_safetensors(&st_path)
-        .map_err(|e| RewriteError::Mlx(format!("failed to load {}: {e}", st_path.display())))?;
-    Ok(Some(RawLoraBundle {
-        tensors,
-        scale,
-        capabilities,
-        keep_early_exit_margin,
-    }))
-}
-
-fn take_optional_lora(
-    lora_raw: &mut Option<RawLoraBundle>,
-    prefix: &str,
-) -> Result<Vec<LoraOverlay>, RewriteError> {
-    let Some(bundle) = lora_raw.as_mut() else {
-        return Ok(Vec::new());
-    };
-    let Some(a) = bundle
-        .tensors
-        .remove(&format!("{prefix}.lora_A.weight"))
-        .or_else(|| bundle.tensors.remove(&format!("{prefix}.lora_A")))
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(b) = bundle
-        .tensors
-        .remove(&format!("{prefix}.lora_B.weight"))
-        .or_else(|| bundle.tensors.remove(&format!("{prefix}.lora_B")))
-    else {
-        return Ok(Vec::new());
-    };
-    let a_t = transpose_2d(&a.as_dtype(MlxDtype::Float16).map_err(mlx_err)?)?;
-    let b_t = transpose_2d(&b.as_dtype(MlxDtype::Float16).map_err(mlx_err)?)?;
-    let b_t_scaled = if (bundle.scale - 1.0).abs() < 1e-6 {
-        b_t
-    } else {
-        let sc = Array::from_f32(bundle.scale)
-            .as_dtype(MlxDtype::Float16)
-            .map_err(mlx_err)?;
-        b_t.multiply(&sc).map_err(mlx_err)?
-    };
-    Ok(vec![LoraOverlay { a_t, b_t_scaled }])
-}
-
-fn load_qwen3_layer(
-    raw: &mut HashMap<String, Array>,
-    lora_raw: &mut Option<RawLoraBundle>,
-    idx: usize,
-    qcfg: Option<QuantConfig>,
-) -> Result<Qwen3Layer, RewriteError> {
-    let p = format!("model.layers.{idx}");
-    let input_norm = take_tensor(raw, &format!("{p}.input_layernorm.weight"))?;
-    let q_proj = Linear::load(raw, &format!("{p}.self_attn.q_proj"), qcfg)?;
-    let q_bias = raw.remove(&format!("{p}.self_attn.q_proj.bias"));
-    let q_norm = raw.remove(&format!("{p}.self_attn.q_norm.weight"));
-    let k_proj = Linear::load(raw, &format!("{p}.self_attn.k_proj"), qcfg)?;
-    let k_bias = raw.remove(&format!("{p}.self_attn.k_proj.bias"));
-    let k_norm = raw.remove(&format!("{p}.self_attn.k_norm.weight"));
-    let v_proj = Linear::load(raw, &format!("{p}.self_attn.v_proj"), qcfg)?;
-    let v_bias = raw.remove(&format!("{p}.self_attn.v_proj.bias"));
-    let qkv_proj = Linear::concat_outputs_lazy(&[&q_proj, &k_proj, &v_proj])?;
-    let o_proj = Linear::load(raw, &format!("{p}.self_attn.o_proj"), qcfg)?;
-    let post_attn_norm = take_tensor(raw, &format!("{p}.post_attention_layernorm.weight"))?;
-    let gate_proj = Linear::load(raw, &format!("{p}.mlp.gate_proj"), qcfg)?;
-    let up_proj = Linear::load(raw, &format!("{p}.mlp.up_proj"), qcfg)?;
-    let gate_up_proj = Linear::concat_outputs_lazy(&[&gate_proj, &up_proj])?;
-    let down_proj = Linear::load(raw, &format!("{p}.mlp.down_proj"), qcfg)?;
-    let q_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.q_proj"))?;
-    let v_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.v_proj"))?;
-    let o_lora = take_optional_lora(lora_raw, &format!("{p}.self_attn.o_proj"))?;
-    let down_lora = take_optional_lora(lora_raw, &format!("{p}.mlp.down_proj"))?;
-    Ok(Qwen3Layer {
-        input_norm,
-        qkv_proj,
-        q_bias,
-        q_norm,
-        k_bias,
-        k_norm,
-        v_bias,
-        o_proj,
-        post_attn_norm,
-        gate_up_proj,
-        down_proj,
-        q_lora,
-        v_lora,
-        o_lora,
-        down_lora,
-    })
 }
 
 /// Decision emitted by [`Qwen3RewriteModel::run_voice_self_repair_gate`].
@@ -693,14 +580,6 @@ fn validate_repaired_span(reference: &str, candidate: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Cached prompt KV prefix retained across requests so identical system/instruction headers
-/// are never re-prefilled.
-#[derive(Debug)]
-struct PromptPrefixCache {
-    tokens: Vec<i32>,
-    caches: Vec<ChunkedKvCache>,
-}
-
 const MIN_REUSABLE_PREFIX_TOKENS: usize = 24;
 /// Hard ceiling for GPU Prompt KV Prefix Cache (`1536` tokens ~= `172 MB` worst-case on
 /// Qwen3-1.7B FP16; typical 1,024-token `[HISTORY]` window ~= `112 MB`).
@@ -709,143 +588,53 @@ const MAX_CACHED_PREFIX_TOKENS: usize = 1536;
 /// `1536`-token cached prefix plus up to `512` suffix + generated tokens).
 const NATIVE_METAL_MAX_KV_SLOTS: usize = 2048;
 
-#[derive(Debug)]
-struct MlxRewriteInner {
-    embed_tokens: Embedding,
-    layers: Vec<Qwen3Layer>,
-    final_norm: Array,
-    lm_head: Linear,
-    prefix_cache: RefCell<Option<PromptPrefixCache>>,
-}
-
-#[derive(Debug)]
-enum RewriteBackend {
-    NativeMetal(Box<RefCell<MetalCausalQwen3>>),
-    Mlx(Box<MlxRewriteInner>),
-}
-
-enum RewriteKvState {
-    NativeMetal { pos: usize },
-    Mlx(Vec<ChunkedKvCache>),
+struct RewriteKvState {
+    pos: usize,
 }
 
 impl RewriteKvState {
-    fn offset(&self) -> usize {
-        match self {
-            Self::NativeMetal { pos } => *pos,
-            Self::Mlx(caches) => caches
-                .first()
-                .and_then(|c| usize::try_from(c.offset()).ok())
-                .unwrap_or(0),
-        }
+    const fn offset(&self) -> usize {
+        self.pos
     }
 
     fn truncate(&mut self, keep_len: usize) {
-        match self {
-            Self::NativeMetal { pos } => {
-                *pos = (*pos).min(keep_len);
-            }
-            Self::Mlx(caches) => {
-                if let Ok(keep_i32) = i32::try_from(keep_len) {
-                    for c in caches.iter_mut() {
-                        c.truncate(keep_i32);
-                    }
-                }
-            }
-        }
+        self.pos = self.pos.min(keep_len);
     }
 }
 
-enum LogitsHandle {
-    HostF32(Vec<f32>),
-    Mlx(Array),
-}
+struct LogitsHandle(Vec<f32>);
 
 impl LogitsHandle {
     fn argmax(&self) -> Result<u32, RewriteError> {
-        match self {
-            Self::HostF32(vals) => {
-                let mut best_i = 0usize;
-                let mut best_v = f32::NEG_INFINITY;
-                for (i, &v) in vals.iter().enumerate() {
-                    if v > best_v {
-                        best_v = v;
-                        best_i = i;
-                    }
-                }
-                u32::try_from(best_i).map_err(|_| RewriteError::Mlx("argmax overflow".into()))
-            }
-            Self::Mlx(arr) => {
-                let tok_arr = argmax_axis(arr, -1, false)
-                    .and_then(|a| a.reshape(&[]))
-                    .and_then(|a| a.as_dtype(MlxDtype::Uint32))
-                    .map_err(mlx_err)?;
-                eval([&tok_arr]).map_err(mlx_err)?;
-                tok_arr
-                    .as_slice::<u32>()
-                    .first()
-                    .copied()
-                    .ok_or_else(|| RewriteError::Mlx("empty argmax output".into()))
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in self.0.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
             }
         }
+        u32::try_from(best_i).map_err(|_| RewriteError::Mlx("argmax overflow".into()))
     }
 
     fn sample(&self, sampling: &SamplingConfig, rng_state: &mut u64) -> Result<u32, RewriteError> {
         if sampling.temperature <= 1e-5 {
             return self.argmax();
         }
-        match self {
-            Self::HostF32(vals) => sample_from_f32_slice(vals, sampling, rng_state),
-            Self::Mlx(arr) => {
-                let logits_f32 = if arr.dtype() == MlxDtype::Float32 {
-                    arr.clone()
-                } else {
-                    arr.as_dtype(MlxDtype::Float32).map_err(mlx_err)?
-                };
-                eval([&logits_f32]).map_err(mlx_err)?;
-                sample_from_f32_slice(logits_f32.as_slice::<f32>(), sampling, rng_state)
-            }
-        }
+        sample_from_f32_slice(&self.0, sampling, rng_state)
     }
 
-    fn logits_at_ids(&self, token_ids: &[i32]) -> Result<Vec<f32>, RewriteError> {
-        match self {
-            Self::HostF32(vals) => Ok(token_ids
-                .iter()
-                .map(|&tid| {
-                    usize::try_from(tid)
-                        .ok()
-                        .and_then(|i| vals.get(i).copied())
-                        .unwrap_or(f32::NEG_INFINITY)
-                })
-                .collect()),
-            Self::Mlx(arr) => {
-                let f32_arr = arr.as_dtype(MlxDtype::Float32).map_err(mlx_err)?;
-                eval([&f32_arr]).map_err(mlx_err)?;
-                let slice = f32_arr.as_slice::<f32>();
-                Ok(token_ids
-                    .iter()
-                    .map(|&tid| {
-                        usize::try_from(tid)
-                            .ok()
-                            .and_then(|i| slice.get(i).copied())
-                            .unwrap_or(f32::NEG_INFINITY)
-                    })
-                    .collect())
-            }
-        }
+    fn logits_at_ids(&self, token_ids: &[i32]) -> Vec<f32> {
+        token_ids
+            .iter()
+            .map(|&tid| {
+                usize::try_from(tid)
+                    .ok()
+                    .and_then(|i| self.0.get(i).copied())
+                    .unwrap_or(f32::NEG_INFINITY)
+            })
+            .collect()
     }
-}
-
-fn prefer_native_metal_rewrite(cfg: &Qwen3Config) -> bool {
-    if std::env::var("CHIME_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("mlx")) {
-        return false;
-    }
-    let Some(qc) = cfg.effective_quant() else {
-        return false;
-    };
-    let eb = qc.embed_bits.unwrap_or(qc.bits);
-    matches!(qc.bits, 4 | 8) && matches!(eb, 4 | 8) && matches!(cfg.effective_head_dim(), 64 | 128)
 }
 
 fn i32_slice_to_u32(tokens: &[i32]) -> Vec<u32> {
@@ -855,12 +644,12 @@ fn i32_slice_to_u32(tokens: &[i32]) -> Vec<u32> {
         .collect()
 }
 
-/// Pure-Rust Apple Silicon Metal Qwen3 Instruct model for local streaming text rewriting.
+/// Pure-Rust native Apple Metal 3.1 Qwen3 Instruct model for local streaming text rewriting.
 #[derive(Debug)]
 pub struct Qwen3RewriteModel {
     config: Qwen3Config,
     tokenizer: RewriteTokenizer,
-    backend: RewriteBackend,
+    metal: Box<RefCell<MetalCausalQwen3>>,
     capabilities: LoraCapabilities,
     keep_early_exit_margin: f32,
 }
@@ -868,10 +657,7 @@ pub struct Qwen3RewriteModel {
 impl Qwen3RewriteModel {
     /// Loads a Qwen3 Instruct model directory (`config.json`, `tokenizer.json` or
     /// `vocab.json` + `merges.txt`, and `model.safetensors` or sharded
-    /// `model.safetensors.index.json`) onto Apple Silicon Metal unified memory.
-    ///
-    /// Defaults to native Metal 3.1 (zero MLX) for quantized 4-bit/8-bit checkpoints unless
-    /// `CHIME_BACKEND=mlx` is explicitly set.
+    /// `model.safetensors.index.json`) onto native Apple Metal 3.1 unified memory.
     ///
     /// # Errors
     ///
@@ -882,16 +668,6 @@ impl Qwen3RewriteModel {
             RewriteError::InvalidPack(format!("failed to read {}: {e}", cfg_path.display()))
         })?;
         let config: Qwen3Config = serde_json::from_slice(&cfg_bytes)?;
-        let use_metal = prefer_native_metal_rewrite(&config);
-        Self::load_inner(model_dir, config, use_metal)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn load_inner(
-        model_dir: &Path,
-        config: Qwen3Config,
-        use_metal: bool,
-    ) -> Result<Self, RewriteError> {
         if config.num_attention_heads == 0
             || config.num_key_value_heads == 0
             || config.num_hidden_layers == 0
@@ -904,108 +680,41 @@ impl Qwen3RewriteModel {
         }
 
         let tokenizer = RewriteTokenizer::load_dir(model_dir, &config)?;
-
-        if use_metal {
-            let lora_meta = load_rewrite_lora_meta(model_dir)?;
-            let capabilities = lora_meta
-                .as_ref()
-                .map_or_else(LoraCapabilities::default, |m| m.2);
-            let keep_early_exit_margin = lora_meta
-                .as_ref()
-                .map_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN, |m| m.3);
-
-            let mut metal = MetalCausalQwen3::load(model_dir, NATIVE_METAL_MAX_KV_SLOTS)
-                .map_err(|e| RewriteError::Mlx(format!("native metal rewrite load failed: {e}")))?;
-            if let Some((st_path, scale, _, _)) = lora_meta {
-                metal
-                    .mount_lora("rewrite_lora", &st_path, scale)
-                    .map_err(|e| {
-                        RewriteError::Mlx(format!("native metal rewrite lora load failed: {e}"))
-                    })?;
-            }
-            return Ok(Self {
-                config,
-                tokenizer,
-                backend: RewriteBackend::NativeMetal(Box::new(RefCell::new(metal))),
-                capabilities,
-                keep_early_exit_margin,
-            });
-        }
-
-        configure_metallib(model_dir);
-        let _ = mlx_rs::memory::set_cache_limit(128 * 1024 * 1024);
-
-        let mut raw = load_safetensors_dir(model_dir)?;
-        let mut lora_raw = load_optional_rewrite_lora(model_dir)?;
-        let capabilities = lora_raw
+        let lora_meta = load_rewrite_lora_meta(model_dir)?;
+        let capabilities = lora_meta
             .as_ref()
-            .map_or_else(LoraCapabilities::default, |b| b.capabilities);
-        let keep_early_exit_margin = lora_raw
+            .map_or_else(LoraCapabilities::default, |m| m.2);
+        let keep_early_exit_margin = lora_meta
             .as_ref()
-            .map_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN, |b| b.keep_early_exit_margin);
+            .map_or(DEFAULT_KEEP_EARLY_EXIT_MARGIN, |m| m.3);
 
-        let qcfg = config.effective_quant().map(|qc| QuantConfig {
-            group_size: qc.group_size,
-            bits: qc.bits,
-        });
-        let embed_qcfg = config.effective_quant().map(|qc| QuantConfig {
-            group_size: qc.embed_group_size.unwrap_or(qc.group_size),
-            bits: qc.embed_bits.unwrap_or(qc.bits),
-        });
-
-        let embed_tokens = Embedding::load(&mut raw, "model.embed_tokens", embed_qcfg)?;
-        let final_norm = take_tensor(&mut raw, "model.norm.weight")?;
-        let lm_head = if raw.contains_key("lm_head.weight") {
-            Linear::load(&mut raw, "lm_head", embed_qcfg)?
-        } else {
-            embed_tokens.to_tied_linear()
-        };
-
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for idx in 0..config.num_hidden_layers {
-            layers.push(load_qwen3_layer(&mut raw, &mut lora_raw, idx, qcfg)?);
+        let mut metal = MetalCausalQwen3::load(model_dir, NATIVE_METAL_MAX_KV_SLOTS)
+            .map_err(|e| RewriteError::Mlx(format!("native metal rewrite load failed: {e}")))?;
+        if let Some((st_path, scale, _, _)) = lora_meta {
+            metal
+                .mount_lora("rewrite_lora", &st_path, scale)
+                .map_err(|e| {
+                    RewriteError::Mlx(format!("native metal rewrite lora load failed: {e}"))
+                })?;
         }
-
-        // Single batched Metal eval across all fused projections and optional LoRA overlays.
-        let mut to_eval: Vec<&Array> = Vec::with_capacity(layers.len() * 14 + 1);
-        for layer in &layers {
-            layer.collect_eval_arrays(&mut to_eval);
-        }
-        to_eval.push(&final_norm);
-        eval_batch(&to_eval)?;
-
         Ok(Self {
             config,
             tokenizer,
-            backend: RewriteBackend::Mlx(Box::new(MlxRewriteInner {
-                embed_tokens,
-                layers,
-                final_norm,
-                lm_head,
-                prefix_cache: RefCell::new(None),
-            })),
+            metal: Box::new(RefCell::new(metal)),
             capabilities,
             keep_early_exit_margin,
         })
     }
 
-    /// Returns `true` when running on the zero-MLX native Metal 3.1 backend.
+    /// Returns `true` (always powered by zero-MLX native Metal 3.1).
     #[must_use]
     pub const fn is_native_metal(&self) -> bool {
-        matches!(self.backend, RewriteBackend::NativeMetal(_))
+        true
     }
 
     /// Releases transient GPU KV pool & scratchpad memory back to macOS unified memory while idle.
     pub fn trim_memory(&self) {
-        match &self.backend {
-            RewriteBackend::NativeMetal(metal) => {
-                metal.borrow_mut().trim_memory();
-            }
-            RewriteBackend::Mlx(mlx) => {
-                *mlx.prefix_cache.borrow_mut() = None;
-                let _ = mlx_rs::memory::clear_cache();
-            }
-        }
+        self.metal.borrow_mut().trim_memory();
     }
 
     /// Returns the loaded model's configuration.
@@ -1107,18 +816,18 @@ impl Qwen3RewriteModel {
         }
         let polish_id = self.tokenizer.encode_chatml("POLISH").first().copied();
         let cancel_id = self.tokenizer.encode_chatml("CANCEL").first().copied();
-        if let (Some(kid), Some(pid), Some(cid)) = (keep_id, polish_id, cancel_id)
-            && let Ok(vals) = first_logits.logits_at_ids(&[kid, pid, cid])
-            && vals.len() == 3
-        {
-            let lk = vals[0];
-            let lp = vals[1];
-            let lc = vals[2];
-            if lc >= lk - CANCEL_OVERRIDE_MARGIN && lc > lp + 3.0 {
-                return (Some(VoiceRepairDecision::Cancel), first_tok);
-            }
-            if lk - lp < self.keep_early_exit_margin {
-                return (None, pid);
+        if let (Some(kid), Some(pid), Some(cid)) = (keep_id, polish_id, cancel_id) {
+            let vals = first_logits.logits_at_ids(&[kid, pid, cid]);
+            if vals.len() == 3 {
+                let lk = vals[0];
+                let lp = vals[1];
+                let lc = vals[2];
+                if lc >= lk - CANCEL_OVERRIDE_MARGIN && lc > lp + 3.0 {
+                    return (Some(VoiceRepairDecision::Cancel), first_tok);
+                }
+                if lk - lp < self.keep_early_exit_margin {
+                    return (None, pid);
+                }
             }
         }
         (Some(VoiceRepairDecision::Keep), first_tok)
@@ -1280,7 +989,7 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let vals = first_logits.logits_at_ids(&[tok_keep, tok_edit, tok_replace, tok_cancel])?;
+        let vals = first_logits.logits_at_ids(&[tok_keep, tok_edit, tok_replace, tok_cancel]);
         let ttft_ms = elapsed_ms_u64(start);
         let lg_keep = vals[0];
         let lg_edit = vals[1];
@@ -1395,7 +1104,7 @@ impl Qwen3RewriteModel {
         let start = Instant::now();
         let (lcp, mut caches) = self.checkout_prefix_cache(&prompt_ids);
         let first_logits = self.forward_tokens(&prompt_ids[lcp..], &mut caches)?;
-        let vals = first_logits.logits_at_ids(&[tok_cmd, tok_ins])?;
+        let vals = first_logits.logits_at_ids(&[tok_cmd, tok_ins]);
         self.save_prefix_cache(&prompt_ids, caches);
         let latency_ms = elapsed_ms_u64(start);
 
@@ -1455,70 +1164,19 @@ impl Qwen3RewriteModel {
     }
 
     fn checkout_prefix_cache(&self, prompt_ids: &[i32]) -> (usize, RewriteKvState) {
-        match &self.backend {
-            RewriteBackend::NativeMetal(metal) => {
-                let ids_u32 = i32_slice_to_u32(prompt_ids);
-                let lcp = metal
-                    .borrow()
-                    .checkout_prefix_lcp(&ids_u32, MIN_REUSABLE_PREFIX_TOKENS);
-                (lcp, RewriteKvState::NativeMetal { pos: lcp })
-            }
-            RewriteBackend::Mlx(mlx) => {
-                let prev_cached = mlx.prefix_cache.borrow_mut().take();
-                match prev_cached {
-                    Some(mut prev) if prev.caches.len() == self.config.num_hidden_layers => {
-                        let common = prev
-                            .tokens
-                            .iter()
-                            .zip(prompt_ids.iter())
-                            .take_while(|(a, b)| a == b)
-                            .count()
-                            .min(prompt_ids.len().saturating_sub(1));
-                        if common >= MIN_REUSABLE_PREFIX_TOKENS
-                            && let Ok(common_i32) = i32::try_from(common)
-                        {
-                            for c in &mut prev.caches {
-                                c.truncate(common_i32);
-                            }
-                            return (common, RewriteKvState::Mlx(prev.caches));
-                        }
-                    }
-                    _ => {}
-                }
-                (
-                    0,
-                    RewriteKvState::Mlx(
-                        (0..self.config.num_hidden_layers)
-                            .map(|_| ChunkedKvCache::new())
-                            .collect(),
-                    ),
-                )
-            }
-        }
+        let ids_u32 = i32_slice_to_u32(prompt_ids);
+        let lcp = self
+            .metal
+            .borrow()
+            .checkout_prefix_lcp(&ids_u32, MIN_REUSABLE_PREFIX_TOKENS);
+        (lcp, RewriteKvState { pos: lcp })
     }
 
-    fn save_prefix_cache(&self, prompt_ids: &[i32], state: RewriteKvState) {
-        match (&self.backend, state) {
-            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { .. }) => {
-                let ids_u32 = i32_slice_to_u32(prompt_ids);
-                metal
-                    .borrow_mut()
-                    .save_prefix(&ids_u32, MAX_CACHED_PREFIX_TOKENS);
-            }
-            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(mut caches)) => {
-                let prompt_keep_len = prompt_ids.len().min(MAX_CACHED_PREFIX_TOKENS);
-                if let Ok(keep_i32) = i32::try_from(prompt_keep_len) {
-                    for c in &mut caches {
-                        c.truncate(keep_i32);
-                    }
-                    *mlx.prefix_cache.borrow_mut() = Some(PromptPrefixCache {
-                        tokens: prompt_ids[..prompt_keep_len].to_vec(),
-                        caches,
-                    });
-                }
-            }
-            _ => {}
-        }
+    fn save_prefix_cache(&self, prompt_ids: &[i32], _state: RewriteKvState) {
+        let ids_u32 = i32_slice_to_u32(prompt_ids);
+        self.metal
+            .borrow_mut()
+            .save_prefix(&ids_u32, MAX_CACHED_PREFIX_TOKENS);
     }
 
     /// Returns a reference to the loaded tokenizer.
@@ -1707,7 +1365,10 @@ impl Qwen3RewriteModel {
         max_tokens: usize,
         caches: &mut RewriteKvState,
     ) -> Result<Vec<u32>, RewriteError> {
-        const SPEC_K: usize = 8;
+        // Align batch length (`1 + SPEC_K <= 8`) with Metal 3.1's single-tile `m <= 8` `qmm`
+        // kernels so 28L `fused_gate_up` and the 151k `lm_head` read weights once per verify step
+        // instead of spilling into `m_tiles = 2` (2x memory bandwidth at `m = 9`).
+        const SPEC_K: usize = 7;
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens.min(128));
         if let Ok(tok_u32) = u32::try_from(first_tok) {
             generated.push(tok_u32);
@@ -1870,74 +1531,21 @@ impl Qwen3RewriteModel {
         })
     }
 
-    fn forward_hidden_mlx(
-        &self,
-        mlx: &MlxRewriteInner,
-        tokens: &[i32],
-        caches: &mut [ChunkedKvCache],
-    ) -> Result<(Array, i32), RewriteError> {
-        let step_len = mlx_dim("step_len", tokens.len())?;
-        let d_model = mlx_dim("hidden_size", self.config.hidden_size)?;
-        let n_heads = mlx_dim("num_attention_heads", self.config.num_attention_heads)?;
-        let n_kv = mlx_dim("num_key_value_heads", self.config.num_key_value_heads)?;
-        let head_dim = mlx_dim("head_dim", self.config.effective_head_dim())?;
-        let inter_dim = mlx_dim("intermediate_size", self.config.intermediate_size)?;
-
-        let attn_cfg = Qwen3AttnConfig {
-            n_heads,
-            n_kv_heads: n_kv,
-            head_dim,
-            inter_size: inter_dim,
-            eps: self.config.rms_norm_eps,
-            rope_theta: self.config.rope_theta,
-        };
-
-        let mut hidden = mlx
-            .embed_tokens
-            .lookup_batch(tokens, 1, step_len, d_model)?;
-
-        for (layer, cache) in mlx.layers.iter().zip(caches.iter_mut()) {
-            let offset = cache.offset();
-            hidden = layer.forward_causal_cached(&hidden, &attn_cfg, offset, cache)?;
-        }
-
-        Ok((hidden, step_len))
-    }
-
     fn forward_tokens(
         &self,
         tokens: &[i32],
         state: &mut RewriteKvState,
     ) -> Result<LogitsHandle, RewriteError> {
-        match (&self.backend, state) {
-            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { pos }) => {
-                let ids_u32 = i32_slice_to_u32(tokens);
-                let logits = metal
-                    .borrow_mut()
-                    .forward_last_logits(&ids_u32, *pos)
-                    .map_err(|e| {
-                        RewriteError::Mlx(format!("native metal forward_last_logits failed: {e}"))
-                    })?;
-                *pos += tokens.len();
-                Ok(LogitsHandle::HostF32(logits))
-            }
-            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(caches)) => {
-                let vocab_size = mlx_dim("vocab_size", self.config.vocab_size)?;
-                let (hidden, step_len) = self.forward_hidden_mlx(mlx, tokens, caches)?;
-                let last_h = hidden
-                    .try_index((.., (step_len - 1)..step_len, ..))
-                    .map_err(mlx_err)?;
-                let out_norm = rms_norm(&last_h, Some(&mlx.final_norm), self.config.rms_norm_eps)
-                    .map_err(mlx_err)?;
-                let logits = mlx
-                    .lm_head
-                    .forward(&out_norm)?
-                    .reshape(&[vocab_size])
-                    .map_err(mlx_err)?;
-                Ok(LogitsHandle::Mlx(logits))
-            }
-            _ => Err(RewriteError::Mlx("mismatched rewrite backend state".into())),
-        }
+        let ids_u32 = i32_slice_to_u32(tokens);
+        let logits = self
+            .metal
+            .borrow_mut()
+            .forward_last_logits(&ids_u32, state.pos)
+            .map_err(|e| {
+                RewriteError::Mlx(format!("native metal forward_last_logits failed: {e}"))
+            })?;
+        state.pos += tokens.len();
+        Ok(LogitsHandle(logits))
     }
 
     /// Evaluates `tokens` in one causal Metal forward pass and returns the greedy `argmax` next
@@ -1947,39 +1555,19 @@ impl Qwen3RewriteModel {
         tokens: &[i32],
         state: &mut RewriteKvState,
     ) -> Result<Vec<i32>, RewriteError> {
-        match (&self.backend, state) {
-            (RewriteBackend::NativeMetal(metal), RewriteKvState::NativeMetal { pos }) => {
-                let ids_u32 = i32_slice_to_u32(tokens);
-                let ids = metal
-                    .borrow_mut()
-                    .forward_argmax_seq(&ids_u32, *pos)
-                    .map_err(|e| {
-                        RewriteError::Mlx(format!("native metal forward_argmax_seq failed: {e}"))
-                    })?;
-                *pos += tokens.len();
-                Ok(ids
-                    .into_iter()
-                    .map(|t| i32::try_from(t).unwrap_or(0))
-                    .collect())
-            }
-            (RewriteBackend::Mlx(mlx), RewriteKvState::Mlx(caches)) => {
-                let (hidden, step_len) = self.forward_hidden_mlx(mlx, tokens, caches)?;
-                let out_norm = rms_norm(&hidden, Some(&mlx.final_norm), self.config.rms_norm_eps)
-                    .map_err(mlx_err)?;
-                let logits = mlx.lm_head.forward(&out_norm)?;
-                let ids = argmax_axis(&logits, -1, None)
-                    .map_err(mlx_err)?
-                    .reshape(&[step_len])
-                    .map_err(mlx_err)?;
-                eval([&ids]).map_err(mlx_err)?;
-                Ok(ids
-                    .as_slice::<u32>()
-                    .iter()
-                    .map(|&t| i32::try_from(t).unwrap_or(0))
-                    .collect())
-            }
-            _ => Err(RewriteError::Mlx("mismatched rewrite backend state".into())),
-        }
+        let ids_u32 = i32_slice_to_u32(tokens);
+        let ids = self
+            .metal
+            .borrow_mut()
+            .forward_argmax_seq(&ids_u32, state.pos)
+            .map_err(|e| {
+                RewriteError::Mlx(format!("native metal forward_argmax_seq failed: {e}"))
+            })?;
+        state.pos += tokens.len();
+        Ok(ids
+            .into_iter()
+            .map(|t| i32::try_from(t).unwrap_or(0))
+            .collect())
     }
 }
 
@@ -2033,64 +1621,6 @@ fn lookup_rewrite_draft_slice<'a>(
         return &source_tokens[..end];
     }
     &[]
-}
-
-fn load_safetensors_dir(model_dir: &Path) -> Result<HashMap<String, Array>, RewriteError> {
-    let single = model_dir.join("model.safetensors");
-    if single.is_file() {
-        return Array::load_safetensors(&single).map_err(|e| {
-            RewriteError::InvalidPack(format!(
-                "MLX load_safetensors {} failed: {e}",
-                single.display()
-            ))
-        });
-    }
-
-    let idx_path = model_dir.join("model.safetensors.index.json");
-    if !idx_path.is_file() {
-        return Err(RewriteError::InvalidPack(format!(
-            "missing model.safetensors or model.safetensors.index.json in {}",
-            model_dir.display()
-        )));
-    }
-
-    let idx_bytes = fs::read(&idx_path)?;
-    let idx_val: serde_json::Value = serde_json::from_slice(&idx_bytes)?;
-    let Some(wmap) = idx_val
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return Err(RewriteError::InvalidPack(format!(
-            "missing weight_map in {}",
-            idx_path.display()
-        )));
-    };
-
-    let mut shards: Vec<String> = wmap
-        .values()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect();
-    shards.sort();
-    shards.dedup();
-    if shards.is_empty() {
-        return Err(RewriteError::InvalidPack(format!(
-            "weight_map is empty in {}",
-            idx_path.display()
-        )));
-    }
-
-    let mut raw = HashMap::new();
-    for shard in shards {
-        let shard_path = model_dir.join(&shard);
-        let loaded = Array::load_safetensors(&shard_path).map_err(|e| {
-            RewriteError::InvalidPack(format!(
-                "MLX load_safetensors {} failed: {e}",
-                shard_path.display()
-            ))
-        })?;
-        raw.extend(loaded);
-    }
-    Ok(raw)
 }
 
 fn sample_from_f32_slice(
@@ -2189,31 +1719,93 @@ fn elapsed_ms_u64(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn mlx_err(err: impl std::fmt::Display) -> RewriteError {
-    RewriteError::Mlx(err.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use chime_mlx::build_gpt2_byte_encoder;
+    use chime_metal::{build_gpt2_byte_encoder, f16};
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::tempdir;
 
     use super::*;
 
-    fn insert_f32(
-        map: &mut HashMap<String, (Vec<usize>, Vec<u8>)>,
+    fn insert_f16(
+        map: &mut HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
         key: &str,
         shape: Vec<usize>,
         values: &[f32],
     ) {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
-        for &v in values {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+            .collect();
+        map.insert(key.to_owned(), (Dtype::F16, shape, bytes));
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn insert_quant(
+        map: &mut HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
+        prefix: &str,
+        rows: usize,
+        cols: usize,
+        bits: usize,
+        group_size: usize,
+        values: &[f32],
+    ) {
+        let n_groups = cols / group_size;
+        let max_q = ((1u32 << bits) - 1) as f32;
+        let words_per_row = (cols * bits) / 32;
+        let elems_per_word = 32 / bits;
+        let mut w_words = vec![0u32; rows * words_per_row];
+        let mut scales = Vec::with_capacity(rows * n_groups);
+        let mut biases = Vec::with_capacity(rows * n_groups);
+        for r in 0..rows {
+            let row = &values[r * cols..(r + 1) * cols];
+            for grp in 0..n_groups {
+                let slice = &row[grp * group_size..(grp + 1) * group_size];
+                let mut min_v = f32::INFINITY;
+                let mut max_v = f32::NEG_INFINITY;
+                for &x in slice {
+                    min_v = min_v.min(x);
+                    max_v = max_v.max(x);
+                }
+                let span = max_v - min_v;
+                let sc = if span > 1e-7 { span / max_q } else { 1.0 };
+                let bi = min_v;
+                scales.push(f16::from_f32(sc));
+                biases.push(f16::from_f32(bi));
+                for (i, &x) in slice.iter().enumerate() {
+                    let c = grp * group_size + i;
+                    let q = if span > 1e-7 {
+                        ((x - bi) / sc).round().clamp(0.0, max_q) as u32
+                    } else {
+                        0
+                    };
+                    let word_idx = r * words_per_row + (c / elems_per_word);
+                    let shift = (c % elems_per_word) * bits;
+                    w_words[word_idx] |= q << shift;
+                }
+            }
         }
-        map.insert(key.to_owned(), (shape, bytes));
+        let w_bytes: Vec<u8> = w_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let s_bytes: Vec<u8> = scales.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = biases.iter().flat_map(|h| h.to_le_bytes()).collect();
+        map.insert(
+            format!("{prefix}.weight"),
+            (Dtype::U32, vec![rows, words_per_row], w_bytes),
+        );
+        map.insert(
+            format!("{prefix}.scales"),
+            (Dtype::F16, vec![rows, n_groups], s_bytes),
+        );
+        map.insert(
+            format!("{prefix}.biases"),
+            (Dtype::F16, vec![rows, n_groups], b_bytes),
+        );
     }
 
     fn write_tiny_tokenizer_files(dir: &Path, use_tokenizer_json: bool) -> (u32, u32) {
@@ -2269,7 +1861,7 @@ mod tests {
     }
 
     fn insert_tiny_layer_weights(
-        tensors: &mut HashMap<String, (Vec<usize>, Vec<u8>)>,
+        tensors: &mut HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
         cfg: &Qwen3Config,
         layer_idx: usize,
     ) {
@@ -2278,6 +1870,7 @@ mod tests {
         let n_heads = cfg.num_attention_heads;
         let n_kv = cfg.num_key_value_heads;
         let head_dim = cfg.effective_head_dim();
+        let g = 64usize;
 
         let norm_ones = vec![1.0f32; d_model];
         let head_ones = vec![1.0f32; head_dim];
@@ -2287,70 +1880,91 @@ mod tests {
         let mlp_zeros = vec![0.0f32; ff_dim * d_model];
 
         let p = format!("model.layers.{layer_idx}");
-        insert_f32(
+        insert_f16(
             tensors,
             &format!("{p}.input_layernorm.weight"),
             vec![d_model],
             &norm_ones,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.self_attn.q_proj.weight"),
-            vec![n_heads * head_dim, d_model],
+            &format!("{p}.self_attn.q_proj"),
+            n_heads * head_dim,
+            d_model,
+            4,
+            g,
             &q_zeros,
         );
-        insert_f32(
+        insert_f16(
             tensors,
             &format!("{p}.self_attn.q_norm.weight"),
             vec![head_dim],
             &head_ones,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.self_attn.k_proj.weight"),
-            vec![n_kv * head_dim, d_model],
+            &format!("{p}.self_attn.k_proj"),
+            n_kv * head_dim,
+            d_model,
+            4,
+            g,
             &kv_zeros,
         );
-        insert_f32(
+        insert_f16(
             tensors,
             &format!("{p}.self_attn.k_norm.weight"),
             vec![head_dim],
             &head_ones,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.self_attn.v_proj.weight"),
-            vec![n_kv * head_dim, d_model],
+            &format!("{p}.self_attn.v_proj"),
+            n_kv * head_dim,
+            d_model,
+            4,
+            g,
             &kv_zeros,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.self_attn.o_proj.weight"),
-            vec![d_model, n_heads * head_dim],
+            &format!("{p}.self_attn.o_proj"),
+            d_model,
+            n_heads * head_dim,
+            4,
+            g,
             &proj_zeros,
         );
-        insert_f32(
+        insert_f16(
             tensors,
             &format!("{p}.post_attention_layernorm.weight"),
             vec![d_model],
             &norm_ones,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.mlp.gate_proj.weight"),
-            vec![ff_dim, d_model],
+            &format!("{p}.mlp.gate_proj"),
+            ff_dim,
+            d_model,
+            4,
+            g,
             &mlp_zeros,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.mlp.up_proj.weight"),
-            vec![ff_dim, d_model],
+            &format!("{p}.mlp.up_proj"),
+            ff_dim,
+            d_model,
+            4,
+            g,
             &mlp_zeros,
         );
-        insert_f32(
+        insert_quant(
             tensors,
-            &format!("{p}.mlp.down_proj.weight"),
-            vec![d_model, ff_dim],
+            &format!("{p}.mlp.down_proj"),
+            d_model,
+            ff_dim,
+            4,
+            g,
             &mlp_zeros,
         );
     }
@@ -2358,9 +1972,10 @@ mod tests {
     fn build_tiny_weights(
         cfg: &Qwen3Config,
         im_end_id: u32,
-    ) -> HashMap<String, (Vec<usize>, Vec<u8>)> {
+    ) -> HashMap<String, (Dtype, Vec<usize>, Vec<u8>)> {
         let vocab_size = cfg.vocab_size;
         let d_model = cfg.hidden_size;
+        let g = 64usize;
 
         let tok_o = usize::from(b'O');
         let tok_k = usize::from(b'K');
@@ -2387,20 +2002,18 @@ mod tests {
         lm_head[(im_end_id as usize) * d_model + 3] = 8.0;
 
         let norm_ones = vec![1.0f32; d_model];
-        let mut tensors: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
-        insert_f32(
+        let mut tensors: HashMap<String, (Dtype, Vec<usize>, Vec<u8>)> = HashMap::new();
+        insert_quant(
             &mut tensors,
-            "model.embed_tokens.weight",
-            vec![vocab_size, d_model],
+            "model.embed_tokens",
+            vocab_size,
+            d_model,
+            8,
+            g,
             &embed,
         );
-        insert_f32(&mut tensors, "model.norm.weight", vec![d_model], &norm_ones);
-        insert_f32(
-            &mut tensors,
-            "lm_head.weight",
-            vec![vocab_size, d_model],
-            &lm_head,
-        );
+        insert_f16(&mut tensors, "model.norm.weight", vec![d_model], &norm_ones);
+        insert_quant(&mut tensors, "lm_head", vocab_size, d_model, 8, g, &lm_head);
         for l in 0..cfg.num_hidden_layers {
             insert_tiny_layer_weights(&mut tensors, cfg, l);
         }
@@ -2410,18 +2023,23 @@ mod tests {
     fn write_tiny_qwen3_model(dir: &Path, sharded: bool, use_tokenizer_json: bool) {
         let (im_end_id, endoftext_id) = write_tiny_tokenizer_files(dir, use_tokenizer_json);
         let cfg = Qwen3Config {
-            hidden_size: 16,
-            intermediate_size: 32,
+            hidden_size: 64,
+            intermediate_size: 128,
             num_hidden_layers: 2,
-            num_attention_heads: 2,
+            num_attention_heads: 1,
             num_key_value_heads: 1,
-            head_dim: Some(8),
+            head_dim: Some(64),
             vocab_size: 264,
             rms_norm_eps: 1e-6,
             rope_theta: 1_000_000.0,
             tie_word_embeddings: false,
             eos_token_id: Some(EosTokenIds::Multiple(vec![im_end_id, endoftext_id])),
-            quantization: None,
+            quantization: Some(RewriteQuantConfig {
+                group_size: 64,
+                bits: 4,
+                embed_bits: Some(8),
+                embed_group_size: Some(64),
+            }),
             quantization_config: None,
         };
         let cfg_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
@@ -2433,7 +2051,7 @@ mod tests {
             let mut shard1 = HashMap::new();
             let mut weight_map = serde_json::Map::new();
             for (k, v) in tensors {
-                if k.starts_with("model.layers.1") || k == "lm_head.weight" {
+                if k.starts_with("model.layers.1") || k.starts_with("lm_head.") {
                     weight_map.insert(
                         k.clone(),
                         serde_json::Value::String("model-00002-of-00002.safetensors".into()),
@@ -2462,11 +2080,11 @@ mod tests {
         }
     }
 
-    fn serialize_safetensors(path: &Path, tensors: &HashMap<String, (Vec<usize>, Vec<u8>)>) {
+    fn serialize_safetensors(path: &Path, tensors: &HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>) {
         let views: Vec<(&str, TensorView<'_>)> = tensors
             .iter()
-            .filter_map(|(k, (shape, data))| {
-                TensorView::new(Dtype::F32, shape.clone(), data)
+            .filter_map(|(k, (dtype, shape, data))| {
+                TensorView::new(*dtype, shape.clone(), data)
                     .ok()
                     .map(|tv| (k.as_str(), tv))
             })
@@ -2696,27 +2314,17 @@ mod tests {
 
     #[test]
     #[ignore = "requires local installed Qwen3-1.7B-Instruct 4-bit + rewrite_lora weights"]
-    #[allow(clippy::cast_precision_loss)]
-    fn rewrite_native_metal_vs_mlx_parity_and_speed() {
+    #[allow(clippy::cast_precision_loss, clippy::expect_used)]
+    fn rewrite_native_metal_speed_and_ar_vs_spec() {
         let home = std::env::var("HOME").unwrap_or_default();
         let dir = std::path::PathBuf::from(home)
             .join("Library/Application Support/Chime/rewrite-models/qwen3-1.7b-instruct-4bit-g64");
-        let cfg_bytes = fs::read(dir.join("config.json")).expect("read rewrite config.json");
-        let cfg_m: Qwen3Config = serde_json::from_slice(&cfg_bytes).expect("parse cfg");
-        let cfg_x: Qwen3Config = serde_json::from_slice(&cfg_bytes).expect("parse cfg");
 
         let t_load_m = Instant::now();
-        let metal = Qwen3RewriteModel::load_inner(&dir, cfg_m, true).expect("load native metal");
+        let metal = Qwen3RewriteModel::load(&dir).expect("load native metal");
         let load_m_ms = t_load_m.elapsed().as_millis();
         assert!(metal.is_native_metal());
-
-        let t_load_x = Instant::now();
-        let mlx = Qwen3RewriteModel::load_inner(&dir, cfg_x, false).expect("load mlx");
-        let load_x_ms = t_load_x.elapsed().as_millis();
-        assert!(!mlx.is_native_metal());
-
         metal.warmup_voice_polish_prefix();
-        mlx.warmup_voice_polish_prefix();
 
         let cases: &[(&str, &[&str], Option<&str>)] = &[
             (
@@ -2741,25 +2349,15 @@ mod tests {
         ];
 
         let mut metal_ms = 0u64;
-        let mut mlx_ms = 0u64;
         for (draft, terms, prev) in cases {
             let terms_v: Vec<String> = terms.iter().map(|s| (*s).to_string()).collect();
             let (dm, tm_ttft, tm_tot) = metal
                 .run_voice_unified_polish_speculative(draft, &terms_v, *prev)
                 .expect("metal polish");
-            let (dx, tx_ttft, tx_tot) = mlx
-                .run_voice_unified_polish_speculative(draft, &terms_v, *prev)
-                .expect("mlx polish");
             metal_ms += tm_tot;
-            mlx_ms += tx_tot;
-            eprintln!(
-                "[polish] draft=`{draft}`\n  metal ({tm_ttft}/{tm_tot}ms): {dm:?}\n  mlx   \
-                 ({tx_ttft}/{tx_tot}ms): {dx:?}"
-            );
-            assert_eq!(dm, dx, "rewrite parity mismatch on `{draft}`");
+            eprintln!("[polish] draft=`{draft}` -> metal ({tm_ttft}/{tm_tot}ms): {dm:?}");
         }
 
-        // Also check AR vs SPEC bit-exactness on native Metal 3.1 directly!
         let prompt = build_qwen3_chatml_prompt(
             "呃，我们明天下午四点开一个小会，讨论一下这个问题吧。呃，不对，五点。",
             metal.effective_voice_polish_instruction(),
@@ -2780,16 +2378,8 @@ mod tests {
             "native metal AR vs SPEC must be 100% bit-identical"
         );
         eprintln!(
-            "=== REWRITE PARITY PASS ({}/{} exact) | load Metal={}ms vs MLX={}ms | steady total \
-             Metal={}ms vs MLX={}ms | AR={}ms vs SPEC={}ms ===",
-            cases.len(),
-            cases.len(),
-            load_m_ms,
-            load_x_ms,
-            metal_ms,
-            mlx_ms,
-            ar.total_ms,
-            spec.total_ms,
+            "=== REWRITE METAL31 PASS | load={}ms | steady total={}ms | AR={}ms vs SPEC={}ms ===",
+            load_m_ms, metal_ms, ar.total_ms, spec.total_ms,
         );
     }
 }

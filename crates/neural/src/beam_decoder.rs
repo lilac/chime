@@ -20,74 +20,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ScoringMode,
-    mlx_backend::{MlxBeamKv, MlxPrefixCache, MlxTransformer},
     pinyin_trie::{ChannelConfig, TokenEdge, TokenPinyinIndex},
 };
 
-/// Backend-agnostic logical KV handle for Route A beam search (`Mlx` vs zero-copy native `Metal`).
+/// Logical KV handle for Route A beam search on zero-copy native Metal 3.1.
 #[derive(Debug, Clone)]
-pub(crate) enum BeamKvHandle {
-    Mlx(MlxBeamKv),
-    Metal(MetalBeamKv),
-}
+pub(crate) struct BeamKvHandle(pub(crate) MetalBeamKv);
 
 impl BeamKvHandle {
-    fn estimated_suffix_bytes(&self) -> usize {
-        match self {
-            Self::Mlx(kv) => kv.estimated_suffix_bytes(),
-            Self::Metal(kv) => kv.slots.len() * std::mem::size_of::<u32>(),
-        }
+    const fn estimated_suffix_bytes(&self) -> usize {
+        self.0.slots.len() * std::mem::size_of::<u32>()
     }
 }
 
-/// Backend-agnostic LM engine dispatch for Route A constrained beam search (`clade:RFC-66`).
+/// Native Metal 3.1 LM engine dispatch for Route A constrained beam search (`clade:RFC-66`).
 #[derive(Clone, Copy)]
-pub(crate) enum BeamLmBackend<'a> {
-    Mlx(&'a MlxTransformer),
-    Metal(&'a RefCell<MetalBi12lModel>),
-}
+pub(crate) struct BeamLmBackend<'a>(pub(crate) &'a RefCell<MetalBi12lModel>);
 
 impl BeamLmBackend<'_> {
     fn reset_beam_pool(self) {
-        if let Self::Metal(model) = self {
-            model.borrow_mut().reset_beam_pool();
-        }
+        self.0.borrow_mut().reset_beam_pool();
     }
 
     fn free_beam_slots(self) -> usize {
-        match self {
-            Self::Mlx(_) => usize::MAX,
-            Self::Metal(model) => model.borrow().free_beam_slots(),
-        }
+        self.0.borrow().free_beam_slots()
     }
 
     fn ensure_prefix_cached(
         self,
         prefix_ids: &[u32],
         lora_scales: &[f32],
-        kv_cache: &mut MlxPrefixCache,
     ) -> Option<(BeamKvHandle, Vec<f32>)> {
-        match self {
-            Self::Mlx(mlx) => {
-                mlx.ensure_prefix_cached_with_scales(prefix_ids, lora_scales, kv_cache)
-                    .ok()?;
-                let lps = kv_cache.next_token_log_probs();
-                if lps.is_empty() {
-                    return None;
-                }
-                Some((BeamKvHandle::Mlx(kv_cache.to_beam_kv()), lps.to_vec()))
-            }
-            Self::Metal(model) => {
-                let mut m = model.borrow_mut();
-                m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales)
-                    .ok()?;
-                let lps = m.next_token_log_probs();
-                if lps.is_empty() {
-                    return None;
-                }
-                Some((BeamKvHandle::Metal(m.root_beam_kv()), lps.to_vec()))
-            }
+        let mut m = self.0.borrow_mut();
+        m.ensure_prefix_cached_with_scales(prefix_ids, lora_scales)
+            .ok()?;
+        let lps = m.next_token_log_probs();
+        if lps.is_empty() {
+            return None;
         }
+        Some((BeamKvHandle(m.root_beam_kv()), lps.to_vec()))
     }
 
     fn step_beams_gather_lps(
@@ -97,41 +68,19 @@ impl BeamLmBackend<'_> {
         allowed_ids: &[u32],
         lora_scales: &[f32],
     ) -> Option<(Vec<f32>, Vec<BeamKvHandle>)> {
-        match self {
-            Self::Mlx(mlx) => {
-                let mut p_mlx = Vec::with_capacity(parents.len());
-                for p in parents {
-                    let BeamKvHandle::Mlx(kv) = p else {
-                        return None;
-                    };
-                    p_mlx.push(kv);
-                }
-                let (lps, kvs) = mlx
-                    .step_beams_gather_lps(&p_mlx, next_tokens, allowed_ids, lora_scales)
-                    .ok()?;
-                Some((lps, kvs.into_iter().map(BeamKvHandle::Mlx).collect()))
-            }
-            Self::Metal(model) => {
-                let mut p_metal = Vec::with_capacity(parents.len());
-                for p in parents {
-                    let BeamKvHandle::Metal(kv) = p else {
-                        return None;
-                    };
-                    p_metal.push(kv);
-                }
-                let (lps, kvs) = model
-                    .borrow_mut()
-                    .step_beams_gather_lps_with_scales(
-                        &p_metal,
-                        next_tokens,
-                        allowed_ids,
-                        lora_scales,
-                        true,
-                    )
-                    .ok()?;
-                Some((lps, kvs.into_iter().map(BeamKvHandle::Metal).collect()))
-            }
-        }
+        let p_metal: Vec<&MetalBeamKv> = parents.iter().map(|p| &p.0).collect();
+        let (lps, kvs) = self
+            .0
+            .borrow_mut()
+            .step_beams_gather_lps_with_scales(
+                &p_metal,
+                next_tokens,
+                allowed_ids,
+                lora_scales,
+                true,
+            )
+            .ok()?;
+        Some((lps, kvs.into_iter().map(BeamKvHandle).collect()))
     }
 
     fn step_beams_gather_lps_no_kv(
@@ -141,39 +90,19 @@ impl BeamLmBackend<'_> {
         allowed_ids: &[u32],
         lora_scales: &[f32],
     ) -> Option<Vec<f32>> {
-        match self {
-            Self::Mlx(mlx) => {
-                let mut p_mlx = Vec::with_capacity(parents.len());
-                for p in parents {
-                    let BeamKvHandle::Mlx(kv) = p else {
-                        return None;
-                    };
-                    p_mlx.push(kv);
-                }
-                mlx.step_beams_gather_lps_no_kv(&p_mlx, next_tokens, allowed_ids, lora_scales)
-                    .ok()
-            }
-            Self::Metal(model) => {
-                let mut p_metal = Vec::with_capacity(parents.len());
-                for p in parents {
-                    let BeamKvHandle::Metal(kv) = p else {
-                        return None;
-                    };
-                    p_metal.push(kv);
-                }
-                let (lps, _) = model
-                    .borrow_mut()
-                    .step_beams_gather_lps_with_scales(
-                        &p_metal,
-                        next_tokens,
-                        allowed_ids,
-                        lora_scales,
-                        false,
-                    )
-                    .ok()?;
-                Some(lps)
-            }
-        }
+        let p_metal: Vec<&MetalBeamKv> = parents.iter().map(|p| &p.0).collect();
+        let (lps, _) = self
+            .0
+            .borrow_mut()
+            .step_beams_gather_lps_with_scales(
+                &p_metal,
+                next_tokens,
+                allowed_ids,
+                lora_scales,
+                false,
+            )
+            .ok()?;
+        Some(lps)
     }
 }
 
@@ -966,7 +895,6 @@ struct SwapRescueSpec {
 
 fn run_swap_repairs(
     env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
     primary_out: &mut SingleDecodeOut,
     repairs: &[(usize, String)],
     spec: SwapRescueSpec,
@@ -977,7 +905,7 @@ fn run_swap_repairs(
         }
         let mut opts = PassOptions::rescue(rep, rep, spec.pass_beam, env.ccfg);
         opts.reuse = make_resume_snapshot(primary_out, swap_i.saturating_sub(6), *swap_i);
-        let rep_out = decode_constrained_beam_single(env, kv_cache, opts);
+        let rep_out = decode_constrained_beam_single(env, opts);
         if env.is_cancelled() {
             return;
         }
@@ -1003,7 +931,6 @@ fn run_swap_repairs(
 
 fn run_escalation_and_garden_path(
     env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
     primary_out: &mut SingleDecodeOut,
     raw_input: &str,
     lower_input: &str,
@@ -1027,7 +954,7 @@ fn run_escalation_and_garden_path(
         && needs_escalation
     {
         let opts = PassOptions::rescue(raw_input, lower_input, bcfg.rescue_beam_width, env.ccfg);
-        let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        let escalated = decode_constrained_beam_single(env, opts);
         if env.is_cancelled() {
             return;
         }
@@ -1056,7 +983,7 @@ fn run_escalation_and_garden_path(
         let mut opts = PassOptions::rescue(raw_input, lower_input, beam_width.min(6), env.ccfg);
         opts.wide_beam_window = Some((lo, hi));
         opts.reuse = make_resume_snapshot(primary_out, lo, n);
-        let escalated = decode_constrained_beam_single(env, kv_cache, opts);
+        let escalated = decode_constrained_beam_single(env, opts);
         if env.is_cancelled() {
             return;
         }
@@ -1064,157 +991,9 @@ fn run_escalation_and_garden_path(
     }
 }
 
-/// Runs Route A syllable-synchronous Pinyin-constrained autoregressive neural beam search with
-/// optional incremental keystroke KV-Cache reuse (`beam_cache`) and dynamically injected personal
-/// entities (`dynamic_entities`).
-#[allow(clippy::too_many_arguments)]
-pub fn decode_constrained_beam(
-    mlx_model: &MlxTransformer,
-    kv_cache: &mut MlxPrefixCache,
-    pinyin_index: &TokenPinyinIndex,
-    left_context: &str,
-    app_bundle_id: &str,
-    prefix_ids: &[u32],
-    lora_scales: &[f32],
-    closure_token_ids: &[u32],
-    closure_weight: f32,
-    raw_input: &str,
-    scheme: ShuangpinScheme,
-    fuzzy: FuzzyConfig,
-    pangu_spacing: bool,
-    mode: ScoringMode,
-    beam_width: usize,
-    is_pinyin_conditioned: bool,
-    beam_cache: Option<&mut RouteABeamCache>,
-    dynamic_entities: &[DynamicEntity],
-) -> Vec<NeuralBeamCandidate> {
-    decode_constrained_beam_cancellable(
-        mlx_model,
-        kv_cache,
-        pinyin_index,
-        left_context,
-        app_bundle_id,
-        prefix_ids,
-        lora_scales,
-        closure_token_ids,
-        closure_weight,
-        raw_input,
-        scheme,
-        fuzzy,
-        pangu_spacing,
-        mode,
-        beam_width,
-        is_pinyin_conditioned,
-        beam_cache,
-        dynamic_entities,
-        None,
-    )
-}
-
-/// Cancellable variant of [`decode_constrained_beam`] that checks `cancel` between every byte-step
-/// Metal GPU dispatch and rescue pass so superseded burst keystrokes abort immediately.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_constrained_beam_cancellable(
-    mlx_model: &MlxTransformer,
-    kv_cache: &mut MlxPrefixCache,
-    pinyin_index: &TokenPinyinIndex,
-    left_context: &str,
-    app_bundle_id: &str,
-    prefix_ids: &[u32],
-    lora_scales: &[f32],
-    closure_token_ids: &[u32],
-    closure_weight: f32,
-    raw_input: &str,
-    scheme: ShuangpinScheme,
-    fuzzy: FuzzyConfig,
-    pangu_spacing: bool,
-    mode: ScoringMode,
-    beam_width: usize,
-    is_pinyin_conditioned: bool,
-    beam_cache: Option<&mut RouteABeamCache>,
-    dynamic_entities: &[DynamicEntity],
-    cancel: Option<BeamCancelToken<'_>>,
-) -> Vec<NeuralBeamCandidate> {
-    decode_constrained_beam_with_config(
-        mlx_model,
-        kv_cache,
-        pinyin_index,
-        left_context,
-        app_bundle_id,
-        prefix_ids,
-        lora_scales,
-        closure_token_ids,
-        closure_weight,
-        raw_input,
-        scheme,
-        fuzzy,
-        pangu_spacing,
-        mode,
-        beam_width,
-        is_pinyin_conditioned,
-        beam_cache,
-        dynamic_entities,
-        cancel,
-        BeamSearchConfig::default(),
-        ChannelConfig::default(),
-    )
-}
-
-/// Configurable variant of [`decode_constrained_beam_cancellable`] accepting explicit
-/// [`BeamSearchConfig`] and [`ChannelConfig`] parameters (loadable from TOML for tuning).
-#[allow(clippy::too_many_arguments)]
-pub fn decode_constrained_beam_with_config(
-    mlx_model: &MlxTransformer,
-    kv_cache: &mut MlxPrefixCache,
-    pinyin_index: &TokenPinyinIndex,
-    left_context: &str,
-    app_bundle_id: &str,
-    prefix_ids: &[u32],
-    lora_scales: &[f32],
-    closure_token_ids: &[u32],
-    closure_weight: f32,
-    raw_input: &str,
-    scheme: ShuangpinScheme,
-    fuzzy: FuzzyConfig,
-    pangu_spacing: bool,
-    mode: ScoringMode,
-    beam_width: usize,
-    is_pinyin_conditioned: bool,
-    beam_cache: Option<&mut RouteABeamCache>,
-    dynamic_entities: &[DynamicEntity],
-    cancel: Option<BeamCancelToken<'_>>,
-    bcfg: BeamSearchConfig,
-    ccfg: ChannelConfig,
-) -> Vec<NeuralBeamCandidate> {
-    decode_constrained_beam_with_backend(
-        BeamLmBackend::Mlx(mlx_model),
-        kv_cache,
-        pinyin_index,
-        left_context,
-        app_bundle_id,
-        prefix_ids,
-        lora_scales,
-        closure_token_ids,
-        closure_weight,
-        raw_input,
-        scheme,
-        fuzzy,
-        pangu_spacing,
-        mode,
-        beam_width,
-        is_pinyin_conditioned,
-        beam_cache,
-        dynamic_entities,
-        cancel,
-        bcfg,
-        ccfg,
-    )
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn decode_constrained_beam_with_backend(
     backend: BeamLmBackend<'_>,
-    kv_cache: &mut MlxPrefixCache,
     pinyin_index: &TokenPinyinIndex,
     left_context: &str,
     app_bundle_id: &str,
@@ -1288,7 +1067,6 @@ pub(crate) fn decode_constrained_beam_with_backend(
     };
     let mut primary_out = decode_constrained_beam_single(
         &env,
-        kv_cache,
         PassOptions {
             raw_input,
             lower_input: &lower_input,
@@ -1310,7 +1088,6 @@ pub(crate) fn decode_constrained_beam_with_backend(
 
     run_escalation_and_garden_path(
         &env,
-        kv_cache,
         &mut primary_out,
         raw_input,
         &lower_input,
@@ -1322,7 +1099,6 @@ pub(crate) fn decode_constrained_beam_with_backend(
     }
     run_canonical_typo_rescue(
         &env,
-        kv_cache,
         &mut primary_out,
         raw_input,
         &lower_input,
@@ -1335,7 +1111,6 @@ pub(crate) fn decode_constrained_beam_with_backend(
 
     run_non_canonical_rescues(
         &env,
-        kv_cache,
         &mut primary_out,
         raw_input,
         &lower_input,
@@ -1351,7 +1126,6 @@ pub(crate) fn decode_constrained_beam_with_backend(
 
 fn run_non_canonical_rescues(
     env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
     primary_out: &mut SingleDecodeOut,
     raw_input: &str,
     lower_input: &str,
@@ -1372,7 +1146,6 @@ fn run_non_canonical_rescues(
         if !repairs.is_empty() {
             run_swap_repairs(
                 env,
-                kv_cache,
                 primary_out,
                 &repairs,
                 SwapRescueSpec {
@@ -1410,7 +1183,7 @@ fn run_non_canonical_rescues(
             allow_mixed_jianpin: true,
             ..env.ccfg
         };
-        let jp_out = decode_constrained_beam_single(env, kv_cache, opts);
+        let jp_out = decode_constrained_beam_single(env, opts);
         merge_into_primary(
             env.left_context,
             beam_width,
@@ -1449,7 +1222,6 @@ fn collect_valid_adjacent_swaps(
 
 fn run_canonical_typo_rescue(
     env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
     primary_out: &mut SingleDecodeOut,
     raw_input: &str,
     lower_input: &str,
@@ -1489,7 +1261,7 @@ fn run_canonical_typo_rescue(
     opts.reuse = neighbor_window.map_or(PrefixReuse::Fresh, |(lo, _)| {
         make_resume_snapshot(primary_out, lo.saturating_sub(6), n)
     });
-    let rescue_out = decode_constrained_beam_single(env, kv_cache, opts);
+    let rescue_out = decode_constrained_beam_single(env, opts);
     if env.is_cancelled() {
         return;
     }
@@ -1504,7 +1276,6 @@ fn run_canonical_typo_rescue(
         let local_swaps = collect_valid_adjacent_swaps(lower_input, prioritized, 2);
         run_swap_repairs(
             env,
-            kv_cache,
             primary_out,
             &local_swaps,
             SwapRescueSpec {
@@ -1520,7 +1291,6 @@ fn run_canonical_typo_rescue(
 #[allow(clippy::too_many_lines)]
 fn decode_constrained_beam_single(
     env: &BeamDecodeEnv<'_>,
-    kv_cache: &mut MlxPrefixCache,
     pass: PassOptions<'_>,
 ) -> SingleDecodeOut {
     let &BeamDecodeEnv {
@@ -1595,9 +1365,7 @@ fn decode_constrained_beam_single(
         None
     } else {
         let base_prefix = &prefix_ids[..prefix_ids.len() - 1];
-        if let Some((h_kv, h_lps)) =
-            backend.ensure_prefix_cached(base_prefix, lora_scales, kv_cache)
-        {
+        if let Some((h_kv, h_lps)) = backend.ensure_prefix_cached(base_prefix, lora_scales) {
             let last_tid = *prefix_ids.last().unwrap_or(&0) as usize;
             if let Some(&lp_prev) = h_lps.get(last_tid) {
                 Some((h_kv, h_lps, lp_prev))
@@ -1612,8 +1380,7 @@ fn decode_constrained_beam_single(
     let (root_kv, root_lps_owned): (BeamKvHandle, Vec<f32>) = if let Some(ref pr) = prefix_resume {
         (pr.root_kv.clone(), Vec::new())
     } else {
-        let Some((rkv, rlps)) = backend.ensure_prefix_cached(prefix_ids, lora_scales, kv_cache)
-        else {
+        let Some((rkv, rlps)) = backend.ensure_prefix_cached(prefix_ids, lora_scales) else {
             return empty_out();
         };
         (rkv, rlps)

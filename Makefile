@@ -9,7 +9,6 @@ CLASSICS_CORE_LEX := $(DIST_DIR)/classics_core_lexicon.tsv
 CLASSICS_CORE_CONT := $(DIST_DIR)/classics_core_continuations.tsv
 MERGED_CORE_LEX := $(DIST_DIR)/merged_core_lexicon.tsv
 BASE_NEURAL_DIR := $(DIST_DIR)/base_neural
-MLX_METAL_OUT_DIR := /tmp/chime-mlx-metallib
 ICONSET_DIR := $(DIST_DIR)/AppIcon.iconset
 MENU_ICON_PDF := $(DIST_DIR)/menu_icon.pdf
 APP_ICON_ICNS := $(DIST_DIR)/AppIcon.icns
@@ -53,22 +52,22 @@ endef
 .PHONY: build test lint fmt check-fast gate gate-fast release-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
 
 build:
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --workspace --all-targets
+	@cargo build --workspace --all-targets
 
 test:
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo test --workspace --all-features
+	@cargo test --workspace --all-features
 
 lint:
 	@cargo +nightly fmt --all -- --check
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo clippy --workspace --all-targets --all-features -- -D warnings
+	@cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 fmt:
 	@cargo +nightly fmt --all
 
 check-fast:
 	@cargo +nightly fmt --all -- --check
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo clippy --workspace --lib --bins -- -D warnings
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo test --workspace --lib
+	@cargo clippy --workspace --lib --bins -- -D warnings
+	@cargo test --workspace --lib
 
 gate:
 	@python3 tools/local_regression_gate.py --with-rust-tests --max-wavs 8
@@ -86,7 +85,7 @@ verify-manifest:
 	@python3 tools/verify_release_manifest.py
 
 swift-test:
-	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo build --release -p chime-ffi
+	@MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p chime-ffi
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift test -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
 build-models:
@@ -112,9 +111,9 @@ build-core-dict: build-models build-classics-corpus
 		[c_lines.append(f"{p[0]}\t{p[1]}\t{(float(p[2]) - 1.25 if len(p[0]) <= 4 else float(p[2])):.4f}") for ln in (d/"classics_core_lexicon.tsv").read_text("utf-8").splitlines() if "\t" in ln for p in [ln.split("\t")] if len(p) >= 3 and len(p[0]) >= 2]; \
 		(d/"merged_core_lexicon.tsv").write_text(m + ("\n" if not m.endswith("\n") else "") + "\n".join(c_lines) + "\n", "utf-8")'; \
 		if [ -n "$(JIEBA_DICT)" ] && [ -f "$(JIEBA_DICT)" ]; then \
-			MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- dict-build-base -o "$(CORE_DICT)" --jieba-dict "$(JIEBA_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)" --min-freq 15; \
+			cargo run --release -p chime-cli -- dict-build-base -o "$(CORE_DICT)" --jieba-dict "$(JIEBA_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)" --min-freq 15; \
 		else \
-			MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- dict-build-base -o "$(CORE_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)"; \
+			cargo run --release -p chime-cli -- dict-build-base -o "$(CORE_DICT)" --extra-tsv "$(MERGED_CORE_LEX)" --continuations "$(CLASSICS_CORE_CONT)" --ngrams "$(NGRAMS_TSV)"; \
 		fi; \
 	fi
 
@@ -143,23 +142,23 @@ build-voice-pack:
 	@shasum -a 256 "$(RELEASE_DIR)/chime-voice-$(VOICE_PACK_ID).zip"
 
 eval: build-core-dict
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
+	@cargo run --release -p chime-cli -- eval --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)"
 
 bench-dev: build-core-dict
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev"
+	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/dev_suite.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev"
 
 bench-test: build-core-dict
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout"
+	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/test_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout"
 
 bench-dev-10k: build-core-dict
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k"
+	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/dev_suite_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-dev10k"
 
 bench-test-10k: build-core-dict
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k"
+	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 benchmarks/test_holdout_10k.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" --record benchmarks/history.jsonl --tag "v$(VERSION)-route-a-holdout10k"
 
 bench-personal: build-core-dict
 	@python3 tools/build_personal_bench.py --out-dir /tmp/chime_personal_bench
-	@MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- bench --route-a --beam-width 8 /tmp/chime_personal_bench/personal_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" $(BENCH_EXTRA_ARGS)
+	@cargo run --release -p chime-cli -- bench --route-a --beam-width 8 /tmp/chime_personal_bench/personal_holdout.tsv --dict "$(CORE_DICT)" --neural "$(BASE_NEURAL_DIR)" $(BENCH_EXTRA_ARGS)
 
 train-personal-lora:
 	@python3 tools/build_personal_bench.py --out-dir /tmp/chime_personal_bench
@@ -168,22 +167,13 @@ train-personal-lora:
 bench: bench-dev bench-test
 
 swift-build:
-	@mkdir -p "$(MLX_METAL_OUT_DIR)"
-	@if [ ! -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" ] || strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])'; then \
-		echo "Rebuilding mlx-sys + mlx.metallib strictly for macOS $(MACOSX_DEPLOYMENT_TARGET)..."; \
-		rm -f "$(MLX_METAL_OUT_DIR)/mlx.metallib"; \
-		cargo clean --release -p mlx-sys; \
-	fi
-	@MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_OSX_DEPLOYMENT_TARGET=14.0 MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release -p chime-ffi
-	@test -f "$(MLX_METAL_OUT_DIR)/mlx.metallib" || { echo "Missing $(MLX_METAL_OUT_DIR)/mlx.metallib after chime-ffi build"; exit 1; }
-	@! strings "$(MLX_METAL_OUT_DIR)/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: mlx.metallib targets macOS > 14.0; refusing to ship incompatible Metal AIR"; exit 1; }
+	@MACOSX_DEPLOYMENT_TARGET=14.0 RUSTFLAGS="--remap-path-prefix=$(HOME)=~" cargo build --release -p chime-ffi
 	@cd macos && MACOSX_DEPLOYMENT_TARGET=14.0 swift build -c release -Xlinker -L$(CARGO_TARGET_DIR)/release -Xlinker -w
 
 macos-bundle: build-core-dict build-icons swift-build
 	@rm -rf "$(APP_BUNDLE)"
 	@mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
 	@cp macos/.build/release/ChimeIME "$(APP_BUNDLE)/Contents/MacOS/Chime"
-	@cp "$(MLX_METAL_OUT_DIR)/mlx.metallib" "$(APP_BUNDLE)/Contents/Resources/mlx.metallib"
 	@cp macos/Resources/Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
 	@cp -R macos/Resources/en.lproj "$(APP_BUNDLE)/Contents/Resources/en.lproj"
 	@cp -R macos/Resources/zh-Hans.lproj "$(APP_BUNDLE)/Contents/Resources/zh-Hans.lproj"
@@ -201,7 +191,6 @@ macos-bundle: build-core-dict build-icons swift-build
 	@PLIST_VER=$$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$(APP_BUNDLE)/Contents/Info.plist"); \
 		[ "$$PLIST_VER" = "$(VERSION)" ] || { echo "FATAL: Info.plist version $$PLIST_VER != Cargo version $(VERSION)"; exit 1; }
 	@! otool -L "$(APP_BUNDLE)/Contents/MacOS/Chime" | grep -q "libswift_stdio" || { echo "FATAL: Chime still links macOS 26+/15.4+ only libswift_stdio.dylib"; exit 1; }
-	@! strings "$(APP_BUNDLE)/Contents/Resources/mlx.metallib" | grep -qE 'macosx(1[5-9]|2[0-9])' || { echo "FATAL: bundled mlx.metallib targets macOS > 14.0!"; exit 1; }
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
 		ENTS="macos/Resources/Chime.entitlements"; \
 		if [ -f "$(MACOS_PROVISION_PROFILE)" ] && security cms -D -i "$(MACOS_PROVISION_PROFILE)" 2>/dev/null | grep -q "iCloud.app.tyrchen.chime"; then \
@@ -217,7 +206,7 @@ macos-bundle: build-core-dict build-icons swift-build
 	else \
 		codesign --force --deep --entitlements macos/Resources/Chime.entitlements --sign - "$(APP_BUNDLE)"; \
 	fi
-	@echo "Built $(APP_BUNDLE) v$(VERSION) (macOS 14.0+ compatible, bundled mlx.metallib + Qwen3 BI-12L SOUP-50 SNLM + EAGLE-1L + SmartPunct MLX Metal)"
+	@echo "Built $(APP_BUNDLE) v$(VERSION) (macOS 14.0+ compatible, zero-MLX Native Metal 3.1 + Qwen3 BI-12L SOUP-50 SNLM + SmartPunct + Offline Voice)"
 
 macos-lite-bundle: macos-bundle
 	@rm -rf "$(APP_LITE_BUNDLE)"
@@ -262,7 +251,7 @@ build-public-packs: build-classics-corpus
 				python -I tools/prepare_pack_corpora.py --dist-dir "$(DIST_DIR)"; \
 		fi; \
 		rm -rf "$(PACKS_BUILD_DIR)/classics-poetry.imepack" "$(PACKS_BUILD_DIR)/tech-developer.imepack"; \
-		MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
+		cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/classics-poetry.imepack" \
 			--id classics-poetry \
 			--name "古典诗词曲赋与成语全库" \
 			--description "收录唐诗、宋词、元曲、诗经、楚辞、四书、古文名篇及新华成语歇后语共 26.6 万词条与 23.1 万条全篇 Tab 续写链，含 12L SNLM 锚定 Rank-8 古汉语 LoRA" \
@@ -272,7 +261,7 @@ build-public-packs: build-classics-corpus
 			--tsv "$(DIST_DIR)/classics_pack_lexicon.tsv" \
 			--continuations "$(DIST_DIR)/classics_pack_continuations.tsv" \
 			$(if $(wildcard $(DIST_DIR)/classics_lora.safetensors),--lora "$(DIST_DIR)/classics_lora.safetensors",); \
-		MLX_RS_METAL_PATH="$(MLX_METAL_OUT_DIR)" cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
+		cargo run --release -p chime-cli -- pack build "$(PACKS_BUILD_DIR)/tech-developer.imepack" \
 			--id tech-developer \
 			--name "开发者中英技术双语包" \
 			--description "面向系统编程、Rust/Swift、端侧 AI 与云原生的中英双语术语库及 12L SNLM 锚定 Rank-8 技术语境 LoRA，在终端与 IDE 中自动满权激活" \

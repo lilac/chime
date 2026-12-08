@@ -4,8 +4,6 @@
 
 use std::f64::consts::PI;
 
-use mlx_rs::Array;
-
 use crate::VoiceError;
 
 /// Target audio sample rate for Qwen3-ASR (`16 kHz` mono).
@@ -270,27 +268,6 @@ impl WhisperMelExtractor {
             *v = (v.max(dyn_floor) + 4.0_f32) * 0.25_f32;
         }
         (mel, num_frames, max_val)
-    }
-
-    /// Computes `[128, T]` `f32` log-mel spectrogram matching `WhisperFeatureExtractor`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] on tensor conversion failure.
-    pub fn extract(&self, pcm: &[f32]) -> Result<Array, VoiceError> {
-        self.extract_with_max(pcm).map(|(mel, _)| mel)
-    }
-
-    /// Computes `([128, T] log-mel, global_log10_max)` for MLX fallback callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::Mlx`] on tensor conversion failure.
-    pub fn extract_with_max(&self, pcm: &[f32]) -> Result<(Array, f32), VoiceError> {
-        let (mel_vec, num_frames, max_scalar) = self.extract_f32_with_max(pcm);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let arr = Array::from_slice(&mel_vec, &[NUM_MEL_BINS as i32, num_frames as i32]);
-        Ok((arr, max_scalar))
     }
 }
 
@@ -596,11 +573,9 @@ mod tests {
         assert!(ext.is_ok());
         if let Ok(ext) = ext {
             let pcm = vec![0.01_f32; SAMPLE_RATE]; // 1.0 s -> 100 frames
-            let mel = ext.extract(&pcm);
-            assert!(mel.is_ok());
-            if let Ok(mel) = mel {
-                assert_eq!(mel.shape(), &[128, 100]);
-            }
+            let (mel, num_frames, _max) = ext.extract_f32_with_max(&pcm);
+            assert_eq!(num_frames, 100);
+            assert_eq!(mel.len(), NUM_MEL_BINS * 100);
         }
     }
 

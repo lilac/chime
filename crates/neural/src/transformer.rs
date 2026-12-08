@@ -55,7 +55,7 @@ pub struct ModelConfig {
     #[serde(default)]
     pub conditioning: Option<String>,
     /// Optional Self-Normalizing LM Head constant `C ≈ E[logsumexp(logits)]`. When set on a
-    /// tied-embedding model, [`MlxTransformer`] skips the full `[B, vocab_size]` `lm_head`
+    /// tied-embedding model, native Metal 3.1 `BI-12L` skips the full `[B, vocab_size]` `lm_head`
     /// projection + `logsumexp` and evaluates only the allowed candidate rows (`h @ E_sub^T - C`).
     #[serde(default)]
     pub snlm_log_z: Option<f32>,
@@ -122,117 +122,139 @@ impl TinyModelBuilder {
             }
         }
 
-        let d = 16usize;
-        let ff = 32usize;
+        let d = 64usize;
+        let ff = 128usize;
+        let g = 64usize;
         let v = vocab_list.len();
         let cfg = ModelConfig {
             hidden_size: d,
             intermediate_size: ff,
             num_hidden_layers: 1,
-            num_attention_heads: 2,
-            num_key_value_heads: 2,
-            head_dim: None,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: Some(d),
             vocab_size: v,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
-            quantization: None,
+            quantization: Some(QuantizationConfig {
+                group_size: 64,
+                bits: 4,
+                embed_bits: Some(8),
+                embed_group_size: Some(64),
+            }),
             conditioning: None,
-            snlm_log_z: None,
+            snlm_log_z: Some(0.0),
         };
 
         // Construct orthogonal basis embeddings so context -> target associations score
-        // deterministically higher!
+        // deterministically higher through tied 8-bit `embed_tokens` + 4-bit `v_proj`/`o_proj`!
         let mut embed = vec![0.0f32; v * d];
         for tok_idx in 0..v {
             embed[tok_idx * d + (tok_idx % d)] = 1.0;
-        }
-        let mut lm_head = embed.clone();
-        for &(ctx_word, tgt_word) in associations {
-            if let (Some(c_idx), Some(t_idx)) = (
-                vocab_list.iter().position(|w| w == ctx_word),
-                vocab_list.iter().position(|w| w == tgt_word),
-            ) {
-                lm_head[t_idx * d + (c_idx % d)] += 3.5;
-            }
         }
 
         let ones_d = vec![1.0f32; d];
         let zeros_dd = vec![0.0f32; d * d];
         let zeros_ffd = vec![0.0f32; ff * d];
 
-        let mut raw_tensors: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
-        insert_f32_tensor(
-            &mut raw_tensors,
-            "model.embed_tokens.weight",
-            vec![v, d],
-            &embed,
-        );
-        insert_f32_tensor(&mut raw_tensors, "model.norm.weight", vec![d], &ones_d);
-        insert_f32_tensor(&mut raw_tensors, "lm_head.weight", vec![v, d], &lm_head);
-        insert_f32_tensor(
+        let mut v_proj = vec![0.0f32; d * d];
+        let mut o_proj = vec![0.0f32; d * d];
+        for i in 0..d {
+            v_proj[i * d + i] = 1.0;
+            o_proj[i * d + i] = 0.5;
+        }
+        for &(ctx_word, tgt_word) in associations {
+            if let (Some(c_idx), Some(t_idx)) = (
+                vocab_list.iter().position(|w| w == ctx_word),
+                vocab_list.iter().position(|w| w == tgt_word),
+            ) {
+                o_proj[(t_idx % d) * d + (c_idx % d)] += 3.5;
+            }
+        }
+
+        let mut raw_tensors: HashMap<String, (Dtype, Vec<usize>, Vec<u8>)> = HashMap::new();
+        insert_quant_tensor(&mut raw_tensors, "model.embed_tokens", v, d, 8, g, &embed);
+        insert_f16_tensor(&mut raw_tensors, "model.norm.weight", vec![d], &ones_d);
+        insert_f16_tensor(
             &mut raw_tensors,
             "model.layers.0.input_layernorm.weight",
             vec![d],
             &ones_d,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.self_attn.q_proj.weight",
-            vec![d, d],
+            "model.layers.0.self_attn.q_proj",
+            d,
+            d,
+            4,
+            g,
             &zeros_dd,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.self_attn.k_proj.weight",
-            vec![d, d],
+            "model.layers.0.self_attn.k_proj",
+            d,
+            d,
+            4,
+            g,
             &zeros_dd,
         );
-        // Set v_proj and o_proj slightly positive so attention averages context!
-        let mut eye_dd = vec![0.0f32; d * d];
-        for i in 0..d {
-            eye_dd[i * d + i] = 0.6;
-        }
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.self_attn.v_proj.weight",
-            vec![d, d],
-            &eye_dd,
+            "model.layers.0.self_attn.v_proj",
+            d,
+            d,
+            4,
+            g,
+            &v_proj,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.self_attn.o_proj.weight",
-            vec![d, d],
-            &eye_dd,
+            "model.layers.0.self_attn.o_proj",
+            d,
+            d,
+            4,
+            g,
+            &o_proj,
         );
-        insert_f32_tensor(
+        insert_f16_tensor(
             &mut raw_tensors,
             "model.layers.0.post_attention_layernorm.weight",
             vec![d],
             &ones_d,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.mlp.gate_proj.weight",
-            vec![ff, d],
+            "model.layers.0.mlp.gate_proj",
+            ff,
+            d,
+            4,
+            g,
             &zeros_ffd,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.mlp.up_proj.weight",
-            vec![ff, d],
+            "model.layers.0.mlp.up_proj",
+            ff,
+            d,
+            4,
+            g,
             &zeros_ffd,
         );
-        insert_f32_tensor(
+        insert_quant_tensor(
             &mut raw_tensors,
-            "model.layers.0.mlp.down_proj.weight",
-            vec![d, ff],
+            "model.layers.0.mlp.down_proj",
+            d,
+            ff,
+            4,
+            g,
             &zeros_ffd,
         );
 
         let views: Vec<(&str, TensorView<'_>)> = raw_tensors
             .iter()
-            .filter_map(|(name, (shape, bytes))| {
-                TensorView::new(Dtype::F32, shape.clone(), bytes)
+            .filter_map(|(name, (dtype, shape, bytes))| {
+                TensorView::new(*dtype, shape.clone(), bytes)
                     .ok()
                     .map(|tv| (name.as_str(), tv))
             })
@@ -253,12 +275,85 @@ impl TinyModelBuilder {
     }
 }
 
-fn insert_f32_tensor(
-    map: &mut HashMap<String, (Vec<usize>, Vec<u8>)>,
+fn insert_f16_tensor(
+    map: &mut HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
     name: &str,
     shape: Vec<usize>,
     values: &[f32],
 ) {
-    let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
-    map.insert(name.to_string(), (shape, bytes));
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+        .collect();
+    map.insert(name.to_string(), (Dtype::F16, shape, bytes));
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn insert_quant_tensor(
+    map: &mut HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
+    prefix: &str,
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    group_size: usize,
+    values: &[f32],
+) {
+    let n_groups = cols / group_size;
+    let max_q = ((1u32 << bits) - 1) as f32;
+    let words_per_row = (cols * bits) / 32;
+    let elems_per_word = 32 / bits;
+
+    let mut w_words = vec![0u32; rows * words_per_row];
+    let mut scales = Vec::with_capacity(rows * n_groups);
+    let mut biases = Vec::with_capacity(rows * n_groups);
+
+    for r in 0..rows {
+        let row = &values[r * cols..(r + 1) * cols];
+        for grp in 0..n_groups {
+            let slice = &row[grp * group_size..(grp + 1) * group_size];
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &x in slice {
+                min_v = min_v.min(x);
+                max_v = max_v.max(x);
+            }
+            let span = max_v - min_v;
+            let sc = if span > 1e-7 { span / max_q } else { 1.0 };
+            let bi = min_v;
+            scales.push(half::f16::from_f32(sc));
+            biases.push(half::f16::from_f32(bi));
+
+            for (i, &x) in slice.iter().enumerate() {
+                let c = grp * group_size + i;
+                let q = if span > 1e-7 {
+                    ((x - bi) / sc).round().clamp(0.0, max_q) as u32
+                } else {
+                    0
+                };
+                let word_idx = r * words_per_row + (c / elems_per_word);
+                let shift = (c % elems_per_word) * bits;
+                w_words[word_idx] |= q << shift;
+            }
+        }
+    }
+
+    let w_bytes: Vec<u8> = w_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = biases.iter().flat_map(|h| h.to_le_bytes()).collect();
+    map.insert(
+        format!("{prefix}.weight"),
+        (Dtype::U32, vec![rows, words_per_row], w_bytes),
+    );
+    map.insert(
+        format!("{prefix}.scales"),
+        (Dtype::F16, vec![rows, n_groups], s_bytes),
+    );
+    map.insert(
+        format!("{prefix}.biases"),
+        (Dtype::F16, vec![rows, n_groups], b_bytes),
+    );
 }

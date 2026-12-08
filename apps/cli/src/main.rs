@@ -98,7 +98,7 @@ enum Commands {
         /// Optional neural reranker directory (`dist/base_neural`) for Stage-2 Metal GPU scoring.
         #[arg(long)]
         neural: Option<PathBuf>,
-        /// Optional local Tier-2 MLX 4-bit Qwen3-Base directory (`Qwen3-1.7B/4B-Base`) for
+        /// Optional local Tier-2 4-bit Qwen3-Base directory (`Qwen3-1.7B/4B-Base`) for
         /// confidence-gated Top-K reranking.
         #[arg(long)]
         tier2: Option<PathBuf>,
@@ -111,12 +111,9 @@ enum Commands {
         /// Use Route A (first-principles Pinyin-constrained autoregressive neural beam search).
         #[arg(long, default_value_t = false)]
         route_a: bool,
-        /// Use zero-MLX native Apple Metal 3.1 engine (`clade:RFC-66`, default for BI-12L).
+        /// Use zero-MLX native Apple Metal 3.1 engine (`clade:RFC-66`, always enabled).
         #[arg(long, default_value_t = false)]
         native_metal: bool,
-        /// Force legacy `mlx-rs` backend instead of native Metal 3.1 (for A/B benchmarking).
-        #[arg(long, default_value_t = false)]
-        mlx: bool,
         /// Beam width for Route A neural beam search.
         #[arg(long, default_value_t = 8)]
         beam_width: usize,
@@ -235,8 +232,8 @@ enum Commands {
         neural: Option<PathBuf>,
     },
     /// Run a large-scale TSV benchmark (`category\tscheme\tapp\tleft_ctx\tkeys\texpected`) with a
-    /// warm persistent lexicon + MLX Metal SLM and report `Acc@1`, `Hit@3`, `Hit@5`, `MRR`, and
-    /// per-category error diagnostics.
+    /// warm persistent lexicon + Native Metal 3.1 SLM and report `Acc@1`, `Hit@3`, `Hit@5`, `MRR`,
+    /// and per-category error diagnostics.
     Bench {
         /// Input benchmark TSV file (optional when `--replay` is enabled).
         tsv: Option<PathBuf>,
@@ -249,7 +246,7 @@ enum Commands {
         /// Optional neural reranker directory (`dist/base_neural`).
         #[arg(long)]
         neural: Option<PathBuf>,
-        /// Optional local Tier-2 MLX 4-bit Qwen3-Base directory (`Qwen3-1.7B/4B-Base`) for
+        /// Optional local Tier-2 4-bit Qwen3-Base directory (`Qwen3-1.7B/4B-Base`) for
         /// confidence-gated Top-K reranking.
         #[arg(long)]
         tier2: Option<PathBuf>,
@@ -283,12 +280,9 @@ enum Commands {
         /// Use Route A (first-principles Pinyin-constrained autoregressive neural beam search).
         #[arg(long, default_value_t = false)]
         route_a: bool,
-        /// Use zero-MLX native Apple Metal 3.1 engine (`clade:RFC-66`, default for BI-12L).
+        /// Use zero-MLX native Apple Metal 3.1 engine (`clade:RFC-66`, always enabled).
         #[arg(long, default_value_t = false)]
         native_metal: bool,
-        /// Force legacy `mlx-rs` backend instead of native Metal 3.1 (for A/B benchmarking).
-        #[arg(long, default_value_t = false)]
-        mlx: bool,
         /// Beam width for Route A neural beam search.
         #[arg(long, default_value_t = 8)]
         beam_width: usize,
@@ -408,8 +402,7 @@ fn main() -> Result<()> {
             tier2_margin,
             tier2_alpha,
             route_a,
-            native_metal,
-            mlx,
+            native_metal: _native_metal,
             beam_width,
         } => {
             let mut lex = if dict.is_some() {
@@ -425,11 +418,8 @@ fn main() -> Result<()> {
                 let np = neural
                     .as_deref()
                     .context("--route-a requires --neural <model_dir>")?;
-                let mut slm = if mlx && !native_metal {
-                    chime_neural::SafetensorsReranker::load_dir_mlx_with_loras(np, &lora_specs)?
-                } else {
-                    chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?
-                };
+                let mut slm =
+                    chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?;
                 if let Some(t2_dir) = tier2.as_deref() {
                     slm.attach_tier2(
                         t2_dir,
@@ -757,8 +747,7 @@ fn main() -> Result<()> {
             record,
             tag,
             route_a,
-            native_metal,
-            mlx,
+            native_metal: _native_metal,
             beam_width,
             incremental,
             external_reranker,
@@ -904,8 +893,6 @@ fn main() -> Result<()> {
                     record.as_deref(),
                     &tag,
                     route_a,
-                    native_metal,
-                    mlx,
                     beam_width,
                     incremental,
                     external_reranker.as_deref(),
@@ -1440,8 +1427,8 @@ fn run_golden_eval(
 
     writeln!(
         out,
-        "Running Chime Complete Benchmark Suite ({} decode + interactive cases | MLX Metal SLM: \
-         layers={}, hidden={}, vocab={}, active_loras={}, mode={})...",
+        "Running Chime Complete Benchmark Suite ({} decode + interactive cases | Native Metal \
+         SLM: layers={}, hidden={}, vocab={}, active_loras={}, mode={})...",
         cases.len(),
         cfg.num_hidden_layers,
         cfg.hidden_size,
@@ -1894,8 +1881,6 @@ fn run_large_bench(
     record_path: Option<&Path>,
     tag: &str,
     route_a: bool,
-    native_metal: bool,
-    mlx: bool,
     beam_width: usize,
     incremental: bool,
     external_reranker_cmd: Option<&str>,
@@ -1916,21 +1901,9 @@ fn run_large_bench(
     let mut route_a_slm = if route_a {
         let np = neural_path.context("--route-a requires --neural <model_dir>")?;
         let t_load = std::time::Instant::now();
-        let mut slm = if mlx && !native_metal {
-            chime_neural::SafetensorsReranker::load_dir_mlx_with_loras(np, &lora_specs)?
-        } else {
-            chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?
-        };
+        let mut slm = chime_neural::SafetensorsReranker::load_dir_with_loras(np, &lora_specs)?;
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-        let _ = writeln!(
-            out,
-            "[backend={}] model_load={load_ms:.1} ms",
-            if slm.is_native_metal() {
-                "native-metal-3.1"
-            } else {
-                "mlx"
-            }
-        );
+        let _ = writeln!(out, "[backend=native-metal-3.1] model_load={load_ms:.1} ms");
         slm.set_beam_config(tuning.beam);
         slm.set_channel_config(tuning.channel);
         if let Some((t2_dir, t2_cfg)) = tier2_spec {

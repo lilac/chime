@@ -13,17 +13,33 @@ fn main() {
     let air_path = out_dir.join("chime_metal31.air");
     let metallib_path = out_dir.join("chime_metal31.metallib");
 
-    // Strictly target Metal 3.1 + macOS 14.0 deployment so the embedded library runs identically
-    // across M1/M2/M3/M4/M5 and macOS 14/15/26 without `mlx.metallib` version drift.
-    let status = Command::new("xcrun")
-        .args([
+    // Strictly target Metal 3.1 + macOS 14.0 (or iOS 17.0 when cross-compiling for iOS) so the
+    // embedded AOT library runs identically across M1–M5 and Apple mobile GPUs without external
+    // `.metallib` runtime dependencies.
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "macos".to_owned());
+    let mut metal_cmd = Command::new("xcrun");
+    if target_os == "ios" {
+        metal_cmd.args([
+            "-sdk",
+            "iphoneos",
+            "metal",
+            "-std=metal3.1",
+            "-mios-version-min=17.0",
+            "-O2",
+            "-ffast-math",
+            "-c",
+        ]);
+    } else {
+        metal_cmd.args([
             "metal",
             "-std=metal3.1",
             "-mmacosx-version-min=14.0",
             "-O2",
             "-ffast-math",
             "-c",
-        ])
+        ]);
+    }
+    let status = metal_cmd
         .arg(&shader)
         .arg("-o")
         .arg(&air_path)
@@ -35,7 +51,11 @@ fn main() {
         shader.display()
     );
 
-    let status = Command::new("xcrun")
+    let mut lib_cmd = Command::new("xcrun");
+    if target_os == "ios" {
+        lib_cmd.args(["-sdk", "iphoneos"]);
+    }
+    let status = lib_cmd
         .arg("metallib")
         .arg(&air_path)
         .arg("-o")

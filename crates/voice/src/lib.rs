@@ -2,7 +2,8 @@
 //! for Chime.
 //!
 //! Architecture (`clade:DES-358`):
-//! - Reuses Chime's existing `mlx-rs 0.34` Metal runtime with zero third-party `.dylib` bundles.
+//! - Runs 100% natively on Chime's zero-MLX AOT Metal 3.1 runtime (`chime-metal`) with zero
+//!   third-party `.dylib` bundles.
 //! - Runs inference inside the same binary invoked with `--voice-worker`, keeping `.app` bundle
 //!   growth near zero while reclaiming 100% of Metal unified memory after idle exit.
 //! - Supports native punctuation, ITN, bilingual ZH/EN code-switching, streaming live preview, and

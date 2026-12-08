@@ -426,26 +426,20 @@ pub unsafe extern "C" fn chime_voice_inprocess_flush(
 static INPROCESS_CPU_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Switches the MLX default compute device between Apple Accelerate CPU (`use_cpu = true`,
-/// legally permitted while an iOS app runs in background audio mode!) and Metal GPU
-/// (`use_cpu = false`, optimal for foreground dictation).
+/// Retained for Swift FFI ABI compatibility. Under the zero-MLX native Metal 3.1 engine
+/// (`clade:RFC-67` Stage 3C), compute always runs on native Metal 3.1 and this call simply records
+/// the requested flag.
 ///
 /// # Safety
 ///
-/// Must not race with an in-flight `chime_voice_inprocess_flush` call on another thread.
+/// Safe to call from any thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chime_voice_inprocess_set_cpu_mode(use_cpu: bool) -> bool {
     INPROCESS_CPU_MODE.store(use_cpu, std::sync::atomic::Ordering::Relaxed);
-    let dev = if use_cpu {
-        mlx_rs::Device::cpu()
-    } else {
-        mlx_rs::Device::gpu()
-    };
-    // SAFETY: Caller serializes device changes through the Swift actor.
-    unsafe { mlx_rs::Device::set_default(&dev) }.is_ok()
+    true
 }
 
-/// Destroys an in-process voice handle and immediately reclaims resident MLX unified memory.
+/// Destroys an in-process voice handle and immediately reclaims resident Metal unified memory.
 ///
 /// # Safety
 ///
@@ -455,55 +449,5 @@ pub unsafe extern "C" fn chime_voice_inprocess_destroy(handle: *mut ChimeInProce
     if !handle.is_null() {
         // SAFETY: Allocated via `Box::into_raw`.
         unsafe { drop(Box::from_raw(handle)) };
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod cpu_bg_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires local installed voice model and debug WAV"]
-    fn bench_cpu_vs_gpu_qwen3_asr_06b() {
-        let model_dir = format!(
-            "{}/Library/Application Support/Chime/voice-models/qwen3-asr-0.6b-a4e8d4-g64",
-            std::env::var("HOME").unwrap_or_default()
-        );
-        let wav_path = format!(
-            "{}/Library/Application Support/Chime/voice-debug/utt_1796101972132.wav",
-            std::env::var("HOME").unwrap_or_default()
-        );
-        let raw = std::fs::read(&wav_path).expect("wav");
-        let (chunks, _) = raw[44..].as_chunks::<2>();
-        let pcm: Vec<f32> = chunks
-            .iter()
-            .map(|&c| f32::from(i16::from_le_bytes(c)) / 32768.0)
-            .collect();
-
-        let eng = Qwen3AsrEngine::load_from_dir(std::path::Path::new(&model_dir)).expect("load");
-        eng.warmup();
-
-        // 1. GPU
-        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::gpu()) }.expect("gpu");
-        let t0 = Instant::now();
-        let gpu_txt = eng.transcribe(&pcm, "", 128).expect("gpu transcribe");
-        let gpu_ms = t0.elapsed().as_millis();
-
-        // 2. CPU (Accelerate AMX — background safe on iOS!)
-        unsafe { mlx_rs::Device::set_default(&mlx_rs::Device::cpu()) }.expect("cpu");
-        let t1 = Instant::now();
-        let cpu_txt = eng.transcribe(&pcm, "", 128).expect("cpu transcribe");
-        let cpu_ms = t1.elapsed().as_millis();
-
-        // 3. CPU warm second run
-        let t2 = Instant::now();
-        let cpu_txt2 = eng.transcribe(&pcm, "", 128).expect("cpu transcribe 2");
-        let cpu_ms2 = t2.elapsed().as_millis();
-
-        eprintln!("GPU ({gpu_ms} ms): {gpu_txt}");
-        eprintln!("CPU cold ({cpu_ms} ms): {cpu_txt}");
-        eprintln!("CPU warm ({cpu_ms2} ms): {cpu_txt2}");
-        assert_ne!(cpu_txt2, "");
     }
 }

@@ -88,6 +88,32 @@ impl VadStreamState {
     }
 }
 
+/// Incremental streaming cache for [`CausalMelVad`] so STFT + Conv + GRU frames are computed
+/// progressively as audio chunks arrive, cutting `fn_up` key-release VAD latency from `~25 ms` to
+/// `< 0.1 ms` while staying bit-identical to [`CausalMelVad::predict_pcm`].
+#[derive(Debug, Clone, Default)]
+pub struct VadStreamCache {
+    state: VadStreamState,
+    frames: Vec<VadFrame>,
+    cached_pcm_len: usize,
+}
+
+impl VadStreamCache {
+    /// Creates an empty incremental VAD cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets cached frames and recurrent state whenever the leading PCM timeline shifts
+    /// (e.g. silence ring-trim or rolling window cut).
+    pub fn reset(&mut self) {
+        self.state = VadStreamState::new();
+        self.frames.clear();
+        self.cached_pcm_len = 0;
+    }
+}
+
 /// Precomputed `400 = 16 * 25` Cooley-Tukey real-input FFT tables for the first `128` bins.
 #[derive(Debug)]
 struct Stft400Tables {
@@ -472,6 +498,84 @@ impl CausalMelVad {
         out
     }
 
+    /// Incrementally advances `cache` over all interior `10 ms` STFT frames whose 400-sample
+    /// window (`[f*160 - 200 .. f*160 + 200]`) lies strictly within `pcm` and therefore does not
+    /// depend on right-edge reflect padding or future samples.
+    pub fn advance_stream(&self, pcm: &[f32], cache: &mut VadStreamCache) {
+        let pad = N_FFT / 2;
+        let n = pcm.len();
+        if n < cache.cached_pcm_len {
+            cache.reset();
+        }
+        if n <= pad {
+            return;
+        }
+        let mut feat = [0.0_f32; NUM_MEL_BINS];
+        let mut win = [0.0_f32; N_FFT];
+        loop {
+            let f = cache.frames.len();
+            let right_end = f * HOP_LENGTH + pad;
+            if right_end > n {
+                break;
+            }
+            let padded_start = f * HOP_LENGTH;
+            if padded_start >= pad {
+                let pcm_start = padded_start - pad;
+                self.stft
+                    .frame_log_power_128(&pcm[pcm_start..pcm_start + N_FFT], &mut feat);
+            } else {
+                for (k, slot) in win.iter_mut().enumerate() {
+                    let p_idx = padded_start + k;
+                    *slot = if p_idx < pad {
+                        pcm[reflect_left(pad - p_idx, n)]
+                    } else {
+                        pcm[p_idx - pad]
+                    };
+                }
+                self.stft.frame_log_power_128(&win, &mut feat);
+            }
+            cache.frames.push(self.step_frame(&feat, &mut cache.state));
+        }
+        cache.cached_pcm_len = n;
+    }
+
+    /// Returns the full [`VadFrame`] sequence for `pcm`, reusing all interior frames already
+    /// computed in `cache` and evaluating only the final `1..=2` right-padded frames.
+    ///
+    /// Guaranteed bit-identical to [`Self::predict_pcm`].
+    #[must_use]
+    pub fn predict_pcm_cached(&self, pcm: &[f32], cache: &mut VadStreamCache) -> Vec<VadFrame> {
+        let pad = N_FFT / 2;
+        let n = pcm.len();
+        if n <= pad {
+            return self.predict_pcm(pcm);
+        }
+        self.advance_stream(pcm, cache);
+        let total_padded = n + 2 * pad;
+        let n_frames = (total_padded.saturating_sub(N_FFT)) / HOP_LENGTH + 1;
+        let mut out = Vec::with_capacity(n_frames);
+        out.extend_from_slice(&cache.frames);
+        let mut tail_state = cache.state.clone();
+        let mut feat = [0.0_f32; NUM_MEL_BINS];
+        let mut win = [0.0_f32; N_FFT];
+        for f in cache.frames.len()..n_frames {
+            let padded_start = f * HOP_LENGTH;
+            for (k, slot) in win.iter_mut().enumerate() {
+                let p_idx = padded_start + k;
+                *slot = if p_idx < pad {
+                    pcm[reflect_left(pad - p_idx, n)]
+                } else if p_idx < pad + n {
+                    pcm[p_idx - pad]
+                } else {
+                    pcm[reflect_right(n, p_idx - (pad + n) + 1)]
+                };
+            }
+            self.stft.frame_log_power_128(&win, &mut feat);
+            out.push(self.step_frame(&feat, &mut tail_state));
+        }
+        out
+    }
+
     /// Returns the mean trailing `eou_prob` over the final `100 ms` (`10` frames) of `pcm`.
     #[must_use]
     pub fn tail_eou_prob(&self, pcm: &[f32]) -> f32 {
@@ -490,11 +594,24 @@ impl CausalMelVad {
     /// - Falls back safely to the unmodified `pcm` if fewer than `50 ms` of speech are detected
     ///   (preventing any accidental drop of very soft/whispered speech).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn trim_and_compress_pcm(
         &self,
         pcm: &[f32],
         preserve_leading: bool,
+    ) -> (Vec<f32>, VadTrimStats) {
+        let mut empty_cache = VadStreamCache::new();
+        self.trim_and_compress_pcm_cached(pcm, preserve_leading, &mut empty_cache)
+    }
+
+    /// Incremental-cache-backed variant of [`Self::trim_and_compress_pcm`]: reuses all interior
+    /// VAD frames computed during live recording so `fn_up` trimming finishes in `< 0.1 ms`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn trim_and_compress_pcm_cached(
+        &self,
+        pcm: &[f32],
+        preserve_leading: bool,
+        cache: &mut VadStreamCache,
     ) -> (Vec<f32>, VadTrimStats) {
         const EDGE_MARGIN_FRAMES: usize = 18; // 180 ms safety margin
         const MIN_SPEECH_FRAMES: usize = 5; // 50 ms minimum detected speech
@@ -515,7 +632,7 @@ impl CausalMelVad {
             );
         }
 
-        let frames = self.predict_pcm(pcm);
+        let frames = self.predict_pcm_cached(pcm, cache);
         #[allow(clippy::cast_possible_truncation)]
         let vad_infer_us = t0.elapsed().as_micros() as u64;
         let tail_eou_prob = mean_tail_eou(&frames);
@@ -845,6 +962,35 @@ mod tests {
         for fr in &outs {
             assert!((0.0..=1.0).contains(&fr.speech_prob));
             assert!((0.0..=1.0).contains(&fr.eou_prob));
+        }
+
+        // Verify incremental `VadStreamCache` chunk-by-chunk feeding matches `predict_pcm`
+        // bit-for-bit across arbitrary chunk boundaries (including < 200-sample onset).
+        let pcm: Vec<f32> = (0..18_345)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f32;
+                0.25 * (0.07 * t).sin() + 0.1 * (0.31 * t).cos()
+            })
+            .collect();
+        let offline = vad.predict_pcm(&pcm);
+        let mut cache = VadStreamCache::new();
+        for end in [120, 200, 201, 640, 1600, 4800, 9123, 15000, pcm.len()] {
+            vad.advance_stream(&pcm[..end], &mut cache);
+        }
+        let streamed = vad.predict_pcm_cached(&pcm, &mut cache);
+        assert_eq!(streamed.len(), offline.len());
+        for (i, (s, o)) in streamed.iter().zip(offline.iter()).enumerate() {
+            assert_eq!(
+                s.speech_prob.to_bits(),
+                o.speech_prob.to_bits(),
+                "speech_prob mismatch at frame {i}"
+            );
+            assert_eq!(
+                s.eou_prob.to_bits(),
+                o.eou_prob.to_bits(),
+                "eou_prob mismatch at frame {i}"
+            );
         }
     }
 }

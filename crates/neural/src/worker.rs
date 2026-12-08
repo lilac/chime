@@ -1,4 +1,4 @@
-//! Dedicated actor thread owning the non-`Send` `mlx_rs::Array` Metal GPU reranker + `Multi-LoRA`
+//! Dedicated actor thread owning the native Metal 3.1 GPU reranker + `Multi-LoRA`
 //! sidecar adapters, communicating strictly via `flume` channels.
 
 use std::{

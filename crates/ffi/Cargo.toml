@@ -15,13 +15,12 @@ workspace = true
 [features]
 default = ["neural-mlx", "voice-mlx", "rewrite-mlx"]
 neural-mlx = ["chime-core/neural-mlx"]
-voice-mlx = ["dep:chime-voice", "dep:mlx-rs"]
-rewrite-mlx = ["dep:chime-rewrite", "dep:mlx-rs"]
+voice-mlx = ["dep:chime-voice"]
+rewrite-mlx = ["dep:chime-rewrite"]
 
 [dependencies]
 chime-core = { workspace = true, default-features = false }
 chime-voice = { workspace = true, optional = true }
 chime-rewrite = { workspace = true, optional = true }
-mlx-rs = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

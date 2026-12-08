@@ -1,4 +1,4 @@
-//! Error types for offline MLX selected-text voice rewriting and worker IPC.
+//! Error types for offline native Metal 3.1 selected-text voice rewriting and worker IPC.
 
 use std::io;
 
@@ -13,8 +13,8 @@ pub enum RewriteError {
     /// Failed to parse JSON metadata, config, or tokenizer tables.
     #[error("rewrite metadata parse error: {0}")]
     Parse(String),
-    /// MLX Metal tensor or operator failure.
-    #[error("MLX rewrite inference error: {0}")]
+    /// Native Metal 3.1 tensor or operator failure.
+    #[error("Metal rewrite inference error: {0}")]
     Mlx(String),
     /// Filesystem or worker stdio I/O failure.
     #[error("rewrite I/O error: {0}")]
@@ -27,12 +27,10 @@ pub enum RewriteError {
     Cancelled,
 }
 
-impl From<chime_mlx::MlxError> for RewriteError {
-    fn from(err: chime_mlx::MlxError) -> Self {
+impl From<chime_metal::MetalError> for RewriteError {
+    fn from(err: chime_metal::MetalError) -> Self {
         match err {
-            chime_mlx::MlxError::MissingTensor(key) => {
-                Self::InvalidPack(format!("missing tensor `{key}` in model safetensors"))
-            }
+            chime_metal::MetalError::Weights(msg) => Self::InvalidPack(msg),
             other => Self::Mlx(other.to_string()),
         }
     }

@@ -26,9 +26,6 @@ targets:
     sources:
       - path: ChimeApp
       - path: Shared
-      - path: Resources/mlx.metallib
-        buildPhase: resources
-        optional: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.tyrchen.chime
@@ -38,7 +35,6 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lsqlite3"
-          - "-lc++"
           - "-lobjc"
           - "-framework"
           - "Metal"

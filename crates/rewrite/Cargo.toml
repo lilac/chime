@@ -11,8 +11,6 @@ workspace = true
 
 [dependencies]
 chime-metal = { workspace = true }
-chime-mlx = { workspace = true }
-mlx-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -30,7 +30,6 @@ encoding_rs = "0.8"
 flume = "0.12"
 half = "2.7.1"
 memmap2 = "0.9"
-mlx-rs = { version = "0.34", features = ["metal", "metal-jit", "safetensors"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = "0.3.2"
@@ -49,7 +48,6 @@ tempfile = "3.27"
 
 # Workspace crates
 chime-metal = { version = "0.36.0", path = "crates/metal" }
-chime-mlx = { version = "0.36.0", path = "crates/mlx" }
 chime-phonetics = { version = "0.36.0", path = "crates/phonetics" }
 chime-lexicon = { version = "0.36.0", path = "crates/lexicon" }
 chime-neural = { version = "0.36.0", path = "crates/neural" }
@@ -57,9 +55,6 @@ chime-decoder = { version = "0.36.0", path = "crates/decoder" }
 chime-core = { version = "0.36.0", path = "crates/core" }
 chime-voice = { version = "0.36.0", path = "crates/voice" }
 chime-rewrite = { version = "0.36.0", path = "crates/rewrite" }
-
-[patch.crates-io]
-mlx-sys = { path = "ios/vendor/mlx-sys" }
 
 [profile.release]
 opt-level = 3

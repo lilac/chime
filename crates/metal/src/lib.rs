@@ -4,6 +4,7 @@
 //! Chime crates remain `#![forbid(unsafe_code)]`.
 
 pub mod asr;
+pub mod bpe;
 pub mod buffer;
 pub mod context;
 pub mod error;
@@ -20,6 +21,7 @@ pub use crate::{
         AsrAudioConfig, AsrQuantConfig, AsrTextConfig, AsrVoiceConfig, MetalAsrAudioCache,
         MetalQwen3Asr, asr_feat_out_len,
     },
+    bpe::{ByteLevelBpe, build_gpt2_byte_encoder},
     buffer::{ARENA_ALIGN, BufferView, MetalBuffer, ScratchArena, StorageMode},
     context::{CommandBatch, ComputePipeline, MetalContext},
     error::{MetalError, Result},

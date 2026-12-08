@@ -11,7 +11,7 @@
 
 use std::{collections::HashMap, fs, path::Path};
 
-use crate::MlxError;
+use crate::MetalError;
 
 /// Shared Byte-Level BPE core for Qwen2/Qwen3 models (`vocab.json` + `merges.txt`).
 #[derive(Debug, Clone)]
@@ -38,18 +38,20 @@ impl ByteLevelBpe {
     ///
     /// # Errors
     ///
-    /// Returns [`MlxError::Mlx`] if `vocab.json` or `merges.txt` cannot be read or parsed.
-    pub fn from_dir(dir: &Path) -> Result<Self, MlxError> {
+    /// Returns [`MetalError::Weights`] if `vocab.json` or `merges.txt` cannot be read or parsed.
+    pub fn from_dir(dir: &Path) -> Result<Self, MetalError> {
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");
 
-        let vocab_raw = fs::read_to_string(&vocab_path)
-            .map_err(|e| MlxError::Mlx(format!("failed to read {}: {e}", vocab_path.display())))?;
+        let vocab_raw = fs::read_to_string(&vocab_path).map_err(|e| {
+            MetalError::Weights(format!("failed to read {}: {e}", vocab_path.display()))
+        })?;
         let token_to_id: HashMap<String, u32> = serde_json::from_str(&vocab_raw)
-            .map_err(|e| MlxError::Mlx(format!("invalid vocab.json: {e}")))?;
+            .map_err(|e| MetalError::Weights(format!("invalid vocab.json: {e}")))?;
 
-        let merges_raw = fs::read_to_string(&merges_path)
-            .map_err(|e| MlxError::Mlx(format!("failed to read {}: {e}", merges_path.display())))?;
+        let merges_raw = fs::read_to_string(&merges_path).map_err(|e| {
+            MetalError::Weights(format!("failed to read {}: {e}", merges_path.display()))
+        })?;
 
         Ok(Self::from_parts(token_to_id, &merges_raw))
     }

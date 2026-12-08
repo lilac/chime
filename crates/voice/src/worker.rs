@@ -1944,6 +1944,7 @@ struct ActiveUtterance {
     prev_preview_completed: Vec<String>,
     prepolish: Arc<(Mutex<PrepolishState>, Condvar)>,
     stream_cache: StreamCache,
+    vad_cache: crate::vad::VadStreamCache,
 }
 
 impl ActiveUtterance {
@@ -1985,7 +1986,16 @@ impl ActiveUtterance {
             prev_preview_completed: Vec::new(),
             prepolish: Arc::new((Mutex::new(PrepolishState::default()), Condvar::new())),
             stream_cache: StreamCache::default(),
+            vad_cache: crate::vad::VadStreamCache::new(),
         }
+    }
+
+    /// Returns `true` when Pass 1 uses decoding-time [`crate::hotword_trie::HotwordBiasTrie`]
+    /// instead of injecting terms into `system_prompt`, keeping preview and final `system_prompt`
+    /// identical (`""`) so `StreamCache` audio features and speculative preview drafts stay warm.
+    fn uses_empty_pass1_prompt_for_trie(&self) -> bool {
+        crate::hotword_trie::HotwordTrieConfig::default().enabled
+            && (!self.phonetic_memory.is_empty() || !self.system_prompt.trim().is_empty())
     }
 
     /// Opportunistically dispatches background pre-polishing on the idle `--rewrite-worker` Unix
@@ -2351,6 +2361,15 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         utt.active_pcm.drain(..excess);
                         utt.trailing_silence_samples = utt.active_pcm.len();
                         utt.last_preview_samples = 0;
+                        utt.vad_cache.reset();
+                    }
+
+                    // Incrementally advance neural VAD while audio arrives so `fn_up` trimming
+                    // reuses cached STFT+GRU frames (`< 0.1 ms` instead of `~25 ms` cold scan).
+                    if pending_frame.is_none()
+                        && let Some(ref vad) = neural_vad
+                    {
+                        vad.advance_stream(&utt.active_pcm, &mut utt.vad_cache);
                     }
 
                     // Pause-triggered O(1) semantic checkpoint rolling: when the user has spoken a
@@ -2390,7 +2409,13 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             edit_tagger.is_some() || has_unified_polish_backend();
                         let pipeline =
                             DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
-                        let eff_prompt = pipeline.pass1_prompt(utt);
+                        let eff_prompt = if pipeline == DeliveryPipeline::TwoPassDeliver
+                            && utt.uses_empty_pass1_prompt_for_trie()
+                        {
+                            String::new()
+                        } else {
+                            pipeline.pass1_prompt(utt)
+                        };
                         if has_speech_energy(head)
                             && let Ok(seg_text) = eng.transcribe_streaming(
                                 head,
@@ -2464,6 +2489,7 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                             utt.prepolish.1.notify_all();
                         }
                         utt.stream_cache.reset();
+                        utt.vad_cache.reset();
                     }
 
                     // Emit incremental streaming preview when live_preview is enabled and no
@@ -2488,10 +2514,16 @@ pub fn run_stdio_worker(idle_timeout: Duration) -> Result<(), VoiceError> {
                         let pipeline =
                             DeliveryPipeline::resolve(eng, has_pass2_neural, utt.output_style);
                         // For two-pass `mode: deliver` models (Wave 5+), Pass 1 streaming preview
-                        // receives ONLY compact bias entities (`system_prompt`) — NEVER `prev:`,
-                        // which belongs exclusively to Pass 2 so prior sentences can never leak or
-                        // echo into the live input box!
-                        let eff_prompt = pipeline.pass1_prompt(utt);
+                        // matches Final's `system_prompt` (`""` whenever `HotwordBiasTrie` is
+                        // active) so `StreamCache` audio windows and `PreviewVerifyDrafter` drafts
+                        // stay 100% warm across `fn_up`.
+                        let eff_prompt = if pipeline == DeliveryPipeline::TwoPassDeliver
+                            && utt.uses_empty_pass1_prompt_for_trie()
+                        {
+                            String::new()
+                        } else {
+                            pipeline.pass1_prompt(utt)
+                        };
                         let eff_style = pipeline.pass1_postprocess_style();
                         let allow_replace =
                             pipeline == DeliveryPipeline::NativeWritten && utt.allows_replace(true);
@@ -2663,7 +2695,8 @@ fn finish_utterance_inner<W: io::Write>(
     let mut vad_stats: Option<crate::vad::VadTrimStats> = None;
     let mut final_pcm = if let Some(vad) = neural_vad {
         let preserve_leading = utt.active_pcm.len() >= SAMPLE_RATE * 8;
-        let (trimmed, stats) = vad.trim_and_compress_pcm(&utt.active_pcm, preserve_leading);
+        let (trimmed, stats) =
+            vad.trim_and_compress_pcm_cached(&utt.active_pcm, preserve_leading, &mut utt.vad_cache);
         vad_stats = Some(stats);
         if stats.applied && has_speech_energy(&trimmed) {
             if !preserve_leading && (stats.saved_leading_ms > 0 || stats.saved_internal_ms > 0) {
