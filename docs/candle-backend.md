@@ -1,5 +1,7 @@
 # The candle backend of Chime: hand-off documentation
 
+State of 2026-12-08, Chime commit `be47a42` + this documentation; statements about branches, pushes, validation and the open decisions are as of that date.
+
 Status: written on branch `candle/docs` (documentation only) on top of `candle/int4` at
 `be47a42627f0dd7a0cd1d5a1855052b82e8d4622`. Nothing in this document has been pushed, merged into
 `feat/candle-backend` of the maintainer's checkout, or sent to anyone (no push, no pull request, no
@@ -29,8 +31,14 @@ paths have tests, not timings, except where 6 says otherwise).
 | what | where | notes |
 |---|---|---|
 | Chime repository | branch `candle/int4` = `be47a42` (the reviewed, final tree), this documentation on `candle/docs`; base `878a62e` (main when the port started, 2026-12-03); `feat/candle-backend` of the maintainer's checkout is still at `878a62e` | local branches, never pushed. 332 commits, 200 files, +74,468 / -3,176 lines against the base |
-| candle fork | `/Users/USER/src/candle`, pinned snapshot `chime/integ6` @ `2f96ba473c` ("integ6b", read-only worktree `/Users/USER/src/candle-wt/integ6b`), base `huggingface/candle` @ `f8d46450` (2026-12-01, "Bump minijinja to 3 (#4137)"); 291 commits (254 non-merge), 132 files, +56,853 / -1,451 lines; `chime/integ7` (`c6e3406b`) is integ6b plus two test-only commits and has not been validated | a separate repository, local only, never pushed. Its plan for upstreaming is `UPSTREAM.md` on branch `chime/docs` of the fork |
-| port workspace (`$CHIME_PORT`, here `/Users/USER/chime-port`) | model packs (`models/`, public releases), Python MLX oracles (`oracle/`), goldens (`golden/`), helper scripts (`bin/`), the final benchmark harness (`bench/final/`), design notes and reviews (`design/`), logs, scratch | **not in the repository**; several gates of section 5 and the benchmark of section 6 need it. What to keep before deleting it is a decision (9.4) |
+| candle fork | the `chime/*` branches of a clone of `huggingface/candle`: pinned snapshot `chime/integ6` @ `2f96ba473c` ("integ6b"; `<fork checkout>` below is a checkout of it), base `huggingface/candle` @ `f8d46450` (2026-12-01, "Bump minijinja to 3 (#4137)"); 291 commits (254 non-merge), 132 files, +56,853 / -1,451 lines; `chime/integ7` (`c6e3406b`) is integ6b plus two test-only commits and has not been validated | a separate repository, local only, never pushed. Its plan for upstreaming is `UPSTREAM.md` on branch `chime/docs` of the fork. The clone itself has a stale branch checked out: see "Which fork checkout" below |
+| port workspace (`$CHIME_PORT`) | model packs (`models/`: public release packs and locally built overlays, 5.1), Python MLX oracles (`oracle/`), goldens (`golden/`), helper scripts (`bin/`), the final benchmark harness (`bench/final/`), design notes and reviews (`design/`), logs, scratch | **not in the repository**; several gates of section 5 and the benchmark of section 6 need it. What to keep before deleting it is a decision (9.4) |
+
+`$CHIME_PORT` is the port workspace directory; on the machine of the port it is `/Users/USER/chime-port`.
+
+**Which fork checkout.** `<fork checkout>` in the commands of this document is a checkout of the fork **at the pin** `2f96ba473c` (`chime/integ6`; `git worktree add --detach <fork checkout> 2f96ba473c` in the fork's clone makes one) or, once it exists, of the final fork head. Do **not** point `tools/ci/fork-config.sh` at the clone itself: on the machine of the port it has the old `chime/main` (`df6b4f4d`, the integration of the first four fork series) checked out, 222 commits behind the pin and without the optimization rounds O1 to O8 (ragged attention, asynchronous readback, host tensors, the neural-accelerator kernels, AOT). `fork-config.sh` only checks that the three crates and `candle-nn/src/affine/mod.rs` exist, so it accepts that checkout, and the kit would then miss APIs it uses (not tried). Fast-forwarding the final fork head into that checkout is planned (by the orchestrator of the port, after validating `chime/integ7`); as of 2026-12-08 it has not been done.
+
+**Out of scope: iOS.** `ios/` is not part of the candle backend: no file of it changed (`git diff 878a62e be47a42 -- ios` is empty), the two iOS xcframework build selections are only checked by two rows of `graph-guard` (dependency graphs, no compilation: the IME one has neither MLX nor candle, the voice one MLX and no candle), and no iOS build was run in the port.
 
 Companion texts: `crates/candle/README.md` (the kit: fork, tests, loader, decode loops, shipping a pack),
 `crates/candle/warmup/README.md` (cold start, manifests, recording), the fork's `candle-metal-kernels/README.md` and
@@ -188,6 +196,13 @@ the port touched `macos/Package.swift` (the `CHIME_BACKEND` switch), one Swift s
 
 ## 2. Building and testing
 
+**Quick start** (Apple Silicon Mac; details in 2.1 to 2.5, `<fork checkout>` is explained in section 0):
+
+1. Rust 1.100.0 (`rust-toolchain.toml` selects it; a nightly rustfmt only for `fmt` and `lint`) and Xcode with its Metal toolchain: `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+2. `tools/ci/fork-config.sh <fork checkout>`: a checkout of the fork at the pin `2f96ba473c`, not the clone's own `chime/main`. It writes the untracked `.cargo/config.local.toml`; cargo then rewrites `Cargo.lock`, which is never committed.
+3. `make BACKEND=candle build`, then `make BACKEND=candle test` (681 passed, 0 failed, 47 ignored without fixtures). The default (MLX) build needs no fork.
+4. The gates of section 5 need the port workspace: packs, goldens and clips through `CHIME_MODELS`, `CHIME_GOLDEN_DIR`, `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` (5.1); without them the tests skip and pass unless `CHIME_REQUIRE_FIXTURES=1`.
+
 ### 2.1 Toolchain and prerequisites
 
 * Rust **1.100.0** (`rust-toolchain.toml`, components `rustfmt` and `clippy`; Homebrew's 1.98 cannot parse the manifests), and a
@@ -210,8 +225,8 @@ The kit needs APIs that crates.io's candle 0.11.1 does not have (`candle_nn::aff
 decides how the fork is consumed (2.6), a checkout points at a local checkout of it:
 
 ```sh
-tools/ci/fork-config.sh /Users/USER/src/candle-wt/integ6b    # writes .cargo/config.local.toml; the pin of the final tree
-tools/ci/fork-config.sh --check                                # is the fork consumed? (make BACKEND=candle runs this first)
+tools/ci/fork-config.sh <fork checkout>    # writes .cargo/config.local.toml; a checkout of the pin of the final tree (section 0)
+tools/ci/fork-config.sh --check            # is the fork consumed? (make BACKEND=candle runs this first)
 ```
 
 * `.cargo/config.local.toml` is **untracked** (`.gitignore`): it names a path of the machine and holds `[patch.crates-io]` for
@@ -227,7 +242,8 @@ tools/ci/fork-config.sh --check                                # is the fork con
   hazard follows: the lock tells the build script whether the fork is consumed, so do not reset `Cargo.lock` while cargo runs; if it was
   reset and cargo did not rewrite it, a build that does not ask for an engine feature compiles the kit empty (the next cargo run rewrites the lock).
 * Which fork: the manifests of section 4 were recorded against `7733495a` (integ6); the final tree was gated against integ6b
-  (`2f96ba47`, documentation and tests only on top of integ6; the product code is the same line for line). Use integ6b. A later fork
+  (`2f96ba47`, documentation and tests only on top of integ6; the product code is the same line for line). Use integ6b, as a checkout of
+  that commit (section 0: never the clone's own `chime/main`, which `fork-config.sh` would accept and which is 222 commits behind). A later fork
   snapshot means re-recording the manifests (4.2).
 
 ### 2.3 AOT, Xcode and `DEVELOPER_DIR`
@@ -255,11 +271,20 @@ Details, sizes and what AOT buys: section 4 and `crates/candle/warmup/README.md`
 | `make test-portable` | the second line only | first the no-backend shared-logic suites (`-p chime-nn -p chime-neural -p chime-voice -p chime-rewrite --no-default-features --lib`, `RefBackend` and mock devices), then the candle-only workspace `--lib` |
 | `make graph-guard` | no | 20 rows, no compilation, seconds |
 
-Two facts about the checks above. The AGENTS.md trio passes on a checkout without the fork **because** the kit is empty there; it
-therefore says nothing about the candle code: run `make BACKEND=candle lint test` (candle-only workspace: `--workspace --exclude
-chime-mlx --no-default-features --features <the candle set>,chime-neural/conformance`) with the fork configured. And five rustfmt hunks that exist on
-`main` (`crates/core/src/lib.rs` x2, `crates/ffi/src/lib.rs` x3) were left alone on purpose (decision Q7: keep the seam diffs focused), so
-`cargo fmt --check` shows exactly those; likewise two rustdoc warnings of `chime-neural` (`tier2.rs`, a private link and an unresolved
+Three facts about the checks above. The AGENTS.md trio passes on a checkout without the fork **because** the kit is empty there; it
+therefore says nothing about the candle code: with the fork configured run `make BACKEND=candle test` (candle-only workspace: `--workspace --exclude
+chime-mlx --no-default-features --features <the candle set>,chime-neural/conformance`) and the clippy line below. **`make BACKEND=candle lint` cannot pass as the tree stands**: its
+first line is `cargo +nightly fmt --all -- --check`, and five rustfmt hunks that exist on `main` (`crates/core/src/lib.rs` x2, `crates/ffi/src/lib.rs` x3) were left alone on purpose
+(decision Q7: keep the seam diffs focused), so `cargo fmt --check` shows exactly those (on `main` too) and the recipe stops there until they are fixed (a separate formatting commit would do it).
+Its second line, the clippy half, does pass at `be47a42` (rc 0, no warning, all targets; in the reports of the polish round and of its review) and is the lint to run until then:
+
+```sh
+CANDLE_METAL_AOT=require cargo clippy --workspace --exclude chime-mlx --no-default-features --all-targets \
+  --features chime-neural/candle,chime-voice/candle,chime-rewrite/candle,chime-core/backend-candle,chime-cli/candle,chime-ffi/neural-candle,chime-ffi/voice-candle,chime-ffi/rewrite-candle,chime-neural/conformance \
+  -- -D warnings
+```
+
+(`make -n BACKEND=candle lint` prints it.) Third, two rustdoc warnings of `chime-neural` (`tier2.rs`, a private link and an unresolved
 `chime_mlx::ByteLevelBpe`; three with the `conformance` feature) make `RUSTDOCFLAGS='-D warnings' cargo doc -p chime-neural` fail as on `main`.
 
 ### 2.5 macOS, Linux, CPU only
@@ -322,8 +347,8 @@ on the machine of the port (and as a copy in the prototype branch of the Chime r
 `feat/candle-backend` of the maintainer's checkout is at `878a62e`; `candle/docs` is a fast-forward of it. Before the fast-forward: the shared
 `.git/info/exclude` has the lines `/.cargo/config.toml` and `/.cargo/config.local.toml`; remove the first (it hides local edits of what is now a tracked
 file), make sure no untracked `.cargo/config.toml` is lying in a worktree that will be updated (a fast-forward would replace the fork patch with the
-tracked file silently), then run `tools/ci/fork-config.sh <integ6b checkout>` in the checkout. The older worktrees of the port (`/Users/USER/src/chime-wt/*`)
-carry such untracked files (section 9.4, housekeeping).
+tracked file silently), then run `tools/ci/fork-config.sh <fork checkout>` (the pin, section 0) in the checkout. The older task worktrees of the port (one per
+workstream, branches `candle/*`) carry such untracked files (section 9.4, housekeeping).
 
 ## 3. Devices, dtypes and policies
 
@@ -594,7 +619,7 @@ and flag). **Binaries are its inputs** (it compiles nothing): `bench/final/tools
 `$CHIME_PORT/bench/final-inputs/f2c3555/` (tree `be47a42`, fork integ6b `2f96ba47`, MLX side = the shipped product `878a62e`: `target-baseline/release/chime`, JIT metallib `1,460,840 B`, macOS 14 target, **no NAX kernels**). Run:
 
 ```sh
-bench/final/tools/build_inputs.sh candle/int4 $CHIME_PORT/bench/final-inputs/<short commit> --fork /Users/USER/src/candle-wt/integ6b
+bench/final/tools/build_inputs.sh candle/int4 $CHIME_PORT/bench/final-inputs/<short commit> --fork <fork checkout>
 final-bench --smoke --label smoke-x --quiet-required $(cat <inputs>/final-bench.args)   # plumbing proof, 1 round, tiny inputs, NOT a measurement
 final-bench --label final-1 --quiet-required --pairs 7 $(cat <inputs>/final-bench.args) # the session: about 4.8 h with the control sides, 3.7 h without (final-bench.noab.args)
 final-bench --report-only <label>     # re-render REPORT.md / SUMMARY.txt;   final-bench --self-check   # its own tests, ~15 min, no engine
