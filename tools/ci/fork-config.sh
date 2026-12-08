@@ -29,6 +29,12 @@
 # `--check` says which copy cargo takes the candle crates from: the vendored one, a checkout of the fork
 # somewhere else, or (status 1) the crates.io release, which the kit cannot be built with: the root
 # Cargo.toml has lost the `[patch.crates-io]` paths into vendor/candle (`git checkout Cargo.toml Cargo.lock`).
+# It never writes: cargo runs with `--locked`, so a Cargo.lock that is not what cargo resolves from the
+# manifests (the `[patch.crates-io]` lines gone from the root manifest, a manifest changed without `cargo
+# update --workspace`, a new snapshot of vendor/candle with other dependencies) is reported as it is, with
+# cargo's own words and status 1, and left as it was (without `--locked` cargo rewrites it and the check
+# would have changed the file that it complains about). It asks `cargo metadata`: offline first, then
+# online for the packages that the cargo home lacks.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd -P)
@@ -40,14 +46,26 @@ usage() {
   exit 2
 }
 
-# Where does cargo take candle-nn from? "registry", "vendored", "path:<dir>", "git" or "none".
+# Where does cargo take candle-nn from? The first line says: "registry", "vendored", "path:<dir>", "git",
+# "stale" (cargo would have to rewrite Cargo.lock to answer) or "none"; for the last two the lines after it are
+# what cargo said (stderr). `--locked`: this is a question, not an edit, and cargo rewrites the lock whenever
+# it disagrees with the manifests (the `[patch.crates-io]` lines gone from the root manifest are such a case).
 candle_nn_source() {
-  local meta src dir
-  meta=$(cd "$ROOT" && cargo metadata --format-version 1 --offline 2>/dev/null) ||
-    meta=$(cd "$ROOT" && cargo metadata --format-version 1 2>/dev/null) || {
-    echo none
+  local meta src dir err
+  err=$(mktemp "${TMPDIR:-/tmp}/fork-config.XXXXXX") || err=/dev/null
+  if ! meta=$(cd "$ROOT" && cargo metadata --format-version 1 --offline --locked 2>"$err"); then
+    # a stale lock is stale online too: no reason to go to the network for it
+    if ! grep -q -e '--locked was passed' "$err"; then
+      meta=$(cd "$ROOT" && cargo metadata --format-version 1 --locked 2>"$err") || meta=""
+    fi
+  fi
+  if [ -z "$meta" ]; then
+    if grep -q -e '--locked was passed' "$err"; then echo stale; else echo none; fi
+    head -n 12 "$err"
+    rm -f "$err"
     return
-  }
+  fi
+  rm -f "$err"
   src=$(printf '%s' "$meta" | jq -r '[.packages[] | select(.name == "candle-nn") | (.source // "path")] | first // "none"') || src=none
   case "$src" in
     registry*) echo registry ;;
@@ -60,9 +78,14 @@ candle_nn_source() {
   esac
 }
 
+# Status 0: said which copy cargo takes (vendored, a checkout of the fork, git); 1: the crates.io release, or cargo
+# could not say; 3: the lock is stale (nothing was written).
 check() {
-  local source commit
-  source=$(candle_nn_source)
+  local out source detail commit
+  out=$(candle_nn_source)
+  source=${out%%$'\n'*}
+  detail=""
+  case "$out" in *$'\n'*) detail=${out#*$'\n'} ;; esac
   case "$source" in
     vendored)
       # shellcheck disable=SC2016  # the backticks are markdown in PROVENANCE.md
@@ -86,8 +109,31 @@ imports or missing methods.
 EOF
       return 1
       ;;
+    stale)
+      {
+        echo "candle backend: Cargo.lock is not what cargo resolves from the manifests and the patches of this checkout, so"
+        echo "cargo would have to rewrite it to say where candle-nn comes from. A check does not: Cargo.lock was left as it is."
+        echo "Cargo said:"
+        printf '%s\n' "$detail" | sed 's/^/  /'
+        cat <<EOF
+What it can mean, and the way back:
+  * the [patch.crates-io] lines of the root Cargo.toml (the three candle crates, into vendor/candle) are gone or
+    edited, so candle-nn would come from crates.io, which the kit cannot be built with:
+    \`git checkout Cargo.toml Cargo.lock\`;
+  * a manifest was changed on purpose, or the vendored copy was replaced: \`cargo update --workspace\`, and commit
+    Cargo.lock together with the change;
+  * .cargo/config.local.toml points at a fork that has other dependencies than the vendored copy: cargo rewrites
+    the lock the next time it runs, and that lock is not to be committed (\`git checkout Cargo.lock\`).
+EOF
+      } >&2
+      return 3
+      ;;
     *)
       echo "candle backend: cannot tell where candle-nn comes from (cargo metadata failed in $ROOT)" >&2
+      if [ -n "$detail" ]; then
+        echo "Cargo said:" >&2
+        printf '%s\n' "$detail" | sed 's/^/  /' >&2
+      fi
       return 1
       ;;
   esac
@@ -109,7 +155,7 @@ EOF
 
 # `write <fork or ""> <force 0|1>`: the patch only when a fork is given.
 write() {
-  local fork=$1 force=$2 member
+  local fork=$1 force=$2 member status
   if [ -n "$fork" ]; then
     fork=$(cd "$fork" 2>/dev/null && pwd -P) || {
       echo "fork-config: $1 is not a directory" >&2
@@ -148,12 +194,19 @@ EOF
       profile_settings
     } >"$CONFIG"
     echo "fork-config: wrote $CONFIG (fork at $fork)"
-    if check; then
-      echo "fork-config: cargo resolves the candle crates from the fork now"
-    else
-      echo "fork-config: the config is written but cargo does not use it; check the paths above" >&2
-      exit 1
-    fi
+    status=0
+    check || status=$?
+    case "$status" in
+      0) echo "fork-config: cargo resolves the candle crates from the fork now" ;;
+      3)
+        # the config is fine; it is the lock that cargo has to rewrite (a fork with other dependencies does that)
+        echo "fork-config: the config is written, but Cargo.lock is not what cargo resolves with it (see above): cargo rewrites it the next time it runs, and then --check tells which fork is taken" >&2
+        ;;
+      *)
+        echo "fork-config: the config is written but cargo does not use it; check the paths above" >&2
+        exit 1
+        ;;
+    esac
   else
     {
       cat <<EOF
@@ -172,7 +225,7 @@ for arg in "$@"; do
 done
 case "${1:-}" in
   "" | -h | --help) usage ;;
-  --check) check ;;
+  --check) check || exit 1 ;;
   --optimize-dependencies) write "" "$force" ;;
   -*) usage ;;
   *) write "$1" "$force" ;;
