@@ -61,7 +61,13 @@
 //! that no other call of [`allow_for`] exists than the two of the f32 engines.) A product of
 //! `f32` activations that a future engine would run on a GPU with the accelerators would run at
 //! TF32 precision as soon as one of the f32 engines is loaded: [`F32_ENGINES`] is where that
-//! decision is made.
+//! decision is made. The one latent case of the product today is the Tier-2 judge of the Pinyin
+//! engine, whose backbone follows the dtype of its embedding rows: `f16` in the judge bundles that
+//! were shipped (so it is [`Engine::Pinyin`] here), and `f32` in the synthetic bundle of its tests;
+//! a bundle with `f32` rows and quantized layers would run at TF32 in a process that has loaded an
+//! f32 engine. Every other `f32` computation on a GPU (the dense heads of the Pinyin engine, of the
+//! tagger and of the judge, the dense products of the adapters) is a dense product, which the
+//! accelerators do not take at `f32` at all.
 //!
 //! Test binaries run their tests in threads of one process: a test that loads an f32 engine on a
 //! GPU with the accelerators turns the switch on for the tests that run after it and next to it.
