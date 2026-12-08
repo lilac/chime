@@ -9,12 +9,19 @@ name: Portable backends (manual)
 # VENDORS the fork under `vendor/candle` (tools/ci/vendor-fork.sh, vendor/candle/PROVENANCE.md) with a tracked
 # `[patch.crates-io]` of relative paths in the root Cargo.toml, so no job needs a local setup: `cargo test
 # --workspace --all-features`, `make lint` and `make test` build the candle crates from the checkout. The tests
-# that look at that resolution (crates/candle/tests/build_gate.rs) ask `cargo pkgid`, which needs no package
-# that the job's own build did not download: `cargo metadata` wants the packages of every platform and the MLX
-# crates that a candle job leaves out, and stops offline on a runner whose cargo home starts empty. Checked on a
-# Mac, in a `git archive` export with an empty cargo home and an empty target directory: `cargo test --workspace
-# --all-features` (MLX environment) and `make BACKEND=candle test`. Nothing here has run on a hosted runner (see
-# below what that leaves open).
+# that look at that resolution (crates/candle/tests/build_gate.rs) ask cargo two things, offline, and neither
+# downloads anything: `cargo update --workspace --offline --locked` (cargo's own resolution of the whole workspace
+# with Cargo.lock frozen: it fails, with cargo's words, when a manifest of the workspace or of vendor/candle has a
+# dependency or a version that the lock lacks, so a new snapshot of the fork or a release bump without `cargo
+# update --workspace` fails the job; it reads the registry index that a build leaves in the cargo home and no
+# package) and `cargo pkgid` (which directory each candle crate comes from: it decodes the lock and resolves
+# nothing, so by itself it cannot see a stale lock). `cargo metadata` is not used: it wants the packages of every
+# platform and the MLX crates that a candle job leaves out, and stops offline on a runner whose cargo home holds
+# only what its own build downloaded. Checked on a Mac, in a `git archive` export with an empty cargo home (the
+# build fills it before the tests run) and an empty target directory: `cargo test --workspace --all-features`
+# (MLX environment; 218 crates in the cargo home; 706 passed, 0 failed, 51 ignored) and `make BACKEND=candle test`
+# (193 crates, none of the MLX ones; 693 passed, 0 failed, 46 ignored). Nothing here has run on a hosted runner
+# (see below what that leaves open).
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), bash, git, python3 >= 3.11
@@ -37,8 +44,9 @@ name: Portable backends (manual)
 #   the workspace (3 cores; the dependencies are not optimized in the dev profile, which makes candle's CPU
 #   kernels slow), and that `xcodebuild -downloadComponent MetalToolchain` works on the image of the day.
 #   The Linux jobs were not run either: what was done for them is `make linux-check` (a type-check) with an
-#   empty cargo home and then `cargo pkgid --offline --locked` for the three candle crates, which answers there
-#   (`cargo metadata --offline` does not), so build_gate.rs should pass in them; no Linux test ran.
+#   empty cargo home (222 crates, no Windows-only one) and then, in that cargo home, `cargo update --workspace
+#   --offline --locked` and `cargo pkgid --offline` for the three candle crates, which both answer there (`cargo
+#   metadata --offline` does not), so build_gate.rs should pass in them; no Linux test ran.
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials, no fork to mount: it is in the repository). The repository
