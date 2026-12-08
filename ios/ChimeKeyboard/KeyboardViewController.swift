@@ -187,7 +187,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.selectCandidate(at: idx)
         }
         candidateBar.onRequestMoreCandidates = { [weak self] in
-            self?.loadMoreCandidates(batchSize: 36)
+            self?.loadMoreCandidates(batchSize: 120, updateUI: true, lockBar: true)
         }
         candidateBar.onAcceptGhost = { [weak self] in
             self?.acceptGhostSuggestion()
@@ -215,7 +215,7 @@ final class KeyboardViewController: UIInputViewController {
             self?.selectCandidate(at: idx)
         }
         gridOverlay.onRequestMoreCandidates = { [weak self] in
-            self?.loadMoreCandidates(batchSize: 60)
+            self?.loadMoreCandidates(batchSize: 120, updateUI: true, lockBar: true)
         }
 
         inlineVoiceOverlay.onStopAndTranscribe = { [weak self] in
@@ -563,9 +563,9 @@ final class KeyboardViewController: UIInputViewController {
         isGridExpanded = expanded && !loadedCandidates.isEmpty
         if isGridExpanded {
             userLockedCandidateBar = true
-            // Pre-fill enough candidates so the expanded vertical sheet immediately spans > 2
-            // screens and scrolls continuously with zero manual paging.
-            ensureLoadedCandidates(atLeast: 60)
+            // Pre-fill enough candidates so the expanded vertical sheet immediately spans
+            // nearly all homophones and scrolls continuously with zero manual paging.
+            ensureLoadedCandidates(atLeast: 120, lockBar: true)
         }
         gridOverlay.isHidden = !isGridExpanded
         if isGridExpanded {
@@ -580,19 +580,21 @@ final class KeyboardViewController: UIInputViewController {
         refreshUI()
     }
 
-    private func ensureLoadedCandidates(atLeast targetCount: Int) {
+    private func ensureLoadedCandidates(atLeast targetCount: Int, lockBar: Bool) {
         let missing = min(totalCandidateCount, targetCount) - loadedCandidates.count
         if missing > 0 {
-            loadMoreCandidates(batchSize: missing, updateUI: false)
+            loadMoreCandidates(batchSize: missing, updateUI: false, lockBar: lockBar)
         }
     }
 
-    private func loadMoreCandidates(batchSize: Int, updateUI: Bool = true) {
+    private func loadMoreCandidates(batchSize: Int, updateUI: Bool = true, lockBar: Bool = true) {
         guard let bridge = engineBridge,
               loadedCandidates.count < totalCandidateCount,
               batchSize > 0
         else { return }
-        userLockedCandidateBar = true
+        if lockBar {
+            userLockedCandidateBar = true
+        }
         let slice = bridge.candidatesSlice(offset: loadedCandidates.count, limit: batchSize)
         guard !slice.candidates.isEmpty else {
             totalCandidateCount = loadedCandidates.count
@@ -650,6 +652,11 @@ final class KeyboardViewController: UIInputViewController {
         lastResponse = resp
         loadedCandidates = resp.candidates
         totalCandidateCount = max(resp.totalCandidates, resp.candidates.count)
+        if !loadedCandidates.isEmpty {
+            // Preload 36 candidates (~5 iPhone screen widths) up-front so immediate fast flicks
+            // never hit an invisible 9-item wall; `scrollViewWillBeginDragging` loads +120 more.
+            ensureLoadedCandidates(atLeast: 36, lockBar: false)
+        }
         microRerankedEngineIndices = nil
         candidatesPresentedAt = CACurrentMediaTime()
         updateValidNextKeyMask(for: resp)
@@ -657,7 +664,7 @@ final class KeyboardViewController: UIInputViewController {
             isGridExpanded = false
             gridOverlay.isHidden = true
         } else if isGridExpanded {
-            ensureLoadedCandidates(atLeast: 60)
+            ensureLoadedCandidates(atLeast: 120, lockBar: true)
             gridOverlay.update(
                 candidates: loadedCandidates,
                 totalCandidates: totalCandidateCount,
@@ -746,6 +753,9 @@ final class KeyboardViewController: UIInputViewController {
                 self.lastResponse = guided
                 self.loadedCandidates = guided.candidates
                 self.totalCandidateCount = max(guided.totalCandidates, guided.candidates.count)
+                if !self.loadedCandidates.isEmpty {
+                    self.ensureLoadedCandidates(atLeast: 36, lockBar: false)
+                }
                 self.microRerankedEngineIndices = nil
                 self.refreshUI()
             }
