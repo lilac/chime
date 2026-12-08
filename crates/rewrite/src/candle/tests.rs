@@ -60,6 +60,7 @@ mod golden;
 mod latency;
 mod reference;
 mod sampling;
+mod tf32_policy;
 mod wiring;
 
 use std::{
@@ -71,6 +72,7 @@ use std::{
 use chime_candle::{
     device::{self, DType, Device, Tensor},
     quant::{AffineQTensor, QuantSpec},
+    tf32,
 };
 use chime_nn::ComputeDevice;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
@@ -128,6 +130,22 @@ fn model_pack(voice_golden: &Path, name: &str) -> Option<PathBuf> {
 
 fn device_name(device: &Device) -> &'static str {
     device::name(device)
+}
+
+/// The relative tolerance (to `1 + logit scale`) of the logits of a tiny pack against an
+/// independent `f64` reference: a few `1e-6` of the largest logit where the products are computed
+/// at the precision of `f32`, and 1e-3 where they may be TF32 (the quantized products of several
+/// rows of a GPU with the neural accelerators: the kit's policy, `chime_candle::tf32`, turns it
+/// on in the first test of the process that loads the engine, and tests run in threads next to
+/// each other, so it is `may_apply` and not `in_force` that decides; the worst of the 3 packs
+/// and 2 devices that the tests compare was 8.4e-4 of `1 + scale`). A dense pack has no product
+/// that TF32 reaches and keeps the tolerance of `f32` on every device.
+fn logit_tolerance(device: &Device, quantized: bool) -> f64 {
+    if quantized && tf32::may_apply(device) {
+        4e-3
+    } else {
+        5e-4
+    }
 }
 
 fn gpu() -> Option<Device> {

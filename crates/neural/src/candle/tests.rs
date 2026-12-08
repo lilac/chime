@@ -181,6 +181,28 @@ mod engine {
         None
     }
 
+    /// The Pinyin model computes in the dtype of the table of the TF32 policy
+    /// (`chime_candle::tf32`): `f16` on a GPU, the dtype of the embedding rows of the shipped
+    /// pack. The model never asks for TF32 (the Pinyin reranker is not one of the f32 engines: its
+    /// products take the neural accelerators with or without it); a pack whose rows are `f32`
+    /// would be one, and fails here until the policy says what it does.
+    #[test]
+    fn the_pinyin_model_computes_in_the_dtype_of_the_tf32_table() {
+        let Some(dir) = real_pack() else {
+            return;
+        };
+        let cfg: ModelConfig =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let lm = Lm::load_dir(&cfg, &dir).unwrap();
+        assert_eq!(
+            lm.dtype,
+            chime_candle::tf32::Engine::Pinyin.gpu_activations(),
+            "the activations of the Pinyin model changed: update \
+             `chime_candle::tf32::Engine::gpu_activations` and `F32_ENGINES`"
+        );
+        assert!(!chime_candle::tf32::F32_ENGINES.contains(&chime_candle::tf32::Engine::Pinyin));
+    }
+
     /// The child: loads the real pack (nothing in the normal run of the test binary).
     #[test]
     fn child_loads_the_real_pack() {

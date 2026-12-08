@@ -127,8 +127,22 @@ fn rss_kib(pid: u32) -> Option<u64> {
 ///
 /// When the binary cannot be started: a test that cannot run its child has proven nothing.
 #[must_use]
-#[allow(clippy::expect_used)]
 pub fn run_test(test: &str, env: &[(&str, &str)], limits: Limits) -> Watched {
+    let env: Vec<(&str, Option<&str>)> = env.iter().map(|&(k, v)| (k, Some(v))).collect();
+    run_test_env(test, &env, limits)
+}
+
+/// Like [`run_test`] with an environment that can also take variables away: `Some(value)` sets
+/// one, `None` removes it from the environment that the child inherits from this process (for a
+/// test about what happens when a variable is **not set**, whatever the run that started the
+/// parent had in its environment).
+///
+/// # Panics
+///
+/// When the binary cannot be started: a test that cannot run its child has proven nothing.
+#[must_use]
+#[allow(clippy::expect_used)]
+pub fn run_test_env(test: &str, env: &[(&str, Option<&str>)], limits: Limits) -> Watched {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let log: PathBuf = std::env::temp_dir().join(format!(
         "chime-hostile-{}-{}.log",
@@ -136,14 +150,19 @@ pub fn run_test(test: &str, env: &[(&str, &str)], limits: Limits) -> Watched {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let stderr = File::create(&log).expect("the log of the child");
-    let mut child = Command::new(std::env::current_exe().expect("the path of the test binary"))
+    let mut command = Command::new(std::env::current_exe().expect("the path of the test binary"));
+    command
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .envs(env.iter().copied())
         .env("RUST_BACKTRACE", "0")
         .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .expect("the test binary starts again");
+        .stderr(stderr);
+    for &(name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let mut child = command.spawn().expect("the test binary starts again");
     let (started, pid) = (Instant::now(), child.id());
     let (mut peak, mut killed, mut exited_ok) = (None::<u64>, None, false);
     loop {

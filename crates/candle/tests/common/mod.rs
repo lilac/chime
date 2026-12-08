@@ -10,7 +10,9 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names
 )]
 
 pub mod model;
@@ -209,4 +211,59 @@ pub fn seen_from_loaded(raw: &HashMap<String, Tensor>) -> Vec<Seen> {
     let views: Vec<(&str, &Tensor)> = raw.iter().map(|(k, t)| (k.as_str(), t)).collect();
     let bytes = safetensors::serialize(views, None).unwrap();
     reference(&bytes).unwrap()
+}
+
+/// The weights of a 4 bit matrix of group 64 as `f32`, decoded exactly (`scale * q + bias` in
+/// `f64` with the scales and biases as they are in the file: not rounded to their own type, which
+/// is what `dequantize` does). For the tests that judge a product against an exact one.
+pub fn decode_4bit(q: &candle_nn::affine::AffineQTensor) -> Vec<f32> {
+    let (n, k) = q.dims();
+    let words: Vec<u32> = q
+        .weight()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<u32>()
+        .unwrap();
+    let scales = host(q.scales());
+    let biases = host(q.biases());
+    let groups = k / 64;
+    let mut out = vec![0f32; n * k];
+    for row in 0..n {
+        for col in 0..k {
+            let word = words[row * (k / 8) + col / 8];
+            let value = f64::from((word >> (4 * (col % 8))) & 0xF);
+            let g = row * groups + col / 64;
+            // (an f32 holds the product of a 16 bit float and a value below 16 exactly, and the
+            // sum nearly so: the rounding to f32 is 1e-7 of the value, 2 orders below the error of
+            // TF32)
+            out[row * k + col] = (f64::from(scales[g]) * value + f64::from(biases[g])) as f32;
+        }
+    }
+    out
+}
+
+/// `f64` product `x @ w^T` of host data (`x` is `[m, k]`, `w` is `[n, k]`).
+pub fn exact_product(x: &[f32], w: &[f32], (m, n, k): (usize, usize, usize)) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            out[i * n + j] = (0..k)
+                .map(|l| f64::from(x[i * k + l]) * f64::from(w[j * k + l]))
+                .sum();
+        }
+    }
+    out
+}
+
+/// The largest difference of `got` from `want` as a fraction of the largest value of `want`: the
+/// error of `f32` products is about 1e-6 of it, the error of TF32 about 1e-3.
+pub fn relative_error(got: &[f32], want: &[f64]) -> f64 {
+    let peak = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let worst = got
+        .iter()
+        .zip(want)
+        .fold(0f64, |m, (g, w)| m.max((f64::from(*g) - w).abs()));
+    worst / peak
 }

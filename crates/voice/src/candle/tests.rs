@@ -975,5 +975,6 @@ mod invariants;
 mod memory;
 mod pipeline;
 mod synthetic;
+mod tf32_policy;
 mod timing;
 mod wiring;

@@ -30,11 +30,11 @@
 //!    dtype it loads with is `f32` (a `bf16` or `f16` backbone, as the tests of the tagger load,
 //!    never asks), **and**
 //! 2. the device has the accelerators ([`crate::ops::has_accelerators`]: a Metal device of
-//!    generation 17 or later on macOS 26.2 or later, and `CANDLE_METAL_DISABLE_NAX` does not
-//!    switch them off), **and**
-//! 3. the environment variable `CANDLE_METAL_ALLOW_TF32` is **not set**. An explicit value
-//!    (`0` or `1`; the fork reads `true`, `t`, `yes`, `y`, `1` as on and every other value as off)
-//!    wins over the default in both directions, and the policy leaves the fork to it.
+//!    generation 17 or later on macOS 26.2 or later, and `CANDLE_METAL_DISABLE_NAX` does not switch
+//!    them off), **and**
+//! 3. the environment variable `CANDLE_METAL_ALLOW_TF32` is **not set**. An explicit value (`0` or
+//!    `1`; the fork reads `true`, `t`, `yes`, `y`, `1` as on and every other value as off) wins
+//!    over the default in both directions, and the policy leaves the fork to it.
 //!
 //! The answer is a [`Decision`], and [`requested_here`] counts the requests of the calling thread
 //! (per thread, like `ops::fused_calls`, so that a test of the policy is not moved by a test that
@@ -93,12 +93,12 @@ impl Engine {
     /// engine's dtype fails it and sends the author here). The CPU dtype is of no interest to
     /// TF32 (a CPU has no accelerators).
     ///
-    /// * Pinyin: the dtype of the embedding rows, `f16` in the shipped pack (the dense test
-    ///   bundles are `f32` but their products are dense);
+    /// * Pinyin: the dtype of the embedding rows, `f16` in the shipped pack (the dense test bundles
+    ///   are `f32` but their products are dense);
     /// * voice (tower and decoder): `f16`, like the reference engine;
     /// * edit tagger: `f32`, the same kernels and the same decisions on every device;
-    /// * rewrite: `f32`, the regime of the shipped variant (MLX promotes the network to `f32`
-    ///   once the adapter is mounted).
+    /// * rewrite: `f32`, the regime of the shipped variant (MLX promotes the network to `f32` once
+    ///   the adapter is mounted).
     #[must_use]
     pub const fn gpu_activations(self) -> DType {
         match self {
@@ -205,6 +205,7 @@ fn record_request(engine: Engine) {
 /// The request is process-wide and is never withdrawn. Products that other threads are encoding
 /// at that moment may take either precision (the fork's contract), which cannot matter for the
 /// engine that asks: it has not run a product yet.
+#[allow(clippy::must_use_candidate)] // the request is the point, the decision is for the tests
 pub fn allow_for(engine: Engine, device: &Device, dtype: DType) -> Decision {
     let decision = decide(
         engine,

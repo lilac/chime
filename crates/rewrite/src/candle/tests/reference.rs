@@ -12,7 +12,7 @@ use chime_candle::{
 };
 use tempfile::tempdir;
 
-use super::{Pack, Rng, gpu, host, read_json, tiny_devices};
+use super::{Pack, Rng, gpu, host, logit_tolerance, read_json, tiny_devices};
 use crate::{
     ChatLm, Qwen3Config, RewriteError, RewriteQuantConfig,
     candle::{lm::CandleChatLm, sample},
@@ -534,8 +534,9 @@ fn the_engine_matches_an_independent_f64_decoder_through_prefill_and_decode() {
                      {scale:.2})",
                     device::name(&device)
                 );
-                // f32 kernels against f64: a few 1e-6 relative, with margin.
-                if max > 5e-4 * (1.0 + scale) {
+                // f32 kernels against f64: a few 1e-6 relative, with margin (TF32 where the
+                // products of several rows may take the accelerators, see `logit_tolerance`).
+                if max > logit_tolerance(&device, spec.quantized) * (1.0 + scale) {
                     failures.push(format!(
                         "{spec:?} on {}: after {at} tokens max |diff| {max} (logit scale {scale})",
                         device::name(&device)
@@ -593,8 +594,9 @@ fn a_chunked_prefill_and_a_long_decode_agree_with_one_shot_prefill() {
             &stepped,
             &one_shot.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
         );
+        let tolerance = logit_tolerance(&device, spec.quantized);
         assert!(
-            max <= 5e-4 * (1.0 + scale),
+            max <= tolerance * (1.0 + scale),
             "{}: 296 steps vs one prefill: max |diff| {max}",
             device::name(&device)
         );
@@ -608,7 +610,7 @@ fn a_chunked_prefill_and_a_long_decode_agree_with_one_shot_prefill() {
             &one_shot.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
         );
         assert!(
-            max <= 5e-4 * (1.0 + scale),
+            max <= tolerance * (1.0 + scale),
             "chunked prefill: max |diff| {max}"
         );
     }

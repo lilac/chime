@@ -1,0 +1,283 @@
+//! TF32 for the rewrite model (WS-TF32): the model computes in `f32`, so when it loads on a GPU
+//! with the neural accelerators it asks the kit's policy (`chime_candle::tf32`) to run its
+//! products of several rows there at the precision of TF32; every other GPU, the CPU and an
+//! explicit `CANDLE_METAL_ALLOW_TF32` decide as the policy says. What is tested here:
+//!
+//! * the dtype of the model is the one of the table of the policy, which is what keeps the list of
+//!   the f32 engines honest (a model that moved to `f16` would no longer need the switch, one that
+//!   moved to `bf16` never reached the accelerators);
+//! * a load asks exactly where the policy says it does (in this thread, so the other tests of the
+//!   binary, which load the model as well, do not move the count);
+//! * in a process of its own the load turns the switch of the fork on (and leaves it off with
+//!   `CANDLE_METAL_ALLOW_TF32=0`), and the logits of a tiny pack are TF32 numbers on a GPU with the
+//!   accelerators and **bit for bit** the numbers of `f32` on a GPU without them (the kernel choice
+//!   of an M4: `CANDLE_METAL_DISABLE_NAX=1`, or `CANDLE_METAL_NAX_FAIL_BUILD=1`: the accelerators
+//!   fail to build).
+
+use std::time::Duration;
+
+use chime_candle::{
+    device::{self, DType, Device},
+    hostile::{self, Limits},
+    ops::has_accelerators,
+    tf32::{self, Engine},
+};
+use tempfile::tempdir;
+
+use super::{
+    reference::{SPECS, ids, to_i32, write_tiny_pack},
+    tiny_devices,
+};
+use crate::{
+    ChatLm,
+    candle::{lm::CandleChatLm, sample},
+};
+
+/// What the child is told: which environment it runs in is the parent's business, the child only
+/// has to load.
+const CHILD: &str = "CHIME_REWRITE_TF32_CHILD";
+
+/// Whether `CANDLE_METAL_ALLOW_TF32` is set in the environment of this test.
+fn environment_says_something() -> bool {
+    std::env::var_os(tf32::ENV).is_some()
+}
+
+#[test]
+fn the_rewrite_model_computes_in_the_dtype_of_the_tf32_table() {
+    assert_eq!(
+        crate::candle::lm::ACTIVATIONS,
+        Engine::Rewrite.gpu_activations(),
+        "the activations of the rewrite model changed: update `tf32::Engine::gpu_activations` and \
+         `tf32::F32_ENGINES` (an f32 engine asks for TF32, an f16 one never does)"
+    );
+    assert_eq!(Engine::Rewrite.gpu_activations(), DType::F32);
+    assert!(tf32::F32_ENGINES.contains(&Engine::Rewrite));
+}
+
+/// A load asks for TF32 once, when the device has the accelerators and the environment says
+/// nothing; on the CPU, on a GPU without the accelerators and with a value in the environment it
+/// asks nothing. (A mutant that drops the request fails here on a GPU with the accelerators.)
+#[test]
+fn a_load_asks_for_tf32_where_the_policy_says() {
+    let dir = tempdir().unwrap();
+    let cfg = write_tiny_pack(dir.path(), SPECS[0], 1);
+    // (where the accelerators fail to build, the first product of any test of this process may
+    // take them out between the question and the load: the count is then 0 or 1)
+    let failing = std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1");
+    for device in tiny_devices() {
+        let want = usize::from(has_accelerators(&device) && !environment_says_something());
+        let before = tf32::requested_here(Engine::Rewrite);
+        CandleChatLm::load_on(dir.path(), &cfg, &device).unwrap();
+        let asked = tf32::requested_here(Engine::Rewrite) - before;
+        if failing {
+            assert!(asked <= want, "{}: {asked} requests", device::name(&device));
+        } else {
+            assert_eq!(
+                asked,
+                want,
+                "{}: the load asked {asked} times for TF32",
+                device::name(&device)
+            );
+            if want == 1 {
+                assert!(tf32::in_force(&device));
+            }
+        }
+        // the engines that do not compute in f32 have no request to count
+        assert_eq!(tf32::requested_here(Engine::Pinyin), 0);
+        assert_eq!(tf32::requested_here(Engine::Voice), 0);
+    }
+}
+
+/// The child: loads a tiny pack on the default device and runs a prefill and three decode steps;
+/// prints whether TF32 is in force before and after the load, and a hash of the logits.
+#[test]
+fn child_loads_the_model_and_prints_what_the_process_did() {
+    if hostile::child_value(CHILD).is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let cfg = write_tiny_pack(dir.path(), SPECS[0], 7);
+    let device = device::default_device();
+    let before = tf32::in_force(&device);
+    let lm = CandleChatLm::load_on(dir.path(), &cfg, &device).unwrap();
+    let after = tf32::in_force(&device);
+    let tokens = ids(&mut super::Rng::new(11), 14);
+    let mut kv = lm.new_kv();
+    let accelerators = has_accelerators(&device);
+    let mut words = Vec::new();
+    let mut logits = lm.forward_tokens(&to_i32(&tokens[..9]), &mut kv).unwrap();
+    for at in 9..12 {
+        words.extend(
+            sample::host_logits(&logits)
+                .unwrap()
+                .iter()
+                .map(|v| format!("{:08x}", v.to_bits())),
+        );
+        logits = lm.forward_tokens(&[tokens[at] as i32], &mut kv).unwrap();
+    }
+    eprintln!(
+        "TF32REWRITE device={} accelerators={accelerators} in_force_before={before} \
+         in_force_after={after} in_force_end={} logits={}",
+        device::name(&device),
+        tf32::in_force(&device),
+        words.join(",")
+    );
+}
+
+/// What a child printed.
+#[allow(clippy::struct_excessive_bools)]
+struct Child {
+    accelerators: bool,
+    in_force_before: bool,
+    in_force_after: bool,
+    in_force_end: bool,
+    /// The logits of the prefill and of the three decode steps, as the bits of the values.
+    logits: Vec<u32>,
+}
+
+impl std::fmt::Debug for Child {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Child")
+            .field("accelerators", &self.accelerators)
+            .field("in_force_before", &self.in_force_before)
+            .field("in_force_after", &self.in_force_after)
+            .field("in_force_end", &self.in_force_end)
+            .field("logits", &format_args!("{} values", self.logits.len()))
+            .finish()
+    }
+}
+
+impl Child {
+    /// The largest difference of the logits from `other`'s, and the largest logit.
+    fn difference(&self, other: &Self) -> (f64, f64) {
+        assert_eq!(self.logits.len(), other.logits.len());
+        self.logits
+            .iter()
+            .zip(&other.logits)
+            .fold((0.0_f64, 0.0_f64), |(diff, scale), (a, b)| {
+                let (a, b) = (f64::from(f32::from_bits(*a)), f64::from(f32::from_bits(*b)));
+                (diff.max((a - b).abs()), scale.max(a.abs()))
+            })
+    }
+}
+
+fn run_child(tf32_value: Option<&str>, no_accelerators: bool, fail_build: bool) -> Child {
+    let run = hostile::run_test_env(
+        "candle::tests::tf32_policy::child_loads_the_model_and_prints_what_the_process_did",
+        &[
+            (CHILD, Some("1")),
+            (tf32::ENV, tf32_value),
+            ("CANDLE_METAL_DISABLE_NAX", no_accelerators.then_some("1")),
+            ("CANDLE_METAL_NAX_FAIL_BUILD", fail_build.then_some("1")),
+        ],
+        Limits {
+            rss_mib: 2048,
+            time: Duration::from_secs(120),
+        },
+    );
+    assert!(run.passed(), "{run}");
+    let line = run
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("TF32REWRITE "))
+        .unwrap_or_else(|| panic!("the child printed no report: {run}"));
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+            .to_string()
+    };
+    Child {
+        accelerators: field("accelerators") == "true",
+        in_force_before: field("in_force_before") == "true",
+        in_force_after: field("in_force_after") == "true",
+        in_force_end: field("in_force_end") == "true",
+        logits: field("logits")
+            .split(',')
+            .map(|w| u32::from_str_radix(w, 16).unwrap())
+            .collect(),
+    }
+}
+
+/// In a process that loads nothing else, the load of the model turns TF32 on where the policy
+/// says (a GPU with the accelerators, the environment silent) and the prefill of the model is
+/// then computed at TF32 precision: its logits are not those of `CANDLE_METAL_ALLOW_TF32=0`.
+#[test]
+fn the_load_turns_the_switch_on_in_a_process_of_its_own() {
+    let default = run_child(None, false, false);
+    assert!(!default.in_force_before, "{default:?}");
+    assert_eq!(default.in_force_after, default.accelerators, "{default:?}");
+    let off = run_child(Some("0"), false, false);
+    assert!(!off.in_force_before && !off.in_force_after, "{off:?}");
+    // the same model with and without the switch: the numbers differ where the products of the
+    // prefill take the accelerators, and only there, by the error of TF32
+    assert_eq!(
+        default.logits != off.logits,
+        default.accelerators,
+        "default {default:?}, TF32 off {off:?}"
+    );
+    let (diff, scale) = default.difference(&off);
+    assert!(
+        diff <= 4e-3 * (1.0 + scale),
+        "TF32 moved the logits by {diff} (scale {scale})"
+    );
+    // an explicit `1` has it on from the start, and the load changes nothing
+    let on = run_child(Some("1"), false, false);
+    assert_eq!(on.in_force_before, on.accelerators, "{on:?}");
+    assert_eq!(on.in_force_after, on.accelerators, "{on:?}");
+    assert_eq!(on.logits, default.logits, "{on:?} {default:?}");
+}
+
+/// On a GPU without the accelerators (their kernels switched off: what an M1 to M4 does) the
+/// model computes exactly as it did before the request existed: the logits are bit for bit those
+/// of a process where TF32 is forbidden, and the policy has nothing to ask.
+#[test]
+fn without_the_accelerators_the_model_computes_exactly_as_before() {
+    let default = run_child(None, true, false);
+    let off = run_child(Some("0"), true, false);
+    assert!(
+        !default.accelerators && !default.in_force_end,
+        "{default:?}"
+    );
+    assert_eq!(
+        default.logits, off.logits,
+        "the request changed the numbers of a GPU without the accelerators: {default:?} {off:?}"
+    );
+}
+
+/// Where the kernels of the accelerators fail to build (`CANDLE_METAL_NAX_FAIL_BUILD=1`: a system
+/// that looks able to run them and is not) the model asks, because nothing says it cannot; its
+/// first product that the accelerators would take falls back to the kernels of the other GPUs, and
+/// from then on the process has no accelerators (the fork's rule, the same for every engine). The
+/// answers are those of `f32`: within the rounding of `f32` of the process that forbids TF32 (the
+/// fallback runs the composed code, which rounds the fused products' sums once more), nowhere near
+/// the error of TF32.
+#[test]
+fn where_the_accelerators_fail_to_build_the_model_falls_back_to_the_precision_of_f32() {
+    let default = run_child(None, false, true);
+    let off = run_child(Some("0"), false, true);
+    if !default.accelerators {
+        return; // no accelerators on this machine: nothing fails to build
+    }
+    assert!(default.in_force_after, "the model did not ask: {default:?}");
+    assert!(
+        !default.in_force_end,
+        "the accelerators did not fall out: {default:?}"
+    );
+    let (diff, scale) = default.difference(&off);
+    assert!(
+        diff <= 2e-5 * (1.0 + scale),
+        "the fallback is not the precision of f32: moved by {diff} (scale {scale})"
+    );
+}
+
+/// The CPU is not asked: a CPU load (the product's `set_cpu_mode`) leaves the switch alone.
+#[test]
+fn a_cpu_load_does_not_ask() {
+    let dir = tempdir().unwrap();
+    let cfg = write_tiny_pack(dir.path(), SPECS[0], 1);
+    let before = tf32::requested_here(Engine::Rewrite);
+    let lm = CandleChatLm::load_on(dir.path(), &cfg, &Device::Cpu).unwrap();
+    assert_eq!(tf32::requested_here(Engine::Rewrite), before);
+    drop(lm);
+}
