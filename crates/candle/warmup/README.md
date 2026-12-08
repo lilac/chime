@@ -49,12 +49,12 @@ the residual add is fused into the product kernel only on a GPU with the acceler
 with it fused on the simdgroup-matrix kernels), so the pipelines of the fused products are in the
 `[nax]` part and those of the plain products that replace them are in `[legacy]` (7 and 5 pipelines).
 
-All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the
-binaries of commit `4c89771` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and
-`candle/o7c`, the revert of the tokenizer thread and the Pro entry of the table of products of one row, the
-fork at `7733495a`) with the recipe below and the generator of
-`tools/candle_warmup_manifest.py`, whose enumeration of the alignment variants now covers the kernels of the
-neural accelerators too (see below; `python3 tools/candle_warmup_manifest.py --self-test`). What the new
+All five manifests were recorded again for the integration round (WS-INT5C), both kinds of GPU, from the binaries of
+commit `4c89771` of that branch (the tree after the merge of `candle/o8`, `candle/o7b` and `candle/o7c`, the revert
+of the tokenizer thread (CPU code that creates no pipeline: the thread is back in this tree and no manifest depends
+on it) and the Pro entry of the table of products of one row, the fork at `7733495a`) with the recipe below and the
+generator of `tools/candle_warmup_manifest.py`, whose enumeration of the alignment variants now covers the kernels
+of the neural accelerators too (see below; `python3 tools/candle_warmup_manifest.py --self-test`). What the new
 recording changed against the manifests that were committed before it:
 
 * **the tile kernels of the accelerators are listed with every combination of their alignment constants**

@@ -146,47 +146,60 @@ heads of the tagger): they need the first pipelines, so they wait for the file o
 the first command buffer of the process. `CHIME_CANDLE_LOAD_PROFILE=1` shows where the time of a
 load goes, per phase and per thread.
 
-What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, 9 interleaved
-fresh processes of each of the two builds below, M5 Max, `with-bench-lock` acquired at a load of 5 on AC power,
-the quiet gate NOT passed (the idle GPU's round trip read 250 to 290 us with no one else on it): INDICATIVE).
-This tree loads the voice 0.6B pack in 68 ms (64 to 74), the voice Pro pack in 70 ms (67 to 74), the rewrite
-model in 139 ms (with the LoRA 150 ms), the edit tagger in 68 ms and the Pinyin reranker in 100 ms. The build
-that builds the tokenizer beside the weights (commit `f0dbac7` of `candle/o8`, taken out of this tree again
-because it changes code that every backend runs, `engine.rs`, `edit_tagger.rs` and `model.rs`: `git revert
-d270f47` brings it back for both backends, a decision of the maintainer) loads the same packs in 59, 64, 86
-(94 with the LoRA), 66 and 102 ms: what this tree gives up is 6 to 9 ms of the voice load, 53 to 56 ms of the
-rewrite load (the rewrite model is held up by its tokenizer, `ByteLevelBpe` of `chime-nn`: 70 to 145 ms for the
-150k tokens of Qwen3) and 3 ms of the tagger's, and the MLX engines would load 30 to 60 % sooner with it (the
-A/B of the load work, indicative). Before the load work (the loader that copied every tensor twice, on one
-thread, ran forward passes at the end and read six tensors back per layer) the loads were 262, 591, 560 (609
-with the LoRA), 136 and 161 ms, the quiet session of the load work, 7 interleaved processes, lock acquired at a
-load of 13. `crates/voice/src/candle/asr.rs` has the conditions and the phases.
+What it comes to on the real packs (`load_ms` of a fresh process, system shader cache warm, M5 Max on AC power, two
+sessions of 9 interleaved fresh processes of each of the two builds below, both under `with-bench-lock`, acquired at
+loads of 3.9 and 4.3, with the quiet gate of the final benchmark (GPU round trip p50 <= 300 us, spin ratio <= 1.3)
+passed at the start of both (155 and 151 us) and after every lane (141 to 203 us); the load of the machine rose to 7
+to 15 during the candle lane of the second session: INDICATIVE, a sanity check and not a result). This tree builds the
+tokenizer beside the weights; the build before it (`candle/docs`) built it before the weights were read. Medians of
+`load_ms`, first session / second session:
 
-**The one change of this work that is not in a candle module** is the commit `perf(voice,rewrite):
-build the tokenizer while the backend loads the weights ...` (f0dbac7 on this branch), in code that
-every backend runs: `AsrEngine::load_from_dir` (`crates/voice/src/engine.rs`),
-`EditTagger::load_from_dir` (`crates/voice/src/edit_tagger.rs`) and `Qwen3RewriteModel::load`
-(`crates/rewrite/src/model.rs`) build their tokenizer on a scoped thread while the backend loads
-its weights (a backend whose load is lazy, MLX, returns at once; one that reads the weights during
-the load, candle, hides the shorter of the two behind the longer), and the rewrite tokenizer takes
-the 26 `added_tokens` of `tokenizer.json` from a struct with that one field instead of a
-`serde_json::Value` of the whole 11 MB file (the same entries as the value gives, on the three
-`tokenizer.json` of the packs here and on the test of odd documents). `crates/mlx`, `apps`,
-`crates/core`, `crates/ffi`, the Makefile and the manifests are as they were, and the output of the
-MLX engines is what it was: the gates of `design/FINAL.md` 6.2 on the merge of this branch with
-`candle/int3` (ed56b3f) have the Route-A candidates byte-identical to `golden/product` (3,194
-queries), `ab_voice` (0.6B, Pro, Pro with the acoustic LoRA), `ab_tagger` and `ab_rewrite` (with and
-without the LoRA) identical to the output of the shipped engine, the replays of the real-engine
-dumps (asr, deliver, streaming, tagger, rewrite, sampler) without a mismatch, and the workspace
-tests with all features, both clippy forms, the graph guard and `make -n` unchanged. Six tests on
-the mock backends (`load_reports_the_error_of_...`) say which error a load reports when the
-tokenizer and the backend both fail (the error of the tokenizer, as when it was built first); they
-pass on the sequential loaders too. The MLX engines load sooner for the same reason. A build that
-has to keep the load of the MLX engines exactly as it was reverts that commit: the tokenizer is then
-built before the weights are read, and its time is added to the load of the candle engines (25 to
-40 ms for the voice engine, 60 to 120 ms for the rewrite model, about 50 ms of which are the read of
-`added_tokens` through a value of the whole file). `CHIME_CANDLE_LOAD_PROFILE=1` shows the
-tokenizer thread next to the reads.
+| engine | candle, before | candle, with the thread | MLX, before | MLX, with the thread |
+|---|---|---|---|---|
+| voice 0.6B | 65 / 64 ms | 60 / 61 ms | 98 / 104 ms | 62 / 78 ms |
+| voice Pro | 70 / 70 ms | 64 / 64 ms | 113 / 116 ms | 91 / 93 ms |
+| rewrite model | 147 / 158 ms | 93 / 110 ms | 211 / 185 ms | 100 / 95 ms |
+| rewrite model with the LoRA | 153 / 177 ms | 96 / 116 ms | 237 / 192 ms | 100 / 97 ms |
+| edit tagger | 68 / 74 ms | 66 / 71 ms | 120 / 115 ms | 92 / 90 ms |
+
+The thread takes 4 to 7 ms off the voice loads, about 3 ms off the tagger's and 47 to 60 ms off the rewrite loads of
+the candle engines (the rewrite model is held up by its tokenizer, `ByteLevelBpe` of `chime-nn`: built alone by the
+driver it takes 124 ms (118 to 181) for the 150k tokens of Qwen3 with a `serde_json::Value` of the whole
+`tokenizer.json`, of which that value is 39 to 54 ms, and 85 ms (74 to 123) with the typed read of `added_tokens`; the
+voice tokenizer 20 to 26 ms), and the MLX engines load 19 to 58 % sooner. The Pinyin reranker builds no tokenizer that
+way and its load is as it was. Before the load work (the loader that copied every tensor twice, on one thread, ran
+forward passes at the end and read six tensors back per layer) the loads were 262, 591, 560 (609 with the LoRA), 136
+and 161 ms, the quiet session of the load work, 7 interleaved processes, lock acquired at a load of 13.
+`crates/voice/src/candle/asr.rs` has the conditions and the phases.
+
+**The one change of this work that is not in a candle module** is the tokenizer thread: the commit
+`perf(voice,rewrite): build the tokenizer while the backend loads the weights ...` (f0dbac7 of `candle/o8`), which
+`d270f47` took out of this branch to keep the MLX path as it was and which `feat(voice,rewrite): build the tokenizer
+while the backend loads the weights, for both backends` put back (a decision of the maintainer, 2026-12-08), in code
+that every backend runs: `AsrEngine::load_from_dir` (`crates/voice/src/engine.rs`), `EditTagger::load_from_dir`
+(`crates/voice/src/edit_tagger.rs`) and `Qwen3RewriteModel::load` (`crates/rewrite/src/model.rs`) build their
+tokenizer on a scoped thread while the backend loads its weights (a load ends when the later of the two is done), and
+the rewrite tokenizer takes the 26 `added_tokens` of `tokenizer.json` from a struct with that one field instead of a
+`serde_json::Value` of the whole 11 MB file (the same entries as the value gives, on the `tokenizer.json` of the
+rewrite packs here, which are three copies of one file, and on the test of odd documents). `crates/mlx`, `apps`,
+`crates/core`, `crates/ffi`, the Makefile and the manifests are as they were, and the output of the MLX engines is
+what it was: the gates of `design/FINAL.md` 6.2 on this tree have the Route-A candidates byte-identical to
+`golden/product` (3,194 queries), `ab_voice` (0.6B, Pro, Pro with the acoustic LoRA), `ab_tagger` and `ab_rewrite`
+(with and without the LoRA) identical to the output of the shipped engine, the replays of the real-engine dumps (asr,
+deliver, streaming, tagger, rewrite, sampler) without a mismatch, `cargo test --release --workspace --all-features`
+with no failure, both clippy forms, the graph guard (20 rows), `make -n` (78 comparisons against the Makefile of
+`main`) and the 55 symbols of the C interface unchanged. Eight tests on the mock backends
+(`load_reports_the_error_of_...`, `load_returns_the_tagger_...`) say which error a load reports when the tokenizer and
+the backend both fail (the error of the tokenizer, as when it was built first) and when only the backend fails (its
+own); the tagger's also say that a tokenizer that does not load is an error whatever the network does and that with
+both loaded the tagger is complete. They pass on the sequential loaders too, and a loader that reports the error of
+the backend first fails one of them in each of the three engines. A build that has to keep the load of the MLX engines
+exactly as it was reverts that commit: the tokenizer is then built before the weights are read, and its time is added
+to the load of the candle engines (4 to 7 ms for the voice engine and about 3 ms for the tagger, whose tokenizers take
+20 to 26 ms built alone: the GPU that `CandleBackend::configure` starts first on a thread is being created meanwhile;
+47 to 60 ms for the rewrite model, whose tokenizer takes 124 ms built alone). The load profile
+(`CHIME_CANDLE_LOAD_PROFILE=1`) has no row for the tokenizer, which is built in code that no backend owns: its `voice
+load` row is the backend's load alone.
 
 ## The decode loops of the voice and the rewrite engines
 

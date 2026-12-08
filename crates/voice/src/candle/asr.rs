@@ -53,27 +53,30 @@
 //! the ones after it, and `CHIME_CANDLE_WARMUP=1` restores the passes.
 //!
 //! What a load of the 0.6B pack costs, system shader cache warm. This tree, which builds the
-//! tokenizer before it reads the weights: 68 ms (64.1 to 74.4), the Pro pack 70 ms (66.7 to 74.0)
-//! (9 fresh processes of each build, interleaved with the build below, the `load_ms` of the
-//! engine's load, M5 Max, `with-bench-lock` acquired at a load of 5, AC power, the quiet gate NOT
-//! passed: the idle GPU's round trip read 250 to 290 us with no one else on it, INDICATIVE; the
-//! file of compiled pipelines was the 22 MB that all the engines of a build fill it with). The
-//! build that builds the tokenizer beside the weights (`f0dbac7` of `candle/o8`, not in this tree:
-//! it is code of every backend, see the README of the kit) took 59 ms (55.0 to 65.7) and 64 ms
-//! (58.8 to 65.9) in the same session. The loader before the load work took 262 ms (253.9 to 314.2)
+//! tokenizer beside the weights (the tokenizer thread of `engine.rs`, see the README of the kit):
+//! 59.6 ms (56.8 to 63.4) in the first session and 60.7 ms (55.9 to 62.9) in the second, the Pro
+//! pack 63.5 ms (59.6 to 75.2) and 64.0 ms (62.6 to 79.2) (two sessions of 9 fresh processes of
+//! each build, interleaved with the build below, the `load_ms` of the engine's load, M5 Max,
+//! `with-bench-lock` acquired at loads of 3.9 and 4.3, AC power, the quiet gate passed at the start
+//! of both: GPU round trip 155 and 151 us, INDICATIVE; the file of compiled pipelines was the 22 MB
+//! that all the engines of a build fill it with). The build that builds the tokenizer before it
+//! reads the weights (the tree before the thread, `candle/docs`) took 65.3 ms (54.6 to 68.1) and
+//! 64.2 ms (60.2 to 67.2) for the 0.6B pack and 70.1 ms (65.4 to 74.0) and 70.4 ms (67.7 to 73.0)
+//! for the Pro pack in the same sessions: 4 to 7 ms more, where the tokenizer takes 20 to 26 ms
+//! built alone. The loader before the load work took 262 ms (253.9 to 314.2)
 //! and 591 ms (519.0 to 624.1) (7 fresh processes of each build, `with-bench-lock` acquired at a
 //! load of 13, quiet gate passed, GPU round trip 92 us, AC power): it copied every tensor twice, on
 //! one thread, ran forward passes at the end and read six tensors back per layer. Loads of the
-//! build with the tokenizer beside the weights that were measured while the other agents of the
-//! machine were busy (a load of 100 to 190, the quiet gate passed, the CPUs are shared) took 86 to
-//! 106 ms and 122 to 164 ms against 608 to 1239 ms and 1433 to 1502 ms. What is left is the
-//! creation of the GPU and its first command submission, which the driver charges whatever the
-//! model is (`device::start_gpu`, on a thread that starts with the load; see its profile with
-//! `CHIME_CANDLE_LOAD_PROFILE=1`): `new_metal` 12 to 13 ms, then the first blit (8 to 10 ms of
-//! `fillBuffer` alone, in isolation) and the first wait of the process, 35 to 55 ms with the
-//! weights being read and made resident (20 ms) on the same queue; the steps of the load that run a
-//! kernel (the convolutions of the audio tower) wait for it. The file of compiled pipelines is read
-//! on a thread of its own (2 ms per MB, `device::enable_pipeline_cache`, which does what
+//! build with the tokenizer beside the weights (that of `candle/o8`) that were measured while the
+//! other agents of the machine were busy (a load of 100 to 190, the quiet gate passed, the CPUs are
+//! shared) took 86 to 106 ms and 122 to 164 ms against 608 to 1239 ms and 1433 to 1502 ms. What is
+//! left is the creation of the GPU and its first command submission, which the driver charges
+//! whatever the model is (`device::start_gpu`, on a thread that starts with the load; see its
+//! profile with `CHIME_CANDLE_LOAD_PROFILE=1`): `new_metal` 12 to 13 ms, then the first blit (8 to
+//! 10 ms of `fillBuffer` alone, in isolation) and the first wait of the process, 35 to 55 ms with
+//! the weights being read and made resident (20 ms) on the same queue; the steps of the load that
+//! run a kernel (the convolutions of the audio tower) wait for it. The file of compiled pipelines
+//! is read on a thread of its own (2 ms per MB, `device::enable_pipeline_cache`, which does what
 //! `MetalDevice::enable_pipeline_cache_in_background` of the fork does without its line on stderr):
 //! that took 9 to 40 ms off the path to the first allocation (7 interleaved processes, load
 //! 12, quiet gate passed, the same binary with the file read before the device is handed out
