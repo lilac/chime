@@ -288,22 +288,58 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   17 or later on macOS 26.2 or later, not switched off by `CANDLE_METAL_DISABLE_NAX`, and their kernels
   did not fail to build) **and** `CANDLE_METAL_ALLOW_TF32` is not set. An explicit value wins in both
   directions (`0` keeps the `f32` engines at the precision of `f32` on the M5, `1` has it on before any
-  engine loads; the fork reads `true`, `t`, `yes`, `y`, `1` as on and every other value, an empty one
-  included, as off, and the policy leaves it at that). Every other GPU, and the CPU, run exactly as they
-  did before: nothing is asked, and the numbers are bit for bit those of a process that forbids TF32
-  (tested, in processes of their own: `CANDLE_METAL_DISABLE_NAX=1`). Where the accelerators fail to
-  build (`CANDLE_METAL_NAX_FAIL_BUILD=1` simulates it) the engine asks, because nothing says it cannot,
-  its first product that needs them falls back to the kernels of the other GPUs, and the process has no
-  accelerators from then on (the fork's rule, the same for every engine).
+  engine loads). **The fork reads only `true`, `t`, `yes`, `y` and `1`, in lower case, as on**; every
+  other value, `TRUE`, `True`, `on` and an empty one included, is off, and the policy leaves it at that
+  (any set value counts as explicit): a user who writes `CANDLE_METAL_ALLOW_TF32=TRUE` gets TF32 off,
+  without a message. Every other GPU, and the CPU, run exactly as they did before: nothing is asked, and
+  the numbers are bit for bit those of a process that forbids TF32 (tested, in processes of their own:
+  `CANDLE_METAL_DISABLE_NAX=1`). Where the accelerators fail to build (`CANDLE_METAL_NAX_FAIL_BUILD=1`
+  simulates it) the engine asks, because nothing says it cannot, its first product that needs them
+  falls back to the kernels of the other GPUs, and the process has no accelerators from then on (the
+  fork's rule, the same for every engine). That is **not bit for bit what the build before the policy
+  did** for the edit tagger: it never tried the accelerators with `f32`, so it kept the fused residual
+  add of the other GPUs, and the composed one takes its place once the failure is known; the tensors
+  differ in the last bits of `f32` (the hidden states by at most 5.5e-7 of their rms, the pointer logits by
+  at most 3.8e-3 on values of rms about 64; the decisions of 629 drafts are the same, and a test pins
+  that the fallback stays at the precision of `f32`, 2e-5 of the rms). The rewrite model is bit for bit
+  the same in that mode.
+* **When the request is made**: the call is the first thing that the two loading functions do (after they
+  open their profile scope), before the engine prewarms its pipelines, reads its weights or runs the
+  warm-up pass (`CHIME_CANDLE_WARMUP=1`:
+  the rewrite model's forward pass at the end of its load), so that the pass already computes at TF32.
+  A load that fails afterwards has asked all the same: the request is not withdrawn (a switch of the
+  process, which other threads may have used meanwhile; no product runs `f32` on the accelerators but
+  these two engines, so a failed load changes nothing that a later load would not change). Tests pin
+  the order (the pipelines that a load with the warm-up pass creates, a scan of the two functions) and
+  the failed load.
 * **What TF32 changes, and nothing else**: the quantized products of `f32` activations of four or more
-  rows. The products of `f16` activations (the Pinyin reranker, the voice tower and decoder, which are
-  in the same process in the app) take the accelerators with or without it and are **bit for bit** what
-  they were; so are the `bf16` ones, the products of one to three rows, and the dense products (the
-  accelerators' GEMM has no `f32` kernel). `tests/tf32_policy.rs` runs a set of products before and after
-  the request of an f32 engine and hashes the results: exactly the `f32` quantized products of 4, 8,
-  64 and 300 rows change.
-* **A process that hosts all the engines** (the app) turns the switch on when the first f32 engine loads,
-  for all of them, and that changes nothing for the others. The table of the dtypes of the engines on a GPU
+  rows. The products of `f16` activations (the Pinyin reranker, the voice tower and decoder) take the
+  accelerators with or without it and are **bit for bit** what they were; so are the `bf16` ones, the
+  products of one to three rows, and the dense products (the accelerators' GEMM has no `f32` kernel).
+  `tests/tf32_policy.rs` runs a set of products before and after the request of an f32 engine and
+  hashes the results: exactly the `f32` quantized products of 4, 8, 64 and 300 rows change.
+* **What it does to a decision**: it moves the ones that are within a rounding of a tie, which is not
+  "nothing". On the samples of the tests of the engines no decision moved: the greedy tokens of the 10
+  dumped rewrite prompts (the closest step of their `f32` decodes has a margin of 0.11) and the decisions
+  of the tagger on 629 drafts (12 dumped, 17 of `ab_tagger`, 600 synthetic). The independent review of
+  the change took wider samples (2026-12-09, scratch tests that are not in the tree): 66 varied
+  prompts of about 100 to 1,833 tokens with and without the `LoRA`, 132 greedy decodes of up to 96 tokens,
+  **2 of them changed a token** under TF32 (at step 20, where the two largest `f32` logits are 0.016
+  apart, and at step 8, 0.0013 apart; the `f32` decodes have 27 steps with a margin below 0.1; the
+  prefill logits move by 1.2e-3 of their rms at the median, 6.5e-3 at the worst); the tagger decided the
+  same on 3,029 short drafts and differed on 1 of 220 long ones (a comma that the `f32` run keeps and
+  the TF32 run drops). So 2 of 132 rewrite decodes (1.5 %) of such a sample took another path at a
+  near tie, and `tf32_against_f32_on_the_real_packs` / `tf32_against_f32_on_the_real_pack` (ignored
+  tests of the two engines) print the numbers of the dumped prompts and drafts again.
+* **A process that hosts several engines** turns the switch on when the first f32 engine loads, for all
+  of them, and that changes nothing for the others. The macOS app runs three processes and none hosts all
+  four engines: the Pinyin reranker is in the IME daemon, the voice engine with its edit tagger in `Chime
+  --voice-worker`, the rewrite model in `Chime --rewrite-worker` (`macos/Sources/ChimeIME/main.swift`;
+  `chime_voice_inprocess_*` is the iOS app's entry, which links no candle engine). **The voice worker is
+  the one process of the product that mixes the dtypes**: `f16` tower and decoder, `f32` tagger; the load
+  of the tagger turns TF32 on there and the `f16` engines go on computing as they did (`tests/tf32_policy.rs`
+  shows their products bit for bit). The CLI built with the candle feature and the test binaries do host
+  several engines. The table of the dtypes of the engines on a GPU
   (`tf32::Engine::gpu_activations`: Pinyin `f16`, voice `f16`, edit tagger `f32`, rewrite `f32`) is
   pinned by a test in each engine's crate (the dtype that the engine computes in, against the row of the
   table: a change fails it and sends its author to `src/tf32.rs`), the packs of `tests/aot_coverage.rs`
@@ -435,5 +471,5 @@ under `with-bench-lock`), or that the pack has to get a hidden size that the tab
 | `CHIME_CANDLE_CPU_ATTENTION` | `fused` / `composed` (read once): force the fork's CPU attention kernel or the composed code for every CPU problem the kernel supports, for an A/B comparison; by default the kernel runs (it is faster than the composed code at every size on Apple silicon and on aarch64 Linux), except for 256 queries or more on any other CPU, which was not measured (`attn::cpu_composed_from`; `cpu_bench attn-large` is the gate that times the routes) |
 | `CHIME_CANDLE_FUSED_DECODE_ATTN` | the decode step of a single sequence (one row of one token) takes the whole attention of a layer (q / k norm, rotation, cache write, attention) in ONE dispatch: 5 dispatches per layer of the voice decoder instead of 6, 1 instead of 7 for the rewrite decoder. `auto` (the default): the rewrite decoder (`f32`) on every GPU, the voice decoder (`f16`) on the GPUs with the neural accelerators only (its product replay moves one transcript of the 0.6B pack on the others), and only for a model whose entry of the table asks for it (the dispatch saves the same 2 to 3 us a layer in every model: 3.4 to 5.8 % of the 1.6 ms step of the 0.6B decoder, 1.7 to 3.0 % of the 3.1 to 3.3 ms step of the Pro decoder, kernel measurement; `crates/voice/src/candle/one_row.rs` has the A/B of the whole decoder and the table); `1` / `on` / `all` / `true`: every GPU and dtype (the conditions of the kernel are lifted, the table still names the models: `CHIME_CANDLE_ONE_ROW=...,attention` asks for it where the table does not); `0` / `off` / `false` / `none`: the two dispatches of the earlier versions. Never for a cache of 1,024 keys or more (the composed attention is faster), a beam step, a prefill, a verification pass, `bf16`, the CPU; the predicate and its reasons are `ops::fused_attention::decode_exclusion`. Needs `CHIME_CANDLE_QK_ROPE` on; the voice decoder asks for it where its table says (`attention` of `CHIME_CANDLE_ONE_ROW`: `0` leaves it off, as every other product of one row) (read once) |
 | `CHIME_CANDLE_DEVICE` | `cpu` / `gpu`: the device of the Pinyin (neural) engine, per process (a developer knob) |
-| `CANDLE_METAL_ALLOW_TF32` | the fork's variable (`candle_metal_kernels::tf32_allowed`, read once), with the kit's rule for the f32 engines (`src/tf32.rs`, "TF32 on the neural accelerators" above). Not set: the rewrite model and the edit tagger ask for TF32 when they load on a GPU with the neural accelerators, and no other engine does. Set to anything it decides in both directions: `1` / `true` / `t` / `yes` / `y` has the `f32` products of four rows or more on the accelerators at TF32 from the start, any other value (`0`, `off`, empty) keeps them at the precision of `f32` and the engines do not ask. The products of `f16` activations are the same either way |
+| `CANDLE_METAL_ALLOW_TF32` | the fork's variable (`candle_metal_kernels::tf32_allowed`, read once), with the kit's rule for the f32 engines (`src/tf32.rs`, "TF32 on the neural accelerators" above). Not set: the rewrite model and the edit tagger ask for TF32 when they load on a GPU with the neural accelerators, and no other engine does. Set to anything it decides in both directions: `1` / `true` / `t` / `yes` / `y` (lower case only) has the `f32` products of four rows or more on the accelerators at TF32 from the start, any other value (`0`, `off`, empty, and also `TRUE`, `True`, `on`: the fork's reader is case sensitive) keeps them at the precision of `f32` and the engines do not ask. The products of `f16` activations are the same either way |
 | `CHIME_TEST_DEVICES`, `CHIME_REQUIRE_AOT`, `CHIME_REQUIRE_FIXTURES` | test selection and strictness (see the tests) |

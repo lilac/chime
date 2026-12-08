@@ -29,7 +29,10 @@
 //! from those of `f32` by 4.6e-4 to 2.8e-3 of their rms (at most 0.046 on a logit, slope of the
 //! TF32 values on the `f32` ones 0.9997 to 1.0007) and the greedy decode of every dumped prompt of
 //! both variants has the same tokens as with `f32` (the closest step of those decodes has a margin
-//! of 0.11 between its two largest logits). The gates R.1 and R.2 pass with it.
+//! of 0.11 between its two largest logits). The gates R.1 and R.2 pass with it. That is a statement
+//! about those prompts: TF32 moves the decisions that are within a rounding of a tie, and a wider
+//! sample (66 prompts with and without the `LoRA`, 132 greedy decodes) took another token in 2 of
+//! them, at margins of 0.016 and 0.0013 of the `f32` run (`chime_candle::tf32` has the numbers).
 //!
 //! # No synchronization inside a token
 //!

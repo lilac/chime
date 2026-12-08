@@ -21,7 +21,9 @@
 //!
 //! On a GPU with the neural accelerators the products of the prefill run at the precision of TF32
 //! (the model asks for it when it loads, the policy is `chime_candle::tf32`; `lm.rs` has the
-//! numbers): the greedy tokens of the gates are those of the `f32` run.
+//! numbers): the greedy tokens of the gates (the dumped prompts) are those of the `f32` run; a
+//! prompt that has a near tie can take another token with TF32 (`chime_candle::tf32` says how often
+//! in a wider sample).
 
 mod ahead;
 mod kv;

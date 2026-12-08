@@ -24,9 +24,24 @@
 //! `tf32_against_f32_on_the_real_pack(s)` tests of the engines for the real packs): a product of a
 //! 4-bit matrix with `f32` activations is 2e-7 of the largest value away from the exact one at the
 //! precision of `f32` and about 4e-4 away with TF32, and 0.9996 times the exact one on average
-//! (slope); the prefill logits of the rewrite model move by 4.6e-4 to 2.8e-3 of their rms, the
-//! hidden states of the tagger by 2.6e-4, and no greedy token of the dumped rewrite prompts and no
-//! decision of the tagger (629 drafts) changes.
+//! (slope); the prefill logits of the rewrite model move by 4.6e-4 to 2.8e-3 of their rms on the
+//! 10 dumped prompts and the hidden states of the tagger by 2.6e-4 on the dumped drafts.
+//!
+//! **It does change what a model decides where the decision is within a rounding of a tie**, and
+//! how often depends on the sample. On the samples of the tests of the engines nothing moved: no
+//! greedy token of the 10 dumped rewrite prompts (the closest step of their `f32` decodes has a
+//! margin of 0.11 between the two largest logits) and no decision of the tagger on the 629 drafts
+//! of its gates (12 dumped, 17 of `ab_tagger`, 600 synthetic). The independent review of this
+//! change (2026-12-09; scratch tests that are not in the tree) took wider samples and found
+//! moves. Rewrite: 66 varied prompts of about 100 to 1,833 tokens, with and without the `LoRA`,
+//! 132 greedy decodes of up to 96 tokens: **2 of the 132 decodes change a token** under TF32, at
+//! step 20 (where the two largest logits of the `f32` run are 0.016 apart) and at step 8 (0.0013
+//! apart), and the `f32` decodes have 27 steps with a margin below 0.1; the prefill logits move by
+//! 1.2e-3 of their rms at the median and 6.5e-3 at the worst. Tagger: 3,029 drafts without a
+//! different decision, and 1 of 220 long ones (4 to 32 synthetic drafts joined, up to 400
+//! characters) with one: a comma that the `f32` run keeps and the TF32 run drops. "TF32 changes no
+//! decision" is true of the samples of the tests only: about 1.5 % of the decodes of the review's
+//! rewrite sample moved a token, each at a margin below 0.02 of the `f32` run.
 //!
 //! # The policy
 //!
@@ -41,24 +56,44 @@
 //!    generation 17 or later on macOS 26.2 or later, and `CANDLE_METAL_DISABLE_NAX` does not switch
 //!    them off), **and**
 //! 3. the environment variable `CANDLE_METAL_ALLOW_TF32` is **not set**. An explicit value (`0` or
-//!    `1`; the fork reads `true`, `t`, `yes`, `y`, `1` as on and every other value as off) wins
-//!    over the default in both directions, and the policy leaves the fork to it.
+//!    `1`) wins over the default in both directions, and the policy leaves the fork to it. The fork
+//!    reads `true`, `t`, `yes`, `y` and `1`, in lower case, as on and every other value as off:
+//!    `TRUE`, `True`, `on` and an empty value are off, and since the policy counts any set value as
+//!    explicit, a user who writes `TRUE` to turn TF32 on gets it off, silently.
+//!
+//! The request is made **when a load starts**, before the engine prewarms its pipelines, reads its
+//! weights or runs a warm-up pass, so that the first product of the engine, and a warm-up pass
+//! that comes before it, already compute at TF32 (`tests/tf32_policy.rs` and the tests of the
+//! two engines pin the order). A load that fails afterwards has asked all the same, and the
+//! request is not withdrawn: the switch is a property of the process, other threads may have
+//! encoded `f32` products at TF32 meanwhile, and in the product only these two engines run `f32`
+//! products on the accelerators, so a failed load changes nothing that a later load would not
+//! have changed anyway. (Withdrawing it would need a count of the requests that are alive in the
+//! process, and would make "never withdrawn" false for no effect in the product.)
 //!
 //! The answer is a [`Decision`], and [`requested_here`] counts the requests of the calling thread
 //! (per thread, like `ops::fused_calls`, so that a test of the policy is not moved by a test that
 //! runs next to it).
 //!
-//! # A process that hosts all the engines
+//! # A process that hosts several engines
 //!
-//! The switch is a property of the process, and the request is never withdrawn. In the app, which
-//! loads the Pinyin reranker, the voice engine with its tagger and the rewrite model into one
-//! process, the first load of an f32 engine turns it on for all of them, and that changes nothing
-//! for the others: the Pinyin reranker and the voice engine compute in `f16` on a GPU
-//! ([`Engine::gpu_activations`]), whose products take the accelerators with or without it, so
-//! their pipelines, their numbers and their outputs are those of a process in which the switch
-//! was never touched. (The tests of the engines pin that table: each engine crate asserts the
-//! dtype it computes in against [`Engine::gpu_activations`], and `tests/tf32_policy.rs` asserts
-//! that no other call of [`allow_for`] exists than the two of the f32 engines.) A product of
+//! The switch is a property of the process, and the request is never withdrawn. The macOS app
+//! runs three processes and none of them hosts all four engines: the Pinyin reranker is in the
+//! IME daemon, the voice engine with its edit tagger in `Chime --voice-worker`, the rewrite model
+//! in `Chime --rewrite-worker` (`macos/Sources/ChimeIME/main.swift`; `chime_voice_inprocess_*` is
+//! the entry of the iOS app, which links no candle engine). The voice worker is the one process
+//! of the product that mixes the dtypes: its tower and decoder compute in `f16`, its tagger in
+//! `f32`. The load of the tagger turns the switch on for the worker, and that changes nothing for
+//! the `f16` engines of the same process, and nothing for the Pinyin reranker or for the rewrite
+//! model, which never share a process with another engine of the app. The `f16` engines compute
+//! on the accelerators ([`Engine::gpu_activations`]) with or without the switch, so their
+//! pipelines, their numbers and their outputs are those of a process in which the switch was
+//! never touched. Other hosts, the CLI built with the candle feature and the test binaries,
+//! do load several engines into one process, and then the first load of an f32 engine turns TF32
+//! on for the f32 products of all of them. (The tests of the engines pin that table: each engine
+//! crate asserts the dtype it computes in against [`Engine::gpu_activations`], and
+//! `tests/tf32_policy.rs` asserts that no other call of [`allow_for`] exists than the two of the
+//! f32 engines.) A product of
 //! `f32` activations that a future engine would run on a GPU with the accelerators would run at
 //! TF32 precision as soon as one of the f32 engines is loaded: [`F32_ENGINES`] is where that
 //! decision is made. The one latent case of the product today is the Tier-2 judge of the Pinyin
@@ -216,9 +251,11 @@ fn record_request(engine: Engine) {
 /// of `dtype`, when the policy of the module says so (see the module documentation). Called by
 /// the f32 engines when they load, nowhere else; cheap and idempotent (an atomic store).
 ///
-/// The request is process-wide and is never withdrawn. Products that other threads are encoding
-/// at that moment may take either precision (the fork's contract), which cannot matter for the
-/// engine that asks: it has not run a product yet.
+/// The request is process-wide and is never withdrawn, **also when the load that made it fails**
+/// (the engines call this first, before anything of the load can fail: see the module
+/// documentation). Products that other threads are encoding at that moment may take either
+/// precision (the fork's contract), which cannot matter for the engine that asks: it has not run a
+/// product yet.
 #[allow(clippy::must_use_candidate)] // the request is the point, the decision is for the tests
 pub fn allow_for(engine: Engine, device: &Device, dtype: DType) -> Decision {
     let decision = decide(
