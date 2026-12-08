@@ -52,7 +52,11 @@ usage() {
 # it disagrees with the manifests (the `[patch.crates-io]` lines gone from the root manifest are such a case).
 candle_nn_source() {
   local meta src dir err
-  err=$(mktemp "${TMPDIR:-/tmp}/fork-config.XXXXXX") || err=/dev/null
+  err=$(mktemp "${TMPDIR:-/tmp}/fork-config.XXXXXX") || {
+    echo none
+    echo "mktemp failed in ${TMPDIR:-/tmp}"
+    return
+  }
   if ! meta=$(cd "$ROOT" && cargo metadata --format-version 1 --offline --locked 2>"$err"); then
     # a stale lock is stale online too: no reason to go to the network for it
     if ! grep -q -e '--locked was passed' "$err"; then
