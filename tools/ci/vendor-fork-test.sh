@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests of the destination guard of tools/ci/vendor-fork.sh (and that it still copies): no real fork and no
-# network are needed. A scratch repository gets a copy of the script (so that its root is the scratch one), a
+# Tests of tools/ci/vendor-fork.sh, its destination guard above all (and that it still copies, from the commit
+# and not from the working tree, and only reads the fork): no real fork and no network are needed. A scratch repository gets a copy of the script (so that its root is the scratch one), a
 # stand-in fork of three tiny crates in a scratch git repository, and a stand-in for `rm` that only records
 # what it was asked to remove, so that a refusal that failed to refuse would not delete anything either
 # (the cases include `/` and the home directory).
@@ -110,6 +110,55 @@ if "$REPO/tools/ci/vendor-fork.sh" "$FORK" third-party/anything >/dev/null 2>&1;
   ok "a fresh destination of another name"
 else
   bad "a fresh destination was refused"
+fi
+
+# --- what the copy is made of: the commit, not the working tree of the fork
+echo "scratch build output" >"$FORK/candle-core/untracked.txt"
+if "$REPO/tools/ci/vendor-fork.sh" "$FORK" third-party/untracked >/dev/null 2>&1 && [ ! -e "$REPO/third-party/untracked/candle-core/untracked.txt" ]; then
+  ok "an untracked file of the fork is not copied"
+else
+  bad "an untracked file of the fork was copied (or the copy failed)"
+fi
+rm "$FORK/candle-core/untracked.txt"
+echo "// local edit" >>"$FORK/candle-core/src/lib.rs"
+status=0
+out=$("$REPO/tools/ci/vendor-fork.sh" "$FORK" third-party/dirty 2>&1) || status=$?
+if [ "$status" = 1 ] && [ ! -e "$REPO/third-party/dirty" ] && case "$out" in *"local changes"*) true ;; *) false ;; esac; then
+  ok "a fork with local changes is refused before anything is written"
+else
+  bad "a fork with local changes: status $status, $out"
+fi
+git -C "$FORK" checkout -q -- candle-core/src/lib.rs
+
+# --- the fork is only read: not even the refresh of its index that `git status` writes (the stat data of a
+# file that was touched). The control shows that this test can tell: a plain `git status` does write it.
+index_sum() { shasum -a 256 "$(git -C "$FORK" rev-parse --absolute-git-dir)/index" | cut -d' ' -f1; }
+touch -t 202001010000 "$FORK/candle-core/src/lib.rs"
+before=$(index_sum)
+GIT_OPTIONAL_LOCKS=1 git -C "$FORK" status --porcelain >/dev/null
+if [ "$(index_sum)" != "$before" ]; then
+  ok "control: a plain git status refreshes the index of the fork"
+else
+  bad "control: git status did not write the index (the next case proves nothing)"
+fi
+touch -t 202001020000 "$FORK/candle-core/src/lib.rs"
+before=$(index_sum)
+"$REPO/tools/ci/vendor-fork.sh" "$FORK" third-party/readonly >/dev/null 2>&1 || bad "the copy failed"
+if [ "$(index_sum)" = "$before" ]; then ok "the index of the fork is not written"; else bad "the script wrote the index of the fork"; fi
+
+# --- the files that name Apple Inc. are listed in PROVENANCE.md: none in the stand-in so far, then one
+if grep -q '^\* (none)$' "$REPO/vendor/candle/PROVENANCE.md"; then ok "PROVENANCE.md says that no file names Apple Inc."; else bad "PROVENANCE.md: no '(none)' line"; fi
+mkdir -p "$FORK/candle-metal-kernels/src/metal_src"
+printf '// ported from MLX, Copyright 2024 Apple Inc.\n' >"$FORK/candle-metal-kernels/src/metal_src/ported.metal"
+git -C "$FORK" add -A
+git -C "$FORK" -c user.name=test -c user.email=test@test commit -q -m "a ported kernel"
+"$REPO/tools/ci/vendor-fork.sh" "$FORK" third-party/apple >/dev/null 2>&1 || bad "the copy with an Apple file failed"
+# shellcheck disable=SC2016  # the backticks are markdown
+if grep -qF '* `candle-metal-kernels/src/metal_src/ported.metal`' "$REPO/third-party/apple/PROVENANCE.md" &&
+  ! grep -q '(none)' "$REPO/third-party/apple/PROVENANCE.md"; then
+  ok "PROVENANCE.md lists the files that name Apple Inc."
+else
+  bad "PROVENANCE.md does not list the ported kernel"
 fi
 
 [ "$fail" = 0 ] && echo "vendor-fork-test: all cases passed"

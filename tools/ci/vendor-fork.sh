@@ -25,6 +25,11 @@
 # The copy is reproducible: the same checkout gives the same bytes. It refuses a checkout with local changes
 # (the commit named in PROVENANCE.md must be the tree that is copied).
 #
+# The fork is only READ: every git call takes no optional lock (`GIT_OPTIONAL_LOCKS=0`: not even the refresh of
+# the index that `git status` does), files come out of the objects of HEAD (`git show`), never out of the
+# working tree, and cargo is never run there. Needs bash, git and python3 >= 3.11 (`tomllib`; the python3 of the
+# Command Line Tools is 3.9: use a newer one, for instance Homebrew's).
+#
 # The destination is replaced wholesale (`rm -rf`), so it is checked before anything is touched, and the
 # script stops with status 2 and a message that names the rule when the destination
 #   * is not strictly below the root of this repository (after `..` and symbolic links are resolved), or
@@ -35,6 +40,7 @@
 #     copy of the fork, never another directory of the repository such as crates/candle).
 # `tools/ci/vendor-fork-test.sh` tests the refusals (a scratch repository, a stand-in for `rm`).
 set -euo pipefail
+export GIT_OPTIONAL_LOCKS=0
 
 CRATES=(candle-core candle-nn candle-metal-kernels)
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -47,6 +53,10 @@ usage() {
 [ $# -ge 1 ] && [ "$1" != -h ] && [ "$1" != --help ] || usage
 FORK=$(cd "$1" 2>/dev/null && pwd) || {
   echo "vendor-fork: $1 is not a directory" >&2
+  exit 2
+}
+python3 -c 'import sys, tomllib' 2>/dev/null || {
+  echo "vendor-fork: needs python3 >= 3.11 (tomllib); $(command -v python3 || echo 'no python3') is $(python3 --version 2>&1)" >&2
   exit 2
 }
 DEFAULT_DEST=vendor/candle
@@ -200,24 +210,49 @@ with open(f"{dest}/Cargo.toml", "w", encoding="utf-8") as f:
     f.write("\n".join(out) + "\n")
 PY
 
+# The files that name Apple Inc.: what was ported from MLX (MIT) and keeps its notice in the header (NOTICE
+# at the root of the repository carries the permission text; this list says which files it is about).
+# shellcheck disable=SC2016  # the backticks are markdown, not command substitution
+APPLE_FILES=$(cd "$DEST" && { grep -rIl 'Apple Inc' . || true; } | sed 's|^\./||' | LC_ALL=C sort | sed 's/.*/* `&`/')
+[ -n "$APPLE_FILES" ] || APPLE_FILES='* (none)'
+
 cat >"$DEST/PROVENANCE.md" <<EOF
 # The candle fork, vendored
 
 **Third-party code.** This directory is a copy of three crates of a fork of
-[huggingface/candle](https://github.com/huggingface/candle) (MIT OR Apache-2.0: \`LICENSE-MIT\`,
-\`LICENSE-APACHE\`; the Metal kernels that were ported from MLX keep the MIT notice of Apple Inc. in the
-headers of their files). It is generated, not edited: change the fork and copy again.
+[huggingface/candle](https://github.com/huggingface/candle). It is generated, not edited: change the
+fork and copy again (\`tools/ci/vendor-fork.sh\`).
 
 | | |
 |---|---|
 | fork commit | \`$COMMIT\` |
 | subject | $SUBJECT |
 | crates | \`candle-core\`, \`candle-nn\`, \`candle-metal-kernels\` (the three that \`crates/candle\` consumes) |
-| left out | tests and test data, undeclared examples, the other crates of the fork |
+| left out | tests and test data, benchmarks and examples that no manifest declares, the other crates of the fork (\`candle-kernels\` for CUDA, \`candle-transformers\`, ...) |
+
+## Licences
+
+candle is \`MIT OR Apache-2.0\` (the \`license\` of every manifest here): the texts are \`LICENSE-MIT\` and
+\`LICENSE-APACHE\`, the two files of the fork (\`candle-core/LICENSE\` is the Apache text of that crate).
+What was ported from MLX (MIT, Copyright Apple Inc.) keeps Apple's notice in the header of its file. The
+\`NOTICE\` file at the root of the repository carries candle's notice and the MIT permission notice of the
+MLX-derived files in full, and it is the file that ships in the application bundle
+(\`Contents/Resources/NOTICE\`). The files of this copy that name Apple Inc. are
+
+$APPLE_FILES
+
+A fork snapshot with other files in this list needs the same change in \`NOTICE\`.
+
+## How Chime consumes it
 
 The root \`Cargo.toml\` consumes it through \`[patch.crates-io]\` with relative paths and excludes the
-directory from the Chime workspace (the crates inherit their manifests from the workspace of
-\`Cargo.toml\` here).
+directory from the Chime workspace (the three crates inherit their manifests from the \`Cargo.toml\` of
+this directory, which is a workspace of its own). \`candle-kernels\` and the other dependencies of the
+CUDA features are declared there because the manifests inherit them; they are optional, their paths do
+not exist in this copy, no feature of Chime turns them on, and a feature that does would not build from
+here. A checkout that works on the fork itself points at its clone instead (\`tools/ci/fork-config.sh\`
+writes an untracked \`.cargo/config.local.toml\` whose \`[patch.crates-io]\` takes precedence over the
+tracked one).
 
 ## Updating
 
@@ -228,6 +263,8 @@ git add vendor/candle && git commit
 
 The script refuses a checkout with local changes and prints what it copied; the same commit always gives
 the same bytes. The tests of the fork stay in the fork (\`cargo test\` there, with the candle workspace).
+A snapshot with other kernels also needs the warm-up manifests of \`crates/candle/warmup/\` recorded
+again (\`crates/candle/warmup/README.md\`).
 EOF
 n=$(find "$DEST" -type f | wc -l | tr -d ' ')
 size=$(du -sk "$DEST" | cut -f1)
