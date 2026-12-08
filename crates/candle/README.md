@@ -196,8 +196,8 @@ The two engines that compute in `f32` on a GPU, the rewrite model and the edit t
 products of four or more rows on the neural accelerators of the M5 at the precision of TF32 (both
 operands cut off at 10 bits of mantissa, `f32` accumulation: the results are 0.9993 times the exact
 ones on average and 7.5e-4 of their size away; against an exact product of the same 4-bit matrix the
-error is about 2e-7 of the largest value at the precision of `f32` and about 4e-4 with TF32,
-`tests/tf32_policy.rs`). It is a decision of the maintainer (2026-12-08) taken on the calibration
+error is about 2e-7 of the largest value at the precision of `f32` and about 4e-4 with TF32, at a
+slope of 0.9996 on the exact result, `tests/tf32_policy.rs`). It is a decision of the maintainer (2026-12-08) taken on the calibration
 sessions of the benchmark (`docs/candle-backend.md` 6.5: the rewrite model's first token and the
 tagger's call are the two places where the `f32` engines were slower than the shipped MLX engine, and
 every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it is this:

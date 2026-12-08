@@ -18,6 +18,10 @@
 //! the `LoRA` variant (the one the app ships) and, for the plain base, the more accurate of the
 //! two, so it follows the greedy path of the `bf16` engine wherever that engine is not within its
 //! own rounding noise of a tie (see `tests.rs` for the measured agreement).
+//!
+//! On a GPU with the neural accelerators the products of the prefill run at the precision of TF32
+//! (the model asks for it when it loads, the policy is `chime_candle::tf32`; `lm.rs` has the
+//! numbers): the greedy tokens of the gates are those of the `f32` run.
 
 mod ahead;
 mod kv;

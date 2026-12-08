@@ -269,7 +269,8 @@ pub fn relative_error(got: &[f32], want: &[f64]) -> f64 {
 }
 
 /// The slope of `got` on `want` (`sum(got * want) / sum(want * want)`): 1 is no bias, and the
-/// products of TF32 are 0.9993 times the exact ones on average.
+/// products of TF32 are 0.9996 times the exact ones on average (0.9993 in the fork's own
+/// figures).
 pub fn slope(got: &[f32], want: &[f64]) -> f64 {
     let dot: f64 = got.iter().zip(want).map(|(g, w)| f64::from(*g) * w).sum();
     dot / want.iter().map(|w| w * w).sum::<f64>()
