@@ -442,3 +442,141 @@ projections are read into the rows of one tensor each (the fusion `Linear::conca
 (none page- or 16-byte-aligned; in three packs not even 4-byte-aligned, which the packed u32 weights need), a file truncated under a mapping is a SIGBUS where `pread` gives an `Err`, and the first GPU touch of a mapped buffer was slower (87 against 38 ms for the 508 MB of the 0.6B pack, indicative). **Validation of hostile files stays**: the header is checked completely and with checked arithmetic against the file length before anything is
 allocated (819,977 mutations and 401 crafted files compared with the `safetensors` crate in the review: zero panics), every shard of a sharded model has its header names checked, the fusion planner walks the layer indices the *file* has (a `num_hidden_layers` of 5e7, 1e9 or `usize::MAX` is the error of the first missing layer in 10 to 600 MB and 0.01 to 0.5 s in all five engines), and the tests of that contract run the load in a child process that `chime_candle::hostile` kills past a memory cap or time limit.
 One residual hazard of that contract (review of the last commit, low): the voice engine prebuilds its KV arena on a thread from the *unvalidated* configuration before the weights are checked; the footprint grows about 4 MiB per counted layer (250 layers: 1.7 GB, 500: 2.8 GB; capped at 16 GiB) until the first error (9.1). Engine load times and their phases: 4.4 and `CHIME_CANDLE_LOAD_PROFILE=1`.
+
+## 4. Cold start and warm-up
+
+Metal compiles a kernel twice: source to AIR (a library, seconds) and AIR to GPU code (a pipeline, 5 to 150 ms). 94 % of the original cold start of the candle engines was the first step (the Metal compiler front end: `reduce.metal` 3.1 to 3.6 s,
+`mlx_gemm` 2.8 to 3.2 s, `sdpa` 1.7 to 2.0 s). Three layers remove it, a fourth is off by default (all details and numbers: `crates/candle/warmup/README.md`):
+
+1. **Precompiled libraries (AOT)**, build time, 2.3: the build embeds the libraries (one 0.2 MB library per quantized format, because bits and dtypes are template parameters, not function constants), so a process creates them from data in about a millisecond instead of compiling for 3 to 6 s. A format missing from
+   `CANDLE_METAL_AOT_AFFINE` compiles at run time (about 0.2 s the first time: 187 to 273 ms with 2 or 3 libraries from source against 20 to 25 ms precompiled). Not precompiled by design: group sizes 32 and 128, 2 and 5 bit, any other dtype combination, the optional Tier-2 reranker pack (its file is not in the port workspace: add its formats to
+   `tests/aot_coverage.rs` and to the list when it is available), and the `*_nax` sources in a build with an Xcode before 26.
+2. **Prewarm** (`device::prewarm`, called by every engine's loader with its manifest): creates the pipelines of the manifest on background threads while the weights load. A manifest that does not match the kernels is harmless (an unlisted pipeline is created at first use, a listed one that no longer exists is skipped) but worthless;
+   `cargo test -p chime-candle --test warmup` fails when a manifest names a kernel that is gone. `CHIME_CANDLE_PREWARM=0` turns it off.
+3. **A file of GPU code** (`device::enable_pipeline_cache`, from `CandleBackend::configure`): an `MTLBinaryArchive` per GPU architecture, OS build and kernel set, `pipelines-<architecture>-<os build>-<kernels>.metalar`, in `~/Library/Caches/candle-metal` for the installed app (the repository's `.cargo/config.toml`
+   sets `CHIME_CANDLE_PIPELINE_CACHE_DIR=target/candle-metal` for the processes cargo starts, so that tests do not fill the user's caches). The second launch of a build, and the first launch of a new build, find their pipelines there (1 to 5 ms against 5 to 50 ms). Rules (fork `pipeline_cache.rs`): it deletes only what it made, by the
+   exact form of the name and kind (archives beyond the 4 most recently used; its own `.writing-<pid>-<n>` directories and old `.tmp<pid>-<n>` files, when 10 minutes old; never `pipelines-ci.tmp-cache`, `*.tmpl` or another program's `<uuid>.metallib`), so the directory may be shared; a directory that cannot be used (read-only, sandboxed, not a
+   directory) is no error and prints nothing (`CANDLE_METAL_LOG_COMPILE=1` says why); a write that fails is not retried on a timer (it once spun a core and printed 14,500 lines a second) and is retried after the next addition, `flush`, `close` or exit; one process-wide lock serializes every archive operation because Metal crashes the process when two archives are written at once (4 or more writers);
+   the file is read on a thread of its own (about 2 ms per MB, 40 ms for the 23 MB all the engines of a build fill it with) and pipelines created meanwhile wait for it. **Not used under the Metal validation layers** (the debug device crashes loading a file written without them). `CANDLE_METAL_PIPELINE_CACHE=off` turns it off, a path chooses the directory.
+4. **Forward passes on silence at load** (`CHIME_CANDLE_WARMUP=1`): off by default. With layers 1 to 3 they buy nothing the first dictation can measure while the system's shader cache is warm, and they lengthen the load (0.6B: load + first clip 197 ms without, 271 ms with; Pro 370 against 596 ms; indicative, load 130 to 150). With a **cold** system cache (first launch after an OS update or after the kernel set changed) the
+   pipelines that the prewarm threads have not finished are compiled by the first request: first clip 229 ms (131 to 428) against 71 ms with the passes, rewrite first token about 300 against 51 ms (independent review of the load work, 5 rounds, load 89 to 109, indicative), while load + warm-up + first clip together are still shorter without them (1,148 against 1,313 ms): the first dictation after such an event pays about 0.15 to 0.5 s more. Decision f, 9.4.
+
+### 4.1 The manifests
+
+`crates/candle/warmup/*.txt`, one per engine, in the format of `candle_metal_kernels::pipeline_spec` (source, function, function constants, definitions; tab separated). Three parts, told apart by comment lines the fork's tools read as comments: lines before any marker (both kinds of GPU), `# [nax]` (only GPUs with the
+accelerators), `# [legacy]` (only the other GPUs). `prewarm` warms the common part and the part for the GPU it runs on (`nax_supported`, so `CANDLE_METAL_DISABLE_NAX=1` and a failed NAX build select the other part), and a manifest recorded on an M5 serves every Mac (`PrewarmSummary.nax` says which part ran; `tests/warmup_parts.rs` runs both kinds of GPU on an M5).
+
+| manifest | engine | common | `[nax]` | `[legacy]` |
+|---|---|---:|---:|---:|
+| `pinyin_lm.txt` | Pinyin reranker (beam steps through the fused ragged attention, prefix cache, candidate scoring, LoRA, heads) | 79 | 21 | 18 |
+| `edit_tagger.txt` | edit tagger, f32 backbone | 64 | 7 | 5 |
+| `audio_tower.txt` | audio tower | 37 | 38 | 20 |
+| `asr_decoder.txt` | ASR text decoder (0.6B, Pro, Pro+LoRA; what the engine creates beside the tower's) | 45 | 44 | 41 |
+| `rewrite_lm.txt` | rewrite decoder | 44 | 0 | 0 |
+
+Counts as in `warmup/README.md` (a test, `warmup.rs::the_readme_quotes_the_counts_of_the_manifests`, fails when they drift). The rewrite model computes in f32, which reaches the accelerators only with TF32 (off), hence one part. The tagger has small `[nax]` / `[legacy]` parts only because the residual add is fused
+into the product kernel on NAX GPUs alone (3.5).
+
+### 4.2 Re-recording the manifests (recipe)
+
+Needed after any change of the kernel set, of an engine's hot path, of a pack's formats, or of the fork snapshot (the manifests were recorded against `7733495a`). Recording needs an M5-class Mac with macOS 26.2 or later (both kinds of GPU are recorded on it), the model packs and goldens of the port workspace, and a quiet-ish machine (nothing is timed).
+The scripts live outside the repository (`$CHIME_PORT/scratch/int4/{record_manifests,build_manifests,check_complete}.sh` and `select_part.py`; the same recipe is in `warmup/README.md`, "Recording"); this is what they do:
+
+```sh
+# 0. build frozen binaries of the tree: release `chime` (candle), the test binaries of chime-neural / chime-voice / chime-rewrite
+#    (`cargo test --no-run`, candle features), `kit_bench`; export CHIME_MODELS, CHIME_GOLDEN_DIR, CHIME_VOICE_GOLDEN_DIR, CHIME_AUDIO_DIR, CHIME_REQUIRE_FIXTURES=1
+# 1. record every workload TWICE: `on` (as is) and `off` (CANDLE_METAL_DISABLE_NAX=1, what every other Mac does), the warm-up itself off
+export CHIME_CANDLE_PREWARM=0 CHIME_TEST_DEVICES=gpu          # [ off: export CANDLE_METAL_DISABLE_NAX=1 ]
+rec() { f=$1; shift; env CANDLE_METAL_RECORD_PIPELINES=rec-$MODE/$f.txt "$@"; }   # one line per pipeline a process creates
+#   pinyin_*  : `chime bench <suite> --route-a --beam-width 8 [--incremental] --backend candle --dict core.imedict --neural models/base/neural`
+#               over dev, holdout, contextual, long-context (60 to 700 chars) queries whole and incremental; the neural test binary's real-golden,
+#               heads (SmartPunct, EAGLE ghost) tests; `kit_bench cold`
+#   tagger_*  : voice test binary: `candle::tests::tagger::{tagger_latency_per_tag_call (CHIME_TIMING_ARMS=metal-f32), edit_tagger_decisions_equal_the_real_engine_dump,
+#               edit_tagger_decisions_equal_the_17_ab_tagger_decisions}`   (the f32 arm only: the bf16/f16 arms are comparisons, not product paths)
+#   audio_*   : `candle::audio_tower::tests::{bench_audio_tower_on_the_15s_clip, real_clips_match_the_real_engine_from_the_samples}`
+#   rewrite_* : rewrite test binary: `candle::tests::latency::{candle_nolora, candle_lora}`, `candle::tests::golden::r2_the_three_greedy_rewrites_with_lora_equal_mlx`
+#   asr_*     : the gates that run PCM -> mel -> tower -> decoder on the 0.6B, Pro and Pro+LoRA packs (v2_1, v2_2, v2_3, v2_5, the edge-input test) one per process
+#   (the worker replay of the three packs, `oracle/voice/worker_driver.py product`, adds what no single test has; split its pipelines by activation type into asr_* and tagger_*)
+# 2. merge the recordings of both modes into a manifest with its three parts (the generator also ENUMERATES the alignment variants of Gemm, steel_attention and the
+#    NAX tile kernels, because a recording never has them all):
+tools/candle_warmup_manifest.py --on rec-on/pinyin_*.txt --off rec-off/pinyin_*.txt > crates/candle/warmup/pinyin_lm.txt     # likewise tagger_*, audio_*, rewrite_*
+tools/candle_warmup_manifest.py --on rec-on/asr_*.txt --off rec-off/asr_*.txt --skip-on rec-on/audio_*.txt --skip-off rec-off/audio_*.txt > crates/candle/warmup/asr_decoder.txt
+tools/candle_warmup_manifest.py --self-test
+# 3. completeness: run HELD-OUT workloads (other query ranges, other clip lengths 1 to 30 s, the CER gates, the 17 tagger decisions, other rewrite tests) with the warm-up ON and
+#    CANDLE_METAL_RECORD_PIPELINES; every pipeline of the run must be in the part of the manifest that this kind of GPU warms up:
+comm -13 <(select_part manifest... on|off | sort -u) <(grep -v '^#' run.txt | sort -u)      # must print nothing
+cargo test -p chime-candle --test warmup --test warmup_parts       # every listed pipeline can be created, both kinds of GPU
+```
+
+Result on the final tree (`9ab8643` binaries, held-out ranges listed in `warmup/README.md`): complete in **46 of 46 runs with the accelerators on and 46 of 46 off** (76 of 76 each in the final review at `be47a42`); the replay of the three packs creates 231 distinct pipelines (208 without the accelerators), none outside the manifests; zero libraries compiled from source in any engine in both modes
+(`CANDLE_METAL_LOG_COMPILE=1`, `MTL_SHADER_CACHE_SIZE=0`). The first NAX product takes 35.0 to 36.2 ms (against 15.6 to 16.7 ms for the non-NAX control). What a manifest lacks is created at first use (a few ms from the file or the system cache, tens when neither has it): never an error. After a change of an engine's kernels **re-run the held-out check** (the 17 tagger decisions and the worker replay once found pipelines that the tagger's recording lacked).
+
+### 4.3 Cold-start numbers
+
+Fresh process, cold system shader cache (`MTL_SHADER_CACHE_SIZE=0`), M5 Max, taken under the bench lock in sessions at load 18 to 126 (review of the AOT work; **indicative**, the ratios are the point): first forward passes of the Pinyin model 6.6 s without AOT, 0.37 to 0.45 s with the libraries, 0.11 s adding the prewarm, 0.023 s adding the GPU-code file;
+for a whole engine load before the load work 9.7 to 12.5 s, 0.50 to 0.74 s, 0.19 to 0.28 s, 0.14 to 0.19 s, 25 to 51 ms with everything. In the warm-system-cache state (the usual second start) the load of an engine takes: voice 0.6B 68 ms, Pro 70 ms, rewrite 139 ms (150 ms with the LoRA), tagger 68 ms, Pinyin reranker 100 ms
+(9 interleaved fresh processes, lock acquired at load 5, AC, quiet gate not passed: indicative); the loader that copied every tensor twice took 262 / 591 / 560 / 136 / 161 ms. The optional tokenizer-thread commit (decision b) would make the voice, rewrite and tagger loads 3 to 56 ms shorter. How these compare with the shipped MLX engine is the question of section 6 (final session).
+`CHIME_CANDLE_LOAD_PROFILE=1` prints a table of the phases of a load per thread (`read`, `bounds`, `fuse`, `gpu_start`, ... in `src/profile.rs`). A Mac without the Metal compiler at build time loses all of this except the system cache: libraries compile at first use, 6 to 12 s for a cold start.
+
+## 5. The test board
+
+Every gate below ran on the final tree (`be47a42` unless another commit is named) with the fork pinned at integ6b (or integ6 for the earlier ones, same product code). Numbers are from the integration report (`design/tasks/wsint5c-report.json`), the polish report and the last independent review
+(`design/recovery/wsint5cp-review.json`) of the port workspace. The rule of all of them: **compare with tolerances, never bitwise**, and thresholds come from checked-in files (`golden/*/tolerances.json`), never from test code. A gate that needs fixtures **skips and passes** without them; set
+`CHIME_REQUIRE_FIXTURES=1` when the result matters (a green run on a machine without the packs proves nothing).
+
+### 5.1 Fixtures: what they are and where they live
+
+| variable | value in the port workspace | used by |
+|---|---|---|
+| `CHIME_MODELS` | `$CHIME_PORT/models` (public release packs: `base/neural`, `voice-0.6b`, `voice-pro-1.7b`, `voice-pro-lora`, `edit-tagger`, `rewrite-run-lora`, `rewrite-run-nolora`, `pack-classics`, `pack-tech`, `app/Chime.app` for `core.imedict`) | kit real-model tests, loader equality, `aot_coverage` header check, voice and rewrite gates, benches |
+| `CHIME_GOLDEN_DIR` | `$CHIME_PORT/golden/neural` (+ `alt_mlx_0.32.2/`: the build the Rust MLX actually links, non-NAX; the primary dumps are MLX 0.32.5 which uses NAX kernels on an M5) | kit `ops_unit` / `snlm_rows` goldens, the tagger arm |
+| `CHIME_SEAM_GOLDEN`, `CHIME_REAL_GOLDEN_DIR`, `CHIME_REAL_MODEL_DIR`, `CHIME_REAL_LORA_CLASSICS`, `CHIME_REAL_LORA_TECH`, `CHIME_PRODUCT_GOLDEN_DIR` | `golden/tiny/tiny-rand-v1`, `golden/neural` (or its `alt_` twin), `models/base/neural`, the two `.imepack/lora.safetensors`, `golden/product` (the real engine's Top-5 per query of the 4 suites) | the neural board and `chime-parity` (`bin/candle-gates` sets them all) |
+| `CHIME_VOICE_GOLDEN_DIR`, `CHIME_AUDIO_DIR` | `golden/voice` (the real engine's dumps `real_engine/*.{json,safetensors}`, `ARCHITECTURE.md`, `tolerances.json`), `audio/` (14 clips, `transcripts.txt`) | voice, tagger and rewrite gates |
+| `CHIME_REQUIRE_FIXTURES=1`, `CHIME_REQUIRE_AOT=1`, `CHIME_TEST_DEVICES=cpu\|gpu` | | strictness and device selection |
+
+The goldens come from the **Python MLX oracles** (`$CHIME_PORT/oracle/{neural,voice}`, `venv` with `mlx==0.32.5`) and were cross-validated against the real Rust MLX engine (`oracle/rust-dump`), by a different author than the candle port (N-version rule). Reference for the gates is the `alt_mlx_0.32.2` twin
+(what the product links); `golden/product` is the real engine's own output. Losing `golden/`, `oracle/` and the models means losing these gates: see 9.4 (housekeeping).
+
+### 5.2 The gates
+
+| gate | command (from the repository root, fork configured) | expected result on the final tree |
+|---|---|---|
+| **kit** | `cargo test -p chime-candle` in five modes: default, `CANDLE_METAL_DISABLE_NAX=1`, `CANDLE_METAL_NAX_FAIL_BUILD=1`, `CANDLE_METAL_POISON=nan`, and `CHIME_TEST_DEVICES=cpu` | 255 passed, 0 failed, 3 ignored in on, off and poison (review of `be47a42`); the CPU mode green. With the fixtures it includes the real-model goldens (`tests/model_goldens.rs`), loader equality on real packs, `aot_coverage`. `CANDLE_METAL_POISON=nan` makes a read of unwritten memory loud |
+| **neural board** | `candle-gates --worktree . --suite dev_suite:300` (port workspace `bin/candle-gates`; also under `CANDLE_METAL_POISON=nan`, and in the off / fail modes) | **45 of 45 rows green** (41 at `af1d906`; the polish round added four loader-wiring tests): every `candle::` test of `chime-neural`, each in **its own process** (a shared body `abort()`s on an engine error), plus the parity row. Rows: N.2 generic Reranker / LoRA / Route-A on candle; N.1 tiny fixtures vs the Python oracle (2e-4), the seam laws L1 to L5, the real goldens on `golden/neural` AND `alt_mlx_0.32.2`; E.3 the synthetic Tier-2 judge; heads (SmartPunct, EAGLE ghost), loader, prefix planner, engine contracts (arena growth, `BeamKv::clone` of a 20-token KV far below 10 us, no `dyn` in the engine sources); N.3 parity on 299 queries: 299/299 top-1 identical |
+| **real goldens** (145 checks, 7 groups) | the board's `candle_reproduces_the_shared_real_goldens` rows; `CHIME_CANDLE_DEVICE=gpu\|cpu` | 0 failed; worst observed/allowed 0.391 / 0.409 (primary), 0.478 / 0.414 (alt), GPU; 0.507 / 0.488, 0.490 / 0.488 on the CPU |
+| **product parity N.3** (four suites) | `candle-gates --parity-only --suite contextual_open_suite \| dev_suite \| test_holdout \| v27_stress_1000` (`chime bench --route-a --beam-width 8 --dump-cands`, judged by `chime-parity` against `golden/product`) | see 5.3 |
+| **incremental dumps** | `chime bench dev60.tsv --route-a --beam-width 8 --incremental --backend candle --dump-cands` with `CANDLE_METAL_COMPUTE_PER_BUFFER` = default, 1, 3, 7 and with `CANDLE_METAL_POISON=nan` | the five dumps have one md5 (`b5c01966...` with NAX, `c804952d...` off and fail): batching of command buffers and poison never change a result; and byte-equal to the previous round's tree on the same fork |
+| **voice V2.1 to V2.5, tagger, tower, edge inputs** | `CHIME_REQUIRE_FIXTURES=1 CHIME_VOICE_GOLDEN_DIR=... CHIME_MODELS=... CHIME_AUDIO_DIR=... cargo test -p chime-voice --no-default-features --features candle --lib candle::tests` (`--test-threads=1`; the rest of the crate `--skip candle::tests::`) in on / off / fail / cpu (`CHIME_CPU_CLIPS=all CHIME_CPU_STREAMING=1`) | `candle::tests::` 69 passed, 16 ignored; the rest 103 passed, 11 ignored, 0 failed, in all four modes; plus the ignored stress `invariants::stress_random_drafts_never_change_the_output` (1,560 random-draft decodes; on, off, fail). V2.1 decoder rows within `parity.asr_decoder`; V2.2 greedy ids equal except documented near ties; V2.3 `deliver_speculative == deliver_greedy`, preview verification equals cold greedy; V2.4 CER per clip not above MLX's; V2.5 streaming ticks equal the dump; the edit tagger's decisions equal the real engine's on the 12 dumped drafts and the 17 `ab_tagger` decisions |
+| **worker product replay** | the real worker loop (Pass 1, VAD trim, edit tagger, Pass 2, finalization) over 14 clips x 3 output styles = 42 transcripts per pack, `oracle/voice/worker_driver.py product` (recipe in the kit README, "Shipping a new pack") | 0.6B 42/42 and Pro 42/42 in on / off / fail; Pro+LoRA 42/42 on, **39/42 off and fail** (see 5.3) |
+| **rewrite** | `CHIME_REQUIRE_FIXTURES=1 cargo test -p chime-rewrite --no-default-features --features candle --lib` | 60 passed, 8 ignored: R.1 greedy token ids equal the real engine's dumps (near-tie rule), R.2 the three greedy rewrites with and without LoRA equal MLX's text, an independent f64 reference, sampler bit-exact (shared host code) |
+| **C ABI** | `cargo test -p chime-ffi --no-default-features --features neural-candle,voice-candle,rewrite-candle --test candle_backend` | 4 passed: the engines behind the ABI are candle, `set_cpu_mode` switches every later engine, the cache controls reach the allocator, the 0.6B voice pack loads |
+| **`make BACKEND=candle test`** | no fixtures | 681 passed, 0 failed, 47 ignored |
+| **Swift** | `make BACKEND=candle swift-build swift-test` and `make swift-test` | the candle app builds (no libc++ or `mlx` in `otool -L`, 55 symbols in the static library); 19 Swift tests with **1 known pre-existing failure**, `ReleaseContractTests.testReleaseManifestAndBundleVersionsStayInLockstep` (`ios/project.yml` `MARKETING_VERSION`), identical in the MLX build |
+| **MLX identity** | release `chime bench --route-a --beam-width 8 --dump-cands` per suite against `golden/product` (`cmp_cands.py`); `nm` of `libchime_ffi.a`; `make -n` of every `.PHONY` target against `main`'s Makefile; the AGENTS.md trio in an MLX environment; `ab_voice` (3 packs), `ab_tagger`, `ab_rewrite` (with and without LoRA) against the frozen output of the shipped engine | 3194 of 3194 records byte-identical (`max_abs_score_diff` 0.00000), 55 `chime_*` symbols, `make -n` identical 78/78 and 84/84, 6 of 6 identical, trio green with unchanged test counts (kit 201 at `af1d906`, core 21, decoder 13, ffi 2, golden 41, lexicon 8, mlx 1, neural 43, nn 4, phonetics 10, rewrite 39, voice 63) |
+| **graph and compile guards** | `make graph-guard`; `make linux-check`; a clean `git archive` export with no local config: `cargo tree`, `graph-guard`, `cargo build -p chime-cli`, `cargo build --release -p chime-ffi`, the AGENTS.md trio | 20 of 20 rows; `LINUX CHECK: ok` with 0 warnings; all rc 0 on the export, **and** `cargo check --workspace --all-targets --all-features` stopping at the kit with the pointed message (the Q1 contrast) |
+| **manifest completeness** | 4.2 | 76 of 76 held-out runs complete in both modes |
+| **CPU timing gate** | `cargo run --release -p chime-candle --example cpu_bench -- attn-large` under `with-bench-lock` | PASS (exit 0) at `9ab8643`: the kit's route within 0.97 to 1.01 of the better route at all 11 shapes |
+
+### 5.3 The known near ties (what a non-zero count means and what does not)
+
+A near tie is a decision whose margin is inside the rounding noise of the two backends: either answer is right, and the gates are written to accept it **only** where the reference's own margin says so (a clear win may never flip).
+
+* **Pinyin parity** (`chime bench --route-a --beam-width 8` against the real engine's Top-5; per-candidate score tolerance `max(0.06, 3 x per_token x n_tokens)`, Top-1 identical on every query whose reference margin exceeds twice the tolerance, Acc@1 / Hit@3 / MRR within 0.3 points):
+
+| suite (queries) | Acc@1 reference -> candle | Hit@3 | MRR | top-1 identical | worst score diff / tolerance |
+|---|---|---|---|---|---|
+| contextual_open_suite (60) | 93.33 -> 93.33 | 100.00 | 0.9667 -> 0.9667 | 60/60 | 0.0160 (0.121) |
+| dev_suite (1258) | 91.65 -> 91.73 | 94.67 | 0.9314 -> 0.9318 | 1257/1258 (1 near-tie flip) | 0.2572 (0.857) |
+| test_holdout (1010) | 92.18 -> 92.08 | 94.26 | 0.9318 -> 0.9313 | 1009/1010 (1008/1010 off and fail) | 0.0513 (0.087) |
+| v27_stress_1000 (866) | 95.50 -> 95.61 | 99.19 | 0.9722 -> 0.9727 | 865/866 | 0.0474 (0.055) |
+
+  (NAX on, `af1d906`/`9ab8643` run; off and fail agree except test_holdout; 0 violations in every row; the final tree gives the same numbers.) These are numerics, **not** timings: the board never takes the bench lock. A beam search changes path at a near tie because it accumulates f16 rounding differently; that is also why
+  the residual add is not fused on non-NAX GPUs (3.5).
+* **Voice replay**: Pro+LoRA 39 of 42 on GPUs without the accelerators and with their kernels failing: `zh_tech_01` (three styles) reads "4D简化" where the real engine reads "4D算量化". It is the *composed* code's result too (`CHIME_CANDLE_ONE_ROW=none` gives the same 39), so it is a decode near tie, not a fusion; `CHIME_CANDLE_ONE_ROW=all` makes it 39 with the accelerators as well (3.5). 0.6B with `gate_up` + residual only
+  moves `mixed_codeswitch_02` in off / fail (a set that is not the default).
+* **Stability across forks**: against the previous round's tree on a *different* fork snapshot (integ5) all 59 candidate lists and the top-1 of the 60 dev queries are identical but 295 scores differ by up to 0.022 (the fork's change); on the same fork the dumps are byte-equal.
+
+### 5.4 When to run what
+
+A kernel or fork change: kit (five modes), the board on, off, fail and poison, the four parity suites in the same modes, the manifest completeness check (4.2), then the voice gates and the replay. A change to an engine's loader or decode loop: the engine's own tests plus the wiring tests (they pin what a load leaves behind: `ops::norm_readbacks`, the load profile
+phases, the hostile-count children). A change that touches a shared (MLX-compiled) file: the MLX identity row, always. Never run two heavy lanes at once on a 64 GB machine (the port's machine panicked once when about eight agents compiled and ran model tests together; `bin/heavy` in the port workspace limits that).
