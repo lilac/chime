@@ -7,7 +7,9 @@
 //!   the f32 engines honest (a model that moved to `f16` would no longer need the switch, one that
 //!   moved to `bf16` never reached the accelerators);
 //! * a load asks exactly where the policy says it does (in this thread, so the other tests of the
-//!   binary, which load the model as well, do not move the count);
+//!   binary, which load the model as well, do not move the count), also a load that fails
+//!   afterwards (the request is the first thing the load does and is not withdrawn), and before the
+//!   warm-up pass of the load (`CHIME_CANDLE_WARMUP=1`) runs its first product;
 //! * in a process of its own the load turns the switch of the fork on (and leaves it off with
 //!   `CANDLE_METAL_ALLOW_TF32=0`), and the logits of a tiny pack are TF32 numbers on a GPU with the
 //!   accelerators and **bit for bit** the numbers of `f32` on a GPU without them (the kernel choice
@@ -86,6 +88,128 @@ fn a_load_asks_for_tf32_where_the_policy_says() {
         assert_eq!(tf32::requested_here(Engine::Pinyin), 0);
         assert_eq!(tf32::requested_here(Engine::Voice), 0);
     }
+}
+
+/// A load that fails has asked all the same: the request is the first thing the load does and it
+/// is not withdrawn when the load fails afterwards (`chime_candle::tf32` says why, and what the
+/// switch does to the other users of the process). An empty directory is an `Err`, and the count of
+/// requests is the one of a load that works. (A mutant that asks only for a load that succeeds, or
+/// behind the reads of the weights, fails here on a GPU with the accelerators.)
+#[test]
+fn a_load_that_fails_has_asked_all_the_same() {
+    let good = tempdir().unwrap();
+    let cfg = write_tiny_pack(good.path(), SPECS[0], 1);
+    let empty = tempdir().unwrap();
+    let failing = std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1");
+    for device in tiny_devices() {
+        let want = usize::from(has_accelerators(&device) && !environment_says_something());
+        let before = tf32::requested_here(Engine::Rewrite);
+        assert!(
+            CandleChatLm::load_on(empty.path(), &cfg, &device).is_err(),
+            "{}: a directory without weights loaded",
+            device::name(&device)
+        );
+        let asked = tf32::requested_here(Engine::Rewrite) - before;
+        if failing {
+            assert!(asked <= want, "{}: {asked} requests", device::name(&device));
+        } else {
+            assert_eq!(
+                asked,
+                want,
+                "{}: the failed load asked {asked} times for TF32",
+                device::name(&device)
+            );
+        }
+    }
+}
+
+/// Set for the child of the warm-up test: it loads the tiny pack and nothing else.
+const WARM_UP_CHILD: &str = "CHIME_REWRITE_TF32_WARM_UP_CHILD";
+
+/// The child of [`the_warm_up_pass_of_the_load_already_computes_at_tf32`]: one load, with the
+/// forward pass of the load switched on and the manifest pre-warm off by the parent.
+#[test]
+fn child_loads_the_model_with_its_warm_up_pass() {
+    if hostile::child_value(WARM_UP_CHILD).is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let cfg = write_tiny_pack(dir.path(), SPECS[0], 7);
+    let device = device::default_device();
+    let lm = CandleChatLm::load_on(dir.path(), &cfg, &device).unwrap();
+    drop(lm);
+    eprintln!(
+        "TF32WARMUP accelerators={} in_force={}",
+        has_accelerators(&device),
+        tf32::in_force(&device)
+    );
+}
+
+/// The pipelines of the accelerators that compute `f32` products, in the recording of a process:
+/// the lines of `AffineQuantizedNax` whose activations are `float` (the manifest format of
+/// `CANDLE_METAL_RECORD_PIPELINES`).
+fn f32_accelerator_pipelines(recording: &str) -> usize {
+    recording
+        .lines()
+        .filter(|l| l.starts_with("AffineQuantizedNax\t") && l.contains("AFFINE_T float"))
+        .count()
+}
+
+/// The request comes before the warm-up pass of the load (`CHIME_CANDLE_WARMUP=1`, a forward pass
+/// of 64 tokens and decode steps at the end of the load): the pass already computes at TF32, so a
+/// process that loads the model with the pass creates the pipelines of the accelerators for its
+/// `f32` products. The manifest pre-warm is off, so every pipeline in the recording is made by
+/// the pass; with `CANDLE_METAL_ALLOW_TF32=0` the pass creates none of them (the control that says
+/// what the count measures). A mutant that moves the request behind the pass fails here, on a GPU
+/// with the accelerators.
+#[test]
+fn the_warm_up_pass_of_the_load_already_computes_at_tf32() {
+    let record = |tf32_value: Option<&str>| -> (bool, usize, String) {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("pipelines.txt");
+        let run = hostile::run_test_env(
+            "candle::tests::tf32_policy::child_loads_the_model_with_its_warm_up_pass",
+            &[
+                (WARM_UP_CHILD, Some("1")),
+                (tf32::ENV, tf32_value),
+                ("CHIME_CANDLE_WARMUP", Some("1")),
+                ("CHIME_CANDLE_PREWARM", Some("0")),
+                ("CANDLE_METAL_RECORD_PIPELINES", file.to_str()),
+                ("CANDLE_METAL_DISABLE_NAX", None),
+                ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+            ],
+            Limits {
+                rss_mib: 2048,
+                time: Duration::from_secs(120),
+            },
+        );
+        assert!(run.passed(), "{run}");
+        let report = run
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("TF32WARMUP "))
+            .unwrap_or_else(|| panic!("the child printed no report: {run}"));
+        let accelerators = report.contains("accelerators=true");
+        let recording = std::fs::read_to_string(&file).unwrap_or_default();
+        (
+            accelerators,
+            f32_accelerator_pipelines(&recording),
+            recording,
+        )
+    };
+    let (accelerators, default, recording) = record(None);
+    if !accelerators {
+        eprintln!("SKIP: no accelerators on this machine");
+        return;
+    }
+    let (_, off, _) = record(Some("0"));
+    assert_eq!(off, 0, "the control: TF32 is off and the pass made some");
+    assert!(
+        default > 0,
+        "the warm-up pass of the load did not compute at TF32: no pipeline of the accelerators \
+         for f32 products was created by it (the request must come first in \
+         `load_on`):\n{recording}"
+    );
 }
 
 /// The child: loads a tiny pack on the default device and runs a prefill and three decode steps;

@@ -48,9 +48,11 @@
 //! those of `f32` by 2.6e-4 of their rms, the tensors of the heads by 0.7e-4 to 2.8e-4 (slope of
 //! the TF32 values on the `f32` ones: 1.0000), no per-atom argmax of the heads changes, and the
 //! decisions of the 12 dumped drafts, of the 17 `ab_tagger` cases and of 600 synthetic drafts are
-//! the same as with `f32`. The tensors of an `F32` backbone on such a GPU are TF32 numbers, so the
-//! tests that compare them with a reference on a GPU that may have TF32 in force use a tolerance
-//! that is right for it (`tf32::may_apply`).
+//! the same as with `f32` (a wider sample of the review, 3,029 short drafts and 220 long ones, had
+//! one decision of a long draft that moved, a comma: `chime_candle::tf32` has the numbers). The
+//! tensors of an `F32` backbone on such a GPU are TF32 numbers, so the tests that compare them
+//! with a reference on a GPU that may have TF32 in force use a tolerance that is right for it
+//! (`tf32::may_apply`).
 
 use std::path::{Path, PathBuf};
 
@@ -1220,6 +1222,41 @@ mod tests {
         }
         assert_eq!(tf32::requested_here(tf32::Engine::Rewrite), 0);
         assert_eq!(tf32::requested_here(tf32::Engine::Pinyin), 0);
+    }
+
+    /// A load that fails has asked all the same: the request is the first thing the load does,
+    /// before the pack is even looked for, and it is not withdrawn (`chime_candle::tf32` says why).
+    /// An empty directory is an `Err`, and the count of requests is the one of a load that works.
+    /// (A mutant that asks only for a load that succeeds, or behind the read of the weights, fails
+    /// here on a GPU with the accelerators.)
+    #[test]
+    fn a_load_that_fails_has_asked_all_the_same() {
+        let cfg = config(false, (true, false));
+        let empty = tempfile::tempdir().unwrap();
+        let failing = std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1");
+        for device in devices() {
+            let want = usize::from(
+                chime_candle::ops::has_accelerators(&device)
+                    && std::env::var_os(tf32::ENV).is_none(),
+            );
+            let before = tf32::requested_here(tf32::Engine::Tagger);
+            assert!(
+                CandleTaggerNet::load_on(empty.path(), &cfg, &device, DType::F32).is_err(),
+                "{}: a directory without a pack loaded",
+                device::name(&device)
+            );
+            let asked = tf32::requested_here(tf32::Engine::Tagger) - before;
+            if failing {
+                assert!(asked <= want, "{}: {asked} requests", device::name(&device));
+            } else {
+                assert_eq!(
+                    asked,
+                    want,
+                    "{}: the failed load asked {asked} times for TF32",
+                    device::name(&device)
+                );
+            }
+        }
     }
 
     /// What the child of the tests below is told (nothing in the normal run of the binary).

@@ -13,8 +13,9 @@
 //!   the request of an f32 engine on a GPU with the accelerators exactly those change, and their
 //!   error against an exact `f64` product goes from about 1e-6 to about 1e-3 of the largest value;
 //! * the products of one to three rows, of `f16` and `bf16` activations (the products of the Pinyin
-//!   and voice engines, which are in the same process in the app) and the dense products are **bit
-//!   for bit** what they were: asking changes nothing for the other engines;
+//!   and voice engines; the voice worker of the app hosts the voice engine and the f32 tagger in
+//!   one process) and the dense products are **bit for bit** what they were: asking changes nothing
+//!   for the other engines;
 //! * where the policy does not ask (an f16 engine, an `f32` engine that loads a `bf16` model, the
 //!   CPU, a GPU without the accelerators, an explicit value of the variable) nothing changes at
 //!   all, whatever the value says in the other direction (`1` turns it on for everybody, and then
@@ -505,15 +506,18 @@ fn the_f16_engines_and_the_other_dtypes_and_the_cpu_never_ask() {
 /// keeps the f32 engines at the precision of `f32` on a GPU with the accelerators, `1` has it on
 /// before any engine asks (and for every engine, the f16 ones included, which it changes in no
 /// product: their results are the same with it), and any other value is read by the fork as it
-/// reads it (`true`, `t`, `yes`, `y`, `1` are on, every other one, an empty one included, is off)
-/// and the policy leaves it at that.
+/// reads it (`true`, `t`, `yes`, `y`, `1`, in lower case, are on, every other one, an empty one and
+/// `TRUE`, `True`, `ON`, `Yes` included, is off) and the policy leaves it at that: a user who
+/// writes `TRUE` gets TF32 off, and this test says so.
 #[test]
 fn an_explicit_value_of_the_environment_wins_in_both_directions() {
     let with = |value| Env {
         tf32: Some(value),
         ..ON
     };
-    for value in ["0", "", "off", "on", "false", "2"] {
+    for value in [
+        "0", "", "off", "on", "false", "2", "TRUE", "True", "ON", "Yes",
+    ] {
         let r = run_child("rewrite", with(value), false);
         let want = if r.accelerators {
             "Environment"
@@ -718,4 +722,53 @@ fn the_switch_is_turned_on_in_one_place_and_asked_by_two_engines() {
         "the engines that ask for TF32 are the ones of `tf32::F32_ENGINES`: the rewrite model and \
          the edit tagger, once each, when they load"
     );
+}
+
+/// The request is the first thing a load does: in the function that loads each of the two engines
+/// the call of the policy comes before the prewarm of the manifest, before the weights are read and
+/// before the warm-up pass of the rewrite model (`CHIME_CANDLE_WARMUP=1`), so that the first
+/// product of the engine, and the pass, already compute at TF32, and so that a load that fails
+/// afterwards has asked all the same (the policy documents both). The tests of the engines pin the
+/// behaviour (the pipelines that the warm-up pass creates, the count of requests of a load that
+/// fails); this scan pins the order in the text of the two functions, which also covers what no
+/// test can see (the tagger has no warm-up pass, only the prewarm).
+#[test]
+fn the_request_is_made_before_the_load_prewarms_reads_or_warms_up() {
+    let root = workspace_root();
+    if !root.join("crates").is_dir() || !root.join("Cargo.toml").is_file() {
+        eprintln!("SKIP: not inside the workspace");
+        return;
+    }
+    // (the file, what its load function does afterwards: each marker must be in the function, so
+    // that renaming one does not make the test pass for nothing)
+    let loaders: [(&str, &[&str]); 2] = [
+        (
+            "crates/rewrite/src/candle/lm.rs",
+            &["device::prewarm(", "load_weights(", "warm_up()"],
+        ),
+        (
+            "crates/voice/src/candle/tagger.rs",
+            &["device::prewarm(", "load_raw_tensors_with("],
+        ),
+    ];
+    for (file, markers) in loaders {
+        let text = code(&root.join(file));
+        let start = text
+            .find("fn load_on(")
+            .unwrap_or_else(|| panic!("{file} has no `fn load_on(` any more: update this test"));
+        let body = &text[start..];
+        let ask = body
+            .find("allow_for(")
+            .unwrap_or_else(|| panic!("{file}: `load_on` does not call `allow_for(`"));
+        for marker in markers {
+            let at = body.find(marker).unwrap_or_else(|| {
+                panic!("{file}: `{marker}` is not in `load_on` any more: update this test")
+            });
+            assert!(
+                ask < at,
+                "{file}: `{marker}` comes before the request for TF32 in `load_on` (the request \
+                 is the first thing a load does)"
+            );
+        }
+    }
 }
