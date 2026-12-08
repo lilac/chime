@@ -20,8 +20,8 @@
 #   * the fork's LICENSE-APACHE and LICENSE-MIT;
 #   * Cargo.toml: a workspace of the three crates with the [workspace.package] of the fork and exactly the
 #     [workspace.dependencies] that their manifests use;
-#   * PROVENANCE.md: the commit of the fork this copy is, the upstream base, what is third-party and how to
-#     update it.
+#   * PROVENANCE.md: the commit and subject of the fork this copy is, its licences (and the copied files that
+#     name Apple Inc.: what was ported from MLX), how Chime consumes the copy and how to replace it.
 # The copy is reproducible: the same checkout gives the same bytes. It refuses a checkout with local changes
 # (the commit named in PROVENANCE.md must be the tree that is copied).
 #
