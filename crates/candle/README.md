@@ -226,9 +226,9 @@ every target is still `main`'s text for the MLX backend), and the output of the 
 of `design/FINAL.md` 6.2 on this tree have the Route-A candidates byte-identical to
 `golden/product` (3,194 queries), `ab_voice` (0.6B, Pro, Pro with the acoustic LoRA), `ab_tagger` and `ab_rewrite`
 (with and without the LoRA) identical to the output of the shipped engine, the replays of the real-engine dumps (asr,
-deliver, streaming, tagger, rewrite, sampler) without a mismatch, `cargo test --release --workspace --all-features`
-with no failure, both clippy forms, the graph guard (20 rows), `make -n` (78 comparisons against the Makefile of
-`main`) and the 55 symbols of the C interface unchanged. Eight tests on the mock backends
+deliver, streaming, tagger, rewrite, sampler) without a mismatch, `cargo test --workspace --all-features` (the line of
+`release.yml`) with no failure, both clippy forms, the graph guard (20 rows), `make -n` (78 comparisons against the
+Makefile of `main`) and the 55 symbols of the C interface unchanged. Eight tests on the mock backends
 (`load_reports_the_error_of_...`, `load_returns_the_tagger_...`) say which error a load reports when the tokenizer and
 the backend both fail (the error of the tokenizer, as when it was built first) and when only the backend fails (its
 own); the tagger's also say that a tokenizer that does not load is an error whatever the network does and that with
