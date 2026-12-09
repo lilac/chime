@@ -174,7 +174,7 @@ What else the vendoring changed for the default (MLX) build is in the bullet on 
 The MLX files were touched only by moves, delegation and type-parameter plumbing (a rewrite carries an equality test). The
 list below is complete: it names every commit of `git log 878a62e..7d2c1b3` that touches a file the MLX build compiles outside
 the candle modules and the kit (`-- crates/nn crates/neural crates/voice crates/rewrite crates/core crates/ffi crates/mlx
-crates/golden apps Cargo.toml`, minus `crates/candle` and the `src/candle/` directories). Diffstat of the three engine crates
+crates/golden apps Cargo.toml`, minus `crates/candle` and the `src/candle/` directories: 57 commits by `git rev-list --no-merges`, all named below; the merges that brought parts in are named where they matter). Diffstat of the three engine crates
 without their candle modules: 45 files, +10,317 / -2,986, most of it new files (the seam, `engine.rs`, `spec_decode.rs`, the
 test harnesses) and verbatim moves.
 
@@ -200,7 +200,8 @@ test harnesses) and verbatim moves.
 * **new shared file used only by candle** (additive): `839e08b` `host_mel.rs`, `cfef0f6`, `ac236e4` its tests.
 * **the vendored fork** (`candle/vend`, decision a of 2026-12-08, merged as `25ca1cc`): `13881ed` the root `Cargo.toml` (`exclude = ["vendor/candle"]` and a `[patch.crates-io]` of three relative paths), `Cargo.lock` (the
   three candle crates become path packages) and `.gitattributes`; `55d44e4` the directory `vendor/candle`; `267536d` `NOTICE`; `654d83d` the kit is always compiled (`cfg(chime_fork)`, `CHIME_CANDLE_FORK` and the
-  kit's `engine` feature are gone, which changes ONE line of each engine manifest: `candle = ["dep:chime-candle"]`). The default (MLX) build is otherwise untouched: `cargo build -p chime-cli` and `-p chime-ffi` do not have the kit in their graph
+  kit's `engine` feature are gone, which changes ONE line of each engine manifest: `candle = ["dep:chime-candle"]`); `3dca0c4` rewrites the comment above the `[patch.crates-io]` of the root manifest (a comment only, like the changes
+  of the same commit to `portable.yml` and to a note of the warm-up README). The default (MLX) build is otherwise untouched: `cargo build -p chime-cli` and `-p chime-ffi` do not have the kit in their graph
   (`tools/ci/graph-guard.sh`), but a command that covers the whole workspace (the AGENTS.md trio, `--all-targets`, `--all-features`) now compiles the vendored candle and the kit as one more member crate.
 * **the one change that alters code both backends run, re-applied by decision b (2026-12-08): the tokenizer thread.** `f0dbac7` (build the tokenizer while the backend loads the
   weights) with its test and doc commits `2d0cdfa` and `141edf1` (and the merges `ed111a2`, `3df5f5b`) had been taken out by the single
