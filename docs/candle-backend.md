@@ -4,7 +4,7 @@ State of 2026-12-09, Chime commit `7d2c1b3` (branch `candle/final`) + this docum
 
 Status: this version is written on branch `candle/docs2` (documentation only) on top of `candle/final` at
 `7d2c1b3dee2dafa5b116bec2257d445df83fc975`: the tree of the first version of this text (`candle/int4` at `be47a42`, with its documentation on
-`candle/docs` at `1be878d`) plus three changes that the maintainer decided on 2026-12-08 (about 21:05) and that were built, independently reviewed (the vendoring twice, with two fix rounds: 9.1) and
+`candle/docs` at `1be878d`) plus three changes that the maintainer decided on 2026-12-08 (about 21:05) and that were built, independently reviewed (the vendoring twice, with two fix rounds: the introduction of 9, and 10) and
 merged: **the candle fork is vendored into the repository** (`vendor/candle`, 2.2 and 2.6), **TF32 is on by default for the two f32 engines on
 GPUs with the neural accelerators** (3.4), and **the tokenizer thread is back for both backends** (3.9, 1.6). The maintainer also decided that nothing is
 contributed to upstream candle for now (9.4, decision j). On 2026-12-08 `feat/candle-backend` of the maintainer's checkout (it was at `878a62e`) was
