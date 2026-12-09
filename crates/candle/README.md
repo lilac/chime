@@ -324,7 +324,12 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   process, which other threads may have used meanwhile; no product runs `f32` on the accelerators but
   these two engines, so a failed load changes nothing that a later load would not change). Tests pin
   the order (the pipelines that a load with the warm-up pass creates, a scan of the two functions) and
-  the failed load.
+  the failed load twice over: the count of requests of the calling thread, and **the switch itself**, in
+  a process of its own, after loads that fail at four places of the rewrite model's loader (a size of
+  zero in the configuration, no weights, a weights file that is not one, an embedding of another size
+  than the configuration's) and at three of the tagger's (no pack, a file that is not a pack, a pack
+  without a tensor of its heads): `tf32::in_force` is still true after each (a loader that withdrew the
+  request with `set_allow_tf32(None)` on its error paths passes the count and fails these).
 * **What TF32 changes, and nothing else**: the quantized products of `f32` activations of four or more
   rows. The products of `f16` activations (the Pinyin reranker, the voice tower and decoder) take the
   accelerators with or without it and are **bit for bit** what they were; so are the `bf16` ones, the
@@ -366,7 +371,17 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   the tests of the engines that compare an `f32` product on a GPU with a reference use the tolerance of
   TF32 where `tf32::may_apply(device)` is true (the device has the accelerators and the environment does
   not forbid TF32) and the tolerance of `f32` where it is not: `CANDLE_METAL_ALLOW_TF32=0` and
-  `CANDLE_METAL_DISABLE_NAX=1` runs of the same tests keep the tight bounds alive. The per-thread count
+  `CANDLE_METAL_DISABLE_NAX=1` runs of the same tests keep the tight bounds alive, which two kinds of
+  test pin. `tests/tf32_policy.rs` asks `may_apply` in a process of its own for every value of the
+  variable (unset, `0`, the empty value, `1`, `true`, `TRUE`, ...) with and without the accelerators,
+  before and after the request of an engine, against a table written out in the test, and a smaller
+  unit test of `src/tf32.rs` does the same for six values (on a Mac with the accelerators a
+  `may_apply` that ignored the environment, or that said what `in_force` says, fails them in every
+  lane); and the rewrite model and the tagger each have a test
+  (`the_tight_bound_is_selected_where_tf32_cannot_apply`)
+  that reads the environment of its own lane and fails when the bound its comparisons use is not the tight
+  one wherever TF32 cannot apply (the CPU in every lane, and a dense pack for the rewrite model; a GPU in a
+  lane with `CANDLE_METAL_ALLOW_TF32=0` or `CANDLE_METAL_DISABLE_NAX=1`). The per-thread count
   `tf32::requested_here(engine)` is what the tests of the loads assert on (the switch itself is shared).
 * **Warm-up and ahead-of-time libraries**: the pipelines of the accelerators' kernels for `f32` products
   are in the `[nax]` part of `warmup/rewrite_lm.txt` and `warmup/edit_tagger.txt`, and their libraries
