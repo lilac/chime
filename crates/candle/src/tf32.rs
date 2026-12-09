@@ -438,4 +438,91 @@ mod tests {
         assert!(!in_force(&Device::Cpu));
         assert!(!may_apply(&Device::Cpu));
     }
+
+    /// What the child of [`may_apply_follows_the_environment_in_a_process_of_its_own`] is told
+    /// (nothing in the normal run of the test binary).
+    const CHILD: &str = "CHIME_TF32_MAY_APPLY_CHILD";
+
+    /// The child: asks `may_apply` about the default device of the host and prints the answer
+    /// together with whether that device has the accelerators.
+    #[test]
+    fn child_prints_what_may_apply_says() {
+        if crate::hostile::child_value(CHILD).is_none() {
+            return;
+        }
+        let device = crate::device::default_device();
+        eprintln!(
+            "MAYAPPLY accelerators={} may_apply={}",
+            crate::ops::has_accelerators(&device),
+            may_apply(&device)
+        );
+    }
+
+    /// `may_apply` is "the device has the accelerators and TF32 is not forbidden" for every value
+    /// of `CANDLE_METAL_ALLOW_TF32` (the fork reads it once per process, so each case is a process
+    /// of its own): unset, or a value that the fork reads as on (`1`, `true`, in lower case): it
+    /// is true where there are accelerators; every other value (`0`, the empty one, `TRUE`): false;
+    /// and false for all of them without accelerators (`CANDLE_METAL_DISABLE_NAX=1`). The
+    /// expectation is a table written out here, not computed by the function, and the tests of the
+    /// engines choose their bounds by this answer, so the lanes with `CANDLE_METAL_ALLOW_TF32=0`
+    /// and `CANDLE_METAL_DISABLE_NAX=1` keep the tight ones only if it holds. A `may_apply` that
+    /// ignores the environment fails this on a Mac with the accelerators
+    /// (`tests/tf32_policy.rs` asserts the same for more values and for the state before and
+    /// after the request of an engine).
+    #[test]
+    fn may_apply_follows_the_environment_in_a_process_of_its_own() {
+        use crate::hostile::{Limits, run_test_env};
+        let ask = |value: Option<&str>, no_accelerators: bool| -> (bool, bool) {
+            let run = run_test_env(
+                "tf32::tests::child_prints_what_may_apply_says",
+                &[
+                    (CHILD, Some("1")),
+                    (ENV, value),
+                    ("CANDLE_METAL_DISABLE_NAX", no_accelerators.then_some("1")),
+                    ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+                ],
+                Limits {
+                    rss_mib: 1024,
+                    time: std::time::Duration::from_secs(60),
+                },
+            );
+            assert!(run.passed(), "{run}");
+            let line = run
+                .stderr
+                .lines()
+                .find_map(|l| l.strip_prefix("MAYAPPLY "))
+                .unwrap_or_else(|| panic!("the child printed no answer: {run}"));
+            let flag = |key: &str| {
+                let value = line
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix(&format!("{key}=")))
+                    .unwrap_or_else(|| panic!("no {key} in {line}"));
+                value == "true"
+            };
+            (flag("accelerators"), flag("may_apply"))
+        };
+        for (value, on) in [
+            (None, true),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some(""), false),
+            (Some("TRUE"), false),
+        ] {
+            let (accelerators, may) = ask(value, false);
+            assert_eq!(
+                may,
+                accelerators && on,
+                "CANDLE_METAL_ALLOW_TF32={value:?}: accelerators {accelerators}"
+            );
+        }
+        for value in [None, Some("1")] {
+            let (accelerators, may) = ask(value, true);
+            assert!(
+                !accelerators && !may,
+                "CANDLE_METAL_DISABLE_NAX=1 with CANDLE_METAL_ALLOW_TF32={value:?}: accelerators \
+                 {accelerators}, may_apply {may}"
+            );
+        }
+    }
 }
