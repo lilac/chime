@@ -99,9 +99,12 @@ pub struct CandleTaggerNet {
 ///
 /// `F32` on every device: the reference engine's `bf16` rounding is noise around the real-valued
 /// function the weights define, and the `F32` pipeline computes that function (it matches an
-/// independent `f32` evaluation to a few `1e-5` relative, with 10 to 1000 times less error than the
-/// reference engine), runs the same kernels on every device (the CPU and Metal give the same
-/// decisions) and is as fast as `BF16` on a 6-layer model that reads 85 MB of weights per call.
+/// independent `f32` evaluation to a few `1e-5` relative where its products are computed at the
+/// precision of `f32`, with 10 to 1000 times less error than the reference engine; on a GPU with
+/// the neural accelerators the products of four or more rows are TF32 by default, which moves the
+/// hidden states by 2.6e-4 of their rms: the module documentation, last section), runs the same
+/// kernels on every device (the CPU and Metal give the same decisions at the precision of `f32`)
+/// and is as fast as `BF16` on a 6-layer model that reads 85 MB of weights per call.
 #[must_use]
 pub const fn default_dtype(_device: &Device) -> DType {
     DType::F32
