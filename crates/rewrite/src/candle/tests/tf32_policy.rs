@@ -593,6 +593,21 @@ fn the_tight_bound_is_selected_where_tf32_cannot_apply() {
     }
 }
 
+/// The bounds themselves. The test above compares `logit_tolerance` with the two named constants,
+/// so a constant that drifted (the tight bound loosened to the value of the loose one, say) would
+/// pass it: the tight bound is the documented 5e-4 at most and the loose one is looser.
+#[test]
+fn the_tight_bound_is_tight_and_the_loose_one_is_looser() {
+    assert!(
+        std::hint::black_box(F32_LOGIT_TOLERANCE) <= 5e-4,
+        "{F32_LOGIT_TOLERANCE}: the lanes that keep the tight bound alive hold the logits to 5e-4"
+    );
+    assert!(
+        std::hint::black_box(TF32_LOGIT_TOLERANCE) > F32_LOGIT_TOLERANCE,
+        "{TF32_LOGIT_TOLERANCE} against {F32_LOGIT_TOLERANCE}"
+    );
+}
+
 /// The CPU is not asked: a CPU load (the product's `set_cpu_mode`) leaves the switch alone.
 #[test]
 fn a_cpu_load_does_not_ask() {

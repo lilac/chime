@@ -593,12 +593,19 @@ mod tagger {
     /// tokens has no atom and the call fails with `edit tagger: forward: no atoms`.
     const SHORTEST_TIMING_LEN: usize = 10;
 
+    /// The longest synthetic text of the latency test, in tokens: the positions that the tables
+    /// of the model cover (`MAX_POSITIONS` of `tagger.rs`, which is private to that module, so
+    /// this is a copy of it: `the_positions_of_the_model_are_the_copy_of_the_timing_knob` in the
+    /// tests of that module pins the number, so that the two are changed together). A longer text
+    /// is refused in the forward pass, in the middle of the sweep.
+    const LONGEST_TIMING_LEN: usize = 1024;
+
     /// The lengths of the synthetic inputs of the latency test: the three default ones, or the
-    /// token counts that `CHIME_TIMING_LENS` lists (comma separated, each at least
-    /// [`SHORTEST_TIMING_LEN`]). An error says what is wrong with the knob and what it accepts. The
-    /// test reads it first thing: a length that cannot work would otherwise abort the sweep in the
-    /// middle of it, after part of a recording of the pipelines was written. (A text longer than
-    /// the model accepts, 1,024 positions, is refused by the model.)
+    /// token counts that `CHIME_TIMING_LENS` lists (comma separated, each between
+    /// [`SHORTEST_TIMING_LEN`] and [`LONGEST_TIMING_LEN`]). An error says what is wrong with the
+    /// knob and what it accepts. The test reads it first thing: a length that cannot work would
+    /// otherwise abort the sweep in the middle of it, after part of a recording of the pipelines
+    /// was written (and a huge one would be allocated before anything fails).
     fn timing_lens(knob: Option<&str>) -> Result<Vec<usize>, String> {
         let Some(knob) = knob else {
             return Ok(vec![128, 256, 512]);
@@ -609,14 +616,22 @@ mod tagger {
             let len: usize = word.parse().map_err(|_| {
                 format!(
                     "CHIME_TIMING_LENS={knob:?}: {word:?} is not a number of tokens (comma \
-                     separated token counts of at least {SHORTEST_TIMING_LEN} are expected)"
+                     separated token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN} \
+                     are expected)"
                 )
             })?;
             if len < SHORTEST_TIMING_LEN {
                 return Err(format!(
                     "CHIME_TIMING_LENS={knob:?}: {len} is shorter than {SHORTEST_TIMING_LEN} \
                      tokens, so the synthetic text would have no atom (`edit tagger: forward: no \
-                     atoms`): give token counts of at least {SHORTEST_TIMING_LEN}"
+                     atoms`): give token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN}"
+                ));
+            }
+            if len > LONGEST_TIMING_LEN {
+                return Err(format!(
+                    "CHIME_TIMING_LENS={knob:?}: {len} is longer than the {LONGEST_TIMING_LEN} \
+                     positions of the model, which would refuse the text in the middle of the \
+                     sweep: give token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN}"
                 ));
             }
             lens.push(len);
@@ -629,6 +644,7 @@ mod tagger {
         assert_eq!(timing_lens(None), Ok(vec![128, 256, 512]));
         assert_eq!(timing_lens(Some("10")), Ok(vec![10]));
         assert_eq!(timing_lens(Some("10, 17,384")), Ok(vec![10, 17, 384]));
+        assert_eq!(timing_lens(Some("1024")), Ok(vec![1024]));
     }
 
     #[test]
@@ -636,6 +652,11 @@ mod tagger {
         for knob in ["9", "10,9", "0", "3,128", "9,17"] {
             let why = timing_lens(Some(knob)).unwrap_err();
             assert!(why.contains("shorter than 10 tokens"), "{knob}: {why}");
+            assert!(why.contains("CHIME_TIMING_LENS"), "{knob}: {why}");
+        }
+        for knob in ["1025", "10,2048", "999999999999"] {
+            let why = timing_lens(Some(knob)).unwrap_err();
+            assert!(why.contains("longer than the 1024"), "{knob}: {why}");
             assert!(why.contains("CHIME_TIMING_LENS"), "{knob}: {why}");
         }
         for knob in ["", "abc", "128,", ",128", "12.5", "-4", "128;256"] {

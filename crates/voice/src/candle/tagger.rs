@@ -984,6 +984,23 @@ mod tests {
         }
     }
 
+    /// The bounds themselves. The test above compares `f32_relative_tolerance` with the two named
+    /// constants, so a constant that drifted (the tight bound loosened to the value of the loose
+    /// one, say) would pass it: the tight bound is the documented 2e-4 at most and the loose one
+    /// is looser.
+    #[test]
+    fn the_tight_bound_is_tight_and_the_loose_one_is_looser() {
+        assert!(
+            std::hint::black_box(F32_RELATIVE_TOLERANCE) <= 2e-4,
+            "{F32_RELATIVE_TOLERANCE}: the lanes that keep the tight bound alive hold the \
+             backbone to 2e-4 of the rms"
+        );
+        assert!(
+            std::hint::black_box(TF32_RELATIVE_TOLERANCE) > F32_RELATIVE_TOLERANCE,
+            "{TF32_RELATIVE_TOLERANCE} against {F32_RELATIVE_TOLERANCE}"
+        );
+    }
+
     #[test]
     fn cpu_and_gpu_agree_on_the_tensors_and_on_every_decision() {
         let (dir, _) = build(Options {
@@ -1043,6 +1060,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `LONGEST_TIMING_LEN` of `candle/tests.rs`, the longest text that the knob
+    /// `CHIME_TIMING_LENS` of the latency test accepts, is a copy of the number of positions of the
+    /// model, which is private to this module: change both together (the model refuses one more,
+    /// `invalid_inputs_and_packs_are_errors_not_panics`).
+    #[test]
+    fn the_positions_of_the_model_are_the_copy_of_the_timing_knob() {
+        assert_eq!(std::hint::black_box(MAX_POSITIONS), 1024);
     }
 
     #[test]

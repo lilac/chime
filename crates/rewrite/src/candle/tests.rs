@@ -137,7 +137,7 @@ fn device_name(device: &Device) -> &'static str {
 
 /// The relative tolerance (to `1 + logit scale`) of the logits of a tiny pack against an
 /// independent `f64` reference: a few `1e-6` of the largest logit where the products are computed
-/// at the precision of `f32`, and 1e-3 where they may be TF32 (the quantized products of several
+/// at the precision of `f32`, and 4e-3 where they may be TF32 (the quantized products of several
 /// rows of a GPU with the neural accelerators: the kit's policy, `chime_candle::tf32`, turns it
 /// on in the first test of the process that loads the engine, and tests run in threads next to
 /// each other, so it is `may_apply` and not `in_force` that decides; the worst of the 3 packs
