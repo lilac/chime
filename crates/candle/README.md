@@ -31,14 +31,25 @@ integration tests and examples of this crate): `make lint` and `make test` of th
   gives the same bytes for the same commit; `tools/ci/vendor-fork-test.sh` and
   `tools/ci/fork-config-test.sh` test the two scripts). Fork work is done in the fork, then the copy
   is replaced and `cargo update --workspace` refreshes `Cargo.lock` for what its manifests ask, in the
-  same commit (`tests/build_gate.rs` runs `cargo update --workspace --offline --locked`, which reads
-  the registry index of the cargo home and downloads nothing, and fails with cargo's own words when
-  the lock is stale). A snapshot with other kernels also needs the warm-up manifests recorded again
-  (`warmup/README.md`), and `NOTICE` has to name every file that names Apple Inc. (what the fork
-  ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does not, and it pins
-  the licence files, the list in `PROVENANCE.md` and the copyright line of each licence block of
-  `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and ggml code that candle
-  ports).
+  same commit. **A lock that was not refreshed is noticed by `--locked` on the command line and by
+  nothing else**: `cargo test --locked ...` stops with "cannot update the lock file ... because
+  --locked was passed to prevent this" (cargo 1.100) before any test runs, whereas a plain `cargo
+  test` (what `release.yml` and the `make` recipes run) resolves the workspace first and rewrites the
+  lock silently (a developer then sees a modified `Cargo.lock` to commit, a CI run sees nothing), so
+  no test can see it afterwards. Every cargo command of `.github/workflows/portable.yml` says
+  `--locked` (`tests/build_gate.rs` pins that), and the jobs of that workflow that only go through
+  `make` or a script start with `cargo update --workspace --locked`; `release.yml` and the recipes of
+  the `Makefile` are the maintainer's and do not (`cargo test --locked --workspace --all-features` and
+  `--locked` in the `cargo build`, `test` and `clippy` recipes would give them the same gate). What
+  `tests/build_gate.rs` proves is that the gate fires: a scratch copy of the fork whose manifest has a
+  dependency that the lock lacks is refused by `cargo update --workspace --offline --locked` (which
+  reads the registry index of the cargo home and downloads nothing). A snapshot with other kernels
+  also needs the warm-up manifests recorded again (`warmup/README.md`), and `NOTICE` has to name every
+  file that names Apple Inc.
+  (what the fork ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does
+  not, and it pins the licence files, the list in `PROVENANCE.md` and the copyright line of each
+  licence block of `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and
+  ggml code that candle ports).
 * A checkout that works on the fork itself points at its clone instead of the vendored copy; the
   `[patch.crates-io]` of the untracked `.cargo/config.local.toml` takes precedence over the one of
   the root manifest (`tests/build_gate.rs` proves it with the same table given on the command line).
