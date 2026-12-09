@@ -414,38 +414,53 @@ fn a_lock_that_a_manifest_outgrew_is_refused() {
     assert!(problem.contains("--locked was passed"), "{problem}");
 }
 
-/// The subcommands of cargo that resolve the workspace, and so read the lock and rewrite it when
-/// the manifests have outgrown it (`fmt`, `clean`, `install`, `rustc` and the like do not).
-const RESOLVING: [&str; 12] = [
-    "build", "check", "clippy", "test", "doc", "run", "bench", "tree", "metadata", "update",
-    "fetch", "vendor",
+/// The subcommands of cargo that do **not** resolve the workspace (they never read its lock). Every
+/// other `cargo <subcommand>` of a workflow counts as one that does (`build`, `check`, `clippy`,
+/// `test`, `doc`, `run`, `tree`, `metadata`, `update`, but also `rustc`, which rewrites a stale
+/// lock before it compiles anything, `nextest` and the plugins this list does not know): it is
+/// unlocked until it says `--locked`.
+const NON_RESOLVING: [&str; 9] = [
+    "fmt",
+    "clean",
+    "install",
+    "uninstall",
+    "version",
+    "help",
+    "search",
+    "login",
+    "logout",
 ];
 
 /// What a workflow file says about `--locked`: how many commands of cargo that resolve the
 /// workspace it has, and the lines (number, text) of those that pass neither `--locked` nor
 /// `--frozen` (which includes it) to cargo itself: a flag after a bare `--` belongs to the tool
 /// (`cargo clippy -- --locked` is no gate). A command is a line of the file that has the word
-/// `cargo`, a toolchain (`+nightly`) or global flags perhaps, and a subcommand of [`RESOLVING`];
-/// comments (`#`) are skipped. What `make` or a script starts, and a command that continues on
-/// the next line, is not seen: the scan is about the lines of the file itself.
+/// `cargo` (quotes around a word are ignored, so that `run: "cargo test"` and `bash -c 'cargo
+/// test'` are seen), a toolchain (`+nightly`) or global flags perhaps, and a subcommand that is not
+/// in [`NON_RESOLVING`]; comments (`#`) are skipped. What the scan does **not** see: what `make` or
+/// a script starts (the second scan below is about that), the flags of a command that continue on
+/// the next line (such a command counts as unlocked: write the flags on the line of the command),
+/// and what a step does around the command (`continue-on-error: true` on a lock step would hide
+/// its failure).
 fn cargo_commands(workflow: &str) -> (usize, Vec<(usize, String)>) {
+    let bare = |w: &str| w.trim_matches(['"', '\'', '`']).to_owned();
     let (mut resolving, mut unlocked) = (0, Vec::new());
     for (i, line) in workflow.lines().enumerate() {
         let line = line.trim();
         if line.starts_with('#') {
             continue;
         }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        for (at, _) in words.iter().enumerate().filter(|(_, w)| **w == "cargo") {
+        let words: Vec<String> = line.split_whitespace().map(bare).collect();
+        for (at, _) in words.iter().enumerate().filter(|(_, w)| *w == "cargo") {
             let own: Vec<&str> = words[at + 1..]
                 .iter()
-                .copied()
+                .map(String::as_str)
                 .take_while(|w| *w != "--")
                 .collect();
             let Some(subcommand) = own.iter().find(|w| !w.starts_with(['+', '-'])) else {
                 continue;
             };
-            if !RESOLVING.contains(subcommand) {
+            if NON_RESOLVING.contains(subcommand) {
                 continue;
             }
             resolving += 1;
@@ -472,15 +487,22 @@ steps:
   - run: |
       cargo update --workspace --locked
       cargo tree -e normal
+  - run: cargo rustc -p chime-candle --lib
+  - run: bash -c 'cargo nextest run --workspace'
+  - run: \"cargo test --workspace --lib --locked\"
 ";
     let (resolving, unlocked) = cargo_commands(workflow);
-    assert_eq!(resolving, 6, "check, clippy, test, clippy, update, tree");
+    assert_eq!(
+        resolving, 9,
+        "check, clippy, test, clippy, update, tree, rustc, nextest, test"
+    );
     let lines: Vec<usize> = unlocked.iter().map(|(n, _)| *n).collect();
     assert_eq!(
         lines,
-        [6, 7, 12],
-        "a plain `cargo test`, a `--locked` that belongs to the tool of `cargo clippy --`, and a \
-         `cargo tree`: {unlocked:?}"
+        [6, 7, 12, 13, 14],
+        "a plain `cargo test`, a `--locked` that belongs to the tool of `cargo clippy --`, a \
+         `cargo tree`, a `cargo rustc` and a quoted `cargo nextest` (the list of subcommands that \
+         do not resolve is the short one): {unlocked:?}"
     );
     // `--frozen` includes it, and `fmt` never needed it
     let (resolving, unlocked) = cargo_commands("run: cargo test --frozen\nrun: cargo fmt --all\n");
