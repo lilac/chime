@@ -8,21 +8,35 @@ name: Portable backends (manual)
 # `kv_append_rows` and the ragged attention, which are not in the crates.io release (0.11.1). The repository
 # VENDORS the fork under `vendor/candle` (tools/ci/vendor-fork.sh, vendor/candle/PROVENANCE.md) with a tracked
 # `[patch.crates-io]` of relative paths in the root Cargo.toml, so no job needs a local setup: `cargo test
-# --workspace --all-features`, `make lint` and `make test` build the candle crates from the checkout. The tests
-# that look at that resolution (crates/candle/tests/build_gate.rs) ask cargo two things, offline, and neither
-# downloads anything: `cargo update --workspace --offline --locked` (cargo's own resolution of the whole workspace
-# with Cargo.lock frozen: it fails, with cargo's words, when a manifest of the workspace or of vendor/candle has a
-# dependency or a version that the lock lacks, so a new snapshot of the fork or a release bump without `cargo
-# update --workspace` fails the job; it reads the registry index that a build leaves in the cargo home and no
-# package) and `cargo pkgid` (which directory each candle crate comes from: it decodes the lock and resolves
-# nothing, so by itself it cannot see a stale lock). `cargo metadata` is not used: it wants the packages of every
-# platform and the MLX crates that a candle job leaves out, and stops offline on a runner whose cargo home holds
-# only what its own build downloaded. Checked on a Mac, in a `git archive` export of the tree that has the
-# vendored fork, the tokenizer thread and TF32 together (this comment aside), with an empty cargo home (the
-# build fills it before the tests run) and an empty target directory: `cargo test --workspace --all-features`
-# (MLX environment; 218 crates in the cargo home; 743 passed, 0 failed, 53 ignored) and `make BACKEND=candle test`
-# (193 crates, none of the MLX ones; 730 passed, 0 failed, 48 ignored). Nothing here has run on a hosted runner
-# (see below what that leaves open).
+# --workspace --all-features`, `make lint` and `make test` build the candle crates from the checkout.
+#
+# A stale Cargo.lock. A lock that the manifests have outgrown (a new snapshot of the fork, a release bump without
+# `cargo update --workspace`) is noticed by `--locked` on the command line and by nothing else: cargo without the
+# flag resolves the workspace first and rewrites the lock, silently, before it builds or tests anything, so no test
+# can see it afterwards (and `cargo test --locked` stops with "cannot update the lock file ... because --locked
+# was passed to prevent this", the words of cargo 1.100, before any test runs). So every cargo command of this
+# workflow says `--locked`, and the jobs whose cargo runs go through `make` or a script (graph-guard, macos,
+# ab-neural) start with `cargo update --workspace --locked` (resolution only: nothing is built, no package is
+# downloaded). Two tests of crates/candle/tests/build_gate.rs pin it:
+# the_portable_workflow_says_locked_in_every_cargo_command and
+# the_portable_jobs_that_run_make_or_a_script_start_with_a_locked_cargo_command. `release.yml` and the recipes of
+# the Makefile are the maintainer's and were not touched: they do not say `--locked`, so a stale lock is
+# rewritten there and nothing fails (suggestion: `cargo test --locked --workspace --all-features` in release.yml
+# and `--locked` in the `cargo build`, `test` and `clippy` recipes).
+#
+# The tests that look at the resolution (crates/candle/tests/build_gate.rs) ask cargo two things, offline, and
+# neither downloads anything: `cargo update --workspace --offline --locked` (cargo's own resolution of the whole
+# workspace with Cargo.lock frozen, which they ask about scratch copies of the fork, to prove that the gate above
+# would fire: a manifest with a dependency that the lock lacks is refused with cargo's words; it reads the registry
+# index that a build leaves in the cargo home and no package) and `cargo pkgid` (which directory each candle crate
+# comes from: it decodes the lock and resolves nothing, so by itself it cannot see a stale lock). `cargo metadata`
+# is not used: it wants the packages of every platform and the MLX crates that a candle job leaves out, and stops
+# offline on a runner whose cargo home holds only what its own build downloaded. Checked on a Mac, in a `git
+# archive` export of the tree that has the vendored fork, the tokenizer thread and TF32 together (this comment
+# aside), with an empty cargo home (the build fills it before the tests run) and an empty target directory:
+# `cargo test --workspace --all-features` (MLX environment; 218 crates in the cargo home; 743 passed, 0 failed, 53
+# ignored) and `make BACKEND=candle test` (193 crates, none of the MLX ones; 730 passed, 0 failed, 48 ignored).
+# Nothing here has run on a hosted runner (see below what that leaves open).
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), bash, git, python3 >= 3.11
@@ -47,23 +61,26 @@ name: Portable backends (manual)
 #   The Linux jobs were not run either: what was done for them is `make linux-check` (a type-check) with an
 #   empty cargo home (222 crates, no Windows-only one) and then, in that cargo home, `cargo update --workspace
 #   --offline --locked` and `cargo pkgid --offline` for the three candle crates, which both answer there (`cargo
-#   metadata --offline` does not), so build_gate.rs should pass in them; no Linux test ran.
+#   metadata --offline` does not), so build_gate.rs should pass in them; the jobs themselves have not run on a Linux
+#   runner.
 
 # Reproduce the Linux job without a runner (any host with podman or docker; the official rust image of
 # the pinned toolchain, no registry credentials, no fork to mount: it is in the repository). The repository
-# is mounted read-only and copied to a writable volume because cargo may rewrite Cargo.lock. On an arm64
-# host (the Linux of Apple Silicon's podman machine, an arm64 runner) the dependencies must be optimized in
-# the dev profile (`tools/ci/fork-config.sh --optimize-dependencies`: gemm-common does not assemble without):
+# is mounted read-only and copied to a writable volume because `tools/ci/fork-config.sh` writes a file into the
+# tree (and a cargo command without `--locked` may rewrite Cargo.lock). On an arm64 host (the Linux of Apple
+# Silicon's podman machine, an arm64 runner) the dependencies must be optimized in the dev profile
+# (`tools/ci/fork-config.sh --optimize-dependencies`: gemm-common does not assemble without):
 #   podman run --rm --cpus 6 --memory 14g -v "$PWD":/src:ro -v chime-linux-work:/work \
 #     docker.io/library/rust:1.100.0-bookworm bash -c '
 #       mkdir -p /work/src && tar -C /src --exclude=./target --exclude=./.git -cf - . | tar -C /work/src -xf -
 #       cd /work/src && export CARGO_TARGET_DIR=/work/target CARGO_HOME=/work/cargo
 #       tools/ci/fork-config.sh --optimize-dependencies
-#       cargo test --workspace --lib --no-fail-fast'
+#       cargo test --locked --workspace --lib --no-fail-fast'
 # (measured with the previous form of this recipe, which mounted the fork: about 4 minutes on 6 virtual CPUs of an
 # Apple Silicon machine; the image already has libsqlite3-dev; the build volume grew to about 16 GB: remove it
-# afterwards with `podman volume rm chime-linux-work`. The form above, with the vendored fork and the
-# `--optimize-dependencies` step, has not been run.)
+# afterwards with `podman volume rm chime-linux-work`. The form above, with the vendored fork, the
+# `--optimize-dependencies` step and `--locked`, has not been run; a container lane of the same shape without
+# `--locked` passed in the integration of the vendored tree.)
 
 on:
   workflow_dispatch:
@@ -117,6 +134,11 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --profile minimal
 
+      # A Cargo.lock that the manifests have outgrown fails the job here (see the header of this file): the
+      # graph guard asks cargo through a script that does not pass --locked itself.
+      - name: Cargo.lock is current
+        run: cargo update --workspace --locked
+
       - name: Dependency-graph guard (20 rows)
         run: make graph-guard
 
@@ -165,17 +187,18 @@ jobs:
         if: ${{ matrix.runner == 'ubuntu-24.04-arm' }}
         run: tools/ci/fork-config.sh --optimize-dependencies
 
-      # A plain flag-less build off Apple is a candle build: MLX is structurally absent there.
+      # A plain flag-less build off Apple is a candle build: MLX is structurally absent there. (--locked: a
+      # Cargo.lock that the manifests have outgrown fails the job instead of being rewritten, see the header.)
       - name: Type-check the whole workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
 
       - name: Clippy (AGENTS.md form)
-        run: cargo clippy --workspace --lib --bins -- -D warnings
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
 
       # A flag-less workspace test run on Linux is a candle run on the CPU kernels. Suites that need golden
       # fixtures or model packs skip cleanly without their CHIME_* variables.
       - name: Workspace tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --locked --workspace --no-fail-fast
 
       # The no-backend shared-logic suites (RefBackend and mock devices), then the unit suites with the
       # candle engines selected explicitly: what every host can run.
@@ -202,6 +225,11 @@ jobs:
         run: |
           rustup toolchain install
           rustup toolchain install nightly --profile minimal --component rustfmt
+
+      # The recipes of the Makefile do not pass --locked: a Cargo.lock that the manifests have outgrown fails the
+      # job here (see the header of this file) instead of being rewritten by `make lint`.
+      - name: Cargo.lock is current
+        run: cargo update --workspace --locked
 
       # Xcode 26 ships the Metal compiler as a separate component. The candle engine compiles its
       # kernels ahead of time with it (a build without it is an error, see the Makefile).
@@ -231,6 +259,10 @@ jobs:
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --profile minimal
+
+      # tools/ci/ab-neural.sh builds through cargo without --locked: see the header of this file.
+      - name: Cargo.lock is current
+        run: cargo update --workspace --locked
 
       - name: Metal toolchain (the candle kernels are compiled when the build runs)
         run: xcrun --sdk macosx -f metal > /dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
