@@ -9,6 +9,20 @@
 //! clip twice through the engine and compares the footprint of the process (`footprint(1)`, which
 //! counts the buffers of the GPU too) before, after the first and after the second call.
 //!
+//! **A footprint is only measured on a calm machine.** `phys_footprint` counts the pages that the
+//! kernel has compressed as well, and what it compresses or pages out between two readings moves
+//! the number by hundreds of MiB when the machine is short of memory (one run of the lane, under
+//! memory pressure level 2 with 18 GB of swap in use, read +187 and +430 MiB against a slack of
+//! 128 MiB; the same test alone passes every time). So the test prints `SKIP` and asserts nothing
+//! about the footprint when the kernel reports a memory-pressure level above 1
+//! (`kern.memorystatus_vm_pressure_level`, which `bin/heavy` of the port reads as well) or less
+//! than [`MIN_AVAILABLE`] is available (free, inactive, speculative and purgeable pages, as
+//! `bin/heavy` counts them), before the engine is loaded and again after the second call (the
+//! pressure may rise during the run). What it pins on a calm machine is unchanged: the same clip
+//! gives the same text twice (also checked when the footprint is not), the first call leaves at
+//! most the cap of the allocator cache plus the slack of 128 MiB behind, and the second call of the
+//! same clip grows the footprint by no more than the slack (no leak per call).
+//!
 //! `CHIME_MEM_SECONDS` sets the length of the clip (default 60), `CHIME_MEM_PACK` the pack (`0.6b`,
 //! the default, or `pro`). The first line the test prints is how long the engine takes to load
 //! (`CandleAsrDevice::load_on`: the weights, the warm-up of the pipelines, a 1 s and a 12 s silence
@@ -63,6 +77,92 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1 << 20)
 }
 
+/// The kernel's memory-pressure level, which `bin/heavy` of the port reads too: 1 normal, 2
+/// warning, 4 critical (`sysctl -n kern.memorystatus_vm_pressure_level`); `None` where it cannot
+/// be read.
+fn pressure_level() -> Option<u32> {
+    let out = Command::new("sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The memory that is available without the kernel having to compress or page out anything, in
+/// bytes: the free, inactive, speculative and purgeable pages of `vm_stat`, which is how
+/// `bin/heavy` of the port counts it; `None` where it cannot be read.
+fn available_bytes() -> Option<u64> {
+    let out = Command::new("vm_stat").output().ok()?;
+    available_from_vm_stat(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// [`available_bytes`] from the text of `vm_stat` (`Mach Virtual Memory Statistics: (page size of
+/// 16384 bytes)`, then one `Pages <kind>:  <count>.` line per kind).
+fn available_from_vm_stat(text: &str) -> Option<u64> {
+    let page: u64 = text
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |kind: &str| -> Option<u64> {
+        text.lines().find_map(|line| {
+            line.strip_prefix(kind)?
+                .strip_prefix(':')?
+                .trim()
+                .trim_end_matches('.')
+                .parse()
+                .ok()
+        })
+    };
+    let kinds = [
+        "Pages free",
+        "Pages inactive",
+        "Pages speculative",
+        "Pages purgeable",
+    ];
+    let mut total = 0_u64;
+    for kind in kinds {
+        total += pages(kind)?;
+    }
+    Some(total * page)
+}
+
+/// The least memory that a run of the test wants to find available: its own peak (the model, the
+/// transient buffers of the tower for a 60 s clip, about 2 GB, and a cache of up to 1 GiB) and room
+/// to spare. A candle voice test is declared at 3 to 4 GB to `bin/heavy`, which also keeps 8 GB in
+/// reserve for the others.
+const MIN_AVAILABLE: u64 = 6 << 30;
+
+/// Why a reading of the footprint of this process is not reliable now, or `None` when the machine
+/// is calm: the kernel reports memory pressure (a level above 1), or less than [`MIN_AVAILABLE`]
+/// is available. What cannot be read counts as calm, so that the test runs as it always did on a
+/// host without `sysctl` or `vm_stat`.
+fn why_the_footprint_is_unreliable(level: Option<u32>, available: Option<u64>) -> Option<String> {
+    if let Some(level) = level.filter(|level| *level > 1) {
+        return Some(format!(
+            "the kernel reports memory pressure level {level} (1 is normal)"
+        ));
+    }
+    available
+        .filter(|bytes| *bytes < MIN_AVAILABLE)
+        .map(|bytes| {
+            format!(
+                "only {} MiB of memory are available (the test wants {} MiB)",
+                bytes >> 20,
+                MIN_AVAILABLE >> 20
+            )
+        })
+}
+
+/// [`why_the_footprint_is_unreliable`] for the machine as it is now.
+fn why_the_machine_is_not_calm() -> Option<String> {
+    why_the_footprint_is_unreliable(pressure_level(), available_bytes())
+}
+
 /// `seconds` of speech: the clips of the dumps one after the other.
 fn long_pcm(fx: &super::fixtures::Fixtures, seconds: usize, pack: Pack) -> Vec<f32> {
     let clips = speech_clips(asr_json(fx, pack));
@@ -92,6 +192,10 @@ fn a_long_utterance_leaves_no_more_than_the_cache_cap_behind() {
         return;
     };
     let _serial = serial();
+    if let Some(why) = why_the_machine_is_not_calm() {
+        eprintln!("SKIP: {why}: the footprint of this process is no measure of the cache now");
+        return;
+    }
     let seconds: usize = std::env::var("CHIME_MEM_SECONDS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -125,6 +229,11 @@ fn a_long_utterance_leaves_no_more_than_the_cache_cap_behind() {
         mib(after_second) - mib(after_first),
     );
     assert_eq!(first, second, "the same clip gives the same text twice");
+    // (the pressure may have risen during the run: the numbers above are printed, not judged)
+    if let Some(why) = why_the_machine_is_not_calm() {
+        eprintln!("SKIP: {why} after the two calls: the footprint is not judged");
+        return;
+    }
     // What a long dictation leaves behind is bounded by the cap of the allocator cache (not by the
     // length of the clip), and the same clip again does not grow it. The slack is the host side:
     // the samples, the mel, the token ids, the pipelines that the first long clip creates.
@@ -156,6 +265,67 @@ fn a_long_utterance_leaves_no_more_than_the_cache_cap_behind() {
 
 /// The host-side growth that the test allows besides the cache (see above).
 const SLACK: u64 = 128 << 20;
+
+/// The machine is not judged calm when the kernel reports pressure or little memory is available,
+/// and is when neither is so (or when neither can be read). A mutant that never skips fails here.
+#[test]
+fn the_footprint_is_not_judged_under_memory_pressure_or_with_little_memory_available() {
+    let gib = 1_u64 << 30;
+    assert_eq!(
+        why_the_footprint_is_unreliable(Some(1), Some(20 * gib)),
+        None
+    );
+    assert_eq!(
+        why_the_footprint_is_unreliable(Some(1), Some(MIN_AVAILABLE)),
+        None,
+        "exactly the least that the test wants is enough"
+    );
+    assert_eq!(why_the_footprint_is_unreliable(None, None), None);
+    for level in [2, 4] {
+        let why = why_the_footprint_is_unreliable(Some(level), Some(20 * gib)).unwrap();
+        assert!(why.contains(&format!("pressure level {level}")), "{why}");
+        // the pressure decides, whatever else is available or known
+        assert!(why_the_footprint_is_unreliable(Some(level), None).is_some());
+    }
+    let why = why_the_footprint_is_unreliable(Some(1), Some(gib)).unwrap();
+    assert!(why.contains("only 1024 MiB"), "{why}");
+    assert!(why_the_footprint_is_unreliable(None, Some(gib)).is_some());
+}
+
+/// `vm_stat` is read the way `bin/heavy` reads it: free, inactive, speculative and purgeable pages
+/// times the page size, and nothing else (`Pages purged` is not `Pages purgeable`).
+#[test]
+fn the_text_of_vm_stat_gives_the_available_memory() {
+    let sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                  Pages free:                               1000.\n\
+                  Pages active:                             5000.\n\
+                  Pages inactive:                           2000.\n\
+                  Pages speculative:                         300.\n\
+                  Pages throttled:                             0.\n\
+                  Pages wired down:                         7777.\n\
+                  Pages purgeable:                            40.\n\
+                  Pages purged:                             9999.\n";
+    assert_eq!(
+        available_from_vm_stat(sample),
+        Some((1000 + 2000 + 300 + 40) * 16384)
+    );
+    assert_eq!(available_from_vm_stat("not the output of vm_stat"), None);
+    assert_eq!(
+        available_from_vm_stat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"),
+        None,
+        "a kind that is missing is no reading"
+    );
+}
+
+/// The guard sees this machine: both readings work here (otherwise the skip above would be dead
+/// and the test would measure under pressure after all, silently).
+#[test]
+fn the_pressure_and_the_available_memory_of_this_machine_can_be_read() {
+    let level = pressure_level().expect("sysctl kern.memorystatus_vm_pressure_level");
+    assert!([1, 2, 4].contains(&level), "pressure level {level}");
+    let available = available_bytes().expect("vm_stat");
+    assert!(available > 0, "{available} bytes available");
+}
 
 /// What a cap of the allocator cache costs a dictation: `transcribe` of clips of 5, 15 and 22
 /// seconds (the windows of the product are at most 22 s) with several caps. What a call costs
