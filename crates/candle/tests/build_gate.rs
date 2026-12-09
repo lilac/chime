@@ -6,9 +6,23 @@
 //!   `candle-metal-kernels` from `vendor/candle` through the `[patch.crates-io]` of the root
 //!   manifest, never from the registry;
 //! * **the lock**: `Cargo.lock` is what cargo resolves from the manifests of the workspace and of
-//!   `vendor/candle`. A dependency or a version that a manifest has and the lock lacks (a new
-//!   snapshot of the fork brings such changes, a release bump too) fails the check with cargo's own
-//!   words;
+//!   `vendor/candle`, and a dependency or a version that a manifest has and the lock lacks (a new
+//!   snapshot of the fork brings such changes, a release bump too) is noticed by **`--locked` on
+//!   the command line, not by a test**. A plain `cargo test` (the line `release.yml` runs) resolves
+//!   the workspace before the first test starts and rewrites a stale lock, so whatever a test then
+//!   asks cargo about the lock of the checkout it runs in, the answer is "current"; and `cargo test
+//!   --locked` stops before any test runs ("cannot update the lock file ... because --locked was
+//!   passed to prevent this", the words of cargo 1.100). `.github/workflows/portable.yml` says
+//!   `--locked` in every cargo command it runs, and tests pin that
+//!   (`the_portable_workflow_says_locked_in_every_cargo_command`, and for the jobs whose cargo runs
+//!   go through `make` or a script, which start with `cargo update --workspace --locked`,
+//!   `the_portable_jobs_that_run_make_or_a_script_start_with_a_locked_cargo_command`);
+//!   `release.yml` and the recipes of the `Makefile` do not say it (a stale lock is rewritten there
+//!   and shows as a modified `Cargo.lock`). What the tests of this file prove is that the gate
+//!   **would fire**: a scratch copy of the fork whose manifest has a dependency that the lock lacks
+//!   is refused by `cargo update --workspace --offline --locked`
+//!   (`a_lock_that_a_manifest_outgrew_is_refused`), and the lock holds with another checkout of the
+//!   fork in the place of the vendored copy (the override below);
 //! * **the external override**: a `[patch.crates-io]` of the cargo configuration (what
 //!   `tools/ci/fork-config.sh` writes into the untracked `.cargo/config.local.toml`; here the same
 //!   table comes from `--config`) takes the three crates from another checkout of the fork, all
@@ -25,6 +39,9 @@
 //!
 //! # What is asked of cargo, and why these two commands
 //!
+//! The tests ask cargo about checkouts that they make themselves (a scratch copy of the fork given
+//! by `--config`), never about the one they run in: see the lock above.
+//!
 //! * `cargo update --workspace --offline --locked` makes cargo RESOLVE the whole workspace the way
 //!   a build does (every member, every platform and feature, the manifests of `vendor/candle`
 //!   included) with the lock frozen: it fails and says what would change when a manifest asks for
@@ -34,9 +51,11 @@
 //!   works in the cargo home that `cargo test -p chime-candle` leaves (the 148 crates of the kit),
 //!   in the one of `make BACKEND=candle test` (193 crates, none of the MLX ones) and in any bigger
 //!   one, and it downloads nothing. A cargo home that never resolved the workspace has no index:
-//!   the check then fails with "no matching package named" (the test says so); a test run is never
-//!   in that state, because the build that precedes it fills the index in. `cargo update --dry-run`
-//!   is no substitute: with it cargo does not enforce `--locked`.
+//!   the command then fails with "no matching package named" (the tests say so); a test run is
+//!   never in that state, because the build that precedes it fills the index in. `cargo update
+//!   --dry-run` is no substitute: with it cargo does not enforce `--locked`. The same command
+//!   without `--offline` (`cargo update --workspace --locked`) is what the jobs of
+//!   `.github/workflows/portable.yml` that only go through `make` or a script run first.
 //! * `cargo pkgid` says which source and directory each of the three crates has. It DECODES
 //!   `Cargo.lock` against the `[patch]` tables (the root manifest's and the cargo configuration's)
 //!   and does not resolve anything, so it needs no registry data, and by itself it cannot see that
@@ -52,7 +71,7 @@
 //! of every platform (a developer's) cannot see the difference: a change to these tests is checked
 //! by a test run in a checkout exported with `git archive` and a fresh `CARGO_HOME`.
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::print_stdout)]
+#![allow(missing_docs, clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
 use std::{
     fs,
@@ -163,19 +182,22 @@ fn lock_problem(config: &[String]) -> Option<String> {
     (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-/// `lock_problem`, as a test asserts it: a failure says what to do.
+/// `lock_problem` as the CONTROL of a test that follows: the case must resolve with the lock
+/// frozen, so that the refusal the test is about is the case's and not the lock's. A failure says
+/// what to do.
 fn assert_lock_is_current(config: &[String]) {
     let problem = lock_problem(config);
     assert!(
         problem.is_none(),
-        "Cargo.lock is not what cargo resolves from the manifests of this checkout (`cargo update \
-         --workspace --offline --locked`, which changes nothing, was refused). Either a manifest \
-         of the workspace or of vendor/candle changed a dependency or a version without the lock \
-         (a new snapshot of the fork usually does, a release bump does): run `cargo update \
-         --workspace` (online) and commit Cargo.lock with the change. Or this cargo home has no \
-         registry index entry for a crate that the manifests name (the check runs offline: any \
-         online cargo command that resolves the workspace, `cargo fetch` for one, fills the index \
-         in). Cargo said:\n{}",
+        "the control of this test failed: `cargo update --workspace --offline --locked`, which \
+         changes nothing, was refused where it must pass. Either Cargo.lock is not what cargo \
+         resolves from the manifests of this checkout (a manifest of the workspace or of \
+         vendor/candle changed a dependency or a version without the lock; a `cargo test` without \
+         `--locked` refreshes the lock before the first test starts, so this means that the test \
+         binary was started by hand): run `cargo update --workspace` (online) and commit \
+         Cargo.lock with the change. Or this cargo home has no registry index entry for a crate \
+         that the manifests name (the command runs offline: any online cargo command that \
+         resolves the workspace, `cargo fetch` for one, fills the index in). Cargo said:\n{}",
         problem.unwrap_or_default()
     );
 }
@@ -294,25 +316,14 @@ fn a_checkout_with_no_local_config_consumes_the_vendored_fork() {
 }
 
 #[test]
-fn the_lock_is_what_cargo_resolves_from_the_manifests() {
-    if local_config_patches_the_crates() {
-        // a fork of its own may have other dependencies than the vendored copy: cargo rewrites the
-        // lock of that checkout (`git checkout Cargo.lock` before a commit,
-        // crates/candle/README.md)
-        println!("SKIP: .cargo/config.local.toml points this checkout at a fork of its own");
-        return;
-    }
-    assert_lock_is_current(&[]);
-}
-
-#[test]
 fn a_patch_of_the_cargo_configuration_takes_the_crates_from_another_checkout_of_the_fork() {
     let fork = ForkCopy::new("override");
     // the three crates, as `fork-config.sh` writes them (all or none: the crates of the fork depend
     // on each other by path, and cargo refuses two copies of `candle-core`)
     let config = fork.patch(&FORK_CRATES);
     if !local_config_patches_the_crates() {
-        // the lock describes the graph with the other checkout in it as well (same dependencies)
+        // the lock holds with the other checkout in it as well (same dependencies, and a path
+        // package carries no path in the lock): `fork-config.sh` leaves `Cargo.lock` as committed
         assert_lock_is_current(&config);
     }
     let fork_dir = fork.real_dir();
@@ -357,8 +368,12 @@ fn a_patch_of_some_of_the_three_crates_only_is_refused() {
 /// that candle-core does not depend on: the dependency that the test below adds to a manifest.
 const EXTRA: &str = "itoa";
 
-/// The check must be able to fail: a dependency that a manifest of the fork copy has and the lock
-/// does not is what a new snapshot of the fork brings (and what `cargo pkgid` cannot see).
+/// The gate must be able to fire: a dependency that a manifest of the fork copy has and the lock
+/// does not is what a new snapshot of the fork brings (and what `cargo pkgid` cannot see). This is
+/// the proof that `--locked` on a command line notices a stale lock; it has to make the lock stale
+/// on a scratch copy, because a `cargo test` has refreshed the lock of the checkout it runs in
+/// (module documentation). A mutant of `lock_problem` that drops `--locked` (cargo then rewrites
+/// `Cargo.lock` and says nothing) fails it.
 #[test]
 fn a_lock_that_a_manifest_outgrew_is_refused() {
     if local_config_patches_the_crates() {
@@ -389,11 +404,233 @@ fn a_lock_that_a_manifest_outgrew_is_refused() {
         ),
     )
     .unwrap();
-    let problem = lock_problem(&config);
+    let problem = lock_problem(&config).unwrap_or_else(|| {
+        panic!(
+            "a dependency of a manifest that Cargo.lock lacks was not noticed: `--locked` does \
+             not gate anything"
+        )
+    });
+    // the refusal is the lock's (cargo's own words), not another failure of the resolution
+    assert!(problem.contains("--locked was passed"), "{problem}");
+}
+
+/// The subcommands of cargo that do **not** resolve the workspace (they never read its lock). Every
+/// other `cargo <subcommand>` of a workflow counts as one that does (`build`, `check`, `clippy`,
+/// `test`, `doc`, `run`, `tree`, `metadata`, `update`, but also `rustc`, which rewrites a stale
+/// lock before it compiles anything, `nextest` and the plugins this list does not know): it is
+/// unlocked until it says `--locked`.
+const NON_RESOLVING: [&str; 9] = [
+    "fmt",
+    "clean",
+    "install",
+    "uninstall",
+    "version",
+    "help",
+    "search",
+    "login",
+    "logout",
+];
+
+/// What a workflow file says about `--locked`: how many commands of cargo that resolve the
+/// workspace it has, and the lines (number, text) of those that pass neither `--locked` nor
+/// `--frozen` (which includes it) to cargo itself: a flag after a bare `--` belongs to the tool
+/// (`cargo clippy -- --locked` is no gate). A command is a line of the file that has the word
+/// `cargo` (quotes around a word are ignored, so that `run: "cargo test"` and `bash -c 'cargo
+/// test'` are seen), a toolchain (`+nightly`) or global flags perhaps, and a subcommand that is not
+/// in [`NON_RESOLVING`]; comments (`#`) are skipped. What the scan does **not** see: what `make` or
+/// a script starts (the second scan below is about that), the flags of a command that continue on
+/// the next line (such a command counts as unlocked: write the flags on the line of the command),
+/// and what a step does around the command (`continue-on-error: true` on a lock step would hide
+/// its failure).
+fn cargo_commands(workflow: &str) -> (usize, Vec<(usize, String)>) {
+    let bare = |w: &str| w.trim_matches(['"', '\'', '`']).to_owned();
+    let (mut resolving, mut unlocked) = (0, Vec::new());
+    for (i, line) in workflow.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<String> = line.split_whitespace().map(bare).collect();
+        for (at, _) in words.iter().enumerate().filter(|(_, w)| *w == "cargo") {
+            let own: Vec<&str> = words[at + 1..]
+                .iter()
+                .map(String::as_str)
+                .take_while(|w| *w != "--")
+                .collect();
+            let Some(subcommand) = own.iter().find(|w| !w.starts_with(['+', '-'])) else {
+                continue;
+            };
+            if NON_RESOLVING.contains(subcommand) {
+                continue;
+            }
+            resolving += 1;
+            if !own.iter().any(|w| matches!(*w, "--locked" | "--frozen")) {
+                unlocked.push((i + 1, line.to_owned()));
+            }
+        }
+    }
+    (resolving, unlocked)
+}
+
+#[test]
+fn a_cargo_command_that_resolves_without_locked_is_found() {
+    let workflow = "\
+steps:
+  - name: Cache cargo
+    run: cargo check --locked --workspace --all-targets
+  - run: cargo --locked clippy --workspace --lib --bins -- -D warnings
+  - run: cargo +nightly fmt --all -- --check
+  - run: cargo test --workspace --no-fail-fast
+  - run: cargo clippy --workspace -- --locked
+  # run: cargo build
+  - run: make test BACKEND=candle
+  - run: |
+      cargo update --workspace --locked
+      cargo tree -e normal
+  - run: cargo rustc -p chime-candle --lib
+  - run: bash -c 'cargo nextest run --workspace'
+  - run: \"cargo test --workspace --lib --locked\"
+";
+    let (resolving, unlocked) = cargo_commands(workflow);
+    assert_eq!(
+        resolving, 9,
+        "check, clippy, test, clippy, update, tree, rustc, nextest, test"
+    );
+    let lines: Vec<usize> = unlocked.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        lines,
+        [6, 7, 12, 13, 14],
+        "a plain `cargo test`, a `--locked` that belongs to the tool of `cargo clippy --`, a \
+         `cargo tree`, a `cargo rustc` and a quoted `cargo nextest` (the list of subcommands that \
+         do not resolve is the short one): {unlocked:?}"
+    );
+    // `--frozen` includes it, and `fmt` never needed it
+    let (resolving, unlocked) = cargo_commands("run: cargo test --frozen\nrun: cargo fmt --all\n");
+    assert_eq!((resolving, unlocked.len()), (1, 0));
+}
+
+/// What notices a stale `Cargo.lock` in CI is `--locked` on the command line (module
+/// documentation), so every cargo command that `portable.yml` runs says it. A mutant that takes
+/// the flag off one of them fails this test, and so does a workflow that has no cargo command left
+/// to look at (the scan has gone blind). `release.yml` and the Makefile are the maintainer's and
+/// are not asked: the jobs of this workflow that go through `make` or a script start with
+/// `cargo update --workspace --locked`, which is one of the commands seen here, and
+/// `the_portable_jobs_that_run_make_or_a_script_start_with_a_locked_cargo_command` pins that.
+#[test]
+fn the_portable_workflow_says_locked_in_every_cargo_command() {
+    let path = root()
+        .join(".github")
+        .join("workflows")
+        .join("portable.yml");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e} (this test pins the --locked of that workflow: update it when the file moves)",
+            path.display()
+        )
+    });
+    let (resolving, unlocked) = cargo_commands(&text);
     assert!(
-        problem.is_some(),
-        "a dependency of a manifest that Cargo.lock lacks was not noticed: the lock check checks \
-         nothing"
+        resolving >= 5,
+        "{resolving} cargo commands found in portable.yml: the scan has gone blind"
+    );
+    assert!(
+        unlocked.is_empty(),
+        "these cargo commands of portable.yml do not say `--locked`, so that a stale Cargo.lock \
+         would be rewritten silently instead of failing the job: {unlocked:#?}"
+    );
+}
+
+/// The jobs of a workflow that run `make` or `tools/ci/ab-neural.sh` (which call cargo themselves,
+/// without `--locked`) before any cargo command of the job that says `--locked`: `(how many lines
+/// of that kind the workflow has, those that come too early as (job, line number, line))`. A job
+/// is a key of two spaces of indentation under the top-level `jobs:`.
+fn unguarded_runs_through_make(workflow: &str) -> (usize, Vec<(String, usize, String)>) {
+    let (mut in_jobs, mut job, mut guarded) = (false, String::new(), false);
+    let (mut through, mut early) = (0, Vec::new());
+    for (i, raw) in workflow.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !raw.starts_with(' ') {
+            in_jobs = line == "jobs:";
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if raw.starts_with("  ") && !raw.starts_with("   ") && line.ends_with(':') {
+            line.trim_end_matches(':').clone_into(&mut job);
+            guarded = false;
+            continue;
+        }
+        let (resolving, unlocked) = cargo_commands(line);
+        guarded |= resolving > 0 && unlocked.is_empty();
+        let goes_through = line
+            .split_whitespace()
+            .any(|w| w == "make" || w.ends_with("ab-neural.sh"));
+        if goes_through {
+            through += 1;
+            if !guarded {
+                early.push((job.clone(), i + 1, line.to_owned()));
+            }
+        }
+    }
+    (through, early)
+}
+
+#[test]
+fn a_job_that_goes_through_make_without_a_locked_cargo_command_before_it_is_found() {
+    let workflow = "\
+name: x
+on:
+  workflow_dispatch:
+jobs:
+  guarded:
+    steps:
+      - run: cargo update --workspace --locked
+      - run: make lint
+  linux:
+    steps:
+      - run: cargo check --locked --workspace
+      - run: make test-portable
+  early:
+    steps:
+      # make lint
+      - run: make lint BACKEND=candle
+      - run: cargo update --workspace --locked
+  scripted:
+    steps:
+      - run: cargo update --workspace
+      - run: tools/ci/ab-neural.sh --out x
+";
+    let (through, early) = unguarded_runs_through_make(workflow);
+    assert_eq!(through, 4, "{early:?}");
+    let found: Vec<(&str, usize)> = early.iter().map(|(j, n, _)| (j.as_str(), *n)).collect();
+    assert_eq!(found, [("early", 16), ("scripted", 21)], "{early:?}");
+}
+
+/// The jobs of `portable.yml` that go through `make` or a script (the recipes of the Makefile and
+/// `tools/ci/ab-neural.sh` do not say `--locked` themselves) start with a cargo command that does,
+/// so that a stale lock fails the job there and is not rewritten by what comes next. A mutant that
+/// takes `cargo update --workspace --locked` out of one of those jobs fails this test.
+#[test]
+fn the_portable_jobs_that_run_make_or_a_script_start_with_a_locked_cargo_command() {
+    let path = root()
+        .join(".github")
+        .join("workflows")
+        .join("portable.yml");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let (through, early) = unguarded_runs_through_make(&text);
+    assert!(
+        through >= 4,
+        "{through} lines of portable.yml run make or a script: the scan has gone blind"
+    );
+    assert!(
+        early.is_empty(),
+        "these lines of portable.yml run make or a script before any `--locked` cargo command of \
+         their job, so that a stale Cargo.lock would be rewritten silently instead of failing the \
+         job (start the job with `cargo update --workspace --locked`): {early:#?}"
     );
 }
 

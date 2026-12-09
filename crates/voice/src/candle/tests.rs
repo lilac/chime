@@ -588,6 +588,120 @@ mod tagger {
         });
     }
 
+    /// The shortest synthetic text of the latency test, in tokens: it puts its atoms at the
+    /// positions 1 to `len - 9` and two entities at `len - 6` and `len - 3`, so a text of fewer
+    /// tokens has no atom and the call fails with `edit tagger: forward: no atoms`.
+    const SHORTEST_TIMING_LEN: usize = 10;
+
+    /// The longest synthetic text of the latency test, in tokens: the positions that the tables
+    /// of the model cover (`MAX_POSITIONS` of `tagger.rs`, which is private to that module, so
+    /// this is a copy of it: `the_positions_of_the_model_are_the_copy_of_the_timing_knob` in the
+    /// tests of that module pins the number, so that the two are changed together). A longer text
+    /// is refused in the forward pass, in the middle of the sweep.
+    const LONGEST_TIMING_LEN: usize = 1024;
+
+    /// The lengths of the synthetic inputs of the latency test: the three default ones, or the
+    /// token counts that `CHIME_TIMING_LENS` lists (comma separated, each between
+    /// [`SHORTEST_TIMING_LEN`] and [`LONGEST_TIMING_LEN`]). An error says what is wrong with the
+    /// knob and what it accepts. The test reads it first thing: a length that cannot work would
+    /// otherwise abort the sweep in the middle of it, after part of a recording of the pipelines
+    /// was written (and a huge one would be allocated before anything fails).
+    fn timing_lens(knob: Option<&str>) -> Result<Vec<usize>, String> {
+        let Some(knob) = knob else {
+            return Ok(vec![128, 256, 512]);
+        };
+        let mut lens = Vec::new();
+        for word in knob.split(',') {
+            let word = word.trim();
+            let len: usize = word.parse().map_err(|_| {
+                format!(
+                    "CHIME_TIMING_LENS={knob:?}: {word:?} is not a number of tokens (comma \
+                     separated token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN} \
+                     are expected)"
+                )
+            })?;
+            if len < SHORTEST_TIMING_LEN {
+                return Err(format!(
+                    "CHIME_TIMING_LENS={knob:?}: {len} is shorter than {SHORTEST_TIMING_LEN} \
+                     tokens, so the synthetic text would have no atom (`edit tagger: forward: no \
+                     atoms`): give token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN}"
+                ));
+            }
+            if len > LONGEST_TIMING_LEN {
+                return Err(format!(
+                    "CHIME_TIMING_LENS={knob:?}: {len} is longer than the {LONGEST_TIMING_LEN} \
+                     positions of the model, which would refuse the text in the middle of the \
+                     sweep: give token counts from {SHORTEST_TIMING_LEN} to {LONGEST_TIMING_LEN}"
+                ));
+            }
+            lens.push(len);
+        }
+        Ok(lens)
+    }
+
+    #[test]
+    fn the_timing_lengths_are_three_by_default_and_a_list_when_asked_for() {
+        assert_eq!(timing_lens(None), Ok(vec![128, 256, 512]));
+        assert_eq!(timing_lens(Some("10")), Ok(vec![10]));
+        assert_eq!(timing_lens(Some("10, 17,384")), Ok(vec![10, 17, 384]));
+        assert_eq!(timing_lens(Some("1024")), Ok(vec![1024]));
+    }
+
+    #[test]
+    fn a_timing_length_that_cannot_work_is_refused_with_a_message() {
+        for knob in ["9", "10,9", "0", "3,128", "9,17"] {
+            let why = timing_lens(Some(knob)).unwrap_err();
+            assert!(why.contains("shorter than 10 tokens"), "{knob}: {why}");
+            assert!(why.contains("CHIME_TIMING_LENS"), "{knob}: {why}");
+        }
+        for knob in ["1025", "10,2048", "999999999999"] {
+            let why = timing_lens(Some(knob)).unwrap_err();
+            assert!(why.contains("longer than the 1024"), "{knob}: {why}");
+            assert!(why.contains("CHIME_TIMING_LENS"), "{knob}: {why}");
+        }
+        for knob in ["", "abc", "128,", ",128", "12.5", "-4", "128;256"] {
+            let why = timing_lens(Some(knob)).unwrap_err();
+            assert!(why.contains("is not a number of tokens"), "{knob:?}: {why}");
+        }
+    }
+
+    /// The knob is judged before anything is done: the latency test, started with a length that
+    /// cannot work, fails at once with the message, and has loaded nothing and started no recording
+    /// (an `#[ignore]` test, so the child is started with `--ignored`; it needs no fixtures, the
+    /// knob is read before they are looked for).
+    #[test]
+    fn a_bad_timing_length_stops_the_latency_test_before_anything_is_loaded_or_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("pipelines.txt");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "candle::tests::tagger::tagger_latency_per_tag_call",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHIME_TIMING_LENS", "9,17")
+            .env("CANDLE_METAL_RECORD_PIPELINES", &recording)
+            .env("RUST_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "a length of 9 tokens was accepted:\n{stderr}"
+        );
+        assert!(stderr.contains("shorter than 10 tokens"), "{stderr}");
+        assert!(
+            !stderr.contains("first call per input"),
+            "the sweep had started when the knob was judged:\n{stderr}"
+        );
+        assert!(
+            !recording.exists(),
+            "a recording of the pipelines was started"
+        );
+    }
+
     /// Latency of one `tag` call (`TaggerNet::tag`: backbone, heads and the host readback) on the
     /// inputs of the 12 dumped drafts and two longer ones, candle against the MLX device in ONE
     /// process, calls interleaved round-robin so that slow drift of the machine hits every arm
@@ -605,6 +719,14 @@ mod tagger {
     #[ignore = "timing only: run under with-bench-lock (see the doc comment)"]
     fn tagger_latency_per_tag_call() {
         type Call<'a> = Box<dyn Fn(&[u32], &[usize], &[usize]) + 'a>;
+        // the knob first: a bad one stops the test here, before a pack is loaded or a recording
+        // (`CANDLE_METAL_RECORD_PIPELINES`) is started, not in the middle of the sweep
+        let knob = match std::env::var("CHIME_TIMING_LENS") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => panic!("CHIME_TIMING_LENS: {e}"),
+        };
+        let lens = timing_lens(knob.as_deref()).unwrap_or_else(|e| panic!("{e}"));
         let Some(voice) = voice_golden_dir() else {
             return;
         };
@@ -637,17 +759,9 @@ mod tagger {
         let longest = inputs.last().unwrap().clone();
         // (512 tokens is the longest text the large-M gate times: the attention is a quarter of
         // the call there, and a kernel that is slow for long queries shows). `CHIME_TIMING_LENS`
-        // (comma separated token counts, at least 10) replaces the three lengths: the recording
-        // of the warm-up manifests sweeps the row counts of the shape classes of the kernels with
-        // it (`crates/candle/warmup/README.md`).
-        let lens: Vec<usize> = std::env::var("CHIME_TIMING_LENS").map_or_else(
-            |_| vec![128, 256, 512],
-            |v| {
-                v.split(',')
-                    .map(|l| l.trim().parse().expect("CHIME_TIMING_LENS"))
-                    .collect()
-            },
-        );
+        // (comma separated token counts, at least 10, read at the top of the test) replaces the
+        // three lengths: the recording of the warm-up manifests sweeps the row counts of the shape
+        // classes of the kernels with it (`crates/candle/warmup/README.md`).
         for target in lens {
             let mut ids = Vec::new();
             while ids.len() < target {

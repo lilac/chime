@@ -31,14 +31,25 @@ integration tests and examples of this crate): `make lint` and `make test` of th
   gives the same bytes for the same commit; `tools/ci/vendor-fork-test.sh` and
   `tools/ci/fork-config-test.sh` test the two scripts). Fork work is done in the fork, then the copy
   is replaced and `cargo update --workspace` refreshes `Cargo.lock` for what its manifests ask, in the
-  same commit (`tests/build_gate.rs` runs `cargo update --workspace --offline --locked`, which reads
-  the registry index of the cargo home and downloads nothing, and fails with cargo's own words when
-  the lock is stale). A snapshot with other kernels also needs the warm-up manifests recorded again
-  (`warmup/README.md`), and `NOTICE` has to name every file that names Apple Inc. (what the fork
-  ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does not, and it pins
-  the licence files, the list in `PROVENANCE.md` and the copyright line of each licence block of
-  `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and ggml code that candle
-  ports).
+  same commit. **A lock that was not refreshed is noticed by `--locked` on the command line and by
+  nothing else**: `cargo test --locked ...` stops with "cannot update the lock file ... because
+  --locked was passed to prevent this" (cargo 1.100) before any test runs, whereas a plain `cargo
+  test` (what `release.yml` and the `make` recipes run) resolves the workspace first and rewrites the
+  lock silently (a developer then sees a modified `Cargo.lock` to commit, a CI run sees nothing), so
+  no test can see it afterwards. Every cargo command of `.github/workflows/portable.yml` says
+  `--locked` (`tests/build_gate.rs` pins that), and the jobs of that workflow that only go through
+  `make` or a script start with `cargo update --workspace --locked`; `release.yml` and the recipes of
+  the `Makefile` are the maintainer's and do not (`cargo test --locked --workspace --all-features` and
+  `--locked` in the `cargo build`, `test` and `clippy` recipes would give them the same gate). What
+  `tests/build_gate.rs` proves is that the gate fires: a scratch copy of the fork whose manifest has a
+  dependency that the lock lacks is refused by `cargo update --workspace --offline --locked` (which
+  reads the registry index of the cargo home and downloads nothing). A snapshot with other kernels
+  also needs the warm-up manifests recorded again (`warmup/README.md`), and `NOTICE` has to name every
+  file that names Apple Inc.
+  (what the fork ported from MLX): `tests/vendored_fork.rs` fails with the file's name when it does
+  not, and it pins the licence files, the list in `PROVENANCE.md` and the copyright line of each
+  licence block of `NOTICE` (candle, MLX with the years of the headers of the copy, the YaRN and
+  ggml code that candle ports).
 * A checkout that works on the fork itself points at its clone instead of the vendored copy; the
   `[patch.crates-io]` of the untracked `.cargo/config.local.toml` takes precedence over the one of
   the root manifest (`tests/build_gate.rs` proves it with the same table given on the command line).
@@ -313,7 +324,14 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   process, which other threads may have used meanwhile; no product runs `f32` on the accelerators but
   these two engines, so a failed load changes nothing that a later load would not change). Tests pin
   the order (the pipelines that a load with the warm-up pass creates, a scan of the two functions) and
-  the failed load.
+  the failed load twice over: the count of requests of the calling thread, and **the switch itself**, in
+  a process of its own, after loads that fail at four places of the rewrite model's loader (a size of
+  zero in the configuration, no weights, a weights file that is not one, an embedding of another size
+  than the configuration's) and at three of the tagger's (no pack, a file that is not a pack, a pack
+  without a tensor of its heads): `tf32::in_force` is still true after each (a loader that withdrew the
+  request with `set_allow_tf32(None)` at one of these places passes the count and fails these; a
+  withdrawal at another error path of the loaders, a missing layer tensor, the head of the language
+  model or the class count of the tagger's head, is not pinned).
 * **What TF32 changes, and nothing else**: the quantized products of `f32` activations of four or more
   rows. The products of `f16` activations (the Pinyin reranker, the voice tower and decoder) take the
   accelerators with or without it and are **bit for bit** what they were; so are the `bf16` ones, the
@@ -355,7 +373,17 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   the tests of the engines that compare an `f32` product on a GPU with a reference use the tolerance of
   TF32 where `tf32::may_apply(device)` is true (the device has the accelerators and the environment does
   not forbid TF32) and the tolerance of `f32` where it is not: `CANDLE_METAL_ALLOW_TF32=0` and
-  `CANDLE_METAL_DISABLE_NAX=1` runs of the same tests keep the tight bounds alive. The per-thread count
+  `CANDLE_METAL_DISABLE_NAX=1` runs of the same tests keep the tight bounds alive, which two kinds of
+  test pin. `tests/tf32_policy.rs` asks `may_apply` in a process of its own for every value of the
+  variable (unset, `0`, the empty value, `1`, `true`, `TRUE`, ...) with and without the accelerators,
+  before and after the request of an engine, against a table written out in the test, and a smaller
+  unit test of `src/tf32.rs` does the same for six values (on a Mac with the accelerators a
+  `may_apply` that ignored the environment, or that said what `in_force` says, fails them in every
+  lane); and the rewrite model and the tagger each have a test
+  (`the_tight_bound_is_selected_where_tf32_cannot_apply`)
+  that reads the environment of its own lane and fails when the bound its comparisons use is not the tight
+  one wherever TF32 cannot apply (the CPU in every lane, and a dense pack for the rewrite model; a GPU in a
+  lane with `CANDLE_METAL_ALLOW_TF32=0` or `CANDLE_METAL_DISABLE_NAX=1`). The per-thread count
   `tf32::requested_here(engine)` is what the tests of the loads assert on (the switch itself is shared).
 * **Warm-up and ahead-of-time libraries**: the pipelines of the accelerators' kernels for `f32` products
   are in the `[nax]` part of `warmup/rewrite_lm.txt` and `warmup/edit_tagger.txt`, and their libraries

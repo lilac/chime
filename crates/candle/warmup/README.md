@@ -110,8 +110,9 @@ the earlier recordings had:
   kernel, when it is ahead) and from 800 (tiles of 64 rows), and the matrices of the layer have 1,024 to 12,288
   rows, so the prefill of the rewrite model is recorded at 31 lengths from 4 to 1,000 tokens
   (`candle_prefill_by_length` with `CHIME_BENCH_PROMPT_LENS`) and the tagger at 18 lengths from 10 to 384
-  (`tagger_latency_per_tag_call` with `CHIME_TIMING_LENS`); the earlier recordings had the lengths of the
-  dumped prompts only;
+  (`tagger_latency_per_tag_call` with `CHIME_TIMING_LENS`, token counts from 10 to 1,024, the positions of the
+  model: the test refuses a shorter or a longer one, or a word that is not a number, at its start with a message,
+  before it loads a pack or starts a recording); the earlier recordings had the lengths of the dumped prompts only;
 * the **worker replay of the three voice packs** recorded for the tagger with the new default (42 transcripts
   per pack in both modes: 42, 42 and 42 of 42 with the accelerators, 42, 42 and 39 of 42 without, the known
   near tie of the Pro pack with the acoustic adapter).

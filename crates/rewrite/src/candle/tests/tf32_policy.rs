@@ -8,8 +8,14 @@
 //!   moved to `bf16` never reached the accelerators);
 //! * a load asks exactly where the policy says it does (in this thread, so the other tests of the
 //!   binary, which load the model as well, do not move the count), also a load that fails
-//!   afterwards (the request is the first thing the load does and is not withdrawn), and before the
-//!   warm-up pass of the load (`CHIME_CANDLE_WARMUP=1`) runs its first product;
+//!   afterwards (the request is the first thing the load does and is not withdrawn: the count is
+//!   per thread, the switch itself is looked at in a process of its own, after loads that fail at
+//!   four different places), and before the warm-up pass of the load (`CHIME_CANDLE_WARMUP=1`) runs
+//!   its first product;
+//! * the bound of the logits that the other tests of the crate compare with is the tight one of
+//!   `f32` wherever TF32 cannot apply (the CPU, a dense pack, a lane with
+//!   `CANDLE_METAL_ALLOW_TF32=0` or `CANDLE_METAL_DISABLE_NAX=1`) and the loose one only where the
+//!   policy may turn it on;
 //! * in a process of its own the load turns the switch of the fork on (and leaves it off with
 //!   `CANDLE_METAL_ALLOW_TF32=0`), and the logits of a tiny pack are TF32 numbers on a GPU with the
 //!   accelerators and **bit for bit** the numbers of `f32` on a GPU without them (the kernel choice
@@ -27,6 +33,7 @@ use chime_candle::{
 use tempfile::tempdir;
 
 use super::{
+    F32_LOGIT_TOLERANCE, TF32_LOGIT_TOLERANCE, logit_tolerance,
     reference::{SPECS, ids, to_i32, write_tiny_pack},
     tiny_devices,
 };
@@ -94,7 +101,9 @@ fn a_load_asks_for_tf32_where_the_policy_says() {
 /// is not withdrawn when the load fails afterwards (`chime_candle::tf32` says why, and what the
 /// switch does to the other users of the process). An empty directory is an `Err`, and the count of
 /// requests is the one of a load that works. (A mutant that asks only for a load that succeeds, or
-/// behind the reads of the weights, fails here on a GPU with the accelerators.)
+/// behind the reads of the weights, fails here on a GPU with the accelerators. The count is per
+/// thread and does not see the switch: that a failed load does not withdraw it is
+/// [`a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own`].)
 #[test]
 fn a_load_that_fails_has_asked_all_the_same() {
     let good = tempdir().unwrap();
@@ -392,6 +401,210 @@ fn where_the_accelerators_fail_to_build_the_model_falls_back_to_the_precision_of
     assert!(
         diff <= 2e-5 * (1.0 + scale),
         "the fallback is not the precision of f32: moved by {diff} (scale {scale})"
+    );
+}
+
+/// Set for the child of [`a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own`].
+const FAILED_CHILD: &str = "CHIME_REWRITE_TF32_FAILED_CHILD";
+
+/// How many loads that fail the child makes (below).
+const FAILING_LOADS: usize = 4;
+
+/// The child: makes loads that fail at four different places and prints whether TF32 is in force
+/// before the first and after each one: a configuration with a size of zero (the load stops before
+/// it looks at the pack), a directory without weights, a weights file that is not a safetensors
+/// file (it stops inside the loader), and a pack whose embedding disagrees with the configuration
+/// (it stops after the weights were read and the embedding was built).
+#[test]
+fn child_fails_to_load_the_model_and_prints_what_the_process_did() {
+    if hostile::child_value(FAILED_CHILD).is_none() {
+        return;
+    }
+    let good = tempdir().unwrap();
+    let cfg = write_tiny_pack(good.path(), SPECS[0], 7);
+    let empty = tempdir().unwrap();
+    let garbage = tempdir().unwrap();
+    std::fs::write(
+        garbage.path().join("model.safetensors"),
+        b"this is not a safetensors file",
+    )
+    .unwrap();
+    let mut zero = cfg.clone();
+    zero.hidden_size = 0;
+    let mut wide = cfg.clone();
+    wide.vocab_size += 1;
+    let device = device::default_device();
+    let accelerators = has_accelerators(&device);
+    let before = tf32::in_force(&device);
+    let mut after = Vec::new();
+    for (label, dir, config) in [
+        ("a size of zero", good.path(), &zero),
+        ("a directory without weights", empty.path(), &cfg),
+        ("a weights file that is not one", garbage.path(), &cfg),
+        ("an embedding of another size", good.path(), &wide),
+    ] {
+        assert!(
+            CandleChatLm::load_on(dir, config, &device).is_err(),
+            "the load with {label} worked"
+        );
+        after.push(tf32::in_force(&device).to_string());
+    }
+    eprintln!(
+        "TF32REWRITEFAILED accelerators={accelerators} in_force_before={before} in_force_after={}",
+        after.join(",")
+    );
+}
+
+/// What the child of the failed loads printed.
+#[derive(Debug)]
+struct FailedChild {
+    accelerators: bool,
+    in_force_before: bool,
+    /// After each of the failed loads.
+    in_force_after: Vec<bool>,
+}
+
+fn run_failed_child(tf32_value: Option<&str>) -> FailedChild {
+    let run = hostile::run_test_env(
+        "candle::tests::tf32_policy::child_fails_to_load_the_model_and_prints_what_the_process_did",
+        &[
+            (FAILED_CHILD, Some("1")),
+            (tf32::ENV, tf32_value),
+            ("CANDLE_METAL_DISABLE_NAX", None),
+            ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+        ],
+        Limits {
+            rss_mib: 2048,
+            time: Duration::from_secs(120),
+        },
+    );
+    assert!(run.passed(), "{run}");
+    let line = run
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("TF32REWRITEFAILED "))
+        .unwrap_or_else(|| panic!("the child printed no report: {run}"));
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+            .to_string()
+    };
+    FailedChild {
+        accelerators: field("accelerators") == "true",
+        in_force_before: field("in_force_before") == "true",
+        in_force_after: field("in_force_after")
+            .split(',')
+            .map(|w| w == "true")
+            .collect(),
+    }
+}
+
+/// A load that fails has asked all the same and the request is NOT withdrawn: in a process of its
+/// own TF32 is in force after every failed load, the ones that stop before the pack is looked at
+/// and the one that stops after the weights were read (the policy decided "documented and pinned,
+/// not withdrawn", `chime_candle::tf32`). The count of requests of
+/// [`a_load_that_fails_has_asked_all_the_same`] is per thread and cannot see the switch itself: a
+/// mutant that withdraws it on the error paths of `CandleChatLm::load_on`
+/// (`set_allow_tf32(None)`) passes that test and fails this one, on a GPU with the accelerators.
+/// The control is `CANDLE_METAL_ALLOW_TF32=0`, where the loads ask nothing and it is never in
+/// force.
+#[test]
+fn a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own() {
+    let default = run_failed_child(None);
+    assert_eq!(default.in_force_after.len(), FAILING_LOADS, "{default:?}");
+    assert!(!default.in_force_before, "{default:?}");
+    assert!(
+        default
+            .in_force_after
+            .iter()
+            .all(|in_force| *in_force == default.accelerators),
+        "a failed load did not leave TF32 in force (or the load of a GPU without the accelerators \
+         turned it on): {default:?}"
+    );
+    let off = run_failed_child(Some("0"));
+    assert_eq!(off.in_force_after.len(), FAILING_LOADS, "{off:?}");
+    assert!(
+        !off.in_force_before && off.in_force_after.iter().all(|in_force| !in_force),
+        "TF32 is forbidden and was in force: {off:?}"
+    );
+}
+
+/// Whether `CANDLE_METAL_ALLOW_TF32` of this process has a value that the fork reads as off (set,
+/// and not `true`, `t`, `yes`, `y` or `1`, in lower case): TF32 is forbidden for the process.
+fn lane_forbids_tf32() -> bool {
+    std::env::var_os(tf32::ENV).is_some_and(|v| !matches!(v.to_str(), Some(v) if on(v)))
+}
+
+/// Whether `CANDLE_METAL_DISABLE_NAX` of this process switches the accelerators off (the fork
+/// reads the same five values as "on").
+fn lane_disables_the_accelerators() -> bool {
+    std::env::var_os("CANDLE_METAL_DISABLE_NAX")
+        .is_some_and(|v| matches!(v.to_str(), Some(v) if on(v)))
+}
+
+/// The values that the fork reads as true in a boolean variable.
+fn on(value: &str) -> bool {
+    matches!(value, "true" | "t" | "yes" | "y" | "1")
+}
+
+/// The README of the kit says that the `CANDLE_METAL_ALLOW_TF32=0` and `CANDLE_METAL_DISABLE_NAX=1`
+/// lanes keep the tight bounds alive: the bound of the logits that the tests of this crate compare
+/// with (`logit_tolerance`, by `tf32::may_apply`) is the tight bound of `f32` where TF32 cannot
+/// apply, and the loose one of TF32 only where it may. The expectation is computed from the
+/// environment of THIS process (the lane's), not from `may_apply`: a mutant of `may_apply` that
+/// ignores the environment, or a bound that is loose everywhere, fails here in the lanes it is
+/// about, and the CPU and the dense packs fail it in every lane.
+#[test]
+fn the_tight_bound_is_selected_where_tf32_cannot_apply() {
+    assert_eq!(
+        logit_tolerance(&Device::Cpu, true),
+        F32_LOGIT_TOLERANCE,
+        "the CPU has no accelerators"
+    );
+    // (a build that fails takes the accelerators out at the first product that needs them, on
+    // whichever thread gets there first: the two questions below could see different answers)
+    let failing = std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1");
+    for device in tiny_devices() {
+        let name = device::name(&device);
+        assert_eq!(
+            logit_tolerance(&device, false),
+            F32_LOGIT_TOLERANCE,
+            "a dense pack has no product that TF32 reaches ({name})"
+        );
+        if failing {
+            continue;
+        }
+        let may_apply =
+            has_accelerators(&device) && !lane_forbids_tf32() && !lane_disables_the_accelerators();
+        let want = if may_apply {
+            TF32_LOGIT_TOLERANCE
+        } else {
+            F32_LOGIT_TOLERANCE
+        };
+        assert_eq!(
+            logit_tolerance(&device, true),
+            want,
+            "{name}: accelerators {}, TF32 forbidden {}, accelerators switched off {}",
+            has_accelerators(&device),
+            lane_forbids_tf32(),
+            lane_disables_the_accelerators()
+        );
+    }
+}
+
+/// The bounds themselves. The test above compares `logit_tolerance` with the two named constants,
+/// so a constant that drifted (the tight bound loosened to the value of the loose one, say) would
+/// pass it: the tight bound is the documented 5e-4 at most and the loose one is looser.
+#[test]
+fn the_tight_bound_is_tight_and_the_loose_one_is_looser() {
+    assert!(
+        std::hint::black_box(F32_LOGIT_TOLERANCE) <= 5e-4,
+        "{F32_LOGIT_TOLERANCE}: the lanes that keep the tight bound alive hold the logits to 5e-4"
+    );
+    assert!(
+        std::hint::black_box(TF32_LOGIT_TOLERANCE) > F32_LOGIT_TOLERANCE,
+        "{TF32_LOGIT_TOLERANCE} against {F32_LOGIT_TOLERANCE}"
     );
 }
 

@@ -99,9 +99,12 @@ pub struct CandleTaggerNet {
 ///
 /// `F32` on every device: the reference engine's `bf16` rounding is noise around the real-valued
 /// function the weights define, and the `F32` pipeline computes that function (it matches an
-/// independent `f32` evaluation to a few `1e-5` relative, with 10 to 1000 times less error than the
-/// reference engine), runs the same kernels on every device (the CPU and Metal give the same
-/// decisions) and is as fast as `BF16` on a 6-layer model that reads 85 MB of weights per call.
+/// independent `f32` evaluation to a few `1e-5` relative where its products are computed at the
+/// precision of `f32`, with 10 to 1000 times less error than the reference engine; on a GPU with
+/// the neural accelerators the products of four or more rows are TF32 by default, which moves the
+/// hidden states by 2.6e-4 of their rms: the module documentation, last section), runs the same
+/// kernels on every device (the CPU and Metal give the same decisions at the precision of `f32`)
+/// and is as fast as `BF16` on a 6-layer model that reads 85 MB of weights per call.
 #[must_use]
 pub const fn default_dtype(_device: &Device) -> DType {
     DType::F32
@@ -967,6 +970,40 @@ mod tests {
         }
     }
 
+    /// The bound (relative to the rms, 1.0 at least) of the comparison of an `F32` backbone on a
+    /// GPU with the CPU where the products may be TF32 (`tf32::may_apply`): 3.7e-3 of the rms was
+    /// measured on the 2-layer pack.
+    const TF32_RELATIVE_TOLERANCE: f32 = 1.2e-2;
+    /// The same where they are computed at the precision of `f32`: the CPU, a GPU without the
+    /// accelerators and the lanes with `CANDLE_METAL_ALLOW_TF32=0` or `CANDLE_METAL_DISABLE_NAX=1`
+    /// (`the_tight_bound_is_selected_where_tf32_cannot_apply` pins it).
+    const F32_RELATIVE_TOLERANCE: f32 = 2e-4;
+
+    fn f32_relative_tolerance(device: &Device) -> f32 {
+        if tf32::may_apply(device) {
+            TF32_RELATIVE_TOLERANCE
+        } else {
+            F32_RELATIVE_TOLERANCE
+        }
+    }
+
+    /// The bounds themselves. The test above compares `f32_relative_tolerance` with the two named
+    /// constants, so a constant that drifted (the tight bound loosened to the value of the loose
+    /// one, say) would pass it: the tight bound is the documented 2e-4 at most and the loose one
+    /// is looser.
+    #[test]
+    fn the_tight_bound_is_tight_and_the_loose_one_is_looser() {
+        assert!(
+            std::hint::black_box(F32_RELATIVE_TOLERANCE) <= 2e-4,
+            "{F32_RELATIVE_TOLERANCE}: the lanes that keep the tight bound alive hold the \
+             backbone to 2e-4 of the rms"
+        );
+        assert!(
+            std::hint::black_box(TF32_RELATIVE_TOLERANCE) > F32_RELATIVE_TOLERANCE,
+            "{TF32_RELATIVE_TOLERANCE} against {F32_RELATIVE_TOLERANCE}"
+        );
+    }
+
     #[test]
     fn cpu_and_gpu_agree_on_the_tensors_and_on_every_decision() {
         let (dir, _) = build(Options {
@@ -1005,12 +1042,7 @@ mod tests {
                         .map(|(x, y)| (x - y).abs())
                         .fold(0f32, f32::max);
                     let allowed = if dtype == DType::F32 {
-                        let relative = if tf32::may_apply(device) {
-                            1.2e-2
-                        } else {
-                            2e-4
-                        };
-                        relative * rms(a).max(1.0)
+                        f32_relative_tolerance(device) * rms(a).max(1.0)
                     } else {
                         4e-2 * peak(a).max(1.0)
                     };
@@ -1031,6 +1063,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `LONGEST_TIMING_LEN` of `candle/tests.rs`, the longest text that the knob
+    /// `CHIME_TIMING_LENS` of the latency test accepts, is a copy of the number of positions of the
+    /// model, which is private to this module: change both together (the model refuses one more,
+    /// `invalid_inputs_and_packs_are_errors_not_panics`).
+    #[test]
+    fn the_positions_of_the_model_are_the_copy_of_the_timing_knob() {
+        assert_eq!(std::hint::black_box(MAX_POSITIONS), 1024);
     }
 
     #[test]
@@ -1228,7 +1269,9 @@ mod tests {
     /// before the pack is even looked for, and it is not withdrawn (`chime_candle::tf32` says why).
     /// An empty directory is an `Err`, and the count of requests is the one of a load that works.
     /// (A mutant that asks only for a load that succeeds, or behind the read of the weights, fails
-    /// here on a GPU with the accelerators.)
+    /// here on a GPU with the accelerators. The count is per thread and does not see the switch:
+    /// that a failed load does not withdraw it is
+    /// `a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own`.)
     #[test]
     fn a_load_that_fails_has_asked_all_the_same() {
         let cfg = config(false, (true, false));
@@ -1256,6 +1299,187 @@ mod tests {
                     device::name(&device)
                 );
             }
+        }
+    }
+
+    /// Set for the child of `a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own`.
+    const TF32_FAILED_CHILD: &str = "CHIME_TAGGER_TF32_FAILED_CHILD";
+
+    /// How many loads that fail the child makes (below).
+    const FAILING_LOADS: usize = 3;
+
+    /// The child: makes loads that fail at three different places and prints whether TF32 is in
+    /// force before the first and after each one: a directory without a pack (the load stops when
+    /// it looks for the file), a file that is not a safetensors file (it stops inside the loader)
+    /// and a pack that lacks a tensor of its heads (it stops after the weights were read and the
+    /// backbone was built).
+    #[test]
+    fn child_fails_to_load_the_tagger_and_prints_what_the_process_did() {
+        if chime_candle::hostile::child_value(TF32_FAILED_CHILD).is_none() {
+            return;
+        }
+        let cfg = config(false, (true, false));
+        let empty = tempfile::tempdir().unwrap();
+        let garbage = tempfile::tempdir().unwrap();
+        fs::write(
+            garbage.path().join("model.safetensors"),
+            b"this is not a safetensors file",
+        )
+        .unwrap();
+        let (partial, mut pack) = build(Options::default());
+        pack.tensors.retain(|t| t.0 != "ent_k.weight");
+        pack.write(partial.path(), "model.safetensors");
+        let device = device::default_device();
+        let accelerators = chime_candle::ops::has_accelerators(&device);
+        let before = tf32::in_force(&device);
+        let mut after = Vec::new();
+        for (label, dir) in [
+            ("a directory without a pack", empty.path()),
+            ("a file that is not a pack", garbage.path()),
+            ("a pack without a tensor of its heads", partial.path()),
+        ] {
+            assert!(
+                CandleTaggerNet::load_on(dir, &cfg, &device, DType::F32).is_err(),
+                "the load of {label} worked"
+            );
+            after.push(tf32::in_force(&device).to_string());
+        }
+        eprintln!(
+            "TF32TAGGERFAILED accelerators={accelerators} in_force_before={before} \
+             in_force_after={}",
+            after.join(",")
+        );
+    }
+
+    /// What the child of the failed loads printed.
+    #[derive(Debug)]
+    struct FailedChild {
+        accelerators: bool,
+        in_force_before: bool,
+        /// After each of the failed loads.
+        in_force_after: Vec<bool>,
+    }
+
+    fn run_failed_child(tf32_value: Option<&str>) -> FailedChild {
+        let run = chime_candle::hostile::run_test_env(
+            "candle::tagger::tests::child_fails_to_load_the_tagger_and_prints_what_the_process_did",
+            &[
+                (TF32_FAILED_CHILD, Some("1")),
+                (tf32::ENV, tf32_value),
+                ("CANDLE_METAL_DISABLE_NAX", None),
+                ("CANDLE_METAL_NAX_FAIL_BUILD", None),
+            ],
+            chime_candle::hostile::Limits {
+                rss_mib: 2048,
+                time: std::time::Duration::from_secs(120),
+            },
+        );
+        assert!(run.passed(), "{run}");
+        let line = run
+            .stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("TF32TAGGERFAILED "))
+            .unwrap_or_else(|| panic!("the child printed no report: {run}"));
+        let field = |key: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("no {key} in {line}"))
+                .to_string()
+        };
+        FailedChild {
+            accelerators: field("accelerators") == "true",
+            in_force_before: field("in_force_before") == "true",
+            in_force_after: field("in_force_after")
+                .split(',')
+                .map(|w| w == "true")
+                .collect(),
+        }
+    }
+
+    /// A load that fails has asked all the same and the request is NOT withdrawn: in a process of
+    /// its own TF32 is in force after every failed load, the ones that stop when the pack is
+    /// looked for and read and the one that stops after the weights were read (the policy decided
+    /// "documented and pinned, not withdrawn", `chime_candle::tf32`). The count of requests of
+    /// `a_load_that_fails_has_asked_all_the_same` is per thread and cannot see the switch itself: a
+    /// mutant that withdraws it on the error paths of `CandleTaggerNet::load_on`
+    /// (`set_allow_tf32(None)`) passes that test and fails this one, on a GPU with the
+    /// accelerators. The control is `CANDLE_METAL_ALLOW_TF32=0`, where the loads ask nothing and it
+    /// is never in force.
+    #[test]
+    fn a_load_that_fails_leaves_tf32_in_force_in_a_process_of_its_own() {
+        let default = run_failed_child(None);
+        assert_eq!(default.in_force_after.len(), FAILING_LOADS, "{default:?}");
+        assert!(!default.in_force_before, "{default:?}");
+        assert!(
+            default
+                .in_force_after
+                .iter()
+                .all(|in_force| *in_force == default.accelerators),
+            "a failed load did not leave TF32 in force (or the load of a GPU without the \
+             accelerators turned it on): {default:?}"
+        );
+        let off = run_failed_child(Some("0"));
+        assert_eq!(off.in_force_after.len(), FAILING_LOADS, "{off:?}");
+        assert!(
+            !off.in_force_before && off.in_force_after.iter().all(|in_force| !in_force),
+            "TF32 is forbidden and was in force: {off:?}"
+        );
+    }
+
+    /// The values that the fork reads as true in a boolean variable (lower case only).
+    fn on(value: &str) -> bool {
+        matches!(value, "true" | "t" | "yes" | "y" | "1")
+    }
+
+    /// Whether `CANDLE_METAL_ALLOW_TF32` of this process has a value that the fork reads as off:
+    /// TF32 is forbidden for the process.
+    fn lane_forbids_tf32() -> bool {
+        std::env::var_os(tf32::ENV).is_some_and(|v| !matches!(v.to_str(), Some(v) if on(v)))
+    }
+
+    /// Whether `CANDLE_METAL_DISABLE_NAX` of this process switches the accelerators off.
+    fn lane_disables_the_accelerators() -> bool {
+        std::env::var_os("CANDLE_METAL_DISABLE_NAX")
+            .is_some_and(|v| matches!(v.to_str(), Some(v) if on(v)))
+    }
+
+    /// The README of the kit says that the `CANDLE_METAL_ALLOW_TF32=0` and
+    /// `CANDLE_METAL_DISABLE_NAX=1` lanes keep the tight bounds alive: the bound that the
+    /// comparison of the CPU and the GPU uses (`f32_relative_tolerance`, by `tf32::may_apply`) is
+    /// the tight bound of `f32` where TF32 cannot apply, and the loose one of TF32 only where it
+    /// may. The expectation is computed from the environment of THIS process (the lane's), not
+    /// from `may_apply`: a mutant of `may_apply` that ignores the environment, or a bound that is
+    /// loose everywhere, fails here in the lanes it is about, and the CPU fails it in every lane.
+    #[test]
+    fn the_tight_bound_is_selected_where_tf32_cannot_apply() {
+        assert!(
+            (f32_relative_tolerance(&Device::Cpu) - F32_RELATIVE_TOLERANCE).abs() < f32::EPSILON,
+            "the CPU has no accelerators"
+        );
+        // (a build that fails takes the accelerators out at the first product that needs them, on
+        // whichever thread gets there first: the two questions below could see different answers)
+        if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some_and(|v| v == "1") {
+            return;
+        }
+        for device in devices() {
+            let may_apply = chime_candle::ops::has_accelerators(&device)
+                && !lane_forbids_tf32()
+                && !lane_disables_the_accelerators();
+            let want = if may_apply {
+                TF32_RELATIVE_TOLERANCE
+            } else {
+                F32_RELATIVE_TOLERANCE
+            };
+            let got = f32_relative_tolerance(&device);
+            assert!(
+                (got - want).abs() < f32::EPSILON,
+                "{}: bound {got}, wanted {want} (accelerators {}, TF32 forbidden {}, accelerators \
+                 switched off {})",
+                device::name(&device),
+                chime_candle::ops::has_accelerators(&device),
+                lane_forbids_tf32(),
+                lane_disables_the_accelerators()
+            );
         }
     }
 

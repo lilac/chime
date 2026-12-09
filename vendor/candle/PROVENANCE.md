@@ -60,8 +60,12 @@ git add vendor/candle Cargo.lock && git commit      # the copy and the lock in o
 The script refuses a checkout with local changes and prints what it copied; the same commit always gives
 the same bytes. The manifests of the copy are part of the dependency graph of the workspace, so the lock
 has to follow them: `cargo update --workspace` refreshes it for what the manifests ask and takes no newer
-version of anything else, and `cargo test -p chime-candle --test build_gate` (which asks cargo for `cargo
-update --workspace --offline --locked`) fails with cargo's own words when the lock was not refreshed. The
-tests of the fork stay in the fork (`cargo test` there, with the candle workspace). A snapshot with other
-kernels also needs the warm-up manifests of `crates/candle/warmup/` recorded again
-(`crates/candle/warmup/README.md`).
+version of anything else. A lock that was not refreshed is noticed by `--locked` on the command line
+(`cargo test --locked` stops with "cannot update the lock file ... because --locked was passed to prevent
+this", the words of cargo 1.100; every cargo command of `.github/workflows/portable.yml` says it) and by
+nothing else: a plain `cargo test` resolves the workspace first and rewrites the lock before the first test
+starts, so no test can see it
+(`cargo test -p chime-candle --test build_gate` proves that the gate would fire, on a scratch copy of the
+fork whose manifest has a dependency that the lock lacks). The tests of the fork stay in the fork
+(`cargo test` there, with the candle workspace). A snapshot with other kernels also needs the warm-up
+manifests of `crates/candle/warmup/` recorded again (`crates/candle/warmup/README.md`).
