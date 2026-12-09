@@ -145,11 +145,18 @@ fn device_name(device: &Device) -> &'static str {
 /// that TF32 reaches and keeps the tolerance of `f32` on every device.
 fn logit_tolerance(device: &Device, quantized: bool) -> f64 {
     if quantized && tf32::may_apply(device) {
-        4e-3
+        TF32_LOGIT_TOLERANCE
     } else {
-        5e-4
+        F32_LOGIT_TOLERANCE
     }
 }
+
+/// The bound of [`logit_tolerance`] where the products may be TF32.
+const TF32_LOGIT_TOLERANCE: f64 = 4e-3;
+/// The bound of [`logit_tolerance`] where they are computed at the precision of `f32`: what the
+/// `CANDLE_METAL_ALLOW_TF32=0` and `CANDLE_METAL_DISABLE_NAX=1` lanes, the CPU and a dense pack
+/// are held to (`tf32_policy::the_tight_bound_is_selected_where_tf32_cannot_apply` pins it).
+const F32_LOGIT_TOLERANCE: f64 = 5e-4;
 
 fn gpu() -> Option<Device> {
     device::select(ComputeDevice::Gpu).ok()

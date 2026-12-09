@@ -235,6 +235,7 @@ fn child_asks_the_policy_and_runs_the_products() {
     // (the accelerators may have failed to build during `run`: the policy asks what the state of
     // the process is now, like an engine that loads after something else has run)
     let force_before = tf32::in_force(&device);
+    let may_before = tf32::may_apply(&device);
     let asked_before = tf32::requested_here(engine);
     let decision = tf32::allow_for(engine, &products.device, dtype);
     let asked = tf32::requested_here(engine) - asked_before;
@@ -244,7 +245,7 @@ fn child_asks_the_policy_and_runs_the_products() {
     println!(
         "TF32POLICY kind={kind} device={} accelerators={accelerators} decision={decision:?} \
          asked={asked} in_force_before={force_before} in_force_after_ask={force_after_ask} \
-         in_force_end={force_end} may_apply_end={}",
+         in_force_end={force_end} may_apply_before={may_before} may_apply_end={}",
         candle_name(&device),
         tf32::may_apply(&device)
     );
@@ -282,6 +283,9 @@ struct Report {
     in_force_before: bool,
     in_force_after_ask: bool,
     in_force_end: bool,
+    /// `tf32::may_apply` before the request and at the end of the child.
+    may_apply_before: bool,
+    may_apply_end: bool,
     /// Per product: the hash and the error of the run before, and of the run after.
     products: BTreeMap<String, (Run, Run)>,
 }
@@ -318,6 +322,39 @@ impl Report {
             .2
             .unwrap_or_else(|| panic!("{name}: no slope measured: {self:?}"))
     }
+
+    /// `tf32::may_apply` says what its documentation says, before the request of the child and at
+    /// its end, for the value of `CANDLE_METAL_ALLOW_TF32` that the child ran with (`None`: not
+    /// set): the tests of the engines choose the loose or the tight bound of their comparisons by
+    /// it, so the `CANDLE_METAL_ALLOW_TF32=0` and `CANDLE_METAL_DISABLE_NAX=1` lanes keep the tight
+    /// one only if it follows the environment. Not asked of a child whose accelerators fail to
+    /// build (they fall out in the middle of its run).
+    fn assert_may_apply(&self, environment: Option<&str>, case: &str) {
+        let want = expected_may_apply(self.accelerators, environment);
+        assert_eq!(
+            self.may_apply_before, want,
+            "{case}: may_apply before the request, environment {environment:?}: {self:?}"
+        );
+        assert_eq!(
+            self.may_apply_end, want,
+            "{case}: may_apply at the end, environment {environment:?}: {self:?}"
+        );
+    }
+}
+
+/// What the fork reads as "on" in `CANDLE_METAL_ALLOW_TF32`: `true`, `t`, `yes`, `y` and `1`, in
+/// lower case (`is_truthy` of `candle-metal-kernels`); every other value, an empty one included, is
+/// off.
+fn the_fork_reads_it_as_on(value: &str) -> bool {
+    matches!(value, "true" | "t" | "yes" | "y" | "1")
+}
+
+/// `tf32::may_apply(device)` as its documentation says it, spelled out for the test and not
+/// computed by the code under test: the device has the accelerators, and TF32 is allowed (the
+/// variable has an "on" value) or the environment is silent (so that the load of an f32 engine may
+/// turn it on). A value that the fork reads as off, `0` or `TRUE`, forbids it for good.
+fn expected_may_apply(accelerators: bool, environment: Option<&str>) -> bool {
+    accelerators && environment.is_none_or(the_fork_reads_it_as_on)
 }
 
 /// The environment of a child, spelled out: every one of the three variables is set or removed, so
@@ -419,6 +456,8 @@ fn run_child(kind: &str, env: Env, ask_first: bool) -> Report {
         in_force_before: flag("in_force_before"),
         in_force_after_ask: flag("in_force_after_ask"),
         in_force_end: flag("in_force_end"),
+        may_apply_before: flag("may_apply_before"),
+        may_apply_end: flag("may_apply_end"),
         products,
     }
 }
@@ -443,6 +482,9 @@ const TF32_ERROR: f64 = 2e-4;
 fn an_f32_engine_on_the_accelerators_turns_tf32_on_and_nothing_else_changes() {
     for kind in ["rewrite", "tagger"] {
         let r = run_child(kind, ON, false);
+        // the environment is silent: where there are accelerators TF32 may apply, before the
+        // request as well as after it
+        r.assert_may_apply(None, kind);
         if !r.accelerators {
             // a GPU without the accelerators, the CPU: the policy has nothing to ask
             assert_eq!(r.decision, "NoAccelerators", "{kind}: {r:?}");
@@ -494,6 +536,10 @@ fn the_f16_engines_and_the_other_dtypes_and_the_cpu_never_ask() {
             !r.in_force_before && !r.in_force_after_ask && !r.in_force_end,
             "{kind}: {r:?}"
         );
+        // nobody asked and TF32 is not in force, but the environment is silent: a load of an f32
+        // engine in this process (of the test binaries, of the CLI) would turn it on, so it MAY
+        // apply (the CPU never has the accelerators: `rewrite-cpu` has none to apply to)
+        r.assert_may_apply(None, kind);
         assert!(r.changed().is_empty(), "{kind}: {r:?}");
         if kind != "rewrite-cpu" || r.products["q4_f32_r8"].1.0.is_some() {
             assert!(r.error_after("q4_f32_r8") <= F32_ERROR, "{kind}: {r:?}");
@@ -519,6 +565,14 @@ fn an_explicit_value_of_the_environment_wins_in_both_directions() {
         "0", "", "off", "on", "false", "2", "TRUE", "True", "ON", "Yes",
     ] {
         let r = run_child("rewrite", with(value), false);
+        // a value that the fork reads as off forbids TF32 for good: it may not apply, and the
+        // tight bounds of the tests of the engines stay selected
+        assert!(!the_fork_reads_it_as_on(value), "{value:?} is an off value");
+        assert!(
+            !r.may_apply_before && !r.may_apply_end,
+            "{value:?}: TF32 is forbidden but may_apply says it may apply: {r:?}"
+        );
+        r.assert_may_apply(Some(value), value);
         let want = if r.accelerators {
             "Environment"
         } else {
@@ -537,6 +591,8 @@ fn an_explicit_value_of_the_environment_wins_in_both_directions() {
         for kind in ["rewrite", "pinyin"] {
             let r = run_child(kind, with(value), false);
             assert_eq!(r.asked, 0, "{value:?} {kind}: {r:?}");
+            assert!(the_fork_reads_it_as_on(value), "{value:?} is an on value");
+            r.assert_may_apply(Some(value), &format!("{value} {kind}"));
             if r.accelerators {
                 assert!(
                     r.in_force_before && r.in_force_after_ask && r.in_force_end,
@@ -585,6 +641,23 @@ fn without_usable_accelerators_the_f32_products_stay_at_the_precision_of_f32() {
     assert!(!r.in_force_end, "{r:?}");
     assert!(r.changed().is_empty(), "{r:?}");
     assert!(r.error_after("q4_f32_r8") <= F32_ERROR, "{r:?}");
+    // no accelerators, so TF32 cannot apply to anything and the tight bounds stay selected, with
+    // the environment silent as well as with an "on" value
+    assert!(!r.may_apply_before && !r.may_apply_end, "{r:?}");
+    r.assert_may_apply(None, "CANDLE_METAL_DISABLE_NAX=1");
+    let on = run_child(
+        "rewrite",
+        Env {
+            tf32: Some("1"),
+            no_accelerators: true,
+            ..ON
+        },
+        false,
+    );
+    assert!(!on.accelerators, "{on:?}");
+    assert!(!on.may_apply_before && !on.may_apply_end, "{on:?}");
+    assert!(on.changed().is_empty(), "{on:?}");
+    assert!(on.error_after("q4_f32_r8") <= F32_ERROR, "{on:?}");
 
     let r = run_child(
         "rewrite",
