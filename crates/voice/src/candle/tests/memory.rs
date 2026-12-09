@@ -19,7 +19,8 @@
 //! than [`MIN_AVAILABLE`] is available (free, inactive, speculative and purgeable pages, as
 //! `bin/heavy` counts them), before the engine is loaded and again after the second call (the
 //! pressure may rise during the run). What it pins on a calm machine is unchanged: the same clip
-//! gives the same text twice (also checked when the footprint is not), the first call leaves at
+//! gives the same text twice (also checked when the second skip applies, not when the first one
+//! does: that one returns before the engine is loaded), the first call leaves at
 //! most the cap of the allocator cache plus the slack of 128 MiB behind, and the second call of the
 //! same clip grows the footprint by no more than the slack (no leak per call).
 //!

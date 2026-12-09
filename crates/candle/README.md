@@ -329,7 +329,9 @@ every gate passes with it). The policy is **one module, `src/tf32.rs`**, and it 
   zero in the configuration, no weights, a weights file that is not one, an embedding of another size
   than the configuration's) and at three of the tagger's (no pack, a file that is not a pack, a pack
   without a tensor of its heads): `tf32::in_force` is still true after each (a loader that withdrew the
-  request with `set_allow_tf32(None)` on its error paths passes the count and fails these).
+  request with `set_allow_tf32(None)` at one of these places passes the count and fails these; a
+  withdrawal at another error path of the loaders, a missing layer tensor, the head of the language
+  model or the class count of the tagger's head, is not pinned).
 * **What TF32 changes, and nothing else**: the quantized products of `f32` activations of four or more
   rows. The products of `f16` activations (the Pinyin reranker, the voice tower and decoder) take the
   accelerators with or without it and are **bit for bit** what they were; so are the `bf16` ones, the
