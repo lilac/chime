@@ -33,11 +33,11 @@ name: Portable backends (manual)
 # is not used: it wants the packages of every platform and the MLX crates that a candle job leaves out, and stops
 # offline on a runner whose cargo home holds only what its own build downloaded. Checked on a Mac, in a `git
 # archive` export of the tree that has the vendored fork, the tokenizer thread, TF32 and the tests of the lock
-# and of the two TF32 behaviours together (the comments and docs of the later commits aside), with an empty cargo
-# home (the build fills it before the tests run) and an empty target directory: `cargo test --workspace
-# --all-features` (MLX environment; 218 crates in the cargo home; 760 passed, 0 failed, 53 ignored) and `make
-# BACKEND=candle test` (193 crates, none of the MLX ones; 747 passed, 0 failed, 48 ignored). Nothing here has run
-# on a hosted runner (see below what that leaves open).
+# and of the two TF32 behaviours together, with an empty cargo home (the build fills it before the tests run)
+# and an empty target directory: `cargo test --workspace --all-features` (MLX environment; 218 crates in the
+# cargo home; 760 passed, 0 failed, 53 ignored at `304840d`, 763 at the tip, after the tests of `da16bf7` and
+# `a640450`) and `make BACKEND=candle test` (193 crates, none of the MLX ones; 747 passed, 0 failed, 48 ignored
+# at `304840d`, 750 at the tip). Nothing here has run on a hosted runner (see below what that leaves open).
 #
 # Runner requirements
 #   * graph-guard:  any runner with a Rust toolchain (resolution only, no compilation), bash, git, python3 >= 3.11
